@@ -2554,6 +2554,36 @@ class ManagedClaudeHostTests(unittest.TestCase):
             self.bridge.heartbeat([],include_native_sessions=False)
         self.assertEqual(captured[-1][2],tags);ready.assert_not_called()
 
+    def test_linux_local_mode_uses_central_claude_when_managed_ready(self):
+        from agent_hub_host.native_launch import LOCAL_ROUTES
+        self.configure()
+        self.bridge.engines = {'claude'}
+        self.bridge.launcher.config = {'private_provider_homes': False, 'routes': {'claude': dict(LOCAL_ROUTES['claude'])}}
+        self.bridge.launcher.capabilities = lambda: {'claude': {'headless', 'interactive', 'effort'}}
+        self.bridge.launcher.managed_claude_readiness = lambda: {'sha256': 'a' * 64}
+        captured = []
+        self.client.heartbeat = lambda *args, **kw: captured.append(args)
+        with patch('agent_hub_host.agent.probe_local_claude_auth_status', return_value='expired') as probe:
+            self.bridge.heartbeat([], include_native_sessions=False)
+        probe.assert_not_called()
+        flags = captured[-1][2]
+        self.assertNotIn('auth:expired:l:claude', flags)
+        self.assertIn('managed:hub-claude:opus:medium:v1', flags)
+
+        launched = []
+        self.bridge.launcher.launch = lambda task_id, spec: (launched.append(dict(spec)), {'session_id': '33333333-3333-4333-8333-333333333333'})[1]
+        self.bridge.lookup = lambda native_id, expected=None: {'id': native_id, 'phase': 'running'}
+        for idx, (model, interactive) in enumerate((('sonnet', False), ('opus', True)), start=1):
+            result = self.offer(account_id='claude', request_digest='b' * 64)
+            result['session_id'] = f'session-{model}-{idx}'
+            result['operation_id'] = f'op-{model}-{idx}'
+            result['launch'].update(engine='claude', model=model, effort='medium', interactive=interactive)
+            with patch('agent_hub_host.providers.provision', return_value='/tmp/synthetic/manifest.json') as prov:
+                self.bridge.offer(result, lambda *a, **kw: None)
+            prov.assert_called_once()
+            self.assertIs(prov.call_args.kwargs.get('smoke'), False)
+            self.assertEqual(launched[-1]['provider_home'], '/tmp/synthetic/manifest.json')
+
 
 class CaptureAckCompatibilityTests(unittest.TestCase):
     def setUp(self):

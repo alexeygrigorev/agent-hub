@@ -277,6 +277,40 @@ class ProvisionTests(unittest.TestCase):
             self.assertEqual(calls[-1][2]['engines']['claude']['result'], 'failed')
             self.assertNotIn('/api/engines/sync-report', [path for _, path, _ in calls])
 
+    def test_claude_smoke_false_skips_fable_smoke_and_acks_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / 'manifest.json'
+            manifest.write_text(json.dumps({'engine_binary_path': str(root / 'claude')}), encoding='utf8')
+            engine = {'label': 'hub-claude', 'provider': 'claude', 'version': '2.1.322',
+                      'revision': '22222222-2222-4222-8222-222222222222', 'credential_generation': 60,
+                      'files': {provider_home.PATHS['claude']: '{"claudeAiOauth":{"accessToken":"tok"}}'}}
+            calls = []
+
+            class Client:
+                token = 'synthetic-parent-token'
+                base_url = 'https://hub.invalid'
+                def request(self, method, path, body=None):
+                    calls.append((method, path, body))
+                    if path == '/api/accounts/claude/api/account':
+                        return {'account': {'provider': 'claude'}}
+                    if path == '/api/engines/sync':
+                        return {'engines': [engine], 'latest_version': '2.1.322'}
+                    if path == '/api/engines/sync-report':
+                        return {'status': 'recorded'}
+                    raise AssertionError((method, path))
+
+            with mock.patch.object(provider_home, 'install_managed_claude', return_value=str(root / 'claude')), \
+                 mock.patch.object(provider_home, 'materialize', return_value=str(manifest)), \
+                 mock.patch.object(provider_home, 'claude_fable_smoke') as smoke:
+                result = provision(Client(), {'account_id': 'claude', 'session_id': 's', 'operation_id': 'o', 'epoch': 1},
+                                   {'engine': 'claude', 'model': 'sonnet', 'timeout_seconds': 600}, root,
+                                   {'claude': {'provider': 'claude'}}, smoke=False)
+            self.assertEqual(result, str(manifest))
+            smoke.assert_not_called()
+            self.assertEqual(calls[-1][1], '/api/engines/sync-report')
+            self.assertEqual(calls[-1][2]['items'][0]['credential_generation'], 60)
+
 
 if __name__ == '__main__':
     unittest.main()

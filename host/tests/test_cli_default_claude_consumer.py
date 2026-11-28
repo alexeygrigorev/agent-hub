@@ -1070,3 +1070,29 @@ def test_write_parent_preflight_requires_exact_owner_rwx_not_only_absence_of_gro
             native.verify_write_parent(world.store, identity)
     finally:
         world.store.chmod(0o700)
+
+
+def test_enroll_recover_malformed_bootstraps_corrupt_and_missing_store_from_central(world):
+    world.put(oauth(7))
+    world.cred.write_text('{"claudeAiOauth":{},"mcpOAuth":{"keep":"ok"}}', encoding='utf-8')
+    with pytest.raises(dcc.Refused, match='store_malformed'):
+        dcc.enroll(lambda: view(7), confirm_same_account=True)
+
+    enrolled = dcc.enroll(lambda: view(7), confirm_same_account=True, recover_malformed=True)
+    assert enrolled['status'] == 'enrolled' and enrolled['mode'] == 'observe'
+    assert enrolled['committed_generation'] == 7
+    assert world.doc()['claudeAiOauth'] == oauth(7)
+    assert world.doc()['mcpOAuth'] == {'keep': 'ok'}
+
+    # Missing file also recovers when recover_malformed=True.
+    dcc.disable()
+    world.cred.unlink()
+    enrolled_missing = dcc.enroll(lambda: view(7), confirm_same_account=True, recover_malformed=True)
+    assert enrolled_missing['committed_generation'] == 7
+    assert world.doc()['claudeAiOauth'] == oauth(7)
+
+    # A well-formed different account is never overwritten even with recover_malformed=True.
+    dcc.disable()
+    world.put(oauth(99))
+    with pytest.raises(dcc.Refused, match='local_differs_from_central'):
+        dcc.enroll(lambda: view(7), confirm_same_account=True, recover_malformed=True)

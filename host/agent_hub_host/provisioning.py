@@ -2586,16 +2586,49 @@ def note_epoch(epoch, tick_fn=None, clock=time.monotonic, spawn=True):
     return True
 
 
+def _v2_host_config():
+    """Return validated v2.json host config when present and HUB_CONFIG_FILE is unset, else None."""
+    if os.environ.get('HUB_CONFIG_FILE'):
+        return None
+    current = Path.home() / '.config/agent-hub/v2.json'
+    if config._has_symlink(current):
+        raise ValueError('Invalid v2 host enrollment (~/.config/agent-hub/v2.json); re-enroll with hub login --kind host')
+    try:
+        current.lstat()
+    except FileNotFoundError:
+        return None
+    from . import worker_auth
+    worker_auth.refuse_v2_profile_io()
+    try:
+        config._forbid_real_user_profile(current)
+        host = config._validate_data(json.loads(private_fs.read_bytes(current, 1024 * 1024)))
+    except (OSError, ValueError, TypeError):
+        raise ValueError('Invalid v2 host enrollment (~/.config/agent-hub/v2.json); re-enroll with hub login --kind host') from None
+    base, token = host.get('server'), host.get('token')
+    if (host.get('client_kind') not in (None, 'host', 'machine')
+            or any(key in host for key in ('worker', 'worker_launch_id'))
+            or not isinstance(base, str) or not base
+            or not isinstance(token, str) or not token
+            or any(not 33 <= ord(c) <= 126 for c in token)):
+        raise ValueError('Invalid v2 host enrollment (~/.config/agent-hub/v2.json); re-enroll with hub login --kind host')
+    return {'base_url': base, 'access_token': token}
+
+
 def host_request(method, path, payload=None):
     """Always the host identity, even when a human profile is also logged in."""
     from . import api, auth
     import urllib.request
-    cfg = config.load_host_config()
-    base = cfg.get('base_url')
+    v2 = _v2_host_config()
+    if v2 is not None:
+        base, token = v2['base_url'], v2['access_token']
+    else:
+        cfg = config.load_host_config()
+        base = cfg.get('base_url')
+        token = auth.get_host_access_token()
     api.check_url(base)
     req = urllib.request.Request(base.rstrip('/') + path, method=method,
         data=None if payload is None else json.dumps(payload).encode(),
-        headers={'Authorization': 'Bearer ' + auth.get_host_access_token(), 'Content-Type': 'application/json'})
+        headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
     return api.safe_http_json(req)
 
 

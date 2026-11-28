@@ -66,7 +66,7 @@ def _prepare_claude(client, bundle, latest, manifest):
         raise RuntimeError('provider_fable_smoke_failed') from None
     _report_claude_version(client, bundle, latest, 'green')
 
-def provision(client, offer, launch, directory, routes, runner=None):
+def provision(client, offer, launch, directory, routes, runner=None, *, smoke=True):
     account = offer.get('account_id')
     if not isinstance(account, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,80}', account):
         raise RuntimeError('provider_account_required')
@@ -102,7 +102,8 @@ def provision(client, offer, launch, directory, routes, runner=None):
     except (OSError, ValueError):
         raise RuntimeError('provider_materialization_refused') from None
     if claude_bundle is not None:
-        _prepare_claude(client, claude_bundle, latest, manifest)
+        if smoke:
+            _prepare_claude(client, claude_bundle, latest, manifest)
         acknowledged = client.request('POST', '/api/engines/sync-report', {
             'state': 'synced',
             'items': [{'label': CLAUDE_ENGINE_LABEL, 'revision': claude_bundle['revision'], 'state': 'installed',

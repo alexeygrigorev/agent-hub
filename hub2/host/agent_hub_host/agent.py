@@ -795,9 +795,15 @@ class Bridge:
             task_id, tag = "hub2-" + session, "task-hub2-" + session
             launch['worker_context']={key:offer[key] for key in ('session_id','epoch','intake_id','project_id')}
             launch['worker_context']['machine_id']=self.machine_id
-            if launch['engine']!='shell' and self.launcher.config.get('private_provider_homes', False) and not launch.get('managed_credential_label'):
-                from .providers import provision
-                launch['provider_home']=provision(self.client,offer,launch,self.journal.directory,self.launcher.config.get('routes'))
+            routes = self.launcher.config.get('routes') or {}
+            provider = routes.get(launch['engine'], {}).get('provider')
+            if launch['engine']!='shell' and not launch.get('managed_credential_label'):
+                if self.launcher.config.get('private_provider_homes', False):
+                    from .providers import provision
+                    launch['provider_home']=provision(self.client,offer,launch,self.journal.directory,routes)
+                elif provider == 'claude' and self._central_claude_active():
+                    from .providers import provision
+                    launch['provider_home']=provision(self.client,offer,launch,self.journal.directory,routes,smoke=False)
             if acknowledge:
                 acknowledge_workspace()
             # The accepted claim already admitted this generation. The worker
@@ -2020,6 +2026,20 @@ class Bridge:
         except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
             return False
 
+    def _central_claude_active(self):
+        """True when local-mode Claude launches should materialize central hub-claude."""
+        configuration = getattr(self.launcher, 'config', {})
+        if configuration.get('private_provider_homes', False) or 'claude' not in self.engines:
+            return False
+        if configuration.get('routes', {}).get('claude') != LOCAL_ROUTES['claude']:
+            return False
+        if credential_delivery.delivered(self) is not None or getattr(self, '_managed_code_ready', False):
+            return True
+        try:
+            return bool(self.launcher.managed_claude_readiness())
+        except Exception:
+            return False
+
     def _claude_auth_status_cached(self):
         """Return cached local Claude auth status ('ok'|'expired'|'unknown') without blocking."""
         now = time.monotonic()
@@ -2063,8 +2083,10 @@ class Bridge:
         # socket/heartbeat connection.
         capabilities = list(dict.fromkeys(resource_tags + capabilities))
         configuration = getattr(self.launcher, 'config', {})
+        central_claude = self._central_claude_active()
         claude_local_expired = (
-            not configuration.get('private_provider_homes', False)
+            not central_claude
+            and not configuration.get('private_provider_homes', False)
             and 'claude' in engines
             and configuration.get('routes', {}).get('claude') == LOCAL_ROUTES['claude']
             and self._claude_auth_status_cached() == EXPIRED
@@ -2085,7 +2107,8 @@ class Bridge:
                     if mode in available[engine]:
                         capabilities.append('credentials:local:' + mode + ':' + engine + ':' + accounts[engine])
         capabilities = capabilities[:32]
-        if (len(capabilities) < 32 and 'claude' in engines and not configuration.get('private_provider_homes', False)
+        if (len(capabilities) < 32 and 'claude' in engines and not central_claude
+                and not configuration.get('private_provider_homes', False)
                 and configuration.get('routes', {}).get('claude') == LOCAL_ROUTES['claude']):
             try:
                 # Bounded known contexts only; a cold/label context stays unknown.

@@ -280,6 +280,20 @@ this change are adopted as generation 1 on the first cron pass, with a two-hour
 grace so a host holding the newer rotated copy writes it back before Hub
 refreshes or judges the old snapshot.
 
+### Linux central `hub-claude` & default-Claude recovery
+
+When `hub-claude` is centrally managed on a Linux host, Hub-started Claude sessions
+(headless and interactive, Sonnet and Opus) materialize an isolated per-attempt
+`provider_home` from the central `hub-claude` generation rather than reading the
+operator's `~/.claude`. Standalone `hub engines sync` and `hub engines default-claude`
+prefer `~/.config/agent-hub/v2.json` over legacy `host.json`. To enroll or recover a
+missing or malformed native `~/.claude/.credentials.json` from the central generation,
+run:
+
+```bash
+hub engines default-claude enroll --confirm-same-account --recover-malformed
+```
+
 The native-login relay is Linux-only and has bounded five-minute login processes.
 Its protocol and UI are tested with synthetic consent; no real Google consent is
 claimed. Existing per-provider credential expiry or provider revocation can require
