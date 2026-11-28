@@ -2511,7 +2511,7 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(st["failures"], 0)
         self.assertEqual(st["last_lock_busy"]["reason"], "deploy_gate_lock_busy")
 
-    def test_stale_prior_pending_gone_is_cleaned_not_blocking(self):
+    def test_stale_prior_pending_show_mismatch_blocks_and_preserves(self):
         import datetime
         pending_dir = self.state / "pending"
         self.state.mkdir(mode=0o700, exist_ok=True)
@@ -2543,13 +2543,14 @@ class CanaryTest(unittest.TestCase):
         )
         os.chmod(stale, 0o600)
         # Fake Hub has never seen the dead SID: list omits it, `a list` omits its
-        # native, and `sessions show <dead-sid>` returns the live SID payload
-        # (id mismatch => definitively gone). The stale record must be unlinked
-        # and the fresh canary must pass instead of prior_pending_reconciliation_failed.
+        # native, but `sessions show <dead-sid>` returns the live SID payload
+        # (id mismatch). A mismatched identity is ambiguous (transient error,
+        # authorization issue, protocol mismatch) and must NOT prove absence:
+        # the stale record is preserved and the canary fails closed.
         r, v = self.run_canary("ok", "--mode", "shell", HUB_CANARY_PENDING_STALE_AFTER_S="60")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(v["ok"], v)
-        self.assertFalse(stale.exists())
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual((v["ok"], v["stage"], v["reason"]), (False, "cleanup", "prior_pending_reconciliation_failed"))
+        self.assertTrue(stale.exists())
 
     def _write_stale_pending(self, run_id, sid, native_id):
         import datetime
@@ -2594,6 +2595,26 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(v["ok"], v)
         self.assertFalse(stale.exists())
+
+    def test_stale_prior_pending_gone_writes_tombstone_when_intake_archive_impossible(self):
+        stale = self._write_stale_pending(
+            "prior-stale-404-noarchive",
+            "22222222-3333-4444-8555-666666666666",
+            "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+        )
+        # The dead session 404s, so Hub intake archival cannot resolve an
+        # intake id. Cleanup still proceeds, but the full pending record must
+        # be preserved as a local tombstone (durable evidence).
+        r, v = self.run_canary("show_not_found", "--mode", "shell", HUB_CANARY_PENDING_STALE_AFTER_S="60")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(v["ok"], v)
+        self.assertFalse(stale.exists())
+        tombstone = self.state / "pending-archive" / "prior-stale-404-noarchive.json"
+        self.assertTrue(tombstone.exists())
+        body = json.loads(tombstone.read_text())
+        self.assertEqual(body["reason"], "stale_prior_pending_gone")
+        self.assertFalse(body["intake_archived"])
+        self.assertEqual(body["record"]["session_id"], "22222222-3333-4444-8555-666666666666")
 
     def test_stale_prior_pending_show_transient_blocks(self):
         stale = self._write_stale_pending(

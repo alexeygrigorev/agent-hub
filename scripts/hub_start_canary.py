@@ -3299,14 +3299,11 @@ class Canary(PhysicalAdmission):
         if sid is not None:
             rc, out, err = self.run([*self.hub, "sessions", "show", sid, "--json"], deadline=deadline)
             if rc == 0:
-                try:
-                    payload = json.loads(out)
-                except ValueError:
-                    return False
-                node = payload.get("session", payload) if isinstance(payload, dict) else None
-                if isinstance(node, dict) and node.get("id") == sid:
-                    return False
-                return True
+                # A successful show never proves absence. A mismatched identity,
+                # an unparseable payload, or any other rc==0 shape is ambiguous
+                # (transient error, authorization issue, protocol mismatch) and
+                # must preserve pending state, never dispose it.
+                return False
             if self.failure_reason(rc, err or "") == "session_not_found":
                 return True
             return False
@@ -3318,9 +3315,18 @@ class Canary(PhysicalAdmission):
                 return False
             if not self.prior_session_definitively_gone(sid, native_id, key, repo, machine, workspace, deadline):
                 return False
+            # The session is provably gone (authoritative session_not_found, or
+            # no sid to resolve with no live match). Intake archival via Hub
+            # needs a live `sessions show` node, so it cannot succeed for a
+            # 404-gone session; that is expected, not a blocker. Preserve
+            # durable evidence locally before unlinking: attempt Hub intake
+            # archival best-effort, then write a tombstone with the full
+            # pending record and the archival outcome. A tombstone write
+            # failure preserves the pending record (fail closed).
+            intake_archived = False
             if sid is not None:
                 try:
-                    self.archive_intake_for(
+                    intake_archived = bool(self.archive_intake_for(
                         sid,
                         deadline,
                         candidate_sha=rec.get("candidate_sha"),
@@ -3328,9 +3334,22 @@ class Canary(PhysicalAdmission):
                         expected_repo=repo,
                         expected_machine=machine,
                         expected_workspace=workspace,
-                    )
+                    ))
                 except StageFailure:
-                    pass
+                    intake_archived = False
+            try:
+                archive_dir = ensure_private_dir(
+                    self.state_dir_path / "pending-archive", stage="cleanup", prefix="pending_archive_dir",
+                )
+                tombstone = {
+                    "deleted_at": now_iso(),
+                    "reason": "stale_prior_pending_gone",
+                    "intake_archived": intake_archived,
+                    "record": rec,
+                }
+                atomic_write_private_json(archive_dir / pathlib.Path(pfile).name, tombstone)
+            except (OSError, StageFailure, ValueError):
+                return False
             try:
                 durable_unlink(pfile)
             except OSError:
