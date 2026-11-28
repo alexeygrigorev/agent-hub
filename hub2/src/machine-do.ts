@@ -624,7 +624,7 @@ export class MachineDO {
         health.claude.until = now + ENGINE_UNHEALTHY_MS;
         if (typeof this.ctx.storage.put === 'function') await this.ctx.storage.put('engine_health', health);
       }
-    } else if ((capabilities as string[]).some(cap => cap.startsWith('credentials:local:') && cap.includes(':claude:'))) {
+    } else if ((capabilities as string[]).some(cap => (cap.startsWith('credentials:local:') && cap.includes(':claude:')) || cap === MANAGED_CLAUDE_CAPABILITY)) {
       const health = await this.engineHealth(now);
       if (health.claude?.reason === 'engine_auth_expired') {
         delete health.claude;

@@ -288,3 +288,38 @@ def test_positive_ordinary_operator_and_clean_host_helper_delivery_still_work(hu
 
     assert run('observe')['mode'] == 'observe'
     assert run('disable')['removed'] is True
+
+
+def test_standalone_sync_and_default_claude_prefer_v2_over_stale_legacy_host_json(hub, monkeypatch):
+    from agent_hub_host import provisioning
+    hub.put(oauth(7))
+    # Remove human cli.json and write a stale legacy host.json with an expired token / wrong URL.
+    cli_path = hub.home / '.config/agent-hub/cli.json'
+    if cli_path.exists():
+        cli_path.unlink()
+    legacy = hub.home / '.config/agent-hub/host.json'
+    legacy.write_text(json.dumps({'base_url': 'https://stale.example.invalid', 'access_token': 'stale-401-token',
+                                  'machine_id': 'stale-host'}), encoding='utf-8')
+    os.chmod(legacy, 0o600)
+    monkeypatch.delenv('HUB_URL', raising=False)
+    monkeypatch.delenv('HUB_BASE_URL', raising=False)
+    monkeypatch.delenv('HUB_CONFIG_FILE', raising=False)
+
+    # Standalone default-claude check resolves v2.json server without cli.json or stale host.json.
+    assert run('enroll', confirm_same_account=True)['committed_generation'] == 7
+    assert run('check')['generation'] == 7
+
+    # Standalone provisioning.host_request uses v2.json token and server, never stale host.json.
+    seen = []
+    def fake_safe_http(req):
+        seen.append((req.full_url, req.get_header('Authorization')))
+        return {'engines': []}
+    monkeypatch.setattr(api, 'safe_http_json', fake_safe_http)
+    assert provisioning.host_request('GET', '/api/engines/sync') == {'engines': []}
+    expected_token = json.loads(hub.v2.read_text(encoding='utf-8'))['token']
+    assert seen == [(SERVER + '/api/engines/sync', 'Bearer ' + expected_token)]
+
+    # Malformed v2.json fails with a single actionable error instead of falling back to stale host.json.
+    hub.v2.write_text('{bad json', encoding='utf-8')
+    with pytest.raises(ValueError, match='Invalid v2 host enrollment'):
+        provisioning.host_request('GET', '/api/engines/sync')

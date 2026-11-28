@@ -391,18 +391,49 @@ def check(fetch):
     return dict(result, generation=request['generation'])
 
 
-def enroll(fetch, *, confirm_same_account, environ=None):
+def enroll(fetch, *, confirm_same_account, recover_malformed=False, environ=None):
     """Bind this host's native login as an OBSERVE-mode default consumer."""
     if not confirm_same_account:
         raise Refused('confirmation_required')
     if sys.platform != 'linux':
         raise Refused('platform_unsupported')
     request = _validated_view(fetch())
-    _, central = payload_oauth(request)
+    oauth, central = payload_oauth(request)
     try:
         store = native.effective_store(environ)
         identity = native.store_identity(store)
-        _, _, local = _read_local(store)
+        try:
+            _, _, local = _read_local(store)
+        except native.StoreRefused as refused:
+            if not recover_malformed or str(refused) not in ('store_malformed', 'store_missing'):
+                raise
+            native.verify_write_parent(store, identity)
+            with native.NativeLocks(store, wait_s=NATIVE_WAIT_S) as locks:
+                raw = native.read_raw(store)
+                try:
+                    if raw is not None:
+                        _, _, local = _read_local(store)
+                    else:
+                        raise native.StoreRefused('store_missing')
+                except native.StoreRefused as inner:
+                    if str(inner) not in ('store_malformed', 'store_missing'):
+                        raise
+                    existing_doc = {}
+                    if raw is not None:
+                        try:
+                            parsed = native.loads_strict(raw.decode('utf8'))
+                            if isinstance(parsed, dict):
+                                existing_doc = parsed
+                        except (ValueError, UnicodeDecodeError, AttributeError):
+                            existing_doc = {}
+                    updated = dict(existing_doc)
+                    updated['claudeAiOauth'] = oauth
+                    if locks.compromised():
+                        raise Refused('lock_compromised') from None
+                    native.write_document(store, native.render_document(updated, raw))
+                    if locks.compromised():
+                        raise Refused('lock_compromised') from None
+                    _, _, local = _read_local(store)
     except native.StoreRefused as refused:
         raise Refused(str(refused)) from None
     if local != central:
@@ -483,7 +514,17 @@ def command(args):
     worker_auth.refuse_v2_profile_io()
 
     def fetch():
-        base = os.environ.get('HUB_URL') or os.environ.get('HUB_BASE_URL') or config.load_config().get('base_url')
+        base = os.environ.get('HUB_URL') or os.environ.get('HUB_BASE_URL')
+        if not base:
+            human_path = config.get_human_config_path()
+            if human_path.is_file() and not config._has_symlink(human_path):
+                base = config._load_from(human_path).get('base_url')
+        if not base:
+            v2_cfg = provisioning._v2_host_config()
+            if v2_cfg is not None:
+                base = v2_cfg.get('base_url')
+        if not base:
+            base = config.load_config().get('base_url')
         # Passive-only binding: one GET, no import/exec/re-pin authority, no POST.
         _, passive = default_claude_transport.bind_passive(base)
         return passive()
@@ -495,7 +536,8 @@ def command(args):
         if action == 'check':
             return check(fetch)
         if action == 'enroll':
-            return enroll(fetch, confirm_same_account=bool(args.confirm_same_account))
+            return enroll(fetch, confirm_same_account=bool(args.confirm_same_account),
+                          recover_malformed=bool(getattr(args, 'recover_malformed', False)))
         if action == 'disable':
             return disable()
         if action == 'enable-writes':
@@ -516,6 +558,8 @@ def add_commands(commands):
         'enroll', help='Bind this host native Claude login (exact store path, protocol, account); observe mode only')
     enroll_cmd.add_argument('--confirm-same-account', action='store_true',
                             help='You confirm the local default login and hub-claude are the same account')
+    enroll_cmd.add_argument('--recover-malformed', action='store_true',
+                            help='Recover a missing or malformed native credential file from central hub-claude before enrolling')
     sub.add_parser('status', help='Local read-only enrollment state; no network, no credential content')
     sub.add_parser('check', help='Dry-run verdict for the current central generation; writes nothing')
     sub.add_parser('disable', help='Remove the enrollment; leaves credentials, locks and the legacy copier alone')
