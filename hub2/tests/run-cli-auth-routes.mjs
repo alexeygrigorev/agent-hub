@@ -43,9 +43,11 @@ class SeedMachine extends MachineDO {
     return super.fetch(r);
   }
 }
+let machineFetchOverride = null;
 const wrappedEntry = { fetch(r, env) {
   const machines = env.MACHINES;
   const MACHINES = { idFromName: name => machines.idFromName(name), get: id => ({ fetch(input, init) {
+    if (machineFetchOverride) return machineFetchOverride(id, input, init);
     const request = new Request(input, init);
     if (id.name === 'b-full') request.headers.set('x-fixture-full', 'yes');
     return machines.get(id).fetch(request);
@@ -104,19 +106,13 @@ try {
   assert.equal((await call('/api/model-policy', 'PUT', { candidates: [{ id: 'claude-opus-medium', engine: 'claude', model: 'opus', effort: 'medium', account_id: 'claude', weight: 1, capabilities: [], enabled: true }] })).status, 200);
   assert.equal((await call('/api/accounts/claude/api/account', 'PATCH', { provider: 'claude', enabled: true })).status, 200);
   assert.equal((await call('/api/accounts/claude/api/account/quota', 'PUT', { remaining: 72, captured_at: now, valid_until: now + 60000, source: 'synthetic' })).status, 200);
-  const origMachines = fixture.env.MACHINES;
-  fixture.env.MACHINES = {
-    idFromName: (id) => origMachines.idFromName(id),
-    get: () => ({
-      fetch: async () => Response.json({
-        machine_id: 'a-empty',
-        connected: true,
-        engines: ['claude'],
-        capabilities: ['headless', 'auth:expired:l:claude'],
-        unhealthy_engines: [{ engine: 'claude', reason: 'engine_auth_expired', until: now + 60000 }],
-      }),
-    }),
-  };
+  machineFetchOverride = async () => Response.json({
+    machine_id: 'a-empty',
+    connected: true,
+    engines: ['claude'],
+    capabilities: ['headless', 'auth:expired:l:claude'],
+    unhealthy_engines: [{ engine: 'claude', reason: 'engine_auth_expired', until: now + 60000 }],
+  });
   try {
     pools = (await (await call('/api/quota?view=fleet&provider=claude&engine=claude&account=claude')).json()).pools;
     assert.equal(pools.length, 1);
@@ -125,7 +121,8 @@ try {
     assert.equal(pools[0].credential_usable, false);
     assert.equal(pools[0].decision_reason, 'engine_auth_expired');
   } finally {
-    fixture.env.MACHINES = origMachines;
+    machineFetchOverride = null;
+    await call('/api/model-policy', 'PUT', { candidates });
   }
 
   // Empty first host must still return a cursor to the populated second host.
