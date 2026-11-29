@@ -133,7 +133,7 @@ test('normal verifier, pinned continuation and unpinned second retry all enforce
    const first=f.sql.prepare('SELECT * FROM dispatch_sagas WHERE intake_id=?').get(child.id) as any;
    if(mode==='second-retry'){
     // A retained legacy attempt has no completion contract. Exercise the real
-    // second-retry builder, which intentionally drops its previous model pin.
+    // second-retry builder; an explicit pin must survive it.
     const route=JSON.parse(first.routing_json);delete route.completion_contract;
     f.sql.prepare("UPDATE dispatch_sagas SET state='complete',routing_json=? WHERE operation_id=?").run(JSON.stringify(route),first.operation_id);
     f.sql.prepare("UPDATE intakes SET status='failed',final_evidence_json='{}' WHERE id=?").run(child.id);
@@ -162,7 +162,8 @@ test('normal verifier, pinned continuation and unpinned second retry all enforce
    }else{
     assert.equal(sagas.length,2,mode);
     const next=sagas.find(row=>row.session_id!==first.session_id)!;
-    assert.equal(JSON.parse(next.launch_spec_json).model,mode==='verifier'?'sonnet':'gpt-6.1-sol',mode);
+    assert.equal(JSON.parse(next.launch_spec_json).model,mode==='verifier'?'sonnet':mode==='second-retry'?'sonnet':'gpt-6.1-sol',mode);
+    if(mode==='second-retry')assert.ok(JSON.parse(next.routing_json).model_pin,'explicit pin preserved across legacy retry');
     assert.deepEqual(JSON.parse(next.routing_json).model_constraint_sources,[{intake_id:parent.id,constraint:sonnetConstraint}]);
    }
   }
