@@ -766,19 +766,21 @@ report_hub2_startup_failure() {
 }
 
 wait_for_hub2_readiness() {
-  local attempt=0 curl_rc=0 health_body="" max_wait=15 start_seconds deadline remaining max_time
+  # Leave time for existing-object initialization and initial request handling
+  # on the shared production VM. Still require positive health within 45s.
+  local attempt=0 curl_rc=0 health_body="" max_wait=45 max_attempts=45 start_seconds deadline remaining max_time
   if [[ "${AGENT_HUB_DEPLOY_TEST_MODE:-0}" == 1 && "${AGENT_HUB_TEST_READINESS_DEADLINE_S:-}" =~ ^[1-9][0-9]*$ ]]; then
     max_wait="$AGENT_HUB_TEST_READINESS_DEADLINE_S"
   fi
   start_seconds=$SECONDS
   deadline=$((start_seconds + max_wait))
-  for ((attempt = 1; attempt <= 15; attempt++)); do
+  for ((attempt = 1; attempt <= max_attempts; attempt++)); do
     if ((attempt > 1 && SECONDS >= deadline)); then
       attempt=$((attempt - 1))
       break
     fi
     if ! systemctl is-active --quiet agent-hub-hub2.service; then
-      printf 'ERROR: agent-hub-hub2.service entered an inactive/failed state on readiness attempt %s/15.\n' "$attempt" >&2
+      printf 'ERROR: agent-hub-hub2.service entered an inactive/failed state on readiness attempt %s/%s.\n' "$attempt" "$max_attempts" >&2
       report_hub2_startup_failure
       return 1
     fi
@@ -797,17 +799,17 @@ wait_for_hub2_readiness() {
     else
       curl_rc=$?
     fi
-    if ((attempt >= 15 || SECONDS >= deadline)); then
+    if ((attempt >= max_attempts || SECONDS >= deadline)); then
       break
     fi
     sleep 1
   done
   if ! systemctl is-active --quiet agent-hub-hub2.service; then
-    printf 'ERROR: agent-hub-hub2.service entered an inactive/failed state after %s readiness attempts.\n' "$((attempt > 15 ? 15 : attempt))" >&2
+    printf 'ERROR: agent-hub-hub2.service entered an inactive/failed state after %s readiness attempts.\n' "$((attempt > max_attempts ? max_attempts : attempt))" >&2
     report_hub2_startup_failure
     return 1
   fi
-  printf 'ERROR: Hub2 local health check http://127.0.0.1:8787/health did not become ready after %s attempts / %ss (last curl exit=%s): %s\n' "$((attempt > 15 ? 15 : attempt))" "$((SECONDS - start_seconds))" "$curl_rc" "$health_body" >&2
+  printf 'ERROR: Hub2 local health check http://127.0.0.1:8787/health did not become ready after %s attempts / %ss (last curl exit=%s): %s\n' "$((attempt > max_attempts ? max_attempts : attempt))" "$((SECONDS - start_seconds))" "$curl_rc" "$health_body" >&2
   report_hub2_startup_failure
   return 1
 }
