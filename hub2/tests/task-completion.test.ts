@@ -121,6 +121,10 @@ async function finishClaimed(f:F,id:string,binding:any,exit=0){
   const verifier=await run(f,id);await verify(f,id,verifier.session_id,'pass');await finish(f,verifier,0);
   return verifier;
 }
+/** The authenticated actor of a worker session, as minted for its own intake. */
+const sessionActor=(id:string,sessionId:string)=>({id:'session:'+sessionId,kind:'agent',resource_id:id,scopes:['intake:append']});
+/** A note or evidence appended by the intake's current worker session. */
+const workerAppend=(f:F,id:string,body:object,sessionId=intakeRow(f,id).session_id)=>f.call('/api/intakes/'+id+'/events','POST',body,sessionActor(id,sessionId));
 const start=(f:F,id:string,key:string,extra:object={})=>f.call('/api/intakes/'+id+'/start','POST',{key,workspace:'/srv/work/feature',prompt:'Implement the requested feature end to end.',timeout_seconds:1800,...extra});
 
 test('task sessions receive the completion contract with intake, session and criteria within the launch limit',async()=>{
@@ -1057,7 +1061,7 @@ test('archived or manually restarted intakes are never resurrected by a pending 
 // every session hit the same outside blocker (worker 403, revoked token, a deploy
 // another session owned) and the alert said only recovery_exhausted.
 async function blocked(f:F,id:string,sessionId:string,cause:string,detail:string,key='blocked-'+sessionId){
-  const r=await f.call('/api/intakes/'+id+'/events','POST',{key,event:{kind:'task_blocked',session_id:sessionId,cause,detail,next_step:'Root applies the policy'}});
+  const r=await f.call('/api/intakes/'+id+'/events','POST',{key,event:{kind:'task_blocked',session_id:sessionId,cause,detail,next_step:'Root applies the policy'}},sessionActor(id,sessionId));
   assert.equal(r.status,201,JSON.stringify(await r.clone().json()));
 }
 
@@ -1075,7 +1079,7 @@ test('a permission blocker is not continued: Hub alerts the developer at once an
     const id=await createIntake(f,'blocked-permission');
     assert.equal((await start(f,id,'first')).status,201);
     const first=await run(f,id);
-    await f.call('/api/intakes/'+id+'/events','POST',{key:'state',note:'AC4 blocked: hub model-policy returns 403'});
+    await workerAppend(f,id,{key:'state',note:'AC4 blocked: hub model-policy returns 403'});
     await blocked(f,id,first.session_id,'permission','hub model-policy returns HTTP 403 for this worker');
     await finish(f,first,0);
     const record=completion(f,id);
@@ -1104,7 +1108,7 @@ test('42b42c9b regression: a crash after progress supersedes an earlier permissi
     assert.equal((await start(f,id,'first')).status,201);
     const first=await run(f,id);
     await blocked(f,id,first.session_id,'permission','403 missing scope intake:read on sessions 4027e3ec/5e0a9c29');
-    await f.call('/api/intakes/'+id+'/events','POST',{key:'progress-1',note:'worked around 403 and delivered PR 742; re-review approved'});
+    await workerAppend(f,id,{key:'progress-1',note:'worked around 403 and delivered PR 742; re-review approved'});
     await finish(f,first,129);
     const record=completion(f,id);
     assert.equal(record.reason,'native_exit_129');
@@ -1124,7 +1128,7 @@ test('a crash after non-blocker evidence clears an earlier permission blocker re
     assert.equal((await start(f,id,'first')).status,201);
     const first=await run(f,id);
     await blocked(f,id,first.session_id,'permission','403 missing scope intake:read');
-    await f.call('/api/intakes/'+id+'/events','POST',{key:'cleared-1',event:{kind:'blocker_cleared',session_id:first.session_id}});
+    await workerAppend(f,id,{key:'cleared-1',event:{kind:'blocker_cleared',session_id:first.session_id}});
     await finish(f,first,129);
     const record=completion(f,id);
     assert.equal(record.reason,'native_exit_129');
@@ -1160,7 +1164,7 @@ test('recovery_exhausted alert names the cause from the last session note when n
     assert.equal((await start(f,id,'first')).status,201);
     for(let attempt=0;attempt<=MAX_AUTO_CONTINUATIONS;attempt++){
       const binding=await run(f,id);
-      await f.call('/api/intakes/'+id+'/events','POST',{key:'note-'+attempt,note:'attempt '+attempt+': portal refresh token family revoked'});
+      await workerAppend(f,id,{key:'note-'+attempt,note:'attempt '+attempt+': portal refresh token family revoked'});
       await finish(f,binding,0);
       await f.project.alarm();
     }
@@ -1709,7 +1713,7 @@ test('Muse exit 127 restarts on a healthy route; further crashes exhaust the bud
     const id=await createIntake(f,'muse-127-recovery');
     assert.equal((await start(f,id,'first',{engine:'go',override_reason:'canary Muse failure'})).status,201);
     const first=await run(f,id);
-    await f.call('/api/intakes/'+id+'/events','POST',{key:'note-0',note:'attempt 0 progress'});
+    await workerAppend(f,id,{key:'note-0',note:'attempt 0 progress'});
     const response=await f.call('/_internal/finish','POST',{...first,exit_code:127,native_exit_confirmed:true,evidence:{
       source:'aplexer_retirement',containment_empty:true,native_identity:{id:first.native_id,tag:'task-hub2-'+first.session_id,workspace:'/srv/work/feature'},
       native_exit:{code:127,exited_at_ms:Date.now()}}});
@@ -1725,7 +1729,7 @@ test('Muse exit 127 restarts on a healthy route; further crashes exhaust the bud
     assert.match(JSON.parse(next.launch_spec_json).prompt,/native_exit_127/);
     for(let attempt=1;attempt<=MAX_AUTO_CONTINUATIONS;attempt++){
       const binding=await run(f,id);
-      await f.call('/api/intakes/'+id+'/events','POST',{key:'note-'+attempt,note:'attempt '+attempt+' progress'});
+      await workerAppend(f,id,{key:'note-'+attempt,note:'attempt '+attempt+' progress'});
       await finish(f,binding,1);
       await f.project.alarm();
     }
@@ -1755,7 +1759,7 @@ test('21a07a26 path: repeated Muse exit 1 changes route before exhausting contro
     for(let attempt=0;attempt<2;attempt++){
       const binding=await run(f,id);
       assert.equal(JSON.parse(activeSaga(f,id).launch_spec_json).engine,'go');
-      await f.call('/api/intakes/'+id+'/events','POST',{key:'note-'+attempt,note:'attempt '+attempt+' progress'});
+      await workerAppend(f,id,{key:'note-'+attempt,note:'attempt '+attempt+' progress'});
       assert.equal((await f.call('/_internal/finish','POST',{...binding,exit_code:1,native_exit_confirmed:true,evidence:{
         source:'aplexer_retirement',containment_empty:true,native_identity:{id:binding.native_id,tag:'task-hub2-'+binding.session_id,workspace:'/srv/work/feature'},
         native_exit:{code:1,exited_at_ms:Date.now()}}})).status,200);
@@ -1765,7 +1769,7 @@ test('21a07a26 path: repeated Muse exit 1 changes route before exhausting contro
     assert.equal(JSON.parse(activeSaga(f,id).launch_spec_json).engine,'codex');
     assert.equal(sagas(f,id).length,3,'the second recovery uses the last available attempt on a different route');
     const final=await run(f,id);
-    await f.call('/api/intakes/'+id+'/events','POST',{key:'note-final',note:'final attempt progress'});
+    await workerAppend(f,id,{key:'note-final',note:'final attempt progress'});
     await finish(f,final,1);
     await f.project.alarm();
     const alerts=events(f,id).filter(e=>e.kind==='developer_alert_raised');
@@ -1810,7 +1814,7 @@ test('a session that ends on its own with no claim and no appended output raises
     const id2=await createIntake(f,'noisy-exit');
     assert.equal((await start(f,id2,'first')).status,201);
     const second=await run(f,id2);
-    await f.call('/api/intakes/'+id2+'/events','POST',{key:'note-1',note:'worked on it'});
+    await workerAppend(f,id2,{key:'note-1',note:'worked on it'});
     await finish(f,second,0);await f.project.alarm();
     assert.equal(events(f,id2).filter(e=>e.body?.kind==='session_ended_no_output').length,0);
   }finally{f.close();}
@@ -1858,5 +1862,107 @@ test('a workload memcg OOM exit is typed oom and continued',async()=>{
     assert.equal(r.status,200,JSON.stringify(await r.clone().json()));
     assert.equal(completion(f,id).reason,'oom');assert.match(completion(f,id).cause,/memory cap/);
     assert.equal(completion(f,id).continuation?.state,'pending');
+  }finally{f.close();}
+});
+
+// Intake 55631490 (Neon audit 44af4116, seq 42): trusted actor, current successor state, explicit pins.
+test('an operator follow-up is never the failed worker\'s last note or output, and cannot mask its blocker',async()=>{
+  const f=fixture();
+  try{
+    const id=await createIntake(f,'operator-note');
+    assert.equal((await start(f,id,'first')).status,201);
+    const first=await run(f,id);
+    await f.call('/api/intakes/'+id+'/events','POST',{key:'human',note:'Operator: please also check the deploy'});
+    await f.call('/api/intakes/'+id+'/events','POST',{key:'other-session',note:'note from another session'},sessionActor(id,'00000000-0000-4000-8000-0000000000aa'));
+    await finish(f,first,129);
+    assert(!/please also check|another session/.test(completion(f,id).cause),completion(f,id).cause);
+    assert.match(completion(f,id).cause,/left no note/);
+    assert(events(f,id).some(e=>e.kind==='developer_alert_raised'&&e.body.kind==='session_ended_no_output'),'a human append does not make the session non-silent');
+    await f.project.alarm();
+    const second=await run(f,id);
+    await blocked(f,id,second.session_id,'permission','HTTP 403 for the deploy');
+    // A later human note does not hide the worker's own authenticated blocker.
+    await f.call('/api/intakes/'+id+'/events','POST',{key:'human-2',note:'Operator: thanks, still looking'});
+    await finish(f,second,1);
+    assert.equal(completion(f,id).reason,'blocked_permission');
+    assert.equal(completion(f,id).blocker.detail,'HTTP 403 for the deploy');
+  }finally{f.close();}
+});
+
+test('an operator-authored blocker record for a session does not count as that worker\'s blocker',async()=>{
+  const f=fixture();
+  try{
+    const id=await createIntake(f,'operator-blocker');await start(f,id,'first');const work=await run(f,id);
+    const r=await f.call('/api/intakes/'+id+'/events','POST',{key:'op-blocked',event:{kind:'task_blocked',session_id:work.session_id,cause:'permission',detail:'typed by a human',next_step:'x'}});
+    assert.equal(r.status,201);
+    await finish(f,work,129);
+    assert.equal(completion(f,id).blocker,undefined);
+    assert.equal(completion(f,id).continuation?.state,'pending');
+  }finally{f.close();}
+});
+
+test('a successor replaces the stale Hub failure summary without losing history',async()=>{
+  const f=fixture();
+  try{
+    const id=await createIntake(f,'stale-summary');await start(f,id,'first');
+    let current=await run(f,id);
+    for(let n=0;n<2;n++){await finish(f,current,1);await f.project.alarm();current=await run(f,id);}
+    await finish(f,current,1);await f.project.alarm();
+    const exhausted=await json(await f.call('/api/intakes/'+id));
+    assert.match(exhausted.task.current_state,/Hub could not finish this intake automatically/);
+    // A new authoritative attempt: the old failure text must not stay current.
+    assert.equal((await f.call('/api/intakes/'+id+'/start','POST',{key:'again',workspace:'/srv/work/feature',prompt:'Retry',timeout_seconds:1800})).status,201);
+    const successor=activeSaga(f,id);
+    const view=await json(await f.call('/api/intakes/'+id));
+    assert.doesNotMatch(view.task.current_state,/could not finish/);
+    assert(view.task.current_state.includes(successor.session_id));
+    assert.equal(completion(f,id),undefined,'the terminal completion record is replaced');
+    assert(events(f,id).filter(e=>e.kind==='developer_alert_raised').length>=1,'earlier alerts stay in the journal');
+    assert(events(f,id).some(e=>e.kind==='intake_context_updated'&&/could not finish/.test(e.body.current_state??'')),'the old summary stays in the history');
+  }finally{f.close();}
+});
+
+test('operator-written context is left alone when a successor starts',async()=>{
+  const f=fixture();
+  try{
+    const id=await createIntake(f,'human-context');await start(f,id,'first');const first=await run(f,id);
+    (f.project as any).transaction(()=>(f.project as any).appendEvent(id,'context:human',admin.id,'intake_context_updated',{current_state:'Waiting on the owner',next_step:'Owner decides',owner:null,uncertainty:null},Date.now()));
+    await finish(f,first,1);await f.project.alarm();
+    assert.equal(sagas(f,id).length,2);
+    assert.equal((await json(await f.call('/api/intakes/'+id))).task.current_state,'Waiting on the owner');
+  }finally{f.close();}
+});
+
+const neon={id:'neon-high',engine:'antigravity',model:'gemini-4-neon-high',effort:'high',account_id:'ag-private',weight:1,capabilities:[],enabled:true};
+const muse={id:'go-muse',engine:'go',model:'opencode-go/muse-spark-1.3-contributor',effort:null,account_id:'shared-go',weight:1,capabilities:[],enabled:true};
+const pin={engine:'antigravity',model:'gemini-4-neon-high',effort:'high',override_reason:'owner pin'};
+
+test('an owner-pinned model survives two early native exits, with one successor per completed attempt',async()=>{
+  const f=fixture([neon,muse,candidates[0]]);
+  try{
+    const id=await createIntake(f,'pinned');
+    assert.equal((await start(f,id,'first',pin)).status,201);
+    assert.deepEqual(JSON.parse(sagas(f,id)[0].routing_json).model_pin,{engine:'antigravity',model:'gemini-4-neon-high',effort:'high'});
+    for(let n=0;n<2;n++){
+      await finish(f,await run(f,id),1);
+      await f.project.alarm();await f.project.alarm();
+      assert.equal(sagas(f,id).length,n+2,'exactly one successor per completed attempt');
+      const launch=JSON.parse(sagas(f,id).at(-1).launch_spec_json);
+      assert.equal(launch.model,'gemini-4-neon-high','the pin survives recovery');
+      assert.equal(launch.engine,'antigravity');
+      assert(JSON.parse(sagas(f,id).at(-1).routing_json).model_pin,'the successor stays pinned');
+    }
+  }finally{f.close();}
+});
+
+test('an unpinned task still repicks after repeated crashes and records no pin',async()=>{
+  const f=fixture([muse,candidates[0]]);
+  try{
+    const id=await createIntake(f,'unpinned');
+    assert.equal((await start(f,id,'first',{engine:'go',override_reason:'reproduce native failure'})).status,201);
+    assert.equal(JSON.parse(sagas(f,id)[0].routing_json).model_pin,undefined,'an engine-only start is not a model pin');
+    for(let n=0;n<2;n++){await finish(f,await run(f,id),1);await f.project.alarm();}
+    assert.equal(JSON.parse(sagas(f,id).at(-1).launch_spec_json).engine,'codex','the picker still moves off a repeatedly crashing route');
+    for(const s of sagas(f,id))assert.equal(JSON.parse(s.routing_json).model_pin,undefined);
   }finally{f.close();}
 });

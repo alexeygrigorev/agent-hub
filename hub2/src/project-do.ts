@@ -952,6 +952,9 @@ export class ProjectDO {
     const sessionHash = await sha256Hex(JSON.stringify(['hub2-start-session-v1',intake.project,intakeId,key]));
     const sessionId = `${sessionHash.slice(0,8)}-${sessionHash.slice(8,12)}-5${sessionHash.slice(13,16)}-a${sessionHash.slice(17,20)}-${sessionHash.slice(20,32)}`;
     const modelConstraints=this.modelConstraintSnapshot(intakeId);
+    // An explicit owner/operator model choice is a pin; Hub's own recovery starts
+    // carry engine/model only to repeat a route and re-assert a pin via model_pin.
+    const modelPin=typeof modelInput==='string'&&(!fallbackStart||body.model_pin===true);
     let route: PickedRoute;
     let diagnostics:PickDiagnostics;
     if (typeof engineInput === 'string' && engineInput.toLowerCase() === 'shell') {
@@ -1131,7 +1134,7 @@ export class ProjectDO {
             ? `intake is ${current.status} with session ${current.session_id}; stop it first (hub sessions stop ${current.session_id}), then start again on this intake`
             : `intake is ${current.status}; reopen it first (hub intake update ${current.id} --status open), then start again on this intake`);
         this.db.run(`INSERT INTO dispatch_sagas(operation_id, request_digest, request_key, intake_id, session_id, machine_id, account_id, attempt_operation_id, launch_spec_json, routing_json, epoch, state, attempt, next_action_at, last_reason, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending_machine', 0, ?, NULL, ?, ?)`, operationId, digest, key, intakeId, sessionId, machineId, accountId, `${operationId}:0`, JSON.stringify(launchSpec), JSON.stringify({...route,...(modelConstraints.length?{model_constraint_sources:modelConstraints}:{}),attempted_policy_ids:[route.policy_id],picker,initial_picker:picker,...(completionControlled?{completion_contract:true}:{}),...(fallbackStart&&excludedPolicyIds.length?{exclude_policy_ids:excludedPolicyIds}:{}),...(verificationOf!==undefined?{acceptance_verification:true,verification_of_session_id:verificationOf,verification_origin_session_id:verificationOrigin,verification_attempt:Number(verificationAttempt),exclude_policy_ids:excludedPolicyIds,verification_summary:body.verification_summary??'',...(verificationRound?{verification_round:verificationRound}:{})}:{}),...(contractOmitted?{completion_contract_omitted:'launch_budget'}:{})}), now + 30_000, now, now);
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending_machine', 0, ?, NULL, ?, ?)`, operationId, digest, key, intakeId, sessionId, machineId, accountId, `${operationId}:0`, JSON.stringify(launchSpec), JSON.stringify({...route,...(modelConstraints.length?{model_constraint_sources:modelConstraints}:{}),attempted_policy_ids:[route.policy_id],picker,initial_picker:picker,...(modelPin?{model_pin:{engine:route.engine,model:route.model,...(route.effort?{effort:route.effort}:{})}}:{}),...(completionControlled?{completion_contract:true}:{}),...(fallbackStart&&excludedPolicyIds.length?{exclude_policy_ids:excludedPolicyIds}:{}),...(verificationOf!==undefined?{acceptance_verification:true,verification_of_session_id:verificationOf,verification_origin_session_id:verificationOrigin,verification_attempt:Number(verificationAttempt),exclude_policy_ids:excludedPolicyIds,verification_summary:body.verification_summary??'',...(verificationRound?{verification_round:verificationRound}:{})}:{}),...(contractOmitted?{completion_contract_omitted:'launch_budget'}:{})}), now + 30_000, now, now);
         // A Hub continuation keeps the original requester as the assigned actor.
         const assignedActor=verificationOf!==undefined?current.assigned_actor_id??actor?.id??'operator'
           :continuationOf!==undefined?current.assigned_actor_id??actor?.id??'operator':actor?.id||'operator';
@@ -1139,6 +1142,7 @@ export class ProjectDO {
         this.appendEvent(intakeId, `start:${operationId}:requested`, actor?.id || 'operator', 'session_start_requested', {
           operation_id: operationId, session_id: sessionId, machine_id: machineId, account_id: accountId, routing_decision: route,...(current.status==='failed'?{retry_of_session:current.session_id}:{}),
         }, now);
+        this.supersedeHubFailureContext(intakeId,sessionId,current.session_id,operationId,now);
         this.db.run('INSERT INTO idempotency(scope, request_key, request_digest, response_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
           scope, key, digest, JSON.stringify({ operation_id: operationId }), now, now + 180 * 24 * 60 * 60_000);
       });
@@ -1923,12 +1927,15 @@ export class ProjectDO {
     return record;
   }
 
-  /** Worker appends written after this attempt's start, newest first. */
+  /** Appends written after this attempt's start by this session's own authenticated
+   * actor (`session:<id>`), newest first. Operator or other-session appends are
+   * the append API's trusted actor_id, never note text, so a human follow-up is
+   * not worker output and cannot mask a terminal failure. */
   private appendRowsSinceStart(intake:IntakeRow,saga:SagaRow):Array<{seq:number;at:number;body:JsonRecord}>{
     const started=this.db.one<{seq:number}>('SELECT seq FROM intake_events WHERE task_id=? AND event_key=?',intake.id,`start:${saga.operation_id}:requested`)?.seq;
     if(started===undefined)return [];
     return this.db.all<{seq:number;at:number;body_json:string}>(
-      "SELECT seq,at,body_json FROM intake_events WHERE task_id=? AND kind='worker_append' AND seq>? ORDER BY seq DESC LIMIT 200",intake.id,started)
+      "SELECT seq,at,body_json FROM intake_events WHERE task_id=? AND kind='worker_append' AND actor_id=? AND seq>? ORDER BY seq DESC LIMIT 200",intake.id,'session:'+saga.session_id,started)
       .map(row=>({seq:row.seq,at:row.at,body:(this.parse(row.body_json) as JsonRecord|null)??{}}));
   }
 
@@ -2213,6 +2220,20 @@ export class ProjectDO {
     console.error('[hub2] INTAKE_RECOVERY_ALERT alert='+DEVELOPER_ALERT_RECIPIENT,JSON.stringify({intake_id:intakeId,...alert}));
   }
 
+  /** A new authoritative attempt replaces Hub's own failure summary (written by
+   * raiseDeveloperAlert) so the intake never reads as failed while a successor
+   * runs. The earlier context event and alert stay in the journal; operator- or
+   * worker-written context is left alone. */
+  private supersedeHubFailureContext(intakeId:string,sessionId:string,previousSessionId:string|null,operationId:string,now:number):void{
+    const latest=this.db.one<{actor_id:string;body_json:string}>("SELECT actor_id,body_json FROM intake_events WHERE task_id=? AND kind='intake_context_updated' ORDER BY seq DESC LIMIT 1",intakeId);
+    if(!latest||latest.actor_id!==COMPLETION_ACTOR)return;
+    const body=this.parse(latest.body_json) as JsonRecord|null;
+    if(typeof body?.current_state!=='string'||!body.current_state.startsWith('Hub could not finish this intake automatically'))return;
+    this.appendEvent(intakeId,'successor-context:'+operationId,COMPLETION_ACTOR,'intake_context_updated',{...body,
+      current_state:`Session ${sessionId} is the current attempt${previousSessionId?`, replacing ${previousSessionId}`:''}; the earlier failure summary no longer applies (kept in the intake history).`,
+      next_step:'Wait for the current session to report or finish.'},now);
+  }
+
   private latestSeq(intakeId:string):number{
     return this.db.one<{seq:number|null}>('SELECT MAX(seq) AS seq FROM intake_events WHERE task_id=?',intakeId)?.seq??0;
   }
@@ -2284,11 +2305,14 @@ export class ProjectDO {
         'SELECT created_at,updated_at FROM dispatch_sagas WHERE operation_id=?',previousSaga.operation_id):undefined;
       const startRefused=!!span&&isFastStartRefusal(exitCode,span.created_at,span.updated_at);
       const repeatedCrash=record.depth>0&&/^native_exit_-?[1-9][0-9]*$/.test(record.reason);
-      const repick=(ENGINE_PREFLIGHT_FAILURES.has(record.reason)||startRefused||repeatedCrash)&&launch.managed_credential_label===undefined&&typeof route?.policy_id==='string';
+      // An explicit model pin is never repicked: same pin (same host) or an accurate refusal.
+      const pinned=!!route?.model_pin;
+      const repick=!pinned&&(ENGINE_PREFLIGHT_FAILURES.has(record.reason)||startRefused||repeatedCrash)&&launch.managed_credential_label===undefined&&typeof route?.policy_id==='string';
       const excluded=Array.isArray(route?.exclude_policy_ids)?route.exclude_policy_ids.filter((id):id is string=>typeof id==='string'):[];
       if(repick&&!excluded.includes(String(route!.policy_id)))excluded.push(String(route!.policy_id));
       const body:JsonRecord={key:action.key,workspace:checkoutWorkspace(launch,this.workspaceBinding(saga)),machine_id:saga.machine_id,
         ...(repick?{exclude_policy_ids:excluded}:{engine:launch.engine,model:launch.model,...(typeof launch.effort==='string'?{effort:launch.effort}:{})}),
+        ...(pinned?{model_pin:true}:{}),
         interactive:launch.interactive===true,with_goal:launch.with_goal===true,
         ...(launch.orchestrator===true?{orchestrator:true}:{}),
         purpose:launch.purpose??'implement',override_reason:'hub_completion_continuation',continuation_of:record.session_id,
