@@ -1,0 +1,2 @@
+# Managed by scripts/install-hub-start-canary.sh
+@CANARY_USER@ ALL=(root) NOPASSWD: /usr/local/sbin/hub-start-canary/hub-start-canary-sync.sh --sha *

@@ -30,7 +30,9 @@ if (( VERIFY )); then
   install -m 755 "$REPO_ROOT/scripts/hub-start-canary.sh" "$TMP/lib/hub-start-canary.sh"
   install -m 755 "$REPO_ROOT/scripts/hub_start_canary.py" "$TMP/lib/hub_start_canary.py"
   install -m 755 "$REPO_ROOT/scripts/hub-deploy-gate-forced.sh" "$TMP/lib/hub-deploy-gate-forced.sh"
-  bash -n "$TMP/lib/hub-start-canary.sh" "$TMP/lib/hub-deploy-gate-forced.sh"
+  install -m 755 "$REPO_ROOT/scripts/hub-start-canary-sync.sh" "$TMP/lib/hub-start-canary-sync.sh"
+  bash -n "$TMP/lib/hub-start-canary.sh" "$TMP/lib/hub-deploy-gate-forced.sh" "$TMP/lib/hub-start-canary-sync.sh"
+  render hub-start-canary.sudoers > "$TMP/sudoers" && /usr/sbin/visudo -cf "$TMP/sudoers" >/dev/null
   for u in "${UNITS[@]}"; do render "$u" | sed "s#$LIB/#$TMP/lib/#" > "$TMP/$u"; done
   systemd-analyze verify "$TMP"/hub-start-canary.service "$TMP"/hub-start-canary.timer \
     "$TMP"/hub-start-canary-full.service "$TMP"/hub-start-canary-full.timer
@@ -44,6 +46,11 @@ install -d -o root -g root -m 755 "$LIB"
 install -o root -g root -m 755 "$REPO_ROOT/scripts/hub-start-canary.sh" "$LIB/hub-start-canary.sh"
 install -o root -g root -m 755 "$REPO_ROOT/scripts/hub_start_canary.py" "$LIB/hub_start_canary.py"
 install -o root -g root -m 755 "$REPO_ROOT/scripts/hub-deploy-gate-forced.sh" "$LIB/hub-deploy-gate-forced.sh"
+install -o root -g root -m 755 "$REPO_ROOT/scripts/hub-start-canary-sync.sh" "$LIB/hub-start-canary-sync.sh"
+render hub-start-canary.sudoers > "$LIB/.sudoers.new"
+/usr/sbin/visudo -cf "$LIB/.sudoers.new" >/dev/null
+install -o root -g root -m 440 "$LIB/.sudoers.new" /etc/sudoers.d/hub-start-canary-sync
+rm -f "$LIB/.sudoers.new"
 for u in "${UNITS[@]}"; do
   render "$u" | install -o root -g root -m 644 /dev/stdin "/etc/systemd/system/$u"
 done
