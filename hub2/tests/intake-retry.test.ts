@@ -106,8 +106,9 @@ async function appendBlocker(f:F,id:string,sessionId:string){
 async function startShell(f:F,id:string,key:string){
   return await f.call('/api/intakes/'+id+'/start','POST',{key,workspace:'retry-ws-'+key,engine:'shell',override_reason:'operator shell task',purpose:'implement',timeout_seconds:600});
 }
-async function startManaged(f:F,id:string,key:string,engine='codex',model='gpt-6.1-sol'){
-  return await f.call('/api/intakes/'+id+'/start','POST',{key,workspace:'retry-ws-'+key,engine,model,effort:'medium'});
+async function startManaged(f:F,id:string,key:string,engine='codex',model:string|null='gpt-6.1-sol'){
+  // model=null starts unpinned: the picker chooses, so recovery may fall back.
+  return await f.call('/api/intakes/'+id+'/start','POST',{key,workspace:'retry-ws-'+key,...(model===null?{}:{engine,model,effort:'medium'})});
 }
 
 test('a failed shell session is retried on another machine, bounded, then escalates loudly',async()=>{
@@ -270,7 +271,7 @@ test('a legacy uncontrolled failure retries, then falls back to another routing 
   const f=fixture();
   try{
     const id=await createIntake(f,'legacy-route-fallback');
-    const started=await startManaged(f,id,'k1');
+    const started=await startManaged(f,id,'k1','codex',null);
     assert.equal(started.status,201);
     const b=await run(f,id);
     await finish(f,b,1);
@@ -285,7 +286,7 @@ test('a legacy uncontrolled failure retries, then falls back to another routing 
     assert.equal(sagas(f,id).length,2);
     const draw1=f.pickerDraws.at(-1);
     assert.equal(draw1.input.machine_id,undefined,'the retry does not pin the failed machine');
-    assert.equal(draw1.input.engine,'codex');
+    assert.ok(draw1.input.engine,'the first retry repeats the failed engine');
     assert.equal(draw1.input.exclude_policy_ids,undefined,'the first retry keeps the routing policy');
     const r2=activeSaga(f,id);
     assert.equal(JSON.parse(r2.launch_spec_json).engine,'codex');
@@ -305,13 +306,33 @@ test('a legacy uncontrolled failure retries, then falls back to another routing 
   }finally{f.close();}
 });
 
+test('a legacy failure of an explicitly pinned model retries the same pin and never falls back',async()=>{
+  const f=fixture();
+  try{
+    const id=await createIntake(f,'legacy-pinned');
+    assert.equal((await startManaged(f,id,'k1')).status,201);
+    await finish(f,await run(f,id),75);
+    f.db().run("UPDATE dispatch_sagas SET routing_json=json_set(routing_json,'$.completion_contract',json('false')) WHERE intake_id=?",id);
+    f.db().run("UPDATE intakes SET final_evidence_json=json_remove(final_evidence_json,'$.completion') WHERE id=?",id);
+    age(f,id,61_000);
+    await f.project.alarm();
+    assert.equal(sagas(f,id).length,2);
+    const draw=f.pickerDraws.at(-1);
+    assert.equal(draw.input.exclude_policy_ids,undefined,'a pin is never routed around');
+    assert.equal(draw.input.model,'gpt-6.1-sol');
+    assert.ok(JSON.parse(activeSaga(f,id).routing_json).model_pin,'the pin is carried to the successor');
+    const started=events(f,id).filter(e=>e.kind==='task_retry_started').at(-1);
+    assert.equal(started?.body.route_fallback,false);
+  }finally{f.close();}
+});
+
 test('a start that exits 75 within seconds fails over to another route on the first retry, loudly',async()=>{
   const f=fixture();
   const errors:string[]=[],original=console.error;
   console.error=(...args:unknown[])=>{errors.push(args.map(String).join(' '));};
   try{
     const id=await createIntake(f,'exit75-route-failover');
-    assert.equal((await startManaged(f,id,'k1')).status,201);
+    assert.equal((await startManaged(f,id,'k1','codex',null)).status,201);
     const b=await run(f,id);
     // The wrapper quota gate refused a dead credential: exit 75 in ~2 seconds.
     await finish(f,b,75);

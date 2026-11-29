@@ -2549,9 +2549,12 @@ export class ProjectDO {
     // Only engine start faults: a workspace/request refusal keeps the pinned route.
     const fastFailure=reason!==DEADLINE_REASON&&(evidence.launch_failed===true&&evidence.failure_reason==='host_operation_failed'
       ||isFastStartRefusal(evidence.exit_code,row.saga_created_at,row.saga_updated_at));
-    const routeFallback=(depth>0||preflight||fastFailure)&&typeof route.policy_id==='string';
+    // An explicit model pin is never repicked: same pin on retry, or an accurate refusal.
+    const pinned=!shell&&!!route.model_pin;
+    const routeFallback=!pinned&&(depth>0||preflight||fastFailure)&&typeof route.policy_id==='string';
     const body:JsonRecord={key:`retry:${row.saga_operation_id}:${attempt}`,workspace:checkoutWorkspace(launch,mergeWorkspaceBinding(launch.workspace,(route as JsonRecord|undefined)?.workspace_binding)),
       ...(shell?{engine:'shell'}:routeFallback?{}:{engine:launch.engine,model:launch.model,...(typeof launch.effort==='string'?{effort:launch.effort}:{})}),
+      ...(pinned?{model_pin:true}:{}),
       interactive:launch.interactive===true,with_goal:launch.with_goal===true,
       ...(launch.orchestrator===true?{orchestrator:true}:{}),
       purpose:launch.purpose??'implement',override_reason:'hub_failed_intake_retry',
