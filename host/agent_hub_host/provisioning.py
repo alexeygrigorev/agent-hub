@@ -3124,6 +3124,22 @@ def managed_claude_route_args(bundle, bypass_flags, extra_argv, *, managed=None)
     return args[:prompt_index] + route_args + args[prompt_index:]
 
 
+GO_DIAGNOSTIC_ARGS = ('--version', '-v', '--help', '-h')
+
+
+def _go_session_subcommand(bundle, extra_argv):
+    """`run` or `mini` when this go invocation starts an OpenCode session, else None.
+
+    Other subcommands (models, auth, ...) and diagnostics keep their argv."""
+    if bundle.get('provider') != 'go':
+        return None
+    if any(arg in GO_DIAGNOSTIC_ARGS for arg in extra_argv):
+        return None
+    if not extra_argv or extra_argv[0].startswith('-'):
+        return 'mini'
+    return extra_argv[0] if extra_argv[0] in ('run', 'mini') else None
+
+
 def normalize_engine_argv(argv):
     """`prog run <label> ...` (engine subcommand injected before the label) -> `prog <label> run ...`."""
     argv = list(argv)
@@ -3393,9 +3409,26 @@ def _execute():
             if not (b['provider'] == 'claude' and label == 'hub-claude' and requested_model == 'opus') and not managed_model_allowed(b['provider'], requested_model, policy_models()):
                 raise ValueError('model_unsupported: managed provider model')
             b = dict(b, args=replace_model_args(b['args'], requested_model)[:-2])
-        if b.get('provider') == 'go' and extra_argv and extra_argv[0] == 'run':
+        go_subcommand = _go_session_subcommand(b, extra_argv)
+        if go_subcommand:
+            # OpenCode 2.x accepts --model only on its session subcommands; the
+            # root command rejects it (exit 1 before any UI). Interactive starts
+            # (`a start --engine opencode --profile hub-shared-go --model ...`)
+            # therefore run `mini`, and headless task runs keep `run`.
+            if extra_argv and extra_argv[0] == go_subcommand:
+                extra_argv = extra_argv[1:]
+            root_flags = []
+            if go_subcommand == 'mini':
+                # --auto is a root flag (mini rejects it); --format belongs to run.
+                if '--auto' in extra_argv:
+                    root_flags.append('--auto')
+                extra_argv = [arg for arg in extra_argv if arg != '--auto']
+                if '--format' in extra_argv:
+                    at = extra_argv.index('--format')
+                    del extra_argv[at:at + 2]
+            extra_argv = [go_subcommand] + extra_argv
             pinned_model = None
-            args_copy = list(b.get('args') or [])
+            args_copy = [arg for arg in (b.get('args') or []) if not (go_subcommand == 'mini' and arg == '--auto')]
             for flag in ('--model', '-m'):
                 if flag in args_copy:
                     idx = args_copy.index(flag)
@@ -3426,7 +3459,7 @@ def _execute():
             # 'Database is not empty and has no session table'. A private server per store is isolated.
             if '--standalone' not in run_cmd:
                 run_cmd.insert(1, '--standalone')
-            argv = command + run_cmd
+            argv = command + root_flags + run_cmd
         else:
             is_diagnostic = b['args'] + extra_argv in (["--version"], ["-v"], ["--help"], ["-h"])
             bypass_flags = []
