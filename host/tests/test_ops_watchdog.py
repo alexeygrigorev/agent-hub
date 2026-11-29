@@ -295,7 +295,9 @@ class OpsWatchdogTest(unittest.TestCase):
                     'GIT_ALLOW_PROTOCOL': 'file', 'GIT_TERMINAL_PROMPT': '0'}
 
     def session(self, alive=False, pid=2147483647):
-        return dict(id='old', tag='orchestrator-main', workspace=str(self.workspace), phase='running', worker_alive=alive, worker_pid=pid, workload_pid=pid)
+        # A live session has a running workload; a workload pid that no longer
+        # runs under a live worker is a zombie (see session-ctl matching_sessions).
+        return dict(id='old', tag='orchestrator-main', workspace=str(self.workspace), phase='running', worker_alive=alive, worker_pid=pid, workload_pid=os.getpid() if alive else pid)
 
     def run_ctl(self, command='check'):
         self.runtime.write_text(json.dumps(self.data))

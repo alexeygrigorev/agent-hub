@@ -1012,7 +1012,7 @@ export class ControlDO {
     });
     if ('conflict' in result) return error('delivery_id_conflict', 409);
     // The delivery is committed; a failed alert bookkeeping write must not turn it into a 500.
-    if ('backlog' in result) await this.oncallBacklogAlert(result.backlog, now).catch(caught => console.error('[hub2] oncall backlog alert failed', caught instanceof Error ? caught.message : ''));
+    if ('backlog' in result && result.backlog) await this.oncallBacklogAlert(result.backlog, now).catch(caught => console.error('[hub2] oncall backlog alert failed', caught instanceof Error ? caught.message : ''));
     return json(result, 202);
   }
 
