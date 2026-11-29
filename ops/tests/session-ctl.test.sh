@@ -66,6 +66,17 @@ if name=='a':
  if args[0]=='list':print((root/'legacy.json').read_text());sys.exit(0)
  if args[0]=='capture':print((root/'screen.txt').read_text());sys.exit(0)
  if args[0]=='send':sys.exit(0)
+ if args[0]=='status':
+  def running(pid):
+   try:return open('/proc/%d/stat'%pid).read().rsplit(')',1)[1].split()[0]!='Z'
+   except (OSError,TypeError):return False
+  for s in json.loads((root/'legacy.json').read_text()):
+   if s['id']==args[1]:print(json.dumps({**s,'worker_alive':running(s.get('worker_pid'))}));sys.exit(0)
+  sys.exit(1)
+ # The 29 Nov zombie: `a kill` printed success while the worker kept running.
+ if args[0]=='kill' and os.environ.get('FAKE_KILL_NOOP')=='1':print('killed');sys.exit(0)
+ if args[0]=='forget' and os.environ.get('FAKE_FORGET_OK')=='1':
+  (root/'legacy.json').write_text(json.dumps([s for s in json.loads((root/'legacy.json').read_text()) if s['id']!=args[1]]));sys.exit(0)
  sys.exit(97) # new native launch, engines, kill or forget is a failure
 if name=='git':
  if args[0]=='-C':directory=pathlib.Path(args[1]);args=args[2:]
@@ -206,6 +217,42 @@ class ManagedOps(unittest.TestCase):
   (self.fake/'legacy.json').write_text(json.dumps([{'id':'legacy-oncall','workspace':str(ws),'tag':'oncall-engineer','phase':'running','worker_alive':True}]))
   self.ctl();self.assertEqual(self.count('start'),0)
   self.ctl('restart',success=False);self.assertEqual(self.count('stop'),0);self.assert_no_native_mutations()
+ def zombie_fixture(self,workload_pid):
+  # A worker whose cmdline is exactly `aplexer worker --id <id>` and that
+  # ignores SIGTERM, like the stuck worker 3997618 on 29 Nov 2026.
+  scripts=self.home/'zombie-worker';scripts.mkdir()
+  (scripts/'worker').write_text("trap '' TERM\nwhile :; do sleep 1; done\n")
+  worker=subprocess.Popen(['bash','-c','exec -a aplexer bash worker --id zombie-oncall'],cwd=scripts,start_new_session=True)
+  def cleanup():
+   if worker.poll() is None:worker.kill()
+   worker.wait(timeout=5)
+  self.addCleanup(cleanup)
+  for _ in range(50):
+   try:
+    if open('/proc/%d/cmdline'%worker.pid,'rb').read().split(b'\0')[:4]==[b'aplexer',b'worker',b'--id',b'zombie-oncall']:break
+   except OSError:pass
+   time.sleep(0.1)
+  ws=self.home/'git/agent-hub-wt-oncall-run/ops/oncall'
+  (self.fake/'legacy.json').write_text(json.dumps([{'id':'zombie-oncall','workspace':str(ws),'tag':'oncall-engineer','phase':'running',
+   'worker_alive':True,'worker_pid':worker.pid,'workload_pid':workload_pid}]))
+  return worker
+ def test_zombie_worker_with_exited_workload_is_reaped_and_oncall_restarted(self):
+  exited=subprocess.Popen(['true']);exited.wait()
+  worker=self.zombie_fixture(exited.pid)
+  self.assertFalse((self.home/'git/agent-hub-wt-oncall-run').exists())  # the worktree was missing too
+  out=self.ctl('check',extra={'FAKE_KILL_NOOP':'1','FAKE_FORGET_OK':'1','ZOMBIE_KILL_GRACE':'1'})
+  self.assertEqual(worker.wait(timeout=10),-signal.SIGKILL,out)
+  self.assertIn(['kill','zombie-oncall'],self.calls('a'));self.assertIn(['forget','zombie-oncall','--force'],self.calls('a'))
+  self.assertIn('reaped zombie session zombie-oncall',out)
+  self.assertTrue((self.home/'git/agent-hub-wt-oncall-run/.git').exists(),out)
+  self.assertIn('recreated missing run worktree',out)
+  self.assertTrue(any(c[2:4]==['worktree','prune'] for c in self.calls('git')),self.calls('git'))
+  self.assertEqual(self.count('start'),1,out);self.assertTrue(self.record()['brief_sent'])
+ def test_worker_with_live_workload_is_never_reaped(self):
+  worker=self.zombie_fixture(os.getpid())
+  self.ctl('check',extra={'FAKE_KILL_NOOP':'1','FAKE_FORGET_OK':'1','ZOMBIE_KILL_GRACE':'1'})
+  self.ctl('restart',success=False,extra={'FAKE_KILL_NOOP':'1','FAKE_FORGET_OK':'1','ZOMBIE_KILL_GRACE':'1'})
+  self.assertIsNone(worker.poll());self.assertEqual(self.count('start'),0);self.assert_no_native_mutations()
  def test_local_engine_overrides_cannot_pin_new_managed_route(self):
   self.ctl(extra={'ENGINE':'claude','ENGINE_SELECTED':'1','ONCALL_ENGINE':'opencode'});start=next(a for a in self.calls() if a[:2]==['sessions','start']);self.assertNotIn('--engine',start);self.assert_no_native_mutations()
  def test_default_machine_is_explicit_not_fleet_guess(self):

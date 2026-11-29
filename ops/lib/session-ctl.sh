@@ -116,14 +116,38 @@ matching_sessions() {
     managed inspect; return $?
   fi
   # Explicit legacy READ only; this does not adopt a Hub task by friendly tag.
+  # live = phase running, worker alive AND workload alive. A worker whose
+  # workload pid is gone is a zombie: aplexer may still say phase=running, but
+  # `a send` fails with "workload has exited" (29 Nov 2026), so it is not live.
+  # zombie = exactly those sessions; all = every matching record.
   t a list --json | python3 -c '
-import json,sys
-w,t,live=sys.argv[1:4]
+import json,os,sys
+w,t,mode=sys.argv[1:4]
 prefix=w.rstrip("/")+"/"
+def gone(pid):
+    # Only a recorded workload pid that no longer runs proves exit; a missing
+    # pid is unknown and keeps the conservative live reading.
+    if not isinstance(pid,int) or pid<=0:
+        return False
+    return not alive(pid)
+def alive(pid):
+    try:
+        os.kill(pid,0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        with open("/proc/%d/stat"%pid) as f:
+            return f.read().rsplit(")",1)[1].split()[0]!="Z"
+    except OSError:
+        return True
 for s in json.load(sys.stdin):
     ws=s.get("workspace") or ""
     if (ws==w or ws.startswith(prefix)) and s.get("tag")==t:
-        if live == "all" or (s.get("phase")=="running" and s.get("worker_alive") is True):
+        running=s.get("phase")=="running" and s.get("worker_alive") is True
+        exited=gone(s.get("workload_pid"))
+        if mode=="all" or (mode=="live" and running and not exited) or (mode=="zombie" and running and exited):
             print(s["id"])' "$RUNDIR/$SUB" "$TAG" "${1:-live}"
 }
 find_session() { matching_sessions | head -1; }
@@ -144,6 +168,15 @@ for k in ("worker_pid", "workload_pid"):
         os.kill(pid,0)
     except ProcessLookupError:
         continue
+    try:
+        # A defunct (Z) process awaiting reap by its parent holds no resources.
+        with open("/proc/%d/stat"%pid) as f:
+            if f.read().rsplit(")",1)[1].split()[0]=="Z":
+                continue
+    except FileNotFoundError:
+        continue
+    except OSError:
+        pass
     sys.exit(1)
 for k in ("worker_cgroup", "workload_cgroup"):
     cg=s.get(k)
@@ -156,6 +189,57 @@ for k in ("worker_cgroup", "workload_cgroup"):
 ' || { log "refusing forget $1: processes alive or death unverified"; return 1; }
   t a forget "$1" --force >/dev/null || { log "forget failed: $1"; return 1; }
   log "forgot verified dead session $1"
+}
+
+# A zombie worker (alive, workload gone) does no work and blocks recovery.
+# `a kill` can report success yet leave it running (seen after ENOSPC history
+# errors), so confirm the exact `aplexer worker --id <id>` process exits and
+# SIGKILL only that verified pid, then forget the drained record.
+reap_zombie() {  # $1 = session id from matching_sessions zombie
+  local pid sid="$1"
+  pid=$(t a status "$1" --json | python3 -c '
+import json,os,sys
+s=json.load(sys.stdin)
+sid=sys.argv[1]
+pid=s.get("worker_pid")
+workload=s.get("workload_pid")
+if s.get("id")!=sid or not isinstance(pid,int) or pid<=0:
+    sys.exit(1)
+if not isinstance(workload,int) or workload<=0:
+    sys.exit(1)
+try:
+    os.kill(workload,0)
+    with open("/proc/%d/stat"%workload) as f:
+        if f.read().rsplit(")",1)[1].split()[0]!="Z":
+            sys.exit(1)  # workload alive after all: never reap a working session
+except (ProcessLookupError,FileNotFoundError):
+    pass
+except OSError:
+    sys.exit(1)
+print(pid)' "$1") || { log "zombie $1: status unverified; not reaped"; return 1; }
+  T=30 t a kill "$1" >/dev/null 2>&1 || log "zombie $1: a kill failed; verifying worker $pid directly"
+  worker_matches() {
+    python3 -c '
+import sys
+pid,sid=sys.argv[1:3]
+try:
+    argv=open("/proc/%s/cmdline"%pid,"rb").read().split(b"\0")
+except OSError:
+    sys.exit(1)
+argv=[a.decode("utf-8","replace") for a in argv if a]
+sys.exit(0 if len(argv)>=4 and argv[0].rsplit("/",1)[-1] in ("aplexer","a") and argv[1:4]==["worker","--id",sid] else 1)' "$pid" "$sid"
+  }
+  local waited=0
+  while worker_matches && [ "$waited" -lt "${ZOMBIE_KILL_GRACE:-10}" ]; do sleep 1; waited=$((waited+1)); done
+  if worker_matches; then
+    log "zombie $1: worker $pid survived a kill; sending SIGKILL to the verified worker"
+    kill -KILL "$pid" 2>/dev/null || true
+    waited=0
+    while worker_matches && [ "$waited" -lt 5 ]; do sleep 1; waited=$((waited+1)); done
+    worker_matches && { log "zombie $1: worker $pid still alive after SIGKILL"; return 1; }
+  fi
+  forget_dead "$1" || return 1
+  log "reaped zombie session $1 (workload exited, worker $pid stopped)"
 }
 
 skills_sync() {
@@ -193,7 +277,11 @@ refresh_rundir() {
 prep_worktree() {
   T=120 t git -C "$BASE_REPO" fetch -q origin main || log "fetch failed (using local origin/main)"
   if [ ! -e "$RUNDIR/.git" ]; then
+    # A deleted run directory stays registered (and blocks `worktree add`)
+    # until pruned; prune touches only worktrees whose directory is gone.
+    git -C "$BASE_REPO" worktree prune >/dev/null 2>&1 || true
     git -C "$BASE_REPO" worktree add --detach "$RUNDIR" origin/main >/dev/null || { log "worktree add failed"; return 1; }
+    log "recreated missing run worktree $RUNDIR from origin/main"
   else
     git -C "$RUNDIR" checkout -q --detach origin/main 2>/dev/null || log "worktree not clean; keeping current checkout"
   fi
@@ -460,9 +548,14 @@ stop_old() {
     managed stop || { log "owned STOP unconfirmed; no replacement"; return 1; }
     return 0
   fi
-  local ids
-  ids=$(matching_sessions all) || { log "legacy session census failed"; return 1; }
+  local ids id
+  ids=$(matching_sessions zombie) || { log "legacy session census failed"; return 1; }
+  for id in $ids; do reap_zombie "$id" || return 1; done
+  ids=$(matching_sessions live) || { log "legacy session census failed"; return 1; }
   [ -z "$ids" ] || { log "unmanaged legacy role requires acknowledged owner retirement; no automatic kill/adoption"; return 1; }
+  # Records whose worker already exited are forgotten only on verified death.
+  ids=$(matching_sessions all) || { log "legacy session census failed"; return 1; }
+  for id in $ids; do forget_dead "$id" || true; done
 }
 
 make_handoff() {  # $1 = reason; keeps a hand-written handoff.md if it is newer than the last start
