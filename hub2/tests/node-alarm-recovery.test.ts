@@ -449,3 +449,26 @@ test('MachineDO scheduleNext deadline reads use indexes instead of walking every
   }finally{db.close();}
  }finally{await runtime.dispose();rmSync(f.dataDir,{recursive:true});}
 });
+
+test('an alarm that never settles does not stop other objects alarms in later sweeps',async()=>{
+ let delivered=0;
+ class Hang{constructor(private ctx:any){}
+  async fetch(request:Request){if(new URL(request.url).searchParams.has('arm'))await this.ctx.storage.setAlarm(Date.now()-1);return new Response('ok');}
+  async alarm(){await new Promise(()=>{});}}
+ class Ok{constructor(private ctx:any){}
+  async fetch(request:Request){if(new URL(request.url).searchParams.has('arm'))await this.ctx.storage.setAlarm(Date.now()-1);return new Response('ok');}
+  async alarm(){delivered++;}}
+ const parent=resolve('.local/tmp');mkdirSync(parent,{recursive:true});
+ const dataDir=mkdtempSync(join(parent,'alarm-hang-'));
+ const runtime=new Hub2Runtime({classes:{HANG:Hang as any,OK:Ok as any},dataDir,env:{},entry:{fetch:(request:Request,env:any)=>{const b=new URL(request.url).pathname.slice(1).toUpperCase();return env[b].get(env[b].idFromName('x')).fetch(request);}}}) as any;
+ runtime.alarmWaitMs=50;
+ try{
+  await runtime.fetch(new Request('https://test/hang?arm'));
+  await runtime.fetch(new Request('https://test/ok?arm'));
+  await runtime.sweepAlarms();
+  assert.equal(delivered,1);
+  await runtime.fetch(new Request('https://test/ok?arm'));
+  await runtime.sweepAlarms();
+  assert.equal(delivered,2);
+ }finally{runtime.alarmWaitMs=0;await runtime.dispose();rmSync(dataDir,{recursive:true});}
+});
