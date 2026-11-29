@@ -2422,7 +2422,11 @@ export class MachineDO {
   }
 
   private stopConfirmed(session:SessionRow):boolean{
-    const row=this.db.one<{result_json:string|null}>("SELECT result_json FROM session_commands WHERE session_id=? AND machine_id=? AND epoch=? AND kind='stop' AND state='acked' ORDER BY created_at DESC LIMIT 1",
+    // Fence the lookup to this session before sorting. Otherwise SQLite can
+    // prefer the machine/state index and scan every unrelated acknowledgement.
+    const row=this.db.one<{result_json:string|null}>(`WITH commands AS MATERIALIZED (
+      SELECT result_json,machine_id,epoch,kind,state,created_at FROM session_commands WHERE session_id=?
+    ) SELECT result_json FROM commands WHERE machine_id=? AND epoch=? AND kind='stop' AND state='acked' ORDER BY created_at DESC LIMIT 1`,
       session.id,session.machine_id,session.epoch);
     try{if(row?.result_json&&this.qualifiedStopResult(session,JSON.parse(row.result_json) as JsonRecord))return true;}catch{}
     // recordReaped commits this receipt only after an exact native observation
