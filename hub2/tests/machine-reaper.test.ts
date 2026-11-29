@@ -88,6 +88,26 @@ test('positive reaped receipt confirms a stopped session without a stop ACK afte
  assert.equal(f.database.prepare('SELECT state FROM sessions WHERE id=?').get(session)!.state,'stopped');
 });
 
+test('positive reaped receipt permits only qualified late finish and keeps the stopped outcome',async()=>{
+ const {f,session,native,epoch,view}=await positivelyReaped();
+ const created=(f.database.prepare('SELECT created_at FROM sessions WHERE id=?').get(session) as any).created_at;
+ f.database.prepare('INSERT INTO launch_admissions VALUES(?,?,?,?)').run('op-'+session,session,epoch,created);
+ f.database.prepare("UPDATE sessions SET launch_json=json_set(launch_json,'$.timeout_seconds',1800) WHERE id=?").run(session);f.clearCache();
+ const finish={operation_id:'op-'+session,epoch,native_id:native,exit_code:0,native_exit_confirmed:true,evidence:{
+  source:'aplexer_retirement',containment_empty:true,native_identity:{id:native,tag:'task-hub2-'+session,workspace:'/tmp'},
+  native_exit:{code:0,exited_at_ms:Date.now()},native_deadline:{deadline_ms:created+1800_000,exceeded:false}}};
+ for(const evidence of [{...finish.evidence,containment_empty:false},
+  {...finish.evidence,native_identity:{...finish.evidence.native_identity,workspace:'/foreign'}}]){
+  assert.equal((await f.call('/api/sessions/'+session+'/finish','POST',{...finish,evidence})).status,409);
+  assert.equal((await view()).evidence,null);
+ }
+ assert.equal((await f.call('/api/sessions/'+session+'/finish','POST',finish)).status,200);
+ assert.equal((await f.call('/api/sessions/'+session+'/finish','POST',finish)).status,200);
+ const actual=await view();assert.equal(actual.state,'stopped');assert.equal(actual.evidence.native_exit_confirmed,true);
+ assert.equal(f.events.filter(e=>e.path==='/_internal/stopped-finish').length,1);
+ assert.equal(f.events.filter(e=>e.path==='/_internal/finish').length,0);
+});
+
 test('positive reaped receipt fences reject mismatched identity, loss, sparse ACKs and active sessions',async()=>{
  const {f,session,epoch,view,key}=await positivelyReaped();
  const original=f.database.prepare('SELECT * FROM machine_outbox WHERE id=?').get(key) as any;
