@@ -306,6 +306,53 @@ function Publish-CredentialArtifacts {
   }
 }
 
+function Install-OperatorCli {
+  # Auto-roll the verified operator CLI (hub.pyz) into %LOCALAPPDATA%\agent-hub2\cli,
+  # prepend it to the user PATH ahead of any stale legacy Programs\agent-hub release,
+  # and refresh an existing %USERPROFILE%\.local\bin\hub copy if present.
+  $cliDir = Join-Path $Root 'cli'
+  New-Item -ItemType Directory -Force -Path $cliDir | Out-Null
+  if ((Invoke-Native $VenvPython @('-I', '-S', $companionArchive, '--version') $InstallLog) -ne 0) {
+    throw 'operator CLI smoke check failed'
+  }
+  $targetArchive = Join-Path $cliDir 'hub.pyz'
+  $stagedArchive = Join-Path $cliDir ('hub.pyz.tmp.' + [guid]::NewGuid().ToString('N'))
+  Copy-Item -LiteralPath $companionArchive -Destination $stagedArchive -Force
+  Move-Item -LiteralPath $stagedArchive -Destination $targetArchive -Force
+
+  $cmdContent = "@echo off`r`n`"$VenvPython`" -I -S `"%~dp0hub.pyz`" %*`r`n"
+  [System.IO.File]::WriteAllText((Join-Path $cliDir 'hub.cmd'), $cmdContent, (New-Object System.Text.ASCIIEncoding))
+
+  $posixPython = $VenvPython -replace '\\', '/'
+  $shContent = "#!/bin/sh`nexec `"$posixPython`" -I -S `"`$(dirname `"`$0`")/hub.pyz`" `"`$@`"`n"
+  [System.IO.File]::WriteAllText((Join-Path $cliDir 'hub'), $shContent, (New-Object System.Text.UTF8Encoding($false)))
+
+  $legacyPattern = '^(?i)' + [regex]::Escape((Join-Path $env:LOCALAPPDATA 'Programs\agent-hub\releases\')) + '[^\\]+\\bin\\?$'
+  $currentUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+  $entries = @()
+  if ($currentUserPath) {
+    foreach ($part in ($currentUserPath -split ';')) {
+      $trimmed = $part.Trim()
+      if (-not $trimmed) { continue }
+      if ($trimmed.TrimEnd('\').Equals($cliDir.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) { continue }
+      if ($trimmed -match $legacyPattern) { continue }
+      $entries += $trimmed
+    }
+  }
+  $updatedUserPath = (@($cliDir) + $entries) -join ';'
+  if ($updatedUserPath -ne $currentUserPath) {
+    [Environment]::SetEnvironmentVariable('Path', $updatedUserPath, 'User')
+  }
+
+  $localBinHub = Join-Path $env:USERPROFILE '.local\bin\hub'
+  if (Test-Path -LiteralPath $localBinHub -PathType Leaf) {
+    $stagedLocal = Join-Path (Split-Path -Parent $localBinHub) ('hub.tmp.' + [guid]::NewGuid().ToString('N'))
+    Copy-Item -LiteralPath $companionArchive -Destination $stagedLocal -Force
+    Move-Item -LiteralPath $stagedLocal -Destination $localBinHub -Force
+  }
+  Write-Step "operator_cli=updated version=$version dir=$cliDir"
+}
+
 # Rehearse the whole install in a throwaway venv BEFORE touching the running
 # daemon: a broken Python/pip/wheel must never leave the desktop disconnected.
 $Preflight = Join-Path $Root ('tmp\preflight-' + $version)
@@ -329,6 +376,9 @@ try {
   if ($installed.host_version -ne $version) { throw "installed host_version $($installed.host_version) != $version" }
   try { Publish-CredentialArtifacts } catch {
     Write-Step 'credential_artifacts=unavailable; owned artifacts retained; no consumer activated'
+  }
+  try { Install-OperatorCli } catch {
+    Write-Step "operator_cli=failed: $($_.Exception.Message)"
   }
 } catch {
   Write-Step "install failed after serve was stopped: $($_.Exception.Message)"

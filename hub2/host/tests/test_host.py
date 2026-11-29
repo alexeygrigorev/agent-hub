@@ -1065,6 +1065,14 @@ class HostTests(unittest.TestCase):
             {"ok": False, "reason": "workspace_outside_allowlist", "detail": "workspace is outside enrolled roots"},
         )
         self.assertEqual(self.bridge.preflight_workspace(str(self.root)), {"ok": True})
+        self.assertEqual(self.bridge.preflight_workspace("scratch"), {"ok": True})
+
+    def test_resolve_workspace_supports_scratch_per_session_and_allowlist(self):
+        resolved = self.bridge.resolve_workspace("scratch", session_id="sess-research-01")
+        self.assertTrue(resolved.is_dir())
+        self.assertEqual(resolved, (self.journal.directory / "scratch" / "sess-research-01").resolve())
+        self.assertEqual(self.bridge.resolve_workspace(str(resolved)), resolved)
+        self.assertEqual(self.bridge.preflight_workspace(str(resolved)), {"ok": True})
 
     def test_adapter_preparation_throttle_keeps_budget_pause_and_dispatch_proof(self):
         offer = self.offer()

@@ -717,8 +717,9 @@ def add_commands(sub):
     start.add_argument('--machine')
     start.add_argument('--needs', action='append', default=None,
                        help='Capability hints passed with the launch request (repeatable)')
-    start.add_argument('--workspace', default=None, help='Configured workspace label or absolute path on the target host (omit with --repo)')
+    start.add_argument('--workspace', default=None, help='Configured workspace label or absolute path on the target host (omit with --repo or --scratch)')
     start.add_argument('--repo', default=None, help='Repository owner/name; selects that project and the same-named workspace under the placed host’s enrolled roots')
+    start.add_argument('--scratch', action='store_true', help='Start a repo-less session in a per-session scratch workspace on the target host')
     start.add_argument('--force', action='store_true', help='Operator only: start despite unresolved intake dependencies')
     start.add_argument('--task-kind', choices=['implement','review','ask','goal'], help='Task kind for measured resource placement and session statistics')
     start.add_argument('--tier', choices=TIERS, help='deep/daily/quick task tier')
@@ -1306,17 +1307,25 @@ def _execute(args):
             raise ValueError('--engine is required for dedicated engine override command')
         key = getattr(args, 'key', None) or str(uuid.uuid4())
         repo = getattr(args, 'repo', None)
-        if not repo and not getattr(args, 'workspace', None):
-            raise ValueError('Give --workspace or --repo (Hub2 needs --workspace for placement; add --repo when several projects exist)')
+        scratch = bool(getattr(args, 'scratch', False))
+        workspace_arg = getattr(args, 'workspace', None)
+        cwd_arg = getattr(args, 'cwd', None)
+        if scratch and (repo or cwd_arg or (workspace_arg and workspace_arg.lower() != 'scratch')):
+            raise ValueError('--scratch cannot be combined with --repo, --cwd, or another --workspace')
+        if not repo and not workspace_arg and not scratch:
+            raise ValueError('Give --workspace, --repo, or --scratch (Hub2 needs a workspace for placement; use --scratch for repo-less sessions)')
         payload = {'key': key}
-        if not repo and getattr(args, 'workspace', None):
-            repo = _repo_from_workspace(args.workspace)
+        if scratch:
+            payload['scratch'] = True
+            payload['workspace'] = 'scratch'
+        if not scratch and not repo and workspace_arg:
+            repo = _repo_from_workspace(workspace_arg)
         if repo:
             if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}', repo):
                 raise ValueError('--repo must be owner/name')
             payload['repo'] = repo
-        if getattr(args, 'workspace', None):
-            payload['workspace'] = args.workspace
+        if workspace_arg and not scratch:
+            payload['workspace'] = workspace_arg
         for field in ('engine', 'machine', 'tier', 'cwd'):
             value = getattr(args, field, None)
             if value:

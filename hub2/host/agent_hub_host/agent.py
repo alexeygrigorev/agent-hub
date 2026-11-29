@@ -522,7 +522,7 @@ class Bridge:
         if not isinstance(launch, dict):
             raise ValueError("launch_specification_required")
         try:
-            workspace = self.resolve_workspace(launch.get("workspace"))
+            workspace = self.resolve_workspace(launch.get("workspace"), session_id=offer.get("session_id"))
         except ValueError as exc:
             if not (type(exc) is ValueError and len(exc.args) == 1
                     and type(exc.args[0]) is str and exc.args[0] == "workspace_unavailable"):
@@ -579,7 +579,7 @@ class Bridge:
                 or not isinstance(project_id, str)):
             return None
         candidate = Path(value)
-        if (not (candidate.is_absolute() or re.match(r"^[A-Za-z]:\\", value))
+        if (not (candidate.is_absolute() or re.match(r"^[A-Za-z]:[\\/]", value))
                 or len(candidate.parts) < 4
                 or candidate.parts[-3:-1] != (".local", "hub-worktrees")
                 or not re.fullmatch(r"[0-9a-f]{64}", candidate.name)):
@@ -595,18 +595,27 @@ class Bridge:
             return parent
         return None
 
-    def resolve_workspace(self, value):
+    def _scratch_root(self):
+        return (self.journal.directory / "scratch").resolve()
+
+    def _is_allowed_workspace_path(self, workspace):
+        if any(workspace.is_relative_to(root) for root in self.roots):
+            return True
+        scratch_root = self._scratch_root()
+        return scratch_root.is_dir() and workspace.is_relative_to(scratch_root)
+
+    def resolve_workspace(self, value, session_id=None):
         if not isinstance(value, str) or not value or len(value) > 1024 or "\0" in value:
             raise ValueError("invalid_workspace")
         candidate = Path(value)
-        if candidate.is_absolute() or re.match(r"^[A-Za-z]:\\", value):
+        if candidate.is_absolute() or re.match(r"^[A-Za-z]:[\\/]", value):
             try:
                 workspace = candidate.resolve(strict=True)
             except OSError:
                 raise ValueError("workspace_unavailable") from None
             if not workspace.is_dir():
                 raise ValueError("workspace_unavailable")
-            if not any(workspace.is_relative_to(root) for root in self.roots):
+            if not self._is_allowed_workspace_path(workspace):
                 raise ValueError("workspace_outside_allowlist")
             return workspace
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value):
@@ -623,6 +632,15 @@ class Bridge:
         alias = self.advertisement.resolve_alias(value)
         if alias is not None:
             return alias
+
+        if value.casefold() == "scratch":
+            scratch_root = self._scratch_root()
+            leaf = session_id if isinstance(session_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", session_id) else "shared"
+            workspace = (scratch_root / leaf).resolve()
+            if not workspace.is_relative_to(scratch_root):
+                raise ValueError("invalid_workspace")
+            workspace.mkdir(parents=True, exist_ok=True)
+            return workspace
 
         # Enrolled roots may name one workspace directly or contain several
         # named workspace directories. Prefer an exact root label when present.
@@ -996,14 +1014,14 @@ class Bridge:
         if not isinstance(value, str) or not value or len(value) > 1024 or "\0" in value:
             return {"ok": False, "reason": "invalid_workspace", "detail": "invalid workspace path"}
         candidate = Path(value)
-        if candidate.is_absolute() or re.match(r"^[A-Za-z]:\\", value):
+        if candidate.is_absolute() or re.match(r"^[A-Za-z]:[\\/]", value):
             try:
                 workspace = candidate.resolve(strict=True)
             except OSError:
                 return {"ok": False, "reason": "workspace_unavailable", "detail": "path does not exist; Hub will not create it"}
             if not workspace.is_dir():
                 return {"ok": False, "reason": "workspace_unavailable", "detail": "path does not exist; Hub will not create it"}
-            if not any(workspace.is_relative_to(root) for root in self.roots):
+            if not self._is_allowed_workspace_path(workspace):
                 return {"ok": False, "reason": "workspace_outside_allowlist", "detail": "workspace is outside enrolled roots"}
             return {"ok": True}
         return {"ok": True}

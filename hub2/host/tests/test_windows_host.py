@@ -231,6 +231,14 @@ class WindowsCompanionInstallerContracts(unittest.TestCase):
         self.assertIn('$process.WaitForExit(2000)', source)
         self.assertIn('no consumer activated', source)
 
+    def test_installer_auto_rolls_operator_cli_and_updates_user_path(self):
+        source = (Path(__file__).resolve().parents[3] / 'deploy/host-install.ps1').read_text(encoding='utf-8')
+        for needle in ('function Install-OperatorCli', "Join-Path $Root 'cli'", "'hub.pyz'",
+                       "'hub.cmd'", "Join-Path $env:USERPROFILE '.local\\bin\\hub'",
+                       "Programs\\agent-hub\\releases\\", "SetEnvironmentVariable('Path'",
+                       'operator_cli=updated'):
+            self.assertIn(needle, source)
+
 
 if __name__ == '__main__':
     unittest.main()

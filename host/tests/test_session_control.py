@@ -1428,3 +1428,19 @@ class TestEarlyCaptureBinding(unittest.TestCase):
                     session_control.execute(self._parse(*argv))
             self.assertEqual(call.call_count, 1)
             sleep.assert_not_called()
+
+    def test_start_scratch_sends_scratch_workspace_and_rejects_repo_conflict(self):
+        with patch.object(session_control, 'request', return_value={'id': 's1', 'state': 'offered'}) as call:
+            session_control.execute(self._parse('start', '--scratch', '--machine', 'DESKTOP-FP4OP26',
+                                                '--prompt', 'research topic', '--no-wait', '--key', 'k-scratch'))
+        self.assertEqual(call.call_count, 1)
+        method, path, payload = call.call_args.args
+        self.assertEqual((method, path), ('POST', '/api/sessions'))
+        self.assertEqual(payload['scratch'], True)
+        self.assertEqual(payload['workspace'], 'scratch')
+        self.assertEqual(payload['machine'], 'DESKTOP-FP4OP26')
+        self.assertNotIn('repo', payload)
+
+        with self.assertRaisesRegex(ValueError, '--scratch cannot be combined'):
+            session_control.execute(self._parse('start', '--scratch', '--repo', 'org/app',
+                                                '--prompt', 'x', '--no-wait', '--key', 'k-bad'))

@@ -45,8 +45,16 @@ test('missing workspace observations preserve the advisory fallback without clai
 });
 
 test('absolute paths do not require a workspace label tag', () => {
-  const result = buildRoutingPool(fixture(), {...request, workspace: 'C:\\Users\\Alexey'});
-  assert.ok(result.options.every(row => row.value.machine_id === 'desktop'));
+  for (const workspace of ['C:\\Users\\Alexey', 'C:/Users/Alexey']) {
+    const result = buildRoutingPool(fixture(), {...request, workspace});
+    assert.ok(result.options.every(row => row.value.machine_id === 'desktop'), workspace);
+    assert.ok(!result.diagnostics.advisories?.some(row => row.reason === 'capability_not_advertised'), workspace);
+  }
+});
+
+test('scratch workspace places on any machine without requiring a workspace label tag', () => {
+  const result = buildRoutingPool(fixture(), {...request, workspace: 'scratch'});
+  assert.ok(result.options.some(row => row.value.machine_id === 'desktop'));
   assert.ok(!result.diagnostics.advisories?.some(row => row.reason === 'capability_not_advertised'));
 });
 
