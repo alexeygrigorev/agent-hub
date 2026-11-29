@@ -446,6 +446,8 @@ test('MachineDO scheduleNext deadline reads use indexes instead of walking every
    assert.match(stops,/command_kind_state/,stops);
    const acked=plan("SELECT result_json FROM session_commands WHERE session_id='s' AND machine_id='m' AND epoch=1 AND kind='stop' AND state='acked' ORDER BY created_at DESC LIMIT 1");
    assert.match(acked,/command_session_stop/,acked);
+   const offers=plan("SELECT * FROM sessions WHERE machine_id='m' AND state IN ('offered','claimed') AND (state='claimed' OR offer_expires_at>1) ORDER BY created_at,id LIMIT 10");
+   assert.match(offers,/machine_session_offer \(machine_id=\? AND state=\?\)/,offers);
   }finally{db.close();}
  }finally{await runtime.dispose();rmSync(f.dataDir,{recursive:true});}
 });
