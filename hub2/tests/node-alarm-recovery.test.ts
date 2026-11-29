@@ -426,3 +426,26 @@ test('interval ticks never stack a second sweep while one is in flight; explicit
   assert.equal(passes,2);
  }finally{await runtime.dispose();rmSync(f.dataDir,{recursive:true});}
 });
+
+test('MachineDO scheduleNext deadline reads use indexes instead of walking every session row',async()=>{
+ registerTypeScriptResolveHook();
+ const {MachineDO}=await import('../src/machine-do.ts');
+ const name='machine-read-path-indexes',f=fixture('MACHINES',name,MachineDO);
+ const runtime=new Hub2Runtime(f.options);
+ try{
+  const actor={id:'machine:'+name,kind:'machine',resource_id:name,generation:'1',scopes:['machine:heartbeat']};
+  const beat=await runtime.fetch(new Request('https://test/api/heartbeat',{method:'POST',headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},
+   body:JSON.stringify({labels:[],engines:['codex'],capabilities:['headless'],native_sessions:[]})}));
+  assert.equal(beat.status,200,await beat.clone().text());
+  const db=new DatabaseSync(sqliteFile(f.dataDir),{readOnly:true});
+  try{
+   const plan=(query:string)=>(db.prepare('EXPLAIN QUERY PLAN '+query).all() as Array<{detail:string}>).map(row=>row.detail).join(' | ');
+   const running=plan("SELECT MIN(updated_at) FROM sessions WHERE state='running' AND native_id IS NOT NULL");
+   assert.match(running,/machine_session_state_native/,running);
+   const stops=plan("SELECT MIN(created_at+60000) FROM session_commands WHERE kind='stop' AND state='pending'");
+   assert.match(stops,/command_kind_state/,stops);
+   const acked=plan("SELECT result_json FROM session_commands WHERE session_id='s' AND machine_id='m' AND epoch=1 AND kind='stop' AND state='acked' ORDER BY created_at DESC LIMIT 1");
+   assert.match(acked,/command_session_stop/,acked);
+  }finally{db.close();}
+ }finally{await runtime.dispose();rmSync(f.dataDir,{recursive:true});}
+});
