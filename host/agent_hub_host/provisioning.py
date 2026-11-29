@@ -3417,11 +3417,10 @@ def _execute():
             # therefore run `mini`, and headless task runs keep `run`.
             if extra_argv and extra_argv[0] == go_subcommand:
                 extra_argv = extra_argv[1:]
-            root_flags = []
             if go_subcommand == 'mini':
-                # --auto is a root flag (mini rejects it); --format belongs to run.
-                if '--auto' in extra_argv:
-                    root_flags.append('--auto')
+                # mini rejects --auto in either position (`opencode --auto mini`
+                # prints usage and exits 1); the managed opencode.json already
+                # allows every permission. --format belongs to run.
                 extra_argv = [arg for arg in extra_argv if arg != '--auto']
                 if '--format' in extra_argv:
                     at = extra_argv.index('--format')
@@ -3459,7 +3458,7 @@ def _execute():
             # 'Database is not empty and has no session table'. A private server per store is isolated.
             if '--standalone' not in run_cmd:
                 run_cmd.insert(1, '--standalone')
-            argv = command + root_flags + run_cmd
+            argv = command + run_cmd
         else:
             is_diagnostic = b['args'] + extra_argv in (["--version"], ["-v"], ["--help"], ["-h"])
             bypass_flags = []
