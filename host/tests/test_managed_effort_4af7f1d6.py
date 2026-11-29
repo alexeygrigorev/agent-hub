@@ -89,3 +89,31 @@ class ManagedEffortTests(unittest.TestCase):
         for args in (['--version'], ['--help']):
             self.assertEqual(p.managed_codex_effort_args(b, args), [])
         self.assertEqual(p.managed_codex_effort_args(dict(provider='zai', args=[]), ['task']), [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX execve command capture")
+    def test_hub_claude_profile_route_allows_opus_medium(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            managed = Path(temporary)
+            revision = '11111111-1111-4111-8111-111111111111'
+            b = dict(label='hub-claude', provider='claude', version='2.1.322',
+                     revision=revision, args=[], files={}, env={})
+            dest = managed / ('hub-claude-' + revision)
+            dest.mkdir(mode=0o700)
+            cred = dest / 'home' / '.claude' / '.credentials.json'
+            cred.parent.mkdir(parents=True, mode=0o700)
+            cred.write_text('{"claudeAiOauth":{"accessToken":"synthetic"}}', encoding='utf-8')
+            p.write_json(dest / 'bundle.json', b)
+            p.write_json(managed / 'state.json', [dict(label='hub-claude', revision=revision)])
+            with patch.object(p, 'root', return_value=managed), \
+                 patch.object(p, 'provision_managed_home'), \
+                 patch.object(p, 'refresh_launch_credential'), \
+                 patch.object(p, 'install_managed_engine_permissions'), \
+                 patch.object(p, 'engine_environment', return_value={}), \
+                 patch.object(p, 'engine_argv', return_value=['claude']), \
+                 patch.object(p, 'hub_launch_gate', return_value=(True, 'ok')), \
+                 patch.object(p.sys, 'argv', ['execute', 'hub-claude', '-p', 'say ok', '--model', 'opus', '--effort', 'medium']), \
+                 patch.object(p.os, 'execve') as launch:
+                p.execute()
+            argv = launch.call_args.args[1]
+            self.assertIn('--model', argv)
+            self.assertEqual(argv[argv.index('--model') + 1], 'opus')

@@ -2027,11 +2027,12 @@ class Bridge:
             return False
 
     def _central_claude_active(self):
-        """True when local-mode Claude launches should materialize central hub-claude."""
+        """True when local-mode or hub-hub-claude profile Claude launches should materialize central hub-claude."""
         configuration = getattr(self.launcher, 'config', {})
         if configuration.get('private_provider_homes', False) or 'claude' not in self.engines:
             return False
-        if configuration.get('routes', {}).get('claude') != LOCAL_ROUTES['claude']:
+        claude_route = configuration.get('routes', {}).get('claude')
+        if claude_route not in (LOCAL_ROUTES['claude'], {'provider': 'claude', 'profile': 'hub-hub-claude'}):
             return False
         if credential_delivery.delivered(self) is not None or getattr(self, '_managed_code_ready', False):
             return True
