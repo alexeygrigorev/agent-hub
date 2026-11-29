@@ -190,6 +190,8 @@ export class Hub2Runtime {
   private readonly containers = new Map<string, Container>();
   private readonly timer: NodeJS.Timeout;
   private sweeping: Promise<void> | undefined;
+  /** How long one sweep waits on a single object's alarm before moving on. */
+  alarmWaitMs = 10_000;
   private lastTick = performance.now();
 
   constructor(private readonly options: Hub2RuntimeOptions) {
@@ -302,11 +304,19 @@ export class Hub2Runtime {
       // longer hold the loop across every other object's due work.
       await yieldToEventLoop();
       const began = performance.now();
-      await container.pollAlarm(Date.now()).catch(error => {
+      const poll = container.pollAlarm(Date.now()).catch(error => {
         console.error('[hub2-node] alarm sweep failed:', error);
       });
+      // An alarm awaiting I/O that never settles must not freeze every other
+      // object's alarms: past the wait budget the sweep moves on, and the
+      // container's own alarmRunning flag keeps that alarm single-flight.
+      let timer: NodeJS.Timeout | undefined;
+      const settled = await Promise.race([poll.then(() => true),
+        new Promise<boolean>(done => { timer = setTimeout(() => done(false), this.alarmWaitMs); timer.unref(); })]);
+      clearTimeout(timer);
       const elapsed = performance.now() - began;
-      if (elapsed > STALL_LOG_MS) console.error(`[hub2-node] SLOW_ALARM class=${container.cls} file=${container.file} ms=${Math.round(elapsed)}`);
+      if (!settled) console.error(`[hub2-node] SLOW_ALARM class=${container.cls} file=${container.file} ms=${Math.round(elapsed)} still_running=true`);
+      else if (elapsed > STALL_LOG_MS) console.error(`[hub2-node] SLOW_ALARM class=${container.cls} file=${container.file} ms=${Math.round(elapsed)}`);
     }
   }
 
