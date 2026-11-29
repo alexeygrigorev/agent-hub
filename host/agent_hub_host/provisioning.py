@@ -3076,7 +3076,7 @@ def managed_claude_route_args(bundle, bypass_flags, extra_argv, *, managed=None)
 
     model = (requested_model(extra_argv) or requested_model(bypass_flags or [])
              or requested_model(bundle.get('args') or []) or 'sonnet')
-    if model not in ('sonnet', 'fable', 'claude-fable-5-2') and not (managed and model == 'opus'):
+    if model not in ('sonnet', 'fable', 'claude-fable-5-2') and not ((managed or bundle.get('label') == 'hub-claude') and model == 'opus'):
         raise ValueError('Claude routes allow Sonnet or explicitly requested Fable')
 
     def strip_route_flags(args):
@@ -3390,7 +3390,7 @@ def _execute():
             raise ValueError('managed_exec_binding_invalid')
         if requested_model and b['provider'] != 'go':
             from .model_contract import replace_model_args, policy_models
-            if not (managed and requested_model == 'opus') and not managed_model_allowed(b['provider'], requested_model, policy_models()):
+            if not (b['provider'] == 'claude' and label == 'hub-claude' and requested_model == 'opus') and not managed_model_allowed(b['provider'], requested_model, policy_models()):
                 raise ValueError('model_unsupported: managed provider model')
             b = dict(b, args=replace_model_args(b['args'], requested_model)[:-2])
         if b.get('provider') == 'go' and extra_argv and extra_argv[0] == 'run':

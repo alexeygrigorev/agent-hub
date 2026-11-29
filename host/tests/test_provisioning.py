@@ -1936,8 +1936,10 @@ def test_managed_exec_readiness_requires_exact_semantic_profile(tmp_path, monkey
 
 
 def test_managed_opus_exception_is_context_only_and_medium(monkeypatch):
+    other = dict(bundle(), label='other-claude', provider='claude', args=[])
+    with pytest.raises(ValueError): p.managed_claude_route_args(other, [], ['--model', 'opus'])
     b=dict(bundle(),label='hub-claude',provider='claude',args=[])
-    with pytest.raises(ValueError): p.managed_claude_route_args(b,[],['--model','opus'])
+    assert p.managed_claude_route_args(b,[],['--model','opus','--hub-session-effort=medium'])==['--model','opus','--effort','medium']
     context={'model':'opus','effort':'medium'}
     assert p.managed_claude_route_args(b,[],['--model','opus','--hub-session-effort=medium'],managed=context)==['--model','opus','--effort','medium','--setting-sources','user']
     for model in ('haiku','arbitrary','glm-5.3-flash'):

@@ -282,11 +282,15 @@ refreshes or judges the old snapshot.
 
 ### Linux central `hub-claude` & default-Claude recovery
 
-When `hub-claude` is centrally managed on a Linux host, Hub-started Claude sessions
-(headless and interactive, Sonnet and Opus) materialize an isolated per-attempt
-`provider_home` from the central `hub-claude` generation rather than reading the
-operator's `~/.claude`. Standalone `hub engines sync` and `hub engines default-claude`
-prefer `~/.config/agent-hub/v2.json` over legacy `host.json`. To enroll or recover a
+When `hub-claude` is centrally managed on a Linux host (either with the default
+local route or with `launcher.routes.claude = {"provider": "claude", "profile": "hub-hub-claude"}`
+in `~/.config/agent-hub/v2.json`, leaving `zai`/`codex`/`go` routes unchanged),
+Hub-started Claude sessions (headless and interactive, Sonnet and Opus medium)
+materialize an isolated per-attempt `provider_home` from the central `hub-claude`
+generation rather than reading the operator's `~/.claude`. The `hub-hub-claude`
+profile route also permits Opus medium when invoked via `hub engines task-run`.
+Standalone `hub engines sync` and `hub engines default-claude` prefer
+`~/.config/agent-hub/v2.json` over legacy `host.json`. To enroll or recover a
 missing or malformed native `~/.claude/.credentials.json` from the central generation,
 run:
 
