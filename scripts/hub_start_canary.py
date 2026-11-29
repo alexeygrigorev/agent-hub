@@ -3837,8 +3837,17 @@ class Canary(PhysicalAdmission):
         if not isinstance(nexit, dict):
             return False, None
         ncode = nexit.get("code")
+        nsig = nexit.get("signal")
         exited_at_ms = nexit.get("exited_at_ms")
-        if not isinstance(ncode, int) or isinstance(ncode, bool) or ncode != exit_code:
+        code_exit = isinstance(ncode, int) and not isinstance(ncode, bool) and ncode == exit_code
+        sig_exit = (
+            ncode is None
+            and exit_code == -1
+            and isinstance(nsig, int)
+            and not isinstance(nsig, bool)
+            and nsig > 0
+        )
+        if not (code_exit or sig_exit):
             return False, None
         if not isinstance(exited_at_ms, int) or isinstance(exited_at_ms, bool) or exited_at_ms < created_at_ms:
             return False, None
@@ -3957,9 +3966,10 @@ class Canary(PhysicalAdmission):
         eff_candidate = self.candidate_sha if candidate_sha is None else candidate_sha
         eff_mode = self.mode if mode is None else mode
         if eff_candidate:
+            archive_label = f"deploy_gate_{clean(eff_mode, 16)}_canary"
             archive_args = [
                 *self.hub, "intake", "update", intake_id,
-                "--status", "archived", "--reason", f"deploy_gate_{clean(eff_mode, 16)}_canary",
+                "--status", "archived", "--reason", archive_label, "--note", archive_label,
             ]
         else:
             archive_args = [
