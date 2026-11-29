@@ -3,6 +3,11 @@
 // helper, all backed by one DatabaseSync per object instance.
 
 import { DatabaseSync } from 'node:sqlite';
+import { basename } from 'node:path';
+
+/** Statements slower than this are logged with their SQL text (never bindings)
+ * so an event-loop stall names the query that caused it. */
+const SLOW_SQL_MS = 250;
 
 export interface SqlCursor {
   toArray(): Record<string, unknown>[];
@@ -14,8 +19,10 @@ export interface SqlCursor {
  * (backup VACUUM INTO, drills) safe against the live worker. */
 export class NodeSqlStorage {
   private readonly db: DatabaseSync;
+  private readonly label: string;
 
   constructor(file: string) {
+    this.label = basename(file);
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA journal_mode=WAL');
     this.db.exec('PRAGMA busy_timeout=5000');
@@ -26,6 +33,18 @@ export class NodeSqlStorage {
   }
 
   exec(query: string, ...bindings: unknown[]): SqlCursor {
+    const began = performance.now();
+    try {
+      return this.execNow(query, bindings);
+    } finally {
+      const elapsed = performance.now() - began;
+      if (elapsed > SLOW_SQL_MS) {
+        console.error(`[hub2-node] SLOW_SQL file=${this.label} ms=${Math.round(elapsed)} sql=${JSON.stringify(query.replace(/\s+/g, ' ').slice(0, 240))}`);
+      }
+    }
+  }
+
+  private execNow(query: string, bindings: unknown[]): SqlCursor {
     const statement = this.db.prepare(query);
     const returnsRows = statement.columns().length > 0;
     if (returnsRows) {

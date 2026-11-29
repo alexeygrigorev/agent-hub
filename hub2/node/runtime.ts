@@ -32,6 +32,16 @@ function safeFileName(cls: string, name: string): string {
   return `${cls}-${sanitized}-${hash}.sqlite`;
 }
 
+/** Node SQLite and most DO code paths resolve synchronously, so `await` alone
+ * never lets the HTTP server run. Hop through the macrotask queue at alarm and
+ * cross-object boundaries so /health and requests interleave with alarm work. */
+export function yieldToEventLoop(): Promise<void> {
+  return new Promise(resolve => setImmediate(resolve));
+}
+
+/** A synchronous stretch longer than this is logged as an event-loop stall. */
+const STALL_LOG_MS = 2000;
+
 /** Distinguish a handler rearming the same timestamp from an untouched retry. */
 class AlarmStorage extends NodeDurableStorage {
   alarmRevision = 0;
@@ -179,6 +189,8 @@ export class Hub2Runtime {
   readonly env: Record<string, unknown>;
   private readonly containers = new Map<string, Container>();
   private readonly timer: NodeJS.Timeout;
+  private sweeping: Promise<void> | undefined;
+  private lastTick = performance.now();
 
   constructor(private readonly options: Hub2RuntimeOptions) {
     mkdirSync(options.dataDir, { recursive: true });
@@ -188,7 +200,7 @@ export class Hub2Runtime {
     }
     this.env = { ...options.env, ...namespaces };
     this.restoreAlarms();
-    this.timer = setInterval(() => void this.sweepAlarms(), 1000);
+    this.timer = setInterval(() => this.tick(), 1000);
     this.timer.unref();
   }
 
@@ -239,6 +251,7 @@ export class Hub2Runtime {
       get: (id: DoObjectId) => ({
         fetch: async (input: Request | string, init?: RequestInit) => {
           const request = input instanceof Request ? input : new Request(input, init);
+          await yieldToEventLoop();
           return this.container(binding, doClass, id.name).fetch(request);
         },
       }),
@@ -265,16 +278,43 @@ export class Hub2Runtime {
     return this.options.entry.fetch(request, this.env);
   }
 
-  private async sweepAlarms(): Promise<void> {
-    for (const container of this.containers.values()) {
+  /** Interval ticks never stack sweeps: a slow sweep skips ticks instead of
+   * multiplying alarm work while the previous pass is still running. */
+  private tick(): void {
+    const now = performance.now(), late = now - this.lastTick - 1000;
+    this.lastTick = now;
+    if (late > STALL_LOG_MS) console.error(`[hub2-node] EVENT_LOOP_STALL late_ms=${Math.round(late)}`);
+    if (!this.sweeping) void this.sweepAlarms();
+  }
+
+  private sweepAlarms(): Promise<void> {
+    // An explicit sweep during an in-flight pass runs after it, so alarms armed
+    // after the in-flight pass visited their container are still delivered.
+    const run = (this.sweeping ?? Promise.resolve()).then(() => this.sweepOnce());
+    const tracked = run.finally(() => { if (this.sweeping === tracked) this.sweeping = undefined; });
+    this.sweeping = tracked;
+    return tracked;
+  }
+
+  private async sweepOnce(): Promise<void> {
+    for (const container of [...this.containers.values()]) {
+      // Each container's poll is its own macrotask: one object's alarm can no
+      // longer hold the loop across every other object's due work.
+      await yieldToEventLoop();
+      const began = performance.now();
       await container.pollAlarm(Date.now()).catch(error => {
         console.error('[hub2-node] alarm sweep failed:', error);
       });
+      const elapsed = performance.now() - began;
+      if (elapsed > STALL_LOG_MS) console.error(`[hub2-node] SLOW_ALARM class=${container.cls} file=${container.file} ms=${Math.round(elapsed)}`);
     }
   }
 
   async dispose(): Promise<void> {
     clearInterval(this.timer);
+    // Let an in-flight sweep finish its current object before handles close,
+    // bounded so a wedged alarm cannot hold shutdown.
+    if (this.sweeping) await Promise.race([this.sweeping.catch(() => {}), new Promise(done => setTimeout(done, 5000).unref())]);
     for (const container of this.containers.values()) container.close();
     this.containers.clear();
   }
