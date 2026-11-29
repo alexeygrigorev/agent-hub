@@ -483,6 +483,46 @@ class HostTests(unittest.TestCase):
         self.assertEqual(payload['evidence']['retirement_origin']['observed_workspace'], str(self.root / 'different-cwd'))
         self.assertEqual(payload['evidence']['retirement_origin']['created_at_ms'], manifest['created_at_ms'])
 
+    def test_expired_unconfirmed_reconciles_one_verified_late_exit_without_signals(self):
+        row, _, _ = self.origin_retirement_fixture()
+        with self.journal.db:
+            self.journal.db.execute("UPDATE launches SET state='expired_unconfirmed'")
+        self.bridge.reconcile()
+        self.assertEqual(self.journal.db.execute('SELECT state FROM launches').fetchone()[0], 'exited')
+        receipt = json.loads(self.journal.db.execute('SELECT payload FROM outbox').fetchone()[0])
+        self.assertIs(receipt['native_exit_confirmed'], True)
+        self.assertIs(receipt['evidence']['containment_empty'], True)
+        self.assertEqual((receipt['operation_id'], receipt['epoch'], receipt['native_id']),
+                         (row['operation_id'], row['epoch'], row['native_id']))
+        self.assertEqual([args[1] for args, _ in self.native.calls], ['status'])
+        self.journal.db.close()
+        self.journal = Journal(self.root / 'private/journal.sqlite')
+        restarted = Bridge(self.client, self.journal, [self.root], ['codex'],
+                           executable=os.sys.executable, runner=self.native)
+        self.native.calls.clear()
+        restarted.reconcile()
+        self.assertFalse(self.native.calls)
+        self.assertEqual(self.journal.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 1)
+
+    def test_expired_unconfirmed_never_signals_live_or_conflicting_binding(self):
+        self.bridge.offer(self.offer())
+        with self.journal.db:
+            self.journal.db.execute("UPDATE launches SET state='expired_unconfirmed',runtime_deadline=1")
+            self.journal.db.execute("DELETE FROM outbox")
+        self.native.calls.clear()
+        self.native.process.update(phase='exiting', containment_empty=False)
+        self.bridge.reconcile()
+        renamed = self.root / 'renamed'
+        renamed.mkdir()
+        self.native.process.update(workspace=str(renamed), phase='exited', containment_empty=True,
+                                   exit={'code': 0})
+        self.bridge.reconcile()
+        # Read-only status probes only (bounded exiting probes may add one); never a signal.
+        self.assertEqual({args[1] for args, _ in self.native.calls}, {'status'})
+        self.assertGreaterEqual(len(self.native.calls), 2)
+        self.assertEqual(self.journal.db.execute('SELECT state FROM launches').fetchone()[0], 'expired_unconfirmed')
+        self.assertFalse(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
+
     def test_origin_retirement_restart_keeps_one_durable_failed_finish(self):
         row, _, _ = self.origin_retirement_fixture()
         self.bridge.reconcile()

@@ -125,7 +125,7 @@ def _sweep(bridge, now, inventory):
             if inventory is None:
                 continue
             try:
-                evidence = inventory.absence_evidence(row['workspace'], row['tag'])
+                evidence = inventory.absence_evidence(row['workspace'], row['tag'], native_id=row['native_id'])
             except _CENSUS_ERRORS:
                 if not unusable_logged:
                     unusable_logged = True
