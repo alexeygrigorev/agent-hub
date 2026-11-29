@@ -23,6 +23,10 @@ if (($# != 0)); then
 fi
 
 ORIG_CMD="${SSH_ORIGINAL_COMMAND:-}"
+if [[ "$ORIG_CMD" =~ ^hub-sync-helper\ --candidate-sha\ ([0-9a-f]{40})$ ]]; then
+  # Deploy installs the helper from the deploy commit (must be on main) before the gate runs.
+  exec /usr/bin/sudo -n "$PROD_LIB/hub-start-canary-sync.sh" --sha "${BASH_REMATCH[1]}"
+fi
 if [[ ! "$ORIG_CMD" =~ ^hub-deploy-gate\ --candidate-sha\ ([0-9a-f]{40})\ --candidate-cli-sha256\ ([0-9a-f]{64})\ --candidate-updater-sha256\ ([0-9a-f]{64})\ --run-token\ ([0-9a-f]{32,64})\ --helper-sha256\ ([0-9a-f]{64})$ ]]; then
   emit_reject "forced_command" "invalid_forced_command" 2
 fi
