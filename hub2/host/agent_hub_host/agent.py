@@ -151,6 +151,8 @@ class Journal:
                 continue
             with self.db:
                 self.db.execute("DELETE FROM outbox WHERE key=? AND payload=?", (row["key"], row['payload']))
+            if str(row["key"]).startswith("command:"):
+                logging.getLogger(__name__).info('Host command ack delivered key=%s', row["key"])
 
 
 def offer_ack_frame(session, epoch, workspace_binding=None):
@@ -1298,6 +1300,12 @@ class Bridge:
             if runtime_failure in HOST_FAILURE_DETAILS:
                 payload['failure_reason'] = runtime_failure
                 payload['detail'] = HOST_FAILURE_DETAILS[runtime_failure]
+            if code != 0:
+                diagnostic = self._exit_diagnostic(row, native, code)
+                if diagnostic:
+                    payload['evidence']['host_diagnostic'] = diagnostic
+                    if len(canonical(payload['evidence']).encode('utf8')) > 8192:
+                        payload['evidence']['host_diagnostic'] = {'truncated': True, 'exit_code': code}
             # All verified exits (normal, deadline and explicit stop) converge
             # here. Preserve committed work before journaling the finish, so a
             # continuation cannot race ahead of its salvage receipt.
@@ -1324,6 +1332,49 @@ class Bridge:
                 self.journal.db.execute("INSERT OR REPLACE INTO outbox VALUES(?,?,?)",
                                        (f'finish:{row["operation_id"]}', f'/api/sessions/{row["session_id"]}/finish', canonical(payload)))
             getattr(self, '_runtime_failure_reasons', {}).pop((row['operation_id'], row['epoch']), None)
+
+    _DIAGNOSTIC_NATIVE_KEYS = ('error', 'last_error', 'failure', 'message', 'reason', 'stderr', 'stderr_tail')
+    _DIAGNOSTIC_SECRET = re.compile(
+        r'(?i)((?:token|secret|password|passwd|api[_-]?key|authorization|bearer)\S*?\s*[=:]?\s*)[^\s"\']{6,}'
+        r'|\b(?:sk|ghp|gho|xox[bap])-?[A-Za-z0-9_\-]{16,}')
+
+    @classmethod
+    def _bounded_text(cls, value, limit=1536):
+        text = cls._DIAGNOSTIC_SECRET.sub(lambda m: (m.group(1) or '') + '[redacted]', str(value))
+        text = ''.join(ch if ch.isprintable() or ch in '\n\t' else '?' for ch in text)
+        encoded = text.encode('utf8')
+        return text if len(encoded) <= limit else '...' + encoded[-limit:].decode('utf8', 'ignore')
+
+    def _exit_diagnostic(self, row, native, code):
+        """Real host/aplexer error for a non-zero native exit (fail loudly).
+
+        A failed headless start used to reach Hub as a bare exit code with
+        containment_empty and no cause (intake 8759991d). Attach the bounded,
+        secret-scrubbed aplexer error fields and retained task output tail, and
+        log them, so session evidence names the underlying error."""
+        diagnostic = {'exit_code': code}
+        for key in self._DIAGNOSTIC_NATIVE_KEYS:
+            value = native.get(key)
+            if isinstance(value, (str, int, float)) and not isinstance(value, bool) and str(value):
+                diagnostic['native_' + key] = self._bounded_text(value, 512)
+        exit_info = native.get('exit') or {}
+        for key in ('signal', 'reason', 'error', 'message'):
+            value = exit_info.get(key) if isinstance(exit_info, dict) else None
+            if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value):
+                diagnostic['exit_' + key] = self._bounded_text(value, 256)
+        try:
+            from .task_output import capture_task_output
+            tail = capture_task_output('hub2-' + row['session_id'], row, row['native_id'], 4096, retained_only=True)
+            if tail:
+                diagnostic['output_tail'] = self._bounded_text(tail)
+        except (RuntimeError, ValueError, OSError) as error:
+            diagnostic['output_unavailable'] = str(error) if re.fullmatch(r'[a-z_]{1,80}', str(error)) else 'task_output_unavailable'
+        if set(diagnostic) <= {'exit_code', 'output_unavailable'}:
+            diagnostic['detail'] = 'no_native_error_reported'
+        logging.getLogger(__name__).error(
+            'NATIVE EXIT NONZERO session=%s operation=%s native=%s exit_code=%s diagnostic=%s',
+            row['session_id'], row['operation_id'], row['native_id'], code, canonical(diagnostic)[:1500])
+        return diagnostic
 
     def _engine_preflight_refusal(self, row):
         """An engine that refused to start on its auth/preflight check (intake 62ccfa1e).
@@ -1858,6 +1909,19 @@ class Bridge:
     def begin_command(self, identity, digest):
         self.journal.db.execute("INSERT INTO commands VALUES(?,?,'executing',NULL)", (identity, digest))
 
+    def _flush_tolerant(self):
+        """Flush receipts; a transient Hub failure (HTTP 502, timeout) keeps them
+        in the durable outbox for the next pass instead of dropping the live
+        websocket, which used to strand pending command acks (intake 8759991d).
+        Budget pauses and non-API failures still propagate."""
+        try:
+            self.journal.flush(self.client)
+        except ApiError as error:
+            if error.retry_at:
+                raise
+            logging.getLogger(__name__).warning('Receipt flush deferred status=%s code=%s; outbox retained, socket kept',
+                                                error.status, error.code)
+
     def drain(self, acknowledge=None):
         self.journal.flush(self.client)
         self.reconcile()
@@ -2311,6 +2375,7 @@ class Bridge:
         if not hasattr(self, '_inflight'):
             self._inflight, self._inflight_lock = set(), threading.Lock()
         self._session_locks = getattr(self, '_session_locks', {})
+        self._command_busy = 0
         # Offers that arrive while every worker slot is busy wait here, unacked,
         # and launch as slots free; a full queue is backpressure, never a
         # disconnect (which would fail every in-flight claim ack).
@@ -2349,14 +2414,28 @@ class Bridge:
                                 _waiters.pop((session, epoch), None)
                     def execute(event, session, _socket=socket, _acknowledge=acknowledge, _slots=slots):
                         try:
+                            is_command = event.get('type') == 'session.command'
+                            if is_command:
+                                self._command_busy += 1
                             logging.getLogger(__name__).info('Host event type=%s session=%s', event.get('type'), session)
                             with self._session_locks[session]:
                                 self.dispatch(event, _socket, _acknowledge)
                             self.journal.flush(self.client)
-                            logging.getLogger(__name__).info('Host event complete session=%s', session)
+                            if is_command:
+                                # Distinct from the per-offer line: a command is not a launch result.
+                                logging.getLogger(__name__).info('Host command complete kind=%s command_id=%s session=%s',
+                                    event['command'].get('kind'), event['command'].get('id'), session)
+                            else:
+                                logging.getLogger(__name__).info('Host event complete session=%s', session)
                         except Exception:
                             logging.getLogger(__name__).exception('Host worker failed session=%s', session)
                         finally:
+                            if event.get('type') == 'session.command':
+                                # Let the receive loop reconcile promptly (e.g. a confirmed
+                                # stop's exit receipt) instead of idling in a long recv.
+                                with self._inflight_lock:
+                                    self._command_busy -= 1
+                                self._command_settled_at = time.monotonic()
                             with self._inflight_lock:
                                 if event.get('type') == 'session.offer':
                                     self._inflight.discard(session)
@@ -2364,7 +2443,7 @@ class Bridge:
                             self.journal.close_thread()
                     next_live_session_heartbeat = time.monotonic() + LIVE_SESSION_HEARTBEAT_SECONDS
                     next_queue_report = time.monotonic() + LAUNCH_QUEUE_REPORT_SECONDS
-                    self.journal.flush(self.client)
+                    self._flush_tolerant()
                     self.reconcile()
                     delay = 1
                     while True:
@@ -2393,7 +2472,10 @@ class Bridge:
                                 if entry['kind'] == 'offer':
                                     self.report_launch_queued(socket, entry['event'].get('offer') or {}, depth, 'launch_slots')
                             next_queue_report = time.monotonic() + LAUNCH_QUEUE_REPORT_SECONDS
-                        recv_timeout = 0.25 if pending else 5 if active else min(
+                        outbox_waiting = self.journal.db.execute("SELECT 1 FROM outbox LIMIT 1").fetchone() is not None
+                        command_hot = (self._command_busy > 0
+                                       or time.monotonic() - getattr(self, '_command_settled_at', -10) < 3)
+                        recv_timeout = 0.25 if pending or command_hot else 1 if outbox_waiting else 5 if active else min(
                             LIVE_SESSION_HEARTBEAT_SECONDS,
                             max(0.01, next_live_session_heartbeat - now),
                         )
@@ -2454,8 +2536,16 @@ class Bridge:
                                     pending.append({'kind': 'command', 'event': event, 'session': session, 'pool': commands})
                                     continue
                                 commands.submit(execute, event, session)
-                            elif event.get('type') == 'session.command' and event.get('command', {}).get('session_id') in self._inflight:
+                            elif event.get('type') == 'session.command' and isinstance(event.get('command'), dict) and isinstance(event['command'].get('session_id'), str):
+                                # Never run a command on the receive loop: a 28s
+                                # send would starve recv/heartbeats and delay every
+                                # later ack. The per-session lock keeps ordering and
+                                # makes a re-delivered command wait for the first run.
                                 session = event['command']['session_id']
+                                logging.getLogger(__name__).info('Host command received kind=%s command_id=%s session=%s',
+                                    event['command'].get('kind'), event['command'].get('id'), session)
+                                with self._inflight_lock:
+                                    self._session_locks.setdefault(session, threading.RLock())
                                 if pending or not slots.acquire(blocking=False):
                                     pending.append({'kind': 'command', 'event': event, 'session': session, 'pool': commands})
                                     continue
@@ -2469,7 +2559,7 @@ class Bridge:
                             self.heartbeat(labels)
                             next_live_session_heartbeat = time.monotonic() + LIVE_SESSION_HEARTBEAT_SECONDS
                         self.reconcile()
-                        self.journal.flush(self.client)
+                        self._flush_tolerant()
             except Exception as error:
                 self._managed_socket = None
                 with self._inflight_lock:

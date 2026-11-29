@@ -1358,9 +1358,16 @@ class HostTests(unittest.TestCase):
                 if not self.delivered:
                     self.delivered = True
                     return json.dumps({"type": "session.command", "command": command})
+                # A lost ack (transient Hub failure) no longer drops the socket:
+                # the durable outbox retries it on this same connection.
+                self.waits = getattr(self, 'waits', 0) + 1
+                if self.waits < 100 and (lost_ack[0] is False or outer.journal.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]):
+                    time.sleep(0.05)
+                    raise TimeoutError()
                 raise StopServe()
             def send(self, text):
                 pass
+        outer = self
         def socket(_):
             value = Socket(len(connections))
             connections.append(value)
@@ -1368,7 +1375,7 @@ class HostTests(unittest.TestCase):
         self.client.socket, self.client.heartbeat = socket, lambda labels, engines, capabilities, native_sessions=None: None
         with patch("agent_hub_host.agent.time.sleep"), self.assertRaises(StopServe):
             self.bridge.serve("machine-1", [])
-        self.assertEqual(len(connections), 3)
+        self.assertEqual(len(connections), 2)
         probes = [(call, options) for call, options in self.native.calls if call[1:] == ['send', '--help']]
         business_sends = [(call, options) for call, options in self.native.calls
                           if call[1] == 'send' and call[1:] != ['send', '--help']]
