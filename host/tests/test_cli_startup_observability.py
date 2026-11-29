@@ -148,7 +148,7 @@ printf '%s\\n' 'SECRET_MUST_NOT_LEAK' '[hub2-startup-v1] stage=schema_probe_begi
         self.assertNotEqual(child.returncode, 0)
         self.assertEqual(source.count('timeout --kill-after=0.5s 0.5s '), 4)
 
-    def test_stage_order_and_existing_readiness_budget_remain(self):
+    def test_stage_order_and_bounded_readiness_budget_remain(self):
         source = (ROOT / 'hub2/node/main.ts').read_text()
         markers = ["startupMarker('" + s + "'" for s in
                    ('preimport', 'imports_env', 'schema_probe_begin', 'schema_probe_end', 'runtime', 'listening')]
@@ -157,7 +157,7 @@ printf '%s\\n' 'SECRET_MUST_NOT_LEAK' '[hub2-startup-v1] stage=schema_probe_begi
                         source.index("process.removeListener('uncaughtExceptionMonitor', startupFailure);"))
         installer = (ROOT / 'deploy/vm/install-hub2-node.sh').read_text()
         ready = installer.split('wait_for_hub2_readiness() {', 1)[1]
-        self.assertIn('max_wait=15', ready)
+        self.assertIn('max_wait=45 max_attempts=45', ready)
         self.assertEqual(ready.count('report_hub2_startup_failure'), 3)
         self.assertEqual(ready.count('return 1'), 3)
         self.assertEqual(ready.count('return 0'), 1)
