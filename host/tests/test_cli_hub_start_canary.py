@@ -1085,7 +1085,7 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(v["intake_archived"], True)
         self.assertEqual(
             (self.tmp / "archived_intake").read_text(),
-            "intake update intake-canary-1 --status archived --reason deploy_gate_shell_canary",
+            "intake update intake-canary-1 --status archived --reason deploy_gate_shell_canary --note deploy_gate_shell_canary",
         )
         prompt = (self.tmp / "prompt").read_text()
         self.assertNotIn(f"CANARY-OK:{sha[:12]}:{token}", prompt)
@@ -1123,7 +1123,7 @@ class CanaryTest(unittest.TestCase):
         self.assertIn(f"{sha[:12]}:{token}", (self.tmp / "prompt").read_text())
         self.assertEqual(
             (self.tmp / "archived_intake").read_text(),
-            "intake update intake-canary-1 --status archived --reason deploy_gate_full_canary",
+            "intake update intake-canary-1 --status archived --reason deploy_gate_full_canary --note deploy_gate_full_canary",
         )
         self.assertEqual(list((self.state / "pending").glob("*.json")), [])
 
@@ -1150,7 +1150,7 @@ class CanaryTest(unittest.TestCase):
                 self.assertNotIn("--engine", self.calls())
                 self.assertEqual(
                     (self.tmp / "archived_intake").read_text(),
-                    "intake update intake-canary-1 --status archived --reason deploy_gate_full_canary",
+                    "intake update intake-canary-1 --status archived --reason deploy_gate_full_canary --note deploy_gate_full_canary",
                 )
                 self.assertEqual(list((self.state / "pending").glob("*.json")), [])
 
@@ -2869,6 +2869,36 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(r_sc.returncode, 0, r_sc.stderr)
         self.assertTrue(v_sc["ok"])
         self.assertFalse(prior_stopped.exists())
+
+        # 4b. Signal-killed aplexer_retirement (exit_code=-1, native_exit.code=None, signal=1) is valid.
+        prior_sig = (self.state / "pending") / "prior-sig.json"
+        prior_sig.write_text(
+            json.dumps(
+                {
+                    "run_id": "prior-sig",
+                    "mode": "shell",
+                    "name": "hub-canary-shell-prior-sig",
+                    "key": "canary-prior-sig",
+                    "repo": "owner/repo",
+                    "machine": "HOST-1",
+                    "workspace": ws,
+                    "prompt": "printf CANARY-OK; sleep 30",
+                    "candidate_sha": None,
+                    "session_id": SID,
+                    "native_id": NATIVE,
+                }
+            )
+        )
+        os.chmod(prior_sig, 0o600)
+        sig_payload = make_retired_show(state="failed", include_evidence=True)
+        sig_payload["session"]["evidence"]["exit_code"] = -1
+        sig_payload["session"]["evidence"]["evidence"]["native_exit"]["code"] = None
+        sig_payload["session"]["evidence"]["evidence"]["native_exit"]["signal"] = 1
+        (self.tmp / "show_payload.json").write_text(json.dumps(sig_payload))
+        r_sig, v_sig = self.run_canary("reconcile_stop_409", "--mode", "shell")
+        self.assertEqual(r_sig.returncode, 0, r_sig.stderr)
+        self.assertTrue(v_sig["ok"])
+        self.assertFalse(prior_sig.exists())
 
         # 5. Terminal states without positive confirmation (or with tampered bindings/timestamps)
         # MUST fail closed on 409 even when `a list --json --running` is empty.
