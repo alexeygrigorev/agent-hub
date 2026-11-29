@@ -190,13 +190,14 @@ async function setupFleet(f: ReturnType<typeof fixture>, worker: { fetch: (r: Re
     body: JSON.stringify({ hosts: [MACHINE] }),
   }));
   assert.equal(acctHosts.status, 200, 'account hosts');
+  const capturedAt = Date.now();
   const acctQuota = await f.account.fetch(new Request('https://account.internal/api/account/quota', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', 'x-hub2-actor': JSON.stringify(admin) },
     body: JSON.stringify({
       remaining: 80,
-      captured_at: Date.now(),
-      valid_until: Date.now() + 3600_000,
+      captured_at: capturedAt,
+      valid_until: capturedAt + 3600_000,
       source: 'fixture',
     }),
   }));
