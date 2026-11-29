@@ -181,7 +181,7 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
 
   // An absolute workspace path exists only on hosts of its own path family: never offer /home/... to a
   // Windows host or C:\... to a Linux one. Like the other observations this narrows and never refuses.
-  const family = !input.workspace ? null : /^[A-Za-z]:\\/.test(input.workspace) ? 'windows' : input.workspace.startsWith('/') ? 'posix' : null;
+  const family = !input.workspace ? null : /^[A-Za-z]:[\\/]/.test(input.workspace) ? 'windows' : input.workspace.startsWith('/') ? 'posix' : null;
   if (family && !input.machine_id) {
     const fits = [...ids].filter(id => {
       const os = (machines.get(id)?.os || '').toLowerCase();
@@ -342,7 +342,8 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     pool = pool.map(row => ({...row, hosts: compatible.get(row.candidate.id)!}));
   // Ordinary workspace advertisements are optional placement hints. A
   // missing label must not restore an engine excluded by another hard check.
-  const label = input.workspace && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(input.workspace)
+  const label = input.workspace && input.workspace.toLowerCase() !== 'scratch'
+    && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(input.workspace)
     ? `workspace:${input.workspace.toLowerCase()}` : null;
   if (label) {
     const qualifiedRepository = isQualifiedRepositoryWorkspace(input.workspace);

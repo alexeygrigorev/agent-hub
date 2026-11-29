@@ -164,3 +164,33 @@ test('intake_worktree is validated and forwarded to project start', async () => 
   assert.equal(bad.status, 400);
   assert.equal(((await bad.json()) as any).error, 'invalid_intake_worktree');
 });
+
+test('Windows cwd and workspace accept both forward-slash and backslash styles', async () => {
+  for (const path of ['C:\\Users\\User\\git\\research-dump', 'C:/Users/User/git/research-dump']) {
+    const byCwd = fixture();
+    assert.equal((await byCwd.start({ repo: 'org/app', cwd: path })).status, 201, `cwd ${path}`);
+    assert.equal(byCwd.projectCalls.find(call => call.path.endsWith('/start'))!.body.workspace, path);
+
+    const byWorkspace = fixture();
+    assert.equal((await byWorkspace.start({ repo: 'org/app', workspace: path })).status, 201, `workspace ${path}`);
+    assert.equal(byWorkspace.projectCalls.find(call => call.path.endsWith('/start'))!.body.workspace, path);
+  }
+});
+
+test('repo-less scratch sessions use hub/scratch without requiring a registered repo', async () => {
+  for (const payload of [{ scratch: true }, { workspace: 'scratch' }, { scratch: true, workspace: 'scratch' }]) {
+    const f = fixture();
+    const res = await f.start(payload);
+    assert.equal(res.status, 201, JSON.stringify(payload));
+    const intakeCall = f.projectCalls.find(call => call.path === '/api/intakes')!;
+    assert.equal(intakeCall.project, 'hub/scratch');
+    assert.equal(intakeCall.body.code_task, false);
+    const startCall = f.projectCalls.find(call => call.path.endsWith('/start'))!;
+    assert.equal(startCall.project, 'hub/scratch');
+    assert.equal(startCall.body.workspace, 'scratch');
+  }
+  const conflict = fixture();
+  const bad = await conflict.start({ scratch: true, repo: 'org/app' });
+  assert.equal(bad.status, 400);
+  assert.equal(((await bad.json()) as any).error, 'invalid_workspace');
+});

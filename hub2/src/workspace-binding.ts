@@ -14,15 +14,31 @@ export const WORKSPACE_RECOVERY_TURN_FIELD = '_hub_workspace_recovery_turn';
 
 function absolute(value:string):boolean {
   // These are target-host strings. Never resolve them on the server filesystem.
-  return value.startsWith('/') || /^[A-Za-z]:\\/.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value);
+  return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value);
+}
+
+function normalizeWindowsDrivePath(value:string):string|null {
+  if(!/^[A-Za-z]:[\\/]/.test(value))return null;
+  const slash=value.replace(/\//g,'\\');
+  const trimmed=slash.length>3?slash.replace(/\\+$/,''):slash;
+  return trimmed[0].toUpperCase()+trimmed.slice(1);
+}
+
+function sameAbsolutePath(requested:string,resolved:string):boolean {
+  if(resolved===requested)return true;
+  const reqWin=normalizeWindowsDrivePath(requested),resWin=normalizeWindowsDrivePath(resolved);
+  return reqWin!==null&&resWin!==null&&reqWin===resWin;
 }
 
 // Host-authenticated redirection of an absolute enrolled checkout is limited
 // to the deterministic intake-worktree namespace beneath that checkout.
 function intakeWorktree(requested:string,resolved:string):boolean {
-  const separator=requested.includes('\\')?'\\':'/';
-  const prefix=requested.replace(/[\\/]+$/,'')+separator+'.local'+separator+'hub-worktrees'+separator;
-  return resolved.startsWith(prefix)&&/^[a-f0-9]{64}$/.test(resolved.slice(prefix.length));
+  const winReq=normalizeWindowsDrivePath(requested);
+  const base=winReq??requested;
+  const separator=winReq!==null||requested.includes('\\')?'\\':'/';
+  const prefix=base.replace(/[\\/]+$/,'')+separator+'.local'+separator+'hub-worktrees'+separator;
+  const target=winReq!==null?(normalizeWindowsDrivePath(resolved)??resolved):resolved;
+  return target.startsWith(prefix)&&/^[a-f0-9]{64}$/.test(target.slice(prefix.length));
 }
 
 // A retained intake branch stays checked out where it was first created, so a
@@ -41,7 +57,7 @@ function validate(requested:unknown,value:unknown):WorkspaceBinding {
     ||Object.keys(binding).length!==3||binding.version!==1||binding.requested_workspace!==requested
     ||typeof binding.resolved_workspace!=='string'||binding.resolved_workspace.length>1024
     ||/[\u0000-\u001f]/.test(binding.resolved_workspace)||!absolute(binding.resolved_workspace)
-    ||(!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(requested)&&binding.resolved_workspace!==requested
+    ||(!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(requested)&&!sameAbsolutePath(requested,binding.resolved_workspace)
       && !intakeWorktree(requested,binding.resolved_workspace)&&!retainedIntakeWorktree(binding.resolved_workspace))) {
     throw new HttpError('invalid_workspace_binding',409);
   }

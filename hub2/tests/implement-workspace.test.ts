@@ -30,3 +30,16 @@ test('checkoutWorkspace unwraps ephemeral intake worktrees to their parent check
  assert.equal(checkoutWorkspace({workspace:'repo-label'},{version:1,requested_workspace:'repo-label',resolved_workspace:'C:\\work\\repo\\.local\\hub-worktrees\\'+digest}),'C:\\work\\repo');
  assert.equal(checkoutWorkspace({workspace:'repo-label'},{version:1,requested_workspace:'repo-label',resolved_workspace:'/srv/accepted-worktree'}),'/srv/accepted-worktree');
 });
+
+test('forward-slash Windows requested paths bind cleanly to backslash resolved paths and worktrees',()=>{
+ const requested='C:/Users/User/git/research-dump';
+ const resolved='C:\\Users\\User\\git\\research-dump';
+ const binding={version:1,requested_workspace:requested,resolved_workspace:resolved};
+ assert.deepEqual(mergeWorkspaceBinding(requested,undefined,binding),binding);
+ assert.equal(boundWorkspace({workspace:requested},binding),resolved);
+
+ const digest='d'.repeat(64);
+ const wt={version:1,requested_workspace:requested,resolved_workspace:resolved+'\\.local\\hub-worktrees\\'+digest};
+ assert.deepEqual(mergeWorkspaceBinding(requested,undefined,wt),wt);
+ assert.equal(checkoutWorkspace({workspace:requested},wt),resolved);
+});

@@ -301,23 +301,29 @@ const router = {
           return control.fetch(await forwardRequest(request, CONTROL + '/api/intakes' + url.search, actor));
         if (!requested || requested.length > 180)
           return error('project_required', 400, 'pass --project <owner/name> (a repo from `hub repos list`) or ?project=');
-        const repoResponse = await control.fetch(
-          new Request(`${CONTROL}/api/repos/${encodeURIComponent(requested)}`, {
-            headers: { 'x-hub2-actor': JSON.stringify(actor) },
-          }),
-        );
-        if (!repoResponse.ok)
-          return error('project_not_found_or_forbidden', repoResponse.status === 403 ? 403 : 404);
-        const repo = (await repoResponse.json()) as {
-          repo?: { canonical_name?: string; status?: string };
-        };
-        if (repo.repo?.status !== 'active' || !repo.repo.canonical_name)
-          return error('project_inactive', 409);
-        url.searchParams.set('project', repo.repo.canonical_name);
+        let canonicalProject: string;
+        if (requested === SCRATCH_PROJECT) {
+          canonicalProject = SCRATCH_PROJECT;
+        } else {
+          const repoResponse = await control.fetch(
+            new Request(`${CONTROL}/api/repos/${encodeURIComponent(requested)}`, {
+              headers: { 'x-hub2-actor': JSON.stringify(actor) },
+            }),
+          );
+          if (!repoResponse.ok)
+            return error('project_not_found_or_forbidden', repoResponse.status === 403 ? 403 : 404);
+          const repo = (await repoResponse.json()) as {
+            repo?: { canonical_name?: string; status?: string };
+          };
+          if (repo.repo?.status !== 'active' || !repo.repo.canonical_name)
+            return error('project_inactive', 409);
+          canonicalProject = repo.repo.canonical_name;
+        }
+        url.searchParams.set('project', canonicalProject);
         const internalPath = url.pathname.startsWith('/api/intake/tasks')
           ? url.pathname.replace('/api/intake/tasks', '/api/intakes')
           : url.pathname;
-        const stub = env.PROJECTS.get(env.PROJECTS.idFromName(repo.repo.canonical_name));
+        const stub = env.PROJECTS.get(env.PROJECTS.idFromName(canonicalProject));
         const relation = await relationForward(request, env, control, actor, internalPath);
         if (relation instanceof Response) return relation;
         return stub.fetch(
@@ -755,6 +761,8 @@ async function relationForward(request: Request, env: Hub2Env, control: DurableO
   return { headers: { [PREREQUISITE_HEADER]: JSON.stringify({ id: route.id, project: route.owner }) } };
 }
 
+const SCRATCH_PROJECT = 'hub/scratch';
+
 /**
  * POST /api/sessions: `hub sessions start`. Creates a project intake and starts
  * it through the normal model-picker and dispatch path.
@@ -784,19 +792,23 @@ async function startSession(request: Request, env: Hub2Env, actor: Actor): Promi
   // `--cwd` is the directory the session must run in (a task worktree). It is the launch workspace;
   // the label only names the project. Dropping it started sessions in the repository's label directory.
   const cwd = text('cwd');
-  if (cwd !== undefined && (cwd.length > 1024 || cwd.includes('\0') || !(cwd.startsWith('/') || /^[A-Za-z]:\\/.test(cwd))))
+  if (cwd !== undefined && (cwd.length > 1024 || cwd.includes('\0') || !(cwd.startsWith('/') || /^[A-Za-z]:[\\/]/.test(cwd))))
     return error('invalid_cwd', 400, '--cwd must be an absolute path on the target host');
-  if (!cwd && !label && !requestedProject && !text('intake_task_id'))
-    return error('workspace_required', 400, 'pass --repo owner/name to use that repository workspace, or --workspace <registered label or absolute target-host path>');
+  const explicitScratch = body.scratch === true;
+  if (explicitScratch && (requestedProject !== undefined || cwd !== undefined || (label !== undefined && label.toLowerCase() !== 'scratch')))
+    return error('invalid_workspace', 400, '--scratch cannot be combined with --repo, --cwd, or another --workspace');
+  const taskRef = text('intake_task_id');
+  const isScratch = explicitScratch || (!requestedProject && !cwd && !taskRef && label?.toLowerCase() === 'scratch');
+  if (!cwd && !label && !requestedProject && !taskRef && !isScratch)
+    return error('workspace_required', 400, 'pass --repo owner/name to use that repository workspace, --workspace <registered label or absolute target-host path>, or --scratch for a repo-less session');
   const interactive = body.mode === 'interactive';
   const brief = text('brief');
-  const taskRef = text('intake_task_id');
   if (taskRef !== undefined && !/^[A-Za-z0-9._:-]{6,128}$/.test(taskRef)) return error('invalid_intake_task_id', 400);
   if (!interactive && !brief && !taskRef) return error('brief_required', 400, 'headless sessions need --prompt or --brief-file');
   const control = env.CONTROL.get(env.CONTROL.idFromName('global'));
   // An existing intake already knows its project; resolve it (full id or unique prefix) instead of guessing.
   let existingIntake: string | undefined;
-  let project = requestedProject ?? env.HUB2_DEFAULT_PROJECT;
+  let project = isScratch ? SCRATCH_PROJECT : (requestedProject ?? env.HUB2_DEFAULT_PROJECT);
   if (taskRef !== undefined) {
     const routed = await control.fetch(new Request(`${CONTROL}/api/routes/intake/${encodeURIComponent(taskRef)}`, { headers: { 'x-hub2-actor': JSON.stringify(actor) } }));
     if (!routed.ok) {
@@ -817,7 +829,7 @@ async function startSession(request: Request, env: Hub2Env, actor: Actor): Promi
       project = route.owner;
     }
   }
-  const labelIsPath = !label || label.startsWith('/') || /^[A-Za-z]:\\/.test(label);
+  const labelIsPath = !label || label.startsWith('/') || /^[A-Za-z]:[\\/]/.test(label);
   if (!project && label && !labelIsPath) {
     const byWorkspace = await control.fetch(new Request(`${CONTROL}/api/repos/${encodeURIComponent(label)}`, {
       headers: { 'x-hub2-actor': JSON.stringify(actor) },
@@ -830,7 +842,7 @@ async function startSession(request: Request, env: Hub2Env, actor: Actor): Promi
   if (!project) {
     const list = await control.fetch(new Request(`${CONTROL}/api/repos?limit=2`, { headers: { 'x-hub2-actor': JSON.stringify(actor) } }));
     const items = list.ok ? ((await list.json()) as { items?: { canonical_name: string }[] }).items ?? [] : [];
-    if (items.length !== 1) return error('project_required', 400, 'pass --repo owner/name (no unique default project)');
+    if (items.length !== 1) return error('project_required', 400, 'pass --repo owner/name (no unique default project) or --scratch for a repo-less session');
     project = items[0].canonical_name;
   }
   if (actor.kind === 'agent' && actor.id.startsWith('session:') && !admin(actor)
@@ -838,35 +850,42 @@ async function startSession(request: Request, env: Hub2Env, actor: Actor): Promi
     && !(hasScope(actor, 'session:list') && hasScope(actor, 'repos:write'))) {
     return forbiddenScope(`project:${project}`, `session is scoped to its own project; grant project:${project} or operator:admin`);
   }
-  const repoResponse = await control.fetch(new Request(`${CONTROL}/api/repos/${encodeURIComponent(project)}`, { headers: { 'x-hub2-actor': JSON.stringify(actor) } }));
-  let repoBody = repoResponse;
-  // First start for a repo the registry has not seen: an operator registers it from its GitHub name
-  // (the CLI derives owner/name from the workspace's git origin) instead of failing every new project.
-  if (repoResponse.status === 404 && admin(actor) && existingIntake === undefined && /^[A-Za-z0-9_.-]{1,80}\/[A-Za-z0-9_.-]{1,100}$/.test(project)) {
-    repoBody = await control.fetch(new Request(`${CONTROL}/api/repos/${encodeURIComponent(project)}`, {
-      method: 'PATCH', headers: { 'x-hub2-actor': JSON.stringify(actor), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ canonical_url: `https://github.com/${project}`, purpose: 'Auto-registered by hub sessions start', aliases: [] }),
-    }));
+  let canonical: string;
+  let repoCanonicalUrl: string | undefined;
+  if (isScratch || project === SCRATCH_PROJECT) {
+    canonical = SCRATCH_PROJECT;
+  } else {
+    const repoResponse = await control.fetch(new Request(`${CONTROL}/api/repos/${encodeURIComponent(project)}`, { headers: { 'x-hub2-actor': JSON.stringify(actor) } }));
+    let repoBody = repoResponse;
+    // First start for a repo the registry has not seen: an operator registers it from its GitHub name
+    // (the CLI derives owner/name from the workspace's git origin) instead of failing every new project.
+    if (repoResponse.status === 404 && admin(actor) && existingIntake === undefined && /^[A-Za-z0-9_.-]{1,80}\/[A-Za-z0-9_.-]{1,100}$/.test(project)) {
+      repoBody = await control.fetch(new Request(`${CONTROL}/api/repos/${encodeURIComponent(project)}`, {
+        method: 'PATCH', headers: { 'x-hub2-actor': JSON.stringify(actor), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ canonical_url: `https://github.com/${project}`, purpose: 'Auto-registered by hub sessions start', aliases: [] }),
+      }));
+    }
+    if (!repoBody.ok) return error('project_not_found_or_forbidden', repoBody.status === 403 ? 403 : 404, 'register it with: hub repos import / PATCH /api/repos/owner%2Fname');
+    const repo = (await repoBody.json()) as { repo?: { canonical_name?: string; canonical_url?: string; status?: string } };
+    if (repo.repo?.status !== 'active' || !repo.repo.canonical_name) return error('project_inactive', 409);
+    canonical = repo.repo.canonical_name;
+    repoCanonicalUrl = repo.repo.canonical_url;
   }
-  if (!repoBody.ok) return error('project_not_found_or_forbidden', repoBody.status === 403 ? 403 : 404, 'register it with: hub repos import / PATCH /api/repos/owner%2Fname');
-  const repo = (await repoBody.json()) as { repo?: { canonical_name?: string; canonical_url?: string; status?: string } };
-  if (repo.repo?.status !== 'active' || !repo.repo.canonical_name) return error('project_inactive', 409);
-  const canonical = repo.repo.canonical_name;
-  let workspace = cwd ?? label;
+  let workspace = isScratch ? 'scratch' : (cwd ?? label);
   let requiredCapabilities = Array.isArray(body.needs) ? body.needs : undefined;
-  const repoOnly = workspace === undefined && (requestedProject !== undefined || taskRef !== undefined);
+  const repoOnly = !isScratch && workspace === undefined && (requestedProject !== undefined || taskRef !== undefined);
   if (repoOnly) {
     // Identity is derived only from the registry's canonical record. Alias and
     // caller spelling never become the placement key or a basename fallback.
     // The 236-bit token binds identity; it grants no access by itself. The host
     // must advertise new-protocol support and reread a unique full origin.
-    const qualified = await qualifiedRepositoryWorkspace(repo.repo.canonical_url);
+    const qualified = await qualifiedRepositoryWorkspace(repoCanonicalUrl);
     if (!qualified) return error('repository_identity_unavailable', 409);
     workspace = qualified;
     requiredCapabilities = [...new Set([...(requiredCapabilities || []), REPOSITORY_IDENTITY_CAPABILITY])];
   }
   if (!workspace)
-    return error('workspace_required', 400, 'pass --repo owner/name to use that repository workspace, or --workspace <registered label or absolute target-host path>');
+    return error('workspace_required', 400, 'pass --repo owner/name to use that repository workspace, --workspace <registered label or absolute target-host path>, or --scratch for a repo-less session');
   const stub = env.PROJECTS.get(env.PROJECTS.idFromName(canonical));
   const call = async (path: string, payload: JsonRecord): Promise<{ response: Response; data: JsonRecord }> => {
     const response = await stub.fetch(await forwardRequest(
@@ -880,6 +899,7 @@ async function startSession(request: Request, env: Hub2Env, actor: Actor): Promi
     key: `${key}:intake`, title,
     text: brief ?? 'Interactive session started with `hub sessions start`; await operator input.',
     acceptance_criteria: ['The session started on a host, did the requested work and ended cleanly.'],
+    ...(isScratch ? { code_task: false } : {}),
   });
   const intakeId = (intake.data.intake as { id?: string } | undefined)?.id ?? (intake.data.id as string | undefined);
   if (!intake.response.ok || !intakeId) return json({ ...intake.data, error: intake.data.error ?? 'intake_create_failed', stage: 'intake' }, intake.response.ok ? 502 : intake.response.status);

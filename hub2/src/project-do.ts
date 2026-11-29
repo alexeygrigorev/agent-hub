@@ -895,7 +895,7 @@ export class ProjectDO {
     // must not be killed at 30 minutes; review/think keep the short default.
     const timeoutSeconds = body.timeout_seconds === undefined
       ? (purpose === 'implement' || purpose === 'fix' || purpose === 'orchestrate' ? 7200 : 1800) : body.timeout_seconds;
-    const absoluteWorkspace = typeof workspace === 'string' && (workspace.startsWith('/') || /^[A-Za-z]:\\/.test(workspace));
+    const absoluteWorkspace = typeof workspace === 'string' && (workspace.startsWith('/') || /^[A-Za-z]:[\\/]/.test(workspace));
     const workspaceLabel = typeof workspace === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(workspace);
     if (typeof workspace !== 'string' || workspace.length > 1024
       || (!absoluteWorkspace && !workspaceLabel) || workspace.includes('\0')) return error('invalid_workspace', 400);
