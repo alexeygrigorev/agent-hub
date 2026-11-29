@@ -2375,6 +2375,7 @@ class Bridge:
         if not hasattr(self, '_inflight'):
             self._inflight, self._inflight_lock = set(), threading.Lock()
         self._session_locks = getattr(self, '_session_locks', {})
+        self._command_busy = 0
         # Offers that arrive while every worker slot is busy wait here, unacked,
         # and launch as slots free; a full queue is backpressure, never a
         # disconnect (which would fail every in-flight claim ack).
@@ -2414,6 +2415,8 @@ class Bridge:
                     def execute(event, session, _socket=socket, _acknowledge=acknowledge, _slots=slots):
                         try:
                             is_command = event.get('type') == 'session.command'
+                            if is_command:
+                                self._command_busy += 1
                             logging.getLogger(__name__).info('Host event type=%s session=%s', event.get('type'), session)
                             with self._session_locks[session]:
                                 self.dispatch(event, _socket, _acknowledge)
@@ -2427,6 +2430,12 @@ class Bridge:
                         except Exception:
                             logging.getLogger(__name__).exception('Host worker failed session=%s', session)
                         finally:
+                            if event.get('type') == 'session.command':
+                                # Let the receive loop reconcile promptly (e.g. a confirmed
+                                # stop's exit receipt) instead of idling in a long recv.
+                                with self._inflight_lock:
+                                    self._command_busy -= 1
+                                self._command_settled_at = time.monotonic()
                             with self._inflight_lock:
                                 if event.get('type') == 'session.offer':
                                     self._inflight.discard(session)
@@ -2464,7 +2473,9 @@ class Bridge:
                                     self.report_launch_queued(socket, entry['event'].get('offer') or {}, depth, 'launch_slots')
                             next_queue_report = time.monotonic() + LAUNCH_QUEUE_REPORT_SECONDS
                         outbox_waiting = self.journal.db.execute("SELECT 1 FROM outbox LIMIT 1").fetchone() is not None
-                        recv_timeout = 0.25 if pending else 1 if outbox_waiting else 5 if active else min(
+                        command_hot = (self._command_busy > 0
+                                       or time.monotonic() - getattr(self, '_command_settled_at', -10) < 3)
+                        recv_timeout = 0.25 if pending or command_hot else 1 if outbox_waiting else 5 if active else min(
                             LIVE_SESSION_HEARTBEAT_SECONDS,
                             max(0.01, next_live_session_heartbeat - now),
                         )
