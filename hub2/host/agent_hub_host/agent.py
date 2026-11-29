@@ -2413,11 +2413,17 @@ class Bridge:
                                 _waiters.pop((session, epoch), None)
                     def execute(event, session, _socket=socket, _acknowledge=acknowledge, _slots=slots):
                         try:
+                            is_command = event.get('type') == 'session.command'
                             logging.getLogger(__name__).info('Host event type=%s session=%s', event.get('type'), session)
                             with self._session_locks[session]:
                                 self.dispatch(event, _socket, _acknowledge)
                             self.journal.flush(self.client)
-                            logging.getLogger(__name__).info('Host event complete session=%s', session)
+                            if is_command:
+                                # Distinct from the per-offer line: a command is not a launch result.
+                                logging.getLogger(__name__).info('Host command complete kind=%s command_id=%s session=%s',
+                                    event['command'].get('kind'), event['command'].get('id'), session)
+                            else:
+                                logging.getLogger(__name__).info('Host event complete session=%s', session)
                         except Exception:
                             logging.getLogger(__name__).exception('Host worker failed session=%s', session)
                         finally:
