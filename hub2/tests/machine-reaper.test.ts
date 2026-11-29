@@ -14,8 +14,10 @@ const header={'Content-Type':'application/json','x-hub2-actor':JSON.stringify(ma
 function fixture(revokeFailures=0,projectFailures=0){
  const database=new DatabaseSync(':memory:'),events:Array<{path:string;body:any}>=[],sockets:any[]=[];
  const revocations:any[]=[],kv=new Map<string,unknown>();let kvHook:((key:string)=>void)|undefined,kvDeleteHook:(()=>void)|undefined;
+ let sqlHook:((query:string,args:unknown[])=>void)|undefined;
  let alarm:number|null=null;
  const ctx:any={id:{toString:()=> 'machine-h1'},storage:{sql:{exec(query:string,...args:unknown[]){
+  sqlHook?.(query,args);
   const statement=database.prepare(query);let rows:unknown[]=[],rowsRead=0,rowsWritten=0;
   if(statement.columns().length){rows=statement.all(...args as any);rowsRead=rows.length;}
   else{const result=statement.run(...args as any);rowsWritten=Number(result.changes);}
@@ -41,7 +43,7 @@ function fixture(revokeFailures=0,projectFailures=0){
  };
  let machine=new MachineDO(ctx,env);
  const call=(path:string,method='GET',body?:unknown,headers:Record<string,string>={})=>machine.fetch(new Request('https://machine.test'+path,{method,headers:{...header,...headers},...(body===undefined?{}:{body:JSON.stringify(body)})}));
- return{database,kv,onKvDelete:(fn:(()=>void)|undefined)=>{kvDeleteHook=fn;},onKvPut:(fn:((key:string)=>void)|undefined)=>{kvHook=fn;},get machine(){return machine;},restart:()=>machine=new MachineDO(ctx,env),call,events,sockets,revocations,clearCache:()=>((machine as any).db.cache.clear()),get alarm(){return alarm;}};
+ return{database,kv,onSql:(fn:((query:string,args:unknown[])=>void)|undefined)=>{sqlHook=fn;},onKvDelete:(fn:(()=>void)|undefined)=>{kvDeleteHook=fn;},onKvPut:(fn:((key:string)=>void)|undefined)=>{kvHook=fn;},get machine(){return machine;},restart:()=>machine=new MachineDO(ctx,env),call,events,sockets,revocations,clearCache:()=>((machine as any).db.cache.clear()),get alarm(){return alarm;}};
 }
 
 async function startClaimed(f:ReturnType<typeof fixture>,sessionId:string,nativeId:string|null){
@@ -76,6 +78,32 @@ async function positivelyReaped(){
  const view=async()=>{const r=await f.call('/api/sessions/'+session,'GET',undefined,actor);assert.equal(r.status,200);return(await r.json() as any).session;};
  return{f,session,native,epoch,view,key:`reaped:op-${session}:${epoch}`};
 }
+
+test('stop proof lookup searches session history without scanning machine acknowledgements',async()=>{
+ const f=fixture(),session='bounded-stop-proof',native='11111111-2222-4333-8444-555555555555';
+ const epoch=await startClaimed(f,session,native),now=Date.now();
+ f.database.prepare("UPDATE sessions SET state='stopped' WHERE id=?").run(session);f.clearCache();
+ const insert=f.database.prepare(`INSERT INTO session_commands
+  (id,session_id,machine_id,epoch,request_key,request_digest,kind,text,state,result_json,created_at,updated_at)
+  VALUES(?,?,'h1',?,?,'digest','stop',NULL,'acked',?,?,?)`);
+ const proof=JSON.stringify({stopped:true,evidence:'native_exit',native_id:native});
+ for(let i=0;i<200;i++)insert.run('foreign-'+i,'other-session-'+i,epoch,'foreign-'+i,proof,now+i,now+i);
+ insert.run('older',session,epoch,'older',proof,now-2,now-2);
+ insert.run('latest',session,epoch,'latest',proof,now-1,now-1);
+ insert.run('wrong-epoch',session,epoch+1,'wrong-epoch',JSON.stringify({stopped:true}),now+1,now+1);
+ const queries:Array<{query:string;args:unknown[]}>=[];
+ f.onSql((query,args)=>{if(query.includes('session_commands')&&query.includes('SELECT result_json'))queries.push({query,args});});
+ const actor={'x-hub2-actor':JSON.stringify({id:'human:operator',kind:'operator',scopes:['operator:admin']})};
+ const view=async()=>{const r=await f.call('/api/sessions/'+session,'GET',undefined,actor);assert.equal(r.status,200);return(await r.json() as any).session;};
+ assert.equal((await view()).stop_confirmed,true);
+ assert.equal(queries.length,1);
+ const plan=f.database.prepare('EXPLAIN QUERY PLAN '+queries[0].query).all(...queries[0].args as any) as Array<{detail:string}>;
+ assert.ok(plan.some(row=>row.detail.includes('SEARCH session_commands')&&row.detail.includes('(session_id=?)')),JSON.stringify(plan));
+ assert.ok(!plan.some(row=>row.detail.includes('command_pending_machine')),JSON.stringify(plan));
+ // A newer mismatched receipt must not expose an older valid acknowledgement.
+ f.database.prepare('UPDATE session_commands SET result_json=? WHERE id=?').run(JSON.stringify({stopped:true,evidence:'native_exit',native_id:'foreign'}),'latest');f.clearCache();
+ assert.notEqual((await view()).stop_confirmed,true);
+});
 
 test('positive reaped receipt confirms a stopped session without a stop ACK after restart',async()=>{
  const {f,session,view,key}=await positivelyReaped();
