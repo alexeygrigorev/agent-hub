@@ -556,6 +556,10 @@ stop_old() {
   # Records whose worker already exited are forgotten only on verified death.
   ids=$(matching_sessions all) || { log "legacy session census failed"; return 1; }
   for id in $ids; do forget_dead "$id" || true; done
+  # Anything still recorded (starting, uncertain, unknown liveness) blocks
+  # replacement exactly as before; only verified zombies and dead records clear.
+  ids=$(matching_sessions all) || { log "legacy session census failed"; return 1; }
+  [ -z "$ids" ] || { log "legacy records remain (not verified dead); no replacement"; return 1; }
 }
 
 make_handoff() {  # $1 = reason; keeps a hand-written handoff.md if it is newer than the last start

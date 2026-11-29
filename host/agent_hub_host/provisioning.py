@@ -3133,7 +3133,7 @@ def _go_session_subcommand(bundle, extra_argv):
     Other subcommands (models, auth, ...) and diagnostics keep their argv."""
     if bundle.get('provider') != 'go':
         return None
-    if any(arg in GO_DIAGNOSTIC_ARGS for arg in extra_argv):
+    if extra_argv and extra_argv[0] in GO_DIAGNOSTIC_ARGS:
         return None
     if not extra_argv or extra_argv[0].startswith('-'):
         return 'mini'
@@ -3425,6 +3425,7 @@ def _execute():
                 if '--format' in extra_argv:
                     at = extra_argv.index('--format')
                     del extra_argv[at:at + 2]
+                extra_argv = [arg for arg in extra_argv if not arg.startswith('--format=')]
             extra_argv = [go_subcommand] + extra_argv
             pinned_model = None
             args_copy = [arg for arg in (b.get('args') or []) if not (go_subcommand == 'mini' and arg == '--auto')]

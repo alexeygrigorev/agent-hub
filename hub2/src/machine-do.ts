@@ -392,7 +392,7 @@ export class MachineDO {
       'CREATE TABLE IF NOT EXISTS machine_liveness(singleton INTEGER PRIMARY KEY CHECK(singleton=1),observed_at INTEGER NOT NULL)',
       'CREATE TABLE IF NOT EXISTS native_sessions(session_id TEXT PRIMARY KEY,native_id TEXT,phase TEXT NOT NULL,last_activity_at INTEGER,exit_code INTEGER,containment_empty INTEGER NOT NULL,observed_at INTEGER NOT NULL) WITHOUT ROWID',
       'DROP TABLE IF EXISTS machine_active','ALTER TABLE machine_capabilities DROP COLUMN resources_json','ALTER TABLE machines DROP COLUMN active_session_id',
-    ],['ALTER TABLE session_commands ADD COLUMN capture_mode TEXT'],NATIVE_INVENTORY_SCHEMA,NATIVE_COMMAND_SCHEMA,ENGINE_UPDATE_JOBS_SCHEMA],async()=>{for(const sql of READ_PATH_INDEXES)this.db.run(sql);await this.wakes.load();await this.scheduleNext();},6,schemaMigrationCeiling(env.HUB2_SCHEMA_MIGRATIONS,8,10));
+    ],['ALTER TABLE session_commands ADD COLUMN capture_mode TEXT'],NATIVE_INVENTORY_SCHEMA,NATIVE_COMMAND_SCHEMA,ENGINE_UPDATE_JOBS_SCHEMA],async()=>{for(const sql of READ_PATH_INDEXES){try{this.db.run(sql);}catch(caught){console.error('[hub2] read-path index skipped',sql.split(' ')[5],caught instanceof Error?caught.message:'');}}await this.wakes.load();await this.scheduleNext();},6,schemaMigrationCeiling(env.HUB2_SCHEMA_MIGRATIONS,8,10));
     this.constructorMs = performance.now() - started;
   }
 

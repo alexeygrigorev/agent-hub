@@ -1011,7 +1011,8 @@ export class ControlDO {
         backlog: { pending: total + 1, oldest_pending_ms: pending?.oldest == null ? 0 : now - Number(pending.oldest) } };
     });
     if ('conflict' in result) return error('delivery_id_conflict', 409);
-    if ('backlog' in result) await this.oncallBacklogAlert(result.backlog, now);
+    // The delivery is committed; a failed alert bookkeeping write must not turn it into a 500.
+    if ('backlog' in result) await this.oncallBacklogAlert(result.backlog, now).catch(caught => console.error('[hub2] oncall backlog alert failed', caught instanceof Error ? caught.message : ''));
     return json(result, 202);
   }
 
