@@ -275,6 +275,16 @@ const SCHEMA = [
   )`,
   'CREATE INDEX machine_outbox_due ON machine_outbox(state, next_action_at, id)',
 ];
+// Read-path indexes outside the versioned schema: they change no row or column,
+// so older code reads the file unchanged and rollback needs no fence. Without
+// the first one, scheduleNext's running-session deadline walks every session
+// row through launch_json overflow pages (~730MB read per call on a 7.9k-row
+// machine), which pegged the Node event loop on 29 Nov 2026.
+const READ_PATH_INDEXES = [
+  'CREATE INDEX IF NOT EXISTS machine_session_state_native ON sessions(state, native_id, updated_at)',
+  'CREATE INDEX IF NOT EXISTS command_kind_state ON session_commands(kind, state, created_at)',
+  'CREATE INDEX IF NOT EXISTS command_session_stop ON session_commands(session_id, epoch, kind, state, created_at)',
+];
 // These identifiers are fixed source names; preserve every row and index on upgrade.
 const COMPACT_KEYS=['machine_outbox','machine_session_operations','sessions'].flatMap(table=>{
   const create=SCHEMA.find(sql=>sql.startsWith(`CREATE TABLE ${table} (`))!;
@@ -382,7 +392,7 @@ export class MachineDO {
       'CREATE TABLE IF NOT EXISTS machine_liveness(singleton INTEGER PRIMARY KEY CHECK(singleton=1),observed_at INTEGER NOT NULL)',
       'CREATE TABLE IF NOT EXISTS native_sessions(session_id TEXT PRIMARY KEY,native_id TEXT,phase TEXT NOT NULL,last_activity_at INTEGER,exit_code INTEGER,containment_empty INTEGER NOT NULL,observed_at INTEGER NOT NULL) WITHOUT ROWID',
       'DROP TABLE IF EXISTS machine_active','ALTER TABLE machine_capabilities DROP COLUMN resources_json','ALTER TABLE machines DROP COLUMN active_session_id',
-    ],['ALTER TABLE session_commands ADD COLUMN capture_mode TEXT'],NATIVE_INVENTORY_SCHEMA,NATIVE_COMMAND_SCHEMA,ENGINE_UPDATE_JOBS_SCHEMA],async()=>{await this.wakes.load();await this.scheduleNext();},6,schemaMigrationCeiling(env.HUB2_SCHEMA_MIGRATIONS,8,10));
+    ],['ALTER TABLE session_commands ADD COLUMN capture_mode TEXT'],NATIVE_INVENTORY_SCHEMA,NATIVE_COMMAND_SCHEMA,ENGINE_UPDATE_JOBS_SCHEMA],async()=>{for(const sql of READ_PATH_INDEXES)this.db.run(sql);await this.wakes.load();await this.scheduleNext();},6,schemaMigrationCeiling(env.HUB2_SCHEMA_MIGRATIONS,8,10));
     this.constructorMs = performance.now() - started;
   }
 
