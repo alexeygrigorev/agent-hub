@@ -74,6 +74,14 @@ if args[:1] == ["routing-machines"]:
     sys.exit(0)
 if args[:2] == ["sessions", "show"]:
     if sc == "archive_show_fail": sys.exit(1)
+    if sc == "show_not_found":
+        if args[2] == SID:
+            print(json.dumps({"session": {"id": SID, "intake_id": "intake-canary-1"}})); sys.exit(0)
+        sys.stderr.write("hub error: HTTP 404 at http://127.0.0.1:8787/api/sessions/" + args[2] + "/show: status 404 (session_not_found): session not found\n"); sys.exit(1)
+    if sc == "show_transient":
+        if args[2] == SID:
+            print(json.dumps({"session": {"id": SID, "intake_id": "intake-canary-1"}})); sys.exit(0)
+        sys.stderr.write("Session HTTP request failed with status 503 (no_connected_host)\n"); sys.exit(1)
     if (d / "show_payload.json").exists():
         print((d / "show_payload.json").read_text()); sys.exit(0)
     print(json.dumps({"session": {"id": SID, "intake_id": "intake-canary-1"}})); sys.exit(0)
@@ -2178,7 +2186,7 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(self.systemctl_calls(), [])
 
         # Observe the matching updater's non-zero exit fail-closed without calling systemctl.
-        fail_updater = b"#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n"
+        fail_updater = b"#!/usr/bin/env python3\nimport sys\nprint('Hub2 release update failed (RuntimeError)', file=sys.stderr)\nsys.exit(1)\n"
         self.cli_server.configure(sha, pyz_sha, len(pyz_bytes), updater_bytes=fail_updater)
         (unconv_root / "updater.py").write_bytes(fail_updater)
         r_fail, v_fail = self.run_canary(
@@ -2192,6 +2200,7 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(r_fail.returncode, 1)
         self.assertEqual(v_fail["host_updater_trigger"], "failed")
         self.assertEqual(v_fail["host_updater_trigger_error"], "host_updater_trigger_exit_1")
+        self.assertEqual(v_fail["host_updater_trigger_detail"], "Hub2 release update failed (RuntimeError)")
         self.assertIn("host_updater_trigger_exit_1", v_fail["reason"])
         self.assertEqual(self.systemctl_calls(), [])
 
@@ -2502,6 +2511,122 @@ class CanaryTest(unittest.TestCase):
         st = json.loads((self.state / "state-shell.json").read_text())
         self.assertEqual(st["failures"], 0)
         self.assertEqual(st["last_lock_busy"]["reason"], "deploy_gate_lock_busy")
+
+    def test_stale_prior_pending_show_mismatch_blocks_and_preserves(self):
+        import datetime
+        pending_dir = self.state / "pending"
+        self.state.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(self.state, 0o700)
+        pending_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(pending_dir, 0o700)
+        for p in pending_dir.glob("*.json"):
+            p.unlink()
+        ws = str((self.tmp / "ws").resolve())
+        old_ts = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        stale = pending_dir / "prior-stale-gone.json"
+        stale.write_text(
+            json.dumps(
+                {
+                    "run_id": "prior-stale-gone",
+                    "mode": "shell",
+                    "name": "hub-canary-shell-prior-stale-gone",
+                    "key": "canary-prior-stale-gone",
+                    "repo": "owner/repo",
+                    "machine": "HOST-1",
+                    "workspace": ws,
+                    "prompt": "printf CANARY-OK; sleep 30",
+                    "candidate_sha": None,
+                    "session_id": "22222222-3333-4444-8555-666666666666",
+                    "native_id": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+                    "updated_at": old_ts,
+                }
+            )
+        )
+        os.chmod(stale, 0o600)
+        # Fake Hub has never seen the dead SID: list omits it, `a list` omits its
+        # native, but `sessions show <dead-sid>` returns the live SID payload
+        # (id mismatch). A mismatched identity is ambiguous (transient error,
+        # authorization issue, protocol mismatch) and must NOT prove absence:
+        # the stale record is preserved and the canary fails closed.
+        r, v = self.run_canary("ok", "--mode", "shell", HUB_CANARY_PENDING_STALE_AFTER_S="60")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual((v["ok"], v["stage"], v["reason"]), (False, "cleanup", "prior_pending_reconciliation_failed"))
+        self.assertTrue(stale.exists())
+
+    def _write_stale_pending(self, run_id, sid, native_id):
+        import datetime
+        pending_dir = self.state / "pending"
+        self.state.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(self.state, 0o700)
+        pending_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(pending_dir, 0o700)
+        for p in pending_dir.glob("*.json"):
+            p.unlink()
+        ws = str((self.tmp / "ws").resolve())
+        old_ts = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        stale = pending_dir / f"{run_id}.json"
+        stale.write_text(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "mode": "shell",
+                    "name": f"hub-canary-shell-{run_id}",
+                    "key": f"canary-{run_id}",
+                    "repo": "owner/repo",
+                    "machine": "HOST-1",
+                    "workspace": ws,
+                    "prompt": "printf CANARY-OK; sleep 30",
+                    "candidate_sha": None,
+                    "session_id": sid,
+                    "native_id": native_id,
+                    "updated_at": old_ts,
+                }
+            )
+        )
+        os.chmod(stale, 0o600)
+        return stale
+
+    def test_stale_prior_pending_show_not_found_is_cleaned_not_blocking(self):
+        stale = self._write_stale_pending(
+            "prior-stale-404",
+            "22222222-3333-4444-8555-666666666666",
+            "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+        )
+        r, v = self.run_canary("show_not_found", "--mode", "shell", HUB_CANARY_PENDING_STALE_AFTER_S="60")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(v["ok"], v)
+        self.assertFalse(stale.exists())
+
+    def test_stale_prior_pending_gone_writes_tombstone_when_intake_archive_impossible(self):
+        stale = self._write_stale_pending(
+            "prior-stale-404-noarchive",
+            "22222222-3333-4444-8555-666666666666",
+            "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+        )
+        # The dead session 404s, so Hub intake archival cannot resolve an
+        # intake id. Cleanup still proceeds, but the full pending record must
+        # be preserved as a local tombstone (durable evidence).
+        r, v = self.run_canary("show_not_found", "--mode", "shell", HUB_CANARY_PENDING_STALE_AFTER_S="60")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(v["ok"], v)
+        self.assertFalse(stale.exists())
+        tombstone = self.state / "pending-archive" / "prior-stale-404-noarchive.json"
+        self.assertTrue(tombstone.exists())
+        body = json.loads(tombstone.read_text())
+        self.assertEqual(body["reason"], "stale_prior_pending_gone")
+        self.assertFalse(body["intake_archived"])
+        self.assertEqual(body["record"]["session_id"], "22222222-3333-4444-8555-666666666666")
+
+    def test_stale_prior_pending_show_transient_blocks(self):
+        stale = self._write_stale_pending(
+            "prior-stale-transient",
+            "33333333-4444-4555-8666-777777777777",
+            "cccccccc-dddd-4eee-8fff-000000000000",
+        )
+        r, v = self.run_canary("show_transient", "--mode", "shell", HUB_CANARY_PENDING_STALE_AFTER_S="60")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual((v["ok"], v["stage"], v["reason"]), (False, "cleanup", "prior_pending_reconciliation_failed"))
+        self.assertTrue(stale.exists())
 
     def test_periodic_alert_state_failures_emit_structured_json_without_traceback(self):
         self.state.mkdir(mode=0o700, exist_ok=True)
