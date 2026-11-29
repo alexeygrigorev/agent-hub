@@ -1681,6 +1681,9 @@ export class ProjectDO {
     const launchFailed=body.launch_failed===true;
     if(body.stop_requested!==undefined&&typeof body.stop_requested!=='boolean')return error('invalid_completion',400);
     const stopRequested=body.stop_requested===true;
+    if(body.late_lost!==undefined&&(body.late_lost!==true||stopRequested||launchFailed))
+      return error('invalid_late_loss_finish',400);
+    const lateLost=body.late_lost===true;
     const saga = this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE operation_id = ?', body.operation_id);
     const failureEvent=launchFailed&&saga?.state==='complete'&&saga.native_id===null
       ? this.db.one<{kind:string;body_json:string}>('SELECT kind,body_json FROM intake_events WHERE task_id=? AND event_key=?',
@@ -1696,22 +1699,36 @@ export class ProjectDO {
     const binding=this.workspaceBinding(saga,body.workspace_binding);
     const intake = this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id = ?', saga.intake_id);
     if (!intake) return error('intake_not_found', 404);
-    const alreadyFinished = saga.state === 'complete'&&!lateLaunchFailure;
-    if (!alreadyFinished&&!lateLaunchFailure && ((launchFailed?saga.state!=='admitted':saga.state!=='running')||intake.session_id!==saga.session_id||intake.assigned_machine_id!==saga.machine_id)) return error('dispatch_not_found', 404);
+    const lostAttempt=(candidate:SagaRow|undefined)=>candidate?.state==='complete'&&candidate.last_reason==='native_inventory_absent'
+      &&candidate.attempt_operation_id===saga.attempt_operation_id&&candidate.epoch===saga.epoch&&candidate.native_id===body.native_id;
+    const currentLoss=(candidate:IntakeRow|undefined,currentSaga:SagaRow|undefined)=>{
+      if(!candidate||candidate.status!=='failed'||candidate.session_id!==saga.session_id||candidate.assigned_machine_id!==saga.machine_id
+        ||!lostAttempt(currentSaga)||!this.completionControlled(currentSaga)||candidate.schedule_id)return false;
+      const loss=(this.parse(candidate.final_evidence_json??'{}')??{}) as JsonRecord;
+      const routing=this.parse(currentSaga!.routing_json??'{}') as JsonRecord;
+      return loss.lost===true&&loss.reason==='native_inventory_absent'&&loss.native_id===body.native_id
+        &&loss.operation_id===saga.operation_id&&loss.attempt_operation_id===saga.attempt_operation_id&&loss.epoch===saga.epoch
+        &&routing.acceptance_verification!==true&&!this.findCompletionClaim(candidate,saga);
+    };
+    const reconcileLost=lateLost&&lostAttempt(saga);
+    const alreadyFinished = saga.state === 'complete'&&!lateLaunchFailure&&!reconcileLost;
+    if (!alreadyFinished&&!lateLaunchFailure&&!reconcileLost && ((launchFailed?saga.state!=='admitted':saga.state!=='running')||intake.session_id!==saga.session_id||intake.assigned_machine_id!==saga.machine_id)) return error('dispatch_not_found', 404);
     const evidence = body.evidence && typeof body.evidence === 'object' && !Array.isArray(body.evidence) ? body.evidence as JsonRecord : undefined;
     if (!evidence) return error('native_exit_evidence_required', 400);
     const normalizedExit = evidence.native_exit === undefined ? undefined : nativeReturncode(evidence.native_exit);
     if (evidence.native_exit !== undefined && (normalizedExit === undefined || normalizedExit !== body.exit_code)) return error('native_exit_code_mismatch', 400);
-    if(launchFailed){
+    if(launchFailed||lateLost){
       const identity=evidence.native_identity as JsonRecord|undefined,exit=evidence.native_exit as JsonRecord|undefined,launch=this.parse(saga.launch_spec_json) as JsonRecord;
       if(!['aplexer_status','aplexer_retirement'].includes(String(evidence.source))||evidence.containment_empty!==true
-        ||identity?.id!==body.native_id||identity?.tag!=='task-hub2-'+saga.session_id||identity?.workspace!==boundWorkspace(launch,binding)||normalizedExit!==body.exit_code)return error('invalid_launch_failure_proof',400);
+        ||identity?.id!==body.native_id||identity?.tag!=='task-hub2-'+saga.session_id||identity?.workspace!==boundWorkspace(launch,binding)||normalizedExit!==body.exit_code)return error(lateLost?'invalid_late_loss_finish_proof':'invalid_launch_failure_proof',400);
     }
-    const completionDigest=await sha256Hex(JSON.stringify({operation_id:saga.operation_id,attempt_operation_id:saga.attempt_operation_id,session_id:saga.session_id,machine_id:saga.machine_id,epoch:saga.epoch,native_id:body.native_id,exit_code:body.exit_code,evidence,...(launchFailed?{launch_failed:true}:{}),...(stopRequested?{stop_requested:true}:{})}));
+    const completionDigest=await sha256Hex(JSON.stringify({operation_id:saga.operation_id,attempt_operation_id:saga.attempt_operation_id,session_id:saga.session_id,machine_id:saga.machine_id,epoch:saga.epoch,native_id:body.native_id,exit_code:body.exit_code,evidence,...(launchFailed?{launch_failed:true}:{}),...(stopRequested?{stop_requested:true}:{}),...(lateLost?{late_lost:true}:{})}));
     const replay=()=>{
       const event=this.db.one<{body_json:string}>('SELECT body_json FROM intake_events WHERE task_id=? AND event_key=?',intake.id,'finish:'+saga.operation_id);
       if(!event||(this.parse(event.body_json) as JsonRecord)?.completion_digest!==completionDigest)throw new HttpError('completion_proof_conflict',409);
     };
+    if(reconcileLost&&!currentLoss(intake,saga))return json({ok:true,historical_only:true});
+    if(lateLost&&!reconcileLost&&!alreadyFinished)return error('late_loss_finish_without_loss',409);
     if(alreadyFinished){
       replay();
       this.transaction(()=>this.pinWorkspaceBinding(saga,binding));
@@ -1732,10 +1749,11 @@ export class ProjectDO {
     const preflight = typeof body.failure_reason === 'string' && ENGINE_PREFLIGHT_FAILURES.has(body.failure_reason)
       ? body.failure_reason : undefined;
     const duplicate=this.transaction(() => {
-      this.pinWorkspaceBinding(saga,binding);
       const currentSaga=this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE operation_id=?',saga.operation_id);
-      if(currentSaga?.state==='complete'&&currentSaga.native_id!==null){replay();return true;}
+      if(currentSaga?.state==='complete'&&currentSaga.native_id!==null&&(!reconcileLost||!lostAttempt(currentSaga))){replay();return true;}
       const current=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',intake.id);
+      if(reconcileLost&&!currentLoss(current,currentSaga))return true;
+      this.pinWorkspaceBinding(saga,binding);
       if(lateLaunchFailure){
         if(currentSaga?.state!=='complete'||currentSaga.native_id!==null||currentSaga.attempt_operation_id!==saga.attempt_operation_id||currentSaga.epoch!==saga.epoch)
           throw new HttpError('completion_binding_changed',409);
@@ -1750,7 +1768,7 @@ export class ProjectDO {
         }
         return false;
       }
-      if((launchFailed?currentSaga?.state!=='admitted':currentSaga?.state!=='running')||current?.session_id!==saga.session_id||current.assigned_machine_id!==saga.machine_id)throw new HttpError('completion_binding_changed',409);
+      if(!current||(!reconcileLost&&((launchFailed?currentSaga?.state!=='admitted':currentSaga?.state!=='running')||current.session_id!==saga.session_id||current.assigned_machine_id!==saga.machine_id)))throw new HttpError('completion_binding_changed',409);
       // Process exit is not task completion: a controlled session finishes the
       // task only with its own completion claim, whatever the exit code.
       const retirementOrStatus=!!currentSaga&&['aplexer_status','aplexer_retirement'].includes(String(evidence.source))
@@ -1786,7 +1804,7 @@ export class ProjectDO {
       else if(!launchFailed&&!stopRequested&&!deadlineExceeded&&isFastStartRefusal(body.exit_code,saga.created_at,now))
         this.engineUnhealthyAlert(intake.id,saga,'native_exit_'+String(body.exit_code),now);
       this.db.run("UPDATE dispatch_sagas SET state='complete', native_id=?, next_action_at=NULL, last_reason=NULL, updated_at=? WHERE operation_id=?", body.native_id, now, saga.operation_id);
-      this.appendEvent(intake.id, `finish:${saga.operation_id}`, 'hub2-host', 'finish_evidence_received', { session_id: saga.session_id, native_id: body.native_id, exit_code: body.exit_code, evidence,completion_digest:completionDigest,...(launchFailed?{launch_failed:true}:{}) }, now);
+      this.appendEvent(intake.id, `finish:${saga.operation_id}`, 'hub2-host', 'finish_evidence_received', { session_id: saga.session_id, native_id: body.native_id, exit_code: body.exit_code, evidence,completion_digest:completionDigest,...(launchFailed?{launch_failed:true}:{}),...(reconcileLost?{late_lost:true}:{}) }, now);
       return false;
     });
     await this.scheduleNext();

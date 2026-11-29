@@ -43,6 +43,20 @@ class NativeInventoryTests(unittest.TestCase):
         self.assertEqual(evidence['dispatch_provenance'], 'legacy_unknown')
         self.assertNotIn('native_exit_confirmed', evidence)
 
+    def test_known_exiting_uuid_never_counts_as_absent_after_workspace_change(self):
+        row = {**self.native_row(), 'workspace': str(Path.cwd() / 'renamed'),
+               'phase': 'exiting', 'state': 'exiting', 'worker_alive': True}
+        inventory = collect_native_inventory(self.query([row]))
+        original = str(Path.cwd() / 'original')
+        # Legacy workspace-only lookup may find no pair, but a bound launch
+        # must not treat the known UUID's positive presence as absence.
+        self.assertEqual(inventory.absence_evidence(original, row['tag'])['match_count'], 0)
+        self.assertIsNone(inventory.absence_evidence(original, row['tag'], native_id=row['id']))
+        other = '22222222-2222-4222-8222-222222222222'
+        self.assertEqual(inventory.absence_evidence(original, row['tag'], native_id=other)['match_count'], 0)
+        with self.assertRaisesRegex(RuntimeError, 'native_census_id_invalid'):
+            inventory.absence_evidence(original, row['tag'], native_id='prefix')
+
     def test_bad_envelopes_rows_and_safety_bounds_never_produce_absence(self):
         row = self.native_row()
         cases = [None, {'sessions': []}, [row, row], [dict(row, id='prefix')],

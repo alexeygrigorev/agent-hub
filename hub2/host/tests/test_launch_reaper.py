@@ -93,7 +93,7 @@ class LaunchReaperTests(unittest.TestCase):
     def test_overdue_aborting_launch_absent_from_fresh_registry_reports_unconfirmed(self):
         self.row('aborting',deadline=100,native='native',dispatch=1)
         evidence={'source':'aplexer_all_registry_census','complete':True,'match_count':0,'started_at_ms':150,'observed_at_ms':160}
-        self.bridge.launcher=SimpleNamespace(inventory=lambda:SimpleNamespace(fresh=lambda:True,absence_evidence=lambda *_:evidence))
+        self.bridge.launcher=SimpleNamespace(inventory=lambda:SimpleNamespace(fresh=lambda:True,absence_evidence=lambda *_, **kw:evidence))
         self.settle()
         self.assertEqual(self.state(),'expired_unconfirmed')
         payload=self.receipt()
@@ -103,9 +103,22 @@ class LaunchReaperTests(unittest.TestCase):
         self.assertNotIn('native_exit_confirmed',payload)
         self.assertNotIn('exit_code',payload)
 
+    def test_exiting_uuid_in_different_workspace_prevents_expiry_of_bound_launch(self):
+        from agent_hub_host.native_inventory import collect_native_inventory
+
+        native_id = '11111111-1111-4111-8111-111111111111'
+        self.row('running', deadline=100, native=native_id, dispatch=1)
+        native = {'id': native_id, 'tag': 'task-hub2-session', 'workspace': '/renamed',
+                  'schema_version': 1, 'phase': 'exiting', 'state': 'exiting', 'worker_alive': True}
+        self.bridge.launcher = SimpleNamespace(inventory=lambda: collect_native_inventory(
+            lambda: subprocess.CompletedProcess(['a'], 0, json.dumps([native]), '')))
+        self.settle()
+        self.assertEqual(self.state(), 'running')
+        self.assertFalse(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
+
     def test_registry_presence_preserves_native_containment_work(self):
         self.row('aborting',deadline=100,native='native',dispatch=1)
-        self.bridge.launcher=SimpleNamespace(inventory=lambda:SimpleNamespace(fresh=lambda:True,absence_evidence=lambda *_:None))
+        self.bridge.launcher=SimpleNamespace(inventory=lambda:SimpleNamespace(fresh=lambda:True,absence_evidence=lambda *_, **kw:None))
         self.settle()
         self.assertEqual(self.state(),'aborting')
 
@@ -155,7 +168,7 @@ class LaunchReaperTests(unittest.TestCase):
         calls=[]
         def inventory():
             calls.append(1)
-            return SimpleNamespace(fresh=lambda:True,absence_evidence=lambda w,t:{'source':'aplexer_all_registry_census','complete':True,'match_count':0,'tag':t,'started_at_ms':150,'observed_at_ms':160})
+            return SimpleNamespace(fresh=lambda:True,absence_evidence=lambda w,t,**kw:{'source':'aplexer_all_registry_census','complete':True,'match_count':0,'tag':t,'started_at_ms':150,'observed_at_ms':160})
         self.bridge.launcher=SimpleNamespace(inventory=inventory)
         self.settle()
         self.assertEqual(len(calls),1)
@@ -169,7 +182,7 @@ class LaunchReaperTests(unittest.TestCase):
 
     def test_stale_census_is_never_applied(self):
         self.many_overdue(1)
-        inventory=SimpleNamespace(fresh=lambda:False,absence_evidence=lambda *_:{'complete':True})
+        inventory=SimpleNamespace(fresh=lambda:False,absence_evidence=lambda *_, **kw:{'complete':True})
         self.bridge.launcher=SimpleNamespace(inventory=lambda:inventory)
         self.settle()
         self.assertEqual(self.journal.db.execute("SELECT COUNT(*) FROM launches WHERE state='aborting'").fetchone()[0],1)
@@ -192,7 +205,7 @@ class LaunchReaperTests(unittest.TestCase):
         def inventory():
             started = starts[min(len(calls), len(starts)-1)]
             calls.append(started)
-            return SimpleNamespace(fresh=lambda:True, absence_evidence=lambda w,t:{
+            return SimpleNamespace(fresh=lambda:True, absence_evidence=lambda w,t,**kw:{
                 'source':'aplexer_all_registry_census','complete':True,'match_count':0,'tag':t,
                 'started_at_ms':started,'observed_at_ms':started+10})
         self.bridge.launcher = SimpleNamespace(inventory=inventory)
@@ -228,7 +241,7 @@ class LaunchReaperTests(unittest.TestCase):
 
     def test_malformed_census_start_is_never_applied(self):
         self.row('aborting',deadline=100,native='native',dispatch=1)
-        self.bridge.launcher=SimpleNamespace(inventory=lambda:SimpleNamespace(fresh=lambda:True,absence_evidence=lambda *_:{'complete':True}))
+        self.bridge.launcher=SimpleNamespace(inventory=lambda:SimpleNamespace(fresh=lambda:True,absence_evidence=lambda *_, **kw:{'complete':True}))
         reap_expired_launches(self.bridge,2000); self.wait_census()
         self.assertEqual(self.state(),'aborting')
 
@@ -258,7 +271,7 @@ class LaunchReaperTests(unittest.TestCase):
         self.reserve()
         self.reserve('operation-held', 'session-held', 3)
         evidence={'source':'aplexer_all_registry_census','complete':True,'match_count':0,'started_at_ms':150,'observed_at_ms':160}
-        self.bridge.launcher=SimpleNamespace(inventory=lambda:SimpleNamespace(fresh=lambda:True,absence_evidence=lambda *_:evidence))
+        self.bridge.launcher=SimpleNamespace(inventory=lambda:SimpleNamespace(fresh=lambda:True,absence_evidence=lambda *_, **kw:evidence))
         self.settle()
         self.assertEqual(self.state(),'expired_unconfirmed')
         self.assertEqual(self.reservations(), {'operation','operation-held'})  # uncertain custody stays held

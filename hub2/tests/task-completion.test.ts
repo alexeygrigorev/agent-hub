@@ -625,6 +625,100 @@ function machineFixture(f:F,loseFirstReply=false){
   };
 }
 
+test('Machine expired-unconfirmed then late verified exit continues only unfinished work exactly once',async()=>{
+  for(const priorClaim of [false,true]){
+    const f=fixture(),m=machineFixture(f);
+    try{
+      const id=await createIntake(f,'late-finish-'+priorClaim);
+      assert.equal((await start(f,id,'first')).status,201);
+      const {binding,body}=await m.running(id),base='/api/sessions/'+binding.session_id;
+      const active=await createIntake(f,'healthy-peer-'+priorClaim);
+      assert.equal((await start(f,active,'healthy-first')).status,201);
+      const peer=await m.running(active);
+      if(priorClaim)await claim(f,id,binding.session_id);
+      const now=Date.now(),admitted=now-1802000,deadline=admitted+1800000;
+      m.db().run('UPDATE launch_admissions SET observed_at=? WHERE operation_id=? AND session_id=? AND epoch=?',
+        admitted,binding.attempt_operation_id,binding.session_id,binding.epoch);
+      const identity=body.evidence.native_identity;
+      const expired={operation_id:body.operation_id,epoch:body.epoch,native_id:body.native_id,launch_expired:true,
+        native_outcome:'unconfirmed',runtime_deadline:deadline,evidence:{source:'aplexer_all_registry_census',
+          dispatch_provenance:'host_journal',complete:true,match_count:0,workspace:identity.workspace,tag:identity.tag,
+          started_at_ms:now-1,observed_at_ms:now,row_count:0,sha256:'a'.repeat(64)}};
+      assert.equal((await m.call(base+'/finish',expired)).status,200);
+      await f.project.alarm();
+      assert.equal(m.db().one('SELECT state FROM sessions WHERE id=?',binding.session_id).state,'running');
+      assert.equal(intakeRow(f,id).status,'running');assert.equal(sagas(f,id).length,1);
+      assert.equal(events(f,id).filter(e=>e.kind==='finish_evidence_received').length,0);
+      const late={...body,evidence:{...body.evidence,native_exit:{code:0,exited_at_ms:deadline-1},
+        native_deadline:{deadline_ms:deadline,exceeded:false}}};
+      const finishResponse=await m.call(base+'/finish',late);
+      assert.equal(finishResponse.status,201,JSON.stringify(await finishResponse.clone().json()));
+      assert.equal(completion(f,id).outcome,priorClaim?'claimed':'unfinished');
+      assert.equal((await m.call(base+'/finish',late)).status,200);
+      await f.project.alarm();
+      f.reopen();
+      await f.project.alarm();
+      assert.equal((await m.call(base+'/finish',late)).status,200);
+      assert.equal(events(f,id).filter(e=>e.kind==='finish_evidence_received').length,1);
+      assert.equal(events(f,id).filter(e=>e.kind==='task_continuation_started').length,priorClaim?0:1);
+      assert.equal(m.db().one('SELECT state FROM sessions WHERE id=?',peer.binding.session_id).state,'running');
+      assert.equal(intakeRow(f,active).status,'running');assert.equal(sagas(f,active).length,1);
+    }finally{m.close();f.close();}
+  }
+});
+
+test('late verified exit recovers only still-current unfinished native-inventory loss',async()=>{
+  for(const scenario of ['unfinished','claimed','replacement','operator-stop']){
+    const f=fixture(),m=machineFixture(f);
+    try{
+      const id=await createIntake(f,'late-lost-'+scenario),firstResponse=await start(f,id,'first');
+      assert.equal(firstResponse.status,201);const {binding,body}=await m.running(id),base='/api/sessions/'+binding.session_id;
+      if(scenario==='claimed')await claim(f,id,binding.session_id);
+      if(scenario==='operator-stop')assert.equal((await m.call(base+'/commands',{kind:'stop',key:'pre-loss-manual-stop'},admin)).status,201);
+      const now=Date.now(),first=now-360001;
+      const sample=(t:number)=>({snapshot_id:crypto.randomUUID(),started_at_ms:t,observed_at_ms:t,
+        row_count:0,chunk_count:1,sha256:'a'.repeat(64)});
+      const loss={...binding,intake_id:id,reason:'native_inventory_absent',lost:true,observed_at:now,
+        native_inventory_absence:{first:sample(first),latest:sample(now),first_seen_at:first,last_seen_at:now,observations:7}};
+      const lossId=`lost:${binding.attempt_operation_id}:${binding.epoch}`,finishId='finish:'+binding.attempt_operation_id;
+      m.db().run("UPDATE sessions SET state='lost' WHERE id=?",binding.session_id);
+      (m.machine as any).insertOutbox(lossId,'lost',binding.attempt_operation_id,'org/completion',loss,now);
+      if(scenario==='replacement'){
+        assert.equal(await (m.machine as any).flushOne(lossId),true);
+        assert.equal((await start(f,id,'manual-successor')).status,201);
+      }
+      assert.equal((await m.call(base+'/finish',{...body,native_exit_confirmed:false})).status,400);
+      const sparse={...body,evidence:{...body.evidence,source:'aplexer_retirement',containment_empty:undefined}};
+      assert.equal((await m.call(base+'/finish',sparse)).status,409);
+      const incomplete={...body,evidence:{...body.evidence,containment_empty:false}};
+      assert.equal((await m.call(base+'/finish',incomplete)).status,409);
+      assert.equal(m.db().one('SELECT evidence_digest FROM sessions WHERE id=?',binding.session_id).evidence_digest,null);
+      const before=intakeRow(f,id).session_id,verified=await m.call(base+'/finish',body);
+      assert.equal(verified.status,200,JSON.stringify(await verified.clone().json()));
+      assert.equal((await json(verified)).native_exit_recorded,true);
+      assert.equal((await m.call(base+'/finish',body)).status,200);
+      await f.project.alarm();f.reopen();await f.project.alarm();
+      assert.equal((await m.call(base+'/finish',body)).status,200);
+      const continuation=events(f,id).filter(e=>e.kind==='task_continuation_started');
+      const finishes=events(f,id).filter(e=>e.kind==='finish_evidence_received');
+      assert.equal(continuation.length,scenario==='unfinished'?1:0);
+      assert.equal(finishes.length,scenario==='unfinished'?1:0);
+      assert.equal(sagas(f,id).length,scenario==='operator-stop'?1:2,scenario);
+      if(scenario==='replacement')assert.equal(intakeRow(f,id).session_id,before);
+      if(scenario==='claimed'){
+        assert.equal(events(f,id).filter(e=>e.kind==='task_completion_claimed').length,1);
+        assert.equal(JSON.parse(sagas(f,id).at(-1).routing_json).acceptance_verification,true);
+      }
+      if(scenario==='operator-stop'){
+        assert(!m.db().one('SELECT id FROM machine_outbox WHERE id=?',finishId));
+      }else{
+        assert.equal(m.db().one('SELECT state FROM machine_outbox WHERE id=?',lossId).state,'delivered');
+        assert.equal(m.db().one('SELECT state FROM machine_outbox WHERE id=?',finishId).state,'delivered');
+      }
+    }finally{m.close();f.close();}
+  }
+});
+
 test('Machine pending STOP intent prevents a child before ACK and freezes finish retries after a lost Project reply',async()=>{
   const f=fixture(),m=machineFixture(f,true);
   try{

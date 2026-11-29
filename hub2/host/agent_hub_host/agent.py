@@ -1122,7 +1122,24 @@ class Bridge:
         rows = self.journal.db.execute("SELECT * FROM launches WHERE state IN ('running','aborting','deadline_stopping','launching') LIMIT 1001").fetchall()
         if len(rows) > 1000:
             raise RuntimeError("active_native_bound_exceeded")
+        # These are historical unresolved attempts, not active capacity. Give
+        # one exact binding per pass a bounded, rotating chance at late proof.
+        # Nothing in this state authorizes a new stop or another launch.
+        cursor = getattr(self, '_late_exit_cursor', 0)
+        late = self.journal.db.execute(
+            "SELECT rowid AS late_cursor, * FROM launches WHERE state='expired_unconfirmed' "
+            "AND native_id IS NOT NULL AND rowid>? ORDER BY rowid LIMIT 1", (cursor,)
+        ).fetchone()
+        if late is None and cursor:
+            late = self.journal.db.execute(
+                "SELECT rowid AS late_cursor, * FROM launches WHERE state='expired_unconfirmed' "
+                "AND native_id IS NOT NULL ORDER BY rowid LIMIT 1"
+            ).fetchone()
+        self._late_exit_cursor = late['late_cursor'] if late is not None else 0
+        if late is not None:
+            rows.append(late)
         for row in rows:
+            observe_only = row['state'] == 'expired_unconfirmed'
             if row['session_id'] in getattr(self, '_inflight', set()):
                 continue
             if row['state'] in {'launching','aborting'} and row['native_dispatch_started'] == 0 and not row['native_id']:
@@ -1162,7 +1179,8 @@ class Bridge:
                 row=self.journal.db.execute('SELECT * FROM launches WHERE operation_id=?',(row['operation_id'],)).fetchone()
             try:
                 if workspace_available:
-                    native = self.lookup(row["native_id"], row)
+                    native = (self.lookup(row["native_id"], row, timeout=3) if observe_only
+                              else self.lookup(row["native_id"], row))
                 else:
                     native = self.launcher.retired(row["native_id"], dict(row))
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
@@ -1208,6 +1226,8 @@ class Bridge:
                                             (row['operation_id'],))
                 row = self.journal.db.execute("SELECT * FROM launches WHERE operation_id=?",(row['operation_id'],)).fetchone()
             if phase != "exited":
+                if observe_only:
+                    continue
                 if row['state'] == 'running' and self._check_antigravity_first_run_block(row, native):
                     row = self.journal.db.execute("SELECT * FROM launches WHERE operation_id=?", (row['operation_id'],)).fetchone()
                 if row['state'] in {'aborting','deadline_stopping'}:
@@ -1262,7 +1282,7 @@ class Bridge:
                 logging.getLogger(__name__).warning('Origin retirement evidence too large session=%s', row['session_id'])
                 continue
             with self.journal.db:
-                if native.get('retirement') == 'verified_origin':
+                if observe_only or native.get('retirement') == 'verified_origin':
                     keys = ('operation_id','session_id','epoch','digest','native_id','workspace','tag','state')
                     changed = self.journal.db.execute("UPDATE launches SET state='exited' WHERE "
                         + ' AND '.join(key+'=?' for key in keys)

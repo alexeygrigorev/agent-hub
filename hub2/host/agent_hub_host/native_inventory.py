@@ -61,13 +61,19 @@ class NativeInventory:
     def fresh(self):
         return 0 <= time.monotonic() - self.observed_monotonic <= MAX_CENSUS_AGE_SECONDS
 
-    def absence_evidence(self, workspace, tag):
+    def absence_evidence(self, workspace, tag, *, native_id=None):
         if not self.fresh():
             raise RuntimeError('native_census_stale')
         if not isinstance(workspace, str) or not Path(workspace).is_absolute():
             raise RuntimeError('native_census_workspace_invalid')
+        if native_id is not None and (not isinstance(native_id, str) or not _UUID.fullmatch(native_id)):
+            raise RuntimeError('native_census_id_invalid')
+        exact_id = native_id.lower() if native_id else None
         expected = _workspace(workspace)
         for row in self.identities:
+            # A known UUID elsewhere is an unresolved identity conflict, not absence.
+            if exact_id and row['id'] == exact_id:
+                return None
             if row['tag'] == tag and _workspace(row['workspace']) == expected:
                 return None
         return {

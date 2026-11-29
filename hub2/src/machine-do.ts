@@ -1358,17 +1358,24 @@ export class MachineDO {
       exit_code: Number(body.exit_code), native_exit_confirmed: true, evidence, evidence_digest: evidenceDigest };
     if (lateLost) {
       if (row.evidence_digest !== null) return row.evidence_digest===evidenceDigest
-        ? json({ok:true,duplicate:true,state:'lost'}) : error('finish_conflict',409);
-      this.db.transaction(this.ctx,()=>{
+        ? json({ok:true,duplicate:true,state:'lost',native_exit_recorded:true}) : error('finish_conflict',409);
+      const lossId=`lost:${row.operation_id}:${row.epoch}`,finishId=`finish:${row.operation_id}`;
+      const forward=this.db.transaction(this.ctx,()=>{
         this.db.run("UPDATE sessions SET evidence_json=?,evidence_digest=?,exit_code=? WHERE id=? AND state='lost' AND evidence_digest IS NULL",
           JSON.stringify({...payload,lost:true}),evidenceDigest,Number(body.exit_code),row.id);
         this.db.run("UPDATE native_sessions SET phase='exited',exit_code=?,containment_empty=1,observed_at=? WHERE session_id=? AND native_id=?",
           Number(body.exit_code),now,row.id,row.native_id);
-        // A newly qualified exit can retry the same loss notification if its
-        // earlier revocation ran out of retries. Duplicate finishes cannot reset it.
+        // A qualified exit can retry the earlier loss delivery once; duplicate
+        // finishes cannot continuously reset a failed delivery.
         this.db.run("UPDATE machine_outbox SET state='pending',attempt=0,next_action_at=?,updated_at=? WHERE id=? AND state='dead_letter'",
-          now,now,`lost:${row.operation_id}:${row.epoch}`);
+          now,now,lossId);
+        const loss=this.db.one<{payload_json:string}>("SELECT payload_json FROM machine_outbox WHERE id=? AND kind='lost'",lossId);
+        if(!loss||(this.parse(loss.payload_json) as JsonRecord|null)?.reason!=='native_inventory_absent'||payload.stop_requested) return false;
+        this.insertOutbox(finishId,'finish',row.operation_id,row.project_id,
+          {...payload,after_notification:lossId,late_lost:true},now);
+        return true;
       });
+      if(forward)await this.flushOne(finishId);
       await this.scheduleNext();
       return json({ok:true,state:'lost',native_exit_recorded:true});
     }
@@ -2431,7 +2438,7 @@ export class MachineDO {
 
   private canDispatchStop(session: SessionRow): boolean {
     return ['claimed', 'running'].includes(session.state) || (session.state === 'expired' && this.hasLaunchAdmission(session))
-      || (session.state==='lost' && !!session.native_id)
+      || (session.state==='lost' && !!session.native_id && session.evidence_digest===null)
       || (session.state==='failed' && session.native_id===null);
   }
 
