@@ -356,7 +356,29 @@ class TestWindowsProvisioningPortability(unittest.TestCase):
                         p.execute()
                     self.assertIn('pinned model mismatch', str(cm.exception))
 
-                # 4. Diagnostic/version command preserves original ordering
+                # 4. Interactive starts use `mini`: OpenCode 2.x rejects a root --model,
+                #    and mini rejects --auto in either position.
+                for extra in ([], ['--model', 'opencode-go/muse-spark-1.3-contributor'],
+                              ['--auto', '--model', 'opencode-go/muse-spark-1.3-contributor'],
+                              ['mini', '--model', 'opencode-go/muse-spark-1.3-contributor']):
+                    with patch('sys.argv', ['provisioning', 'managed-go', *extra]):
+                        p.execute()
+                    self.assertEqual(executed_argv[-1], [
+                        '/usr/bin/opencode', 'mini', '--standalone', '--model',
+                        'opencode-go/muse-spark-1.3-contributor'
+                    ], extra)
+                with patch('sys.argv', ['provisioning', 'managed-go', '--model', 'glm-4-air']):
+                    with self.assertRaises(ValueError):
+                        p.execute()
+
+                # 5. Other subcommands keep their argv
+                with patch('sys.argv', ['provisioning', 'managed-go', 'models']):
+                    p.execute()
+                self.assertEqual(executed_argv[-1], [
+                    '/usr/bin/opencode', '--model', 'opencode-go/muse-spark-1.3-contributor', 'models'
+                ])
+
+                # 6. Diagnostic/version command preserves original ordering
                 with patch('sys.argv', ['provisioning', 'managed-go', '--version']):
                     p.execute()
                 self.assertEqual(executed_argv[-1], [
