@@ -726,7 +726,7 @@ export class MachineDO {
     // hide ordinary starts during a profile withdrawal or daemon rollback.
     const delivery=allowManaged?'':` AND CASE WHEN json_valid(launch_json) THEN json_type(launch_json,'$.managed_credential_label') IS NULL ELSE 1 END`;
     const rows=this.db.all<SessionRow>(
-      `SELECT * FROM sessions WHERE machine_id=? AND ((state='offered' AND offer_expires_at>?) OR state='claimed')${delivery} ORDER BY created_at,id LIMIT 10`,machineId,now);
+      `SELECT * FROM sessions WHERE machine_id=? AND state IN ('offered','claimed') AND (state='claimed' OR offer_expires_at>?)${delivery} ORDER BY created_at,id LIMIT 10`,machineId,now);
     // Historical repair fills spare offer capacity; it cannot displace starts.
     if(rows.length===10)return rows;
     let recovery:SessionRow[]=[];
