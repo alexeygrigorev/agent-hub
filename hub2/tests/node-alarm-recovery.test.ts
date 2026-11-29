@@ -375,3 +375,54 @@ test('runtime refused websocket never enters accepted registry or sends pending 
   assert.deepEqual(sent,[],'no pending frame from an unaccepted handler path');
  }finally{await runtime.dispose();rmSync(f.dataDir,{recursive:true});}
 });
+
+function busy(ms:number){const end=performance.now()+ms;while(performance.now()<end){/* synchronous SQLite-like stretch */}}
+
+test('the alarm sweep yields to I/O between objects so health is never queued behind every due alarm',async()=>{
+ class Heavy{constructor(private ctx:any){}
+  async fetch(request:Request){if(new URL(request.url).searchParams.has('arm'))await this.ctx.storage.setAlarm(Date.now()-1);return new Response('ok');}
+  async alarm(){busy(60);}}
+ const parent=resolve('.local/tmp');mkdirSync(parent,{recursive:true});
+ const dataDir=mkdtempSync(join(parent,'alarm-yield-'));
+ const runtime=new Hub2Runtime({classes:{HEAVY:Heavy as any},dataDir,env:{},entry:{fetch:(request:Request,env:any)=>env.HEAVY.get(env.HEAVY.idFromName(new URL(request.url).pathname)).fetch(request)}});
+ try{
+  for(let i=0;i<10;i++)await runtime.fetch(new Request(`https://test/o${i}?arm`));
+  const began=performance.now();let servedAfter=-1;
+  setTimeout(()=>{servedAfter=performance.now()-began;},0);
+  await (runtime as any).sweepAlarms();
+  const total=performance.now()-began;
+  assert.ok(total>=550,`sweep ran every alarm (${total}ms)`);
+  assert.ok(servedAfter>=0&&servedAfter<200,`timer served after ${servedAfter}ms of a ${total}ms sweep`);
+ }finally{await runtime.dispose();rmSync(dataDir,{recursive:true});}
+});
+
+test('cross-object fetches inside one alarm yield to the event loop',async()=>{
+ class Leaf{async fetch(){busy(20);return new Response('ok');}}
+ class Fan{constructor(private ctx:any,private env:any){}
+  async fetch(request:Request){if(new URL(request.url).searchParams.has('arm'))await this.ctx.storage.setAlarm(Date.now()-1);return new Response('ok');}
+  async alarm(){for(let i=0;i<20;i++)await this.env.LEAF.get(this.env.LEAF.idFromName(`l${i%3}`)).fetch('https://leaf/');}}
+ const parent=resolve('.local/tmp');mkdirSync(parent,{recursive:true});
+ const dataDir=mkdtempSync(join(parent,'alarm-fanout-'));
+ const runtime=new Hub2Runtime({classes:{FAN:Fan as any,LEAF:Leaf as any},dataDir,env:{},entry:{fetch:(request:Request,env:any)=>env.FAN.get(env.FAN.idFromName('f')).fetch(request)}});
+ try{
+  await runtime.fetch(new Request('https://test/?arm'));
+  const began=performance.now();let servedAfter=-1;
+  setTimeout(()=>{servedAfter=performance.now()-began;},0);
+  await (runtime as any).sweepAlarms();
+  const total=performance.now()-began;
+  assert.ok(total>=380,`alarm fanned out (${total}ms)`);
+  assert.ok(servedAfter>=0&&servedAfter<120,`timer served after ${servedAfter}ms of a ${total}ms alarm`);
+ }finally{await runtime.dispose();rmSync(dataDir,{recursive:true});}
+});
+
+test('interval ticks never stack a second sweep while one is in flight; explicit sweeps queue after it',async()=>{
+ const f=fixture();const runtime=new Hub2Runtime(f.options) as any;
+ try{
+  let active=0,peak=0,passes=0;const original=runtime.sweepOnce.bind(runtime);
+  runtime.sweepOnce=async()=>{active++;peak=Math.max(peak,active);passes++;await new Promise(done=>setTimeout(done,30));await original();active--;};
+  runtime.tick();runtime.tick();runtime.tick();
+  await runtime.sweepAlarms();
+  assert.equal(peak,1);
+  assert.equal(passes,2);
+ }finally{await runtime.dispose();rmSync(f.dataDir,{recursive:true});}
+});
