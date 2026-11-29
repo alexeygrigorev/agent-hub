@@ -548,7 +548,7 @@ class HostTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'native_identity_mismatch'):
                 self.bridge.lookup(row['native_id'], row)
         self.assertFalse(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
-        self.assertEqual([args[1] for args, _ in self.native.calls], ['status', 'status'])
+        self.assertEqual([args[1] for args, _ in self.native.calls], ['status', 'status', 'status'])
 
     def test_missing_workspace_without_bound_retirement_remains_unresolved(self):
         self.bridge.offer(self.offer())
@@ -559,7 +559,9 @@ class HostTests(unittest.TestCase):
         self.native.calls.clear()
         self.bridge.launcher.state_dir = self.root / "empty-native-state"
         self.bridge.reconcile()
-        self.assertEqual(self.native.calls, [])
+        # Missing origin still permits one bounded, read-only UUID query; it
+        # never authorizes a kill or a finish of a conflicting live session.
+        self.assertEqual([args[1] for args, _ in self.native.calls], ['status'])
         self.assertEqual(self.journal.db.execute("SELECT state FROM launches").fetchone()[0], "aborting")
         self.assertFalse(self.journal.db.execute("SELECT 1 FROM outbox").fetchone())
 
