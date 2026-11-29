@@ -1187,10 +1187,13 @@ class Bridge:
                 # Shell cd can move the native display workspace. A separately
                 # qualified launch origin may stop leaked exiting descendants;
                 # it cannot manufacture a finish or weaken lookup identity.
-                exiting_reaper.reap(self, row)
+                if not observe_only:
+                    exiting_reaper.reap(self, row)
                 self._report_native_observation(row)
                 continue
-            if native is None and not workspace_available:
+            if observe_only:
+                pass  # Late-exit lookup is observation only: never a native mutation.
+            elif native is None and not workspace_available:
                 exiting_reaper.reap(self, row)
             elif native is not None and exiting_reaper.reap(self, row, native):
                 continue  # Next sweep qualifies the resulting native retirement.

@@ -512,6 +512,9 @@ class HostTests(unittest.TestCase):
         self.native.calls.clear()
         self.native.process.update(phase='exiting', containment_empty=False)
         self.bridge.reconcile()
+        with self.journal.db:
+            self.journal.db.execute('UPDATE exiting_windows SET observed_at=1')
+        self.bridge.reconcile()
         renamed = self.root / 'renamed'
         renamed.mkdir()
         self.native.process.update(workspace=str(renamed), phase='exited', containment_empty=True,
@@ -520,6 +523,7 @@ class HostTests(unittest.TestCase):
         # Read-only status probes only (bounded exiting probes may add one); never a signal.
         self.assertEqual({args[1] for args, _ in self.native.calls}, {'status'})
         self.assertGreaterEqual(len(self.native.calls), 2)
+        self.assertFalse(self.journal.db.execute('SELECT 1 FROM exiting_windows').fetchone())
         self.assertEqual(self.journal.db.execute('SELECT state FROM launches').fetchone()[0], 'expired_unconfirmed')
         self.assertFalse(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
 
