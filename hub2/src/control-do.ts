@@ -119,6 +119,12 @@ const CLAUDE_ACCOUNT_ID = 'claude';
 const CLAUDE_BASELINE_VERSION = '2.1.312';
 const CLAUDE_LATEST_VERSION = '2.1.322';
 const ENGINE_LOGIN_TTL_MS = 10 * 60_000;
+// Pending on-call alert deliveries: hard cap (ingest answers 503 beyond it),
+// loud-backlog thresholds, and retention of saved idempotency rows.
+const ONCALL_QUEUE_LIMIT = 5000;
+const ONCALL_BACKLOG_ALERT_PENDING = 50;
+const ONCALL_BACKLOG_ALERT_AGE_MS = 15 * 60_000;
+const ONCALL_SAVED_RETENTION_MS = 30 * 24 * 3_600_000;
 
 type PairingRow = { id: string; machine_id: string; alias: string; code_hash: string; scopes_json: string; expires_at: number; used_at: number | null };
 type CredentialRow = { actor_id: string; kind: Actor['kind']; resource_id: string | null; generation: string; scopes_json: string;family_id:string;client_id:string;expires_at:number|null;principal_email:string|null;revoked_at:number|null };
@@ -993,14 +999,31 @@ export class ControlDO {
       if (prior) return safeEqual(prior.payload_digest, digest)
         ? { delivery_id: prior.id, status: prior.status, replay: true }
         : { conflict: true };
-      const pending = this.db.one<{ total: number }>("SELECT COUNT(*) AS total FROM oncall_alert_deliveries WHERE status<>'saved'");
-      if (Number(pending?.total || 0) >= 5000) throw new HttpError('oncall_queue_full', 503);
+      const pending = this.db.one<{ total: number; oldest: number | null }>("SELECT COUNT(*) AS total,MIN(created_at) AS oldest FROM oncall_alert_deliveries WHERE status<>'saved'");
+      const total = Number(pending?.total || 0);
+      if (total >= ONCALL_QUEUE_LIMIT) throw new HttpError('oncall_queue_full', 503);
+      // Saved rows keep only their idempotency key; drop old ones in bounded
+      // batches so the table cannot grow for ever.
+      this.db.run("DELETE FROM oncall_alert_deliveries WHERE id IN (SELECT id FROM oncall_alert_deliveries WHERE status='saved' AND saved_at<? LIMIT 100)", now - ONCALL_SAVED_RETENTION_MS);
       this.db.run('INSERT INTO oncall_alert_deliveries(id,delivery_key,payload_json,payload_digest,status,attempts,available_at,created_at,updated_at) VALUES(?,?,?,?,\'pending\',0,?,?,?)',
         id, deliveryKey, canonicalPayload, digest, now, now, now);
-      return { delivery_id: id, status: 'pending', replay: false };
+      return { delivery_id: id, status: 'pending', replay: false,
+        backlog: { pending: total + 1, oldest_pending_ms: pending?.oldest == null ? 0 : now - Number(pending.oldest) } };
     });
     if ('conflict' in result) return error('delivery_id_conflict', 409);
+    if ('backlog' in result) await this.oncallBacklogAlert(result.backlog, now);
     return json(result, 202);
+  }
+
+  /** A backlog means no host is draining alerts (host disconnected or the
+   * on-call poller is down). Say so loudly, at most once per window, instead
+   * of letting deliveries pile up silently behind a 202. */
+  private async oncallBacklogAlert(backlog: { pending: number; oldest_pending_ms: number }, now: number): Promise<void> {
+    if (backlog.pending < ONCALL_BACKLOG_ALERT_PENDING && backlog.oldest_pending_ms < ONCALL_BACKLOG_ALERT_AGE_MS) return;
+    const last = await this.ctx.storage.get('oncall_backlog_alerted_at');
+    if (typeof last === 'number' && now - last < ONCALL_BACKLOG_ALERT_AGE_MS) return;
+    await this.ctx.storage.put('oncall_backlog_alerted_at', now);
+    console.error('[hub2] ONCALL_BACKLOG alert=dev@dtcdev.click', JSON.stringify({ ...backlog, limit: ONCALL_QUEUE_LIMIT }));
   }
 
   private async oncallOffers(request: Request): Promise<Response> {
