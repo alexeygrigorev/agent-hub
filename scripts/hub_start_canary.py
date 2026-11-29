@@ -2453,6 +2453,7 @@ class Canary(PhysicalAdmission):
         self.host_updater_triggered = False
         self.host_updater_trigger = "not_needed"
         self.host_updater_trigger_error = None
+        self.host_updater_trigger_detail = None
         self.host_updater_sha256 = None
         self.pyz_fd = None
         self.bridge_fd = None
@@ -3104,7 +3105,7 @@ class Canary(PhysicalAdmission):
             raise StageFailure("host_release", "candidate_updater_memfd_failed")
         base_origin = target[3]
         try:
-            rc, _, _ = self.run(
+            rc, out, err = self.run(
                 [
                     sys.executable, "-I", f"/proc/self/fd/{updater_fd}",
                     "--base-url", base_origin,
@@ -3126,11 +3127,18 @@ class Canary(PhysicalAdmission):
         if rc == 0:
             self.host_updater_trigger = trigger_mode
             self.host_updater_trigger_error = None
+            self.host_updater_trigger_detail = None
         elif rc == 124:
             self.host_updater_trigger = "timeout"
             self.host_updater_trigger_error = timeout_token
+            self.host_updater_trigger_detail = None
             raise StageFailure("host_release", f"timeout_{timeout_token}")
         else:
+            raw_detail = (err or "").strip() or (out or "").strip()
+            if raw_detail:
+                lines = [line.strip() for line in raw_detail.splitlines() if line.strip()]
+                tail = " | ".join(lines[-3:]) if lines else ""
+                self.host_updater_trigger_detail = tail[:240] if tail else None
             self.host_updater_trigger = "failed"
             self.host_updater_trigger_error = f"{exit_prefix}{rc}"
             raise StageFailure("host_release", f"{exit_prefix}{rc}")
@@ -4139,6 +4147,8 @@ class Canary(PhysicalAdmission):
             result["host_updater_trigger"] = self.host_updater_trigger
             if self.host_updater_trigger_error is not None:
                 result["host_updater_trigger_error"] = self.host_updater_trigger_error
+            if self.host_updater_trigger_detail is not None:
+                result["host_updater_trigger_detail"] = self.host_updater_trigger_detail
             if self.host_updater_sha256 is not None:
                 result["host_updater_sha256"] = self.host_updater_sha256
         return result

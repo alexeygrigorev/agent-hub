@@ -2186,7 +2186,7 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(self.systemctl_calls(), [])
 
         # Observe the matching updater's non-zero exit fail-closed without calling systemctl.
-        fail_updater = b"#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n"
+        fail_updater = b"#!/usr/bin/env python3\nimport sys\nprint('Hub2 release update failed (RuntimeError)', file=sys.stderr)\nsys.exit(1)\n"
         self.cli_server.configure(sha, pyz_sha, len(pyz_bytes), updater_bytes=fail_updater)
         (unconv_root / "updater.py").write_bytes(fail_updater)
         r_fail, v_fail = self.run_canary(
@@ -2200,6 +2200,7 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(r_fail.returncode, 1)
         self.assertEqual(v_fail["host_updater_trigger"], "failed")
         self.assertEqual(v_fail["host_updater_trigger_error"], "host_updater_trigger_exit_1")
+        self.assertEqual(v_fail["host_updater_trigger_detail"], "Hub2 release update failed (RuntimeError)")
         self.assertIn("host_updater_trigger_exit_1", v_fail["reason"])
         self.assertEqual(self.systemctl_calls(), [])
 
