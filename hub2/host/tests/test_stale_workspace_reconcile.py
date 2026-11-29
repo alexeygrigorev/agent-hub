@@ -1,3 +1,4 @@
+import subprocess
 import tempfile
 import unittest
 from itertools import count
@@ -152,7 +153,7 @@ class StaleWorkspaceReconcileTests(unittest.TestCase):
             bridge.budget_paused_until = 0
             bridge.budget_safety_paused_until = 0
             bridge.executable = "unused"
-            bridge.runner = None
+            bridge.runner = Mock(return_value=subprocess.CompletedProcess([], 1, '', ''))
             bridge.lookup = Mock(side_effect=AssertionError("unavailable workspace must not be queried"))
 
             with patch("agent_hub_host.agent.threading.Thread") as thread, patch(
@@ -177,6 +178,9 @@ class StaleWorkspaceReconcileTests(unittest.TestCase):
             bridge.launcher.aborted_identity.assert_not_called()
             bridge.launcher.status.assert_not_called()
             bridge.lookup.assert_not_called()
+            bridge.runner.assert_called_once()
+            self.assertEqual(bridge.runner.call_args.args[0], ['unused', 'status', native_id, '--json'])
+            self.assertEqual(bridge.runner.call_args.kwargs['timeout'], 5)
             bridge.launcher.retired.assert_called_once()
             selected, expected = bridge.launcher.retired.call_args.args
             self.assertEqual(selected, native_id)
