@@ -25,6 +25,14 @@ class EnginePreflightOutputTest(unittest.TestCase):
         for reason in ('engine_auth_check_unavailable', 'engine_auth_expired'):
             self.assertIn(reason, agent.HOST_FAILURE_DETAILS)
 
+    def test_claude_auth_expired_banners_map_to_engine_auth_expired(self):
+        for line in (
+            'Failed to authenticate: OAuth session expired and could not be refreshed\n',
+            'Not logged in · Please run /login\n',
+            'Login expired · Please run /login\n',
+        ):
+            self.assertEqual(agent.engine_preflight_failure(line), 'engine_auth_expired', line)
+
     def test_other_output_is_not_a_preflight_failure(self):
         for output in ('', None, 'Traceback: AuthCheckUnavailable\n', '{"event": "fleet_device_auth"}\n',
                        'agent said {"event": "opencode_auth_expired"}\n', '{"event": broken\n',
@@ -69,6 +77,12 @@ class EnginePreflightRefusalTest(unittest.TestCase):
         with mock.patch.object(task_output, 'capture_task_output', side_effect=RuntimeError('task_output_unavailable')):
             self.assertIsNone(agent.Bridge._engine_preflight_refusal(self.bridge, self.row))
         self.assertEqual(self.frames, [])
+
+    def test_non_claude_auth_expired_does_not_poison_claude_auth_cache(self):
+        self.bridge._claude_auth_cache = ('ok', 123.0)
+        reason, _ = self.refusal('{"event": "opencode_auth_expired", "reason": "engine_auth_expired"}\n')
+        self.assertEqual(reason, 'engine_auth_expired')
+        self.assertIsNone(self.bridge._claude_auth_cache)
 
 
 if __name__ == '__main__':
