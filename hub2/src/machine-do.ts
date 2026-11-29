@@ -2011,7 +2011,23 @@ export class MachineDO {
     const now=Date.now();
     if (row.kind === 'stop' && result.stopped === true) {
       const nativeId = result.evidence === 'native_exit' ? result.native_id as string : undefined;
-      if (!session || !await this.recordStopped(session,'stop_confirmed',now,{id:commandId,result_json:resultJson,native_id:nativeId})) {
+      // The native exit report can reach the server before this ACK (the stop's own
+      // signal ends the workload, and the exit watcher races the ACK). The session is
+      // then already terminal with qualified exit evidence, so recordStopped refuses it
+      // and the stop command would stay pending forever (CLI: stop_pending). The host's
+      // exact native_exit receipt for the SAME native id still confirms this stop: settle
+      // only the command and keep the recorded terminal outcome and its notification.
+      const exitedFirst=!!session&&['failed','completed-awaiting-review'].includes(session.state)&&!!session.native_id
+        &&session.native_id===nativeId&&session.evidence_digest!==null;
+      if(exitedFirst){
+        const settled=this.db.transaction(this.ctx,()=>{
+          const latest=this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=? AND machine_id=? AND epoch=?',sessionId,machineId,row.epoch);
+          if(!latest||latest.native_id!==nativeId||latest.evidence_digest===null||!['failed','completed-awaiting-review'].includes(latest.state))return false;
+          this.db.run("UPDATE session_commands SET state='acked',result_json=?,updated_at=? WHERE id=? AND state='pending' AND epoch=?",resultJson,now,commandId,row.epoch);
+          return true;
+        });
+        if(!settled)return error('stale_command',409);
+      } else if (!session || !await this.recordStopped(session,'stop_confirmed',now,{id:commandId,result_json:resultJson,native_id:nativeId})) {
         return error('stale_command',409);
       }
     } else {

@@ -1147,7 +1147,9 @@ def test_real_worker_session_loop_via_cli_and_receiver():
         # Current CLI stop_wait is the confirmed session view; the exact
         # acknowledged stop command remains in the command history.
         assert stopped['stop_wait']['id'] == sid
-        assert stopped['stop_wait']['state'] == 'stopped'
+        # The stop's own signal ends the workload; its native exit report may reach the
+        # server before the stop ACK, which then records failed + stop_confirmed.
+        assert stopped['stop_wait']['state'] in ('stopped', 'failed')
         assert stopped['stop_wait']['stop_confirmed'] is True
         stop_commands = hub.cli.json('sessions', 'commands', sid)['commands']
         exact_stop = [c for c in stop_commands if c['id'] == stopped['command_id']]
@@ -1156,7 +1158,7 @@ def test_real_worker_session_loop_via_cli_and_receiver():
         assert exact_stop[0]['ack']['outcome'] == 'delivered'
         assert exact_stop[0]['ack']['confirmed_exit'] is True
         final = hub.cli.json('sessions', 'show', sid, '--json')['session']
-        assert final['state'] == 'stopped' and final['stop_confirmed'] is True
+        assert final['state'] in ('stopped', 'failed') and final['stop_confirmed'] is True
         assert final['native_id'] == native
         assert final['evidence']['native_exit_confirmed'] is True
         assert final['evidence']['evidence']['containment_empty'] is True
