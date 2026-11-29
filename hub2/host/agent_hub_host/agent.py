@@ -521,8 +521,13 @@ class Bridge:
         launch = offer.get("launch")
         if not isinstance(launch, dict):
             raise ValueError("launch_specification_required")
+        raw_workspace = launch.get("workspace")
         try:
-            workspace = self.resolve_workspace(launch.get("workspace"), session_id=offer.get("session_id"))
+            if (isinstance(raw_workspace, str) and raw_workspace.casefold() == "scratch"
+                    and self.advertisement.resolve_alias(raw_workspace) is None):
+                workspace = self.resolve_workspace(raw_workspace, session_id=offer.get("session_id"))
+            else:
+                workspace = self.resolve_workspace(raw_workspace)
         except ValueError as exc:
             if not (type(exc) is ValueError and len(exc.args) == 1
                     and type(exc.args[0]) is str and exc.args[0] == "workspace_unavailable"):
