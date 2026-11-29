@@ -253,6 +253,12 @@ class ManagedOps(unittest.TestCase):
   self.ctl('check',extra={'FAKE_KILL_NOOP':'1','FAKE_FORGET_OK':'1','ZOMBIE_KILL_GRACE':'1'})
   self.ctl('restart',success=False,extra={'FAKE_KILL_NOOP':'1','FAKE_FORGET_OK':'1','ZOMBIE_KILL_GRACE':'1'})
   self.assertIsNone(worker.poll());self.assertEqual(self.count('start'),0);self.assert_no_native_mutations()
+ def test_unverified_legacy_record_still_blocks_replacement(self):
+  ws=self.home/'git/agent-hub-wt-oncall-run/ops/oncall'
+  (self.fake/'legacy.json').write_text(json.dumps([{'id':'starting-oncall','workspace':str(ws),'tag':'oncall-engineer','phase':'starting','worker_alive':True,'worker_pid':os.getpid(),'workload_pid':None}]))
+  out=self.ctl('restart',success=False,extra={'FAKE_KILL_NOOP':'1','FAKE_FORGET_OK':'1'})
+  self.assertIn('legacy records remain',out);self.assertEqual(self.count('start'),0)
+  self.assertFalse(any(c[0] in ('kill','forget') for c in self.calls('a')))
  def test_local_engine_overrides_cannot_pin_new_managed_route(self):
   self.ctl(extra={'ENGINE':'claude','ENGINE_SELECTED':'1','ONCALL_ENGINE':'opencode'});start=next(a for a in self.calls() if a[:2]==['sessions','start']);self.assertNotIn('--engine',start);self.assert_no_native_mutations()
  def test_default_machine_is_explicit_not_fleet_guess(self):
