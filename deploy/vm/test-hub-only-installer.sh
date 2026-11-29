@@ -104,7 +104,7 @@ with tempfile.TemporaryDirectory(prefix="hub-installer-readiness-", dir=scratch)
     for tool in ("systemctl", "curl", "sleep"):
         (bindir / tool).chmod(0o755)
 
-    def run_services(hub_only: str = "true", fail_curl_first: int = 0, fail_active_at: int = 0, deadline_s: int = 0, curl_delay_s: int = 0):
+    def run_services(hub_only: str = "true", fail_curl_first: int = 0, fail_active_at: int = 0, deadline_s: int = 0, curl_delay_s: int = 0, fake_clock: bool = False):
         systemctl_log = work / "systemctl.log"
         sleep_log = work / "sleep.log"
         curl_args_log = work / "curl.args"
@@ -128,8 +128,11 @@ with tempfile.TemporaryDirectory(prefix="hub-installer-readiness-", dir=scratch)
         if deadline_s > 0:
             env["AGENT_HUB_DEPLOY_TEST_MODE"] = "1"
             env["AGENT_HUB_TEST_READINESS_DEADLINE_S"] = str(deadline_s)
+        # Unsetting SECONDS removes Bash's automatic clock for deterministic
+        # elapsed-startup cases; each already-stubbed sleep advances it by 1s.
+        clock = 'unset SECONDS; SECONDS=0; sleep() { command sleep "$@"; SECONDS=$((SECONDS + 1)); };\n' if fake_clock else ""
         proc = subprocess.run(
-            ["bash", "-euo", "pipefail", "-c", services_block],
+            ["bash", "-euo", "pipefail", "-c", clock + services_block],
             env=env,
             text=True,
             capture_output=True,
@@ -151,21 +154,27 @@ with tempfile.TemporaryDirectory(prefix="hub-installer-readiness-", dir=scratch)
     require('{"ok":true,"service":"hub2"}' in proc.stdout, "missing health response on stdout")
     require(not any("caddy" in line for line in sys_calls), "Hub-only mode must not touch caddy")
 
-    # 2. Permanent ECONNREFUSED across all 15 attempts -> loud diagnostic failure
-    proc, curls, sleeps, _, _ = run_services(hub_only="true", fail_curl_first=15)
+    # A healthy shared VM may need more than the old 15s startup window.
+    proc, curls, sleeps, _, _ = run_services(fail_curl_first=20, fake_clock=True)
+    require(proc.returncode == 0, f"healthy startup after 20s must be accepted: {proc.stderr}")
+    require(curls == 21 and sleeps == 20, f"slow startup did not wait for positive health: curls={curls} sleeps={sleeps}")
+    require('{"ok":true,"service":"hub2"}' in proc.stdout, "slow startup did not return positive health")
+
+    # 2. Permanent ECONNREFUSED across all 45 attempts -> loud diagnostic failure
+    proc, curls, sleeps, _, _ = run_services(hub_only="true", fail_curl_first=45, fake_clock=True)
     require(proc.returncode != 0, "permanent ECONNREFUSED must fail closed")
-    require(curls == 15, f"expected 15 bounded curl attempts, got {curls}")
-    require(sleeps == 14, f"expected 14 sleeps across 15 attempts, got {sleeps}")
+    require(curls == 45, f"expected 45 bounded curl attempts, got {curls}")
+    require(sleeps == 44, f"expected 44 sleeps across 45 attempts, got {sleeps}")
     require(
-        "ERROR: Hub2 local health check http://127.0.0.1:8787/health did not become ready after 15 attempts /" in proc.stderr
+        "ERROR: Hub2 local health check http://127.0.0.1:8787/health did not become ready after 45 attempts /" in proc.stderr
         and "(last curl exit=7)" in proc.stderr,
         f"missing bounded readiness diagnostic on stderr: {proc.stderr}",
     )
 
-    # 3. Elapsed wall-clock deadline bounds slow attempts before 15 tries and shrinks --max-time
-    proc, curls, sleeps, _, curl_args = run_services(hub_only="true", fail_curl_first=15, deadline_s=2, curl_delay_s=1)
+    # 3. Elapsed wall-clock deadline bounds slow attempts and shrinks --max-time
+    proc, curls, sleeps, _, curl_args = run_services(hub_only="true", fail_curl_first=45, deadline_s=2, curl_delay_s=1)
     require(proc.returncode != 0, "elapsed deadline exhaustion must fail closed")
-    require(1 <= curls <= 3 and curls < 15, f"expected elapsed 2s deadline to stop well before 15 attempts, got {curls}")
+    require(1 <= curls <= 3, f"expected elapsed 2s deadline to stop well before 45 attempts, got {curls}")
     # The deadline may pass after the final sleep, before the next curl begins.
     require(sleeps in (curls - 1, curls), f"expected one sleep per failed curl except possibly the last, got sleeps={sleeps} curls={curls}")
     max_times = [int(m.group(1)) for line in curl_args if (m := re.search(r"--max-time\s+(\d+)", line))]
@@ -182,13 +191,13 @@ with tempfile.TemporaryDirectory(prefix="hub-installer-readiness-", dir=scratch)
         f"missing elapsed-deadline readiness diagnostic on stderr: {proc.stderr}",
     )
 
-    # 4. Terminal service crash on attempt 2 -> immediate failure without exhausting 15 sleeps
-    proc, curls, sleeps, _, _ = run_services(hub_only="true", fail_curl_first=15, fail_active_at=2)
+    # 4. Terminal service crash on attempt 2 -> immediate failure
+    proc, curls, sleeps, _, _ = run_services(hub_only="true", fail_curl_first=45, fail_active_at=2)
     require(proc.returncode != 0, "inactive/failed service must fail closed immediately")
     require(curls == 1, f"expected 1 curl before service crash on attempt 2, got {curls}")
     require(sleeps == 1, f"expected 1 sleep before service crash on attempt 2, got {sleeps}")
     require(
-        "ERROR: agent-hub-hub2.service entered an inactive/failed state on readiness attempt 2/15." in proc.stderr,
+        "ERROR: agent-hub-hub2.service entered an inactive/failed state on readiness attempt 2/45." in proc.stderr,
         f"missing terminal service diagnostic on stderr: {proc.stderr}",
     )
 

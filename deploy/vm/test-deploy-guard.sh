@@ -353,10 +353,10 @@ pass 'Hub-only apply and rollback leave the shared Caddy configuration untouched
 
 : > "$TEST_ROOT/curl-count"
 : > "$TEST_ROOT/sleep-calls"
-if TEST_CURL_FAIL_FIRST=15 run_transaction apply "$CANDIDATE_SHA" active hub-only >/dev/null 2>"$TEST_ROOT/readiness-fail.err"; then
+if TEST_CURL_FAIL_FIRST=45 run_transaction apply "$CANDIDATE_SHA" active hub-only >/dev/null 2>"$TEST_ROOT/readiness-fail.err"; then
   fail 'permanent installer readiness failure unexpectedly succeeded'
 fi
-grep -Fq 'ERROR: Hub2 local health check http://127.0.0.1:8787/health did not become ready after 15 attempts /' "$TEST_ROOT/readiness-fail.err" \
+grep -Fq 'ERROR: Hub2 local health check http://127.0.0.1:8787/health did not become ready after 45 attempts /' "$TEST_ROOT/readiness-fail.err" \
   && grep -Fq '(last curl exit=7)' "$TEST_ROOT/readiness-fail.err" \
   || fail 'permanent installer readiness failure did not log loud diagnostic error'
 [[ "$(git -C "$TEST_ROOT/work" rev-parse HEAD)" == "$PREVIOUS_SHA" ]] \
@@ -364,8 +364,8 @@ grep -Fq 'ERROR: Hub2 local health check http://127.0.0.1:8787/health did not be
 [[ "$(sha256sum "$TEST_ROOT/etc/Caddyfile" | cut -d' ' -f1)" == "$ORIGINAL_CADDY_SHA256" ]] \
   || fail 'permanent installer readiness failure changed shared Caddyfile'
 [[ ! -e "$TEST_ROOT/state" ]] || fail 'successful readiness rollback retained transaction state'
-[[ "$(cat "$TEST_ROOT/curl-count")" == 16 ]] || fail 'permanent installer readiness failure did not exhaust 15 attempts before rollback health check'
-[[ "$(wc -l < "$TEST_ROOT/sleep-calls")" == 14 ]] || fail 'permanent installer readiness failure did not wait 14 times across 15 attempts'
+[[ "$(cat "$TEST_ROOT/curl-count")" == 46 ]] || fail 'permanent installer readiness failure did not exhaust 45 attempts before rollback health check'
+[[ "$(wc -l < "$TEST_ROOT/sleep-calls")" == 44 ]] || fail 'permanent installer readiness failure did not wait 44 times across 45 attempts'
 pass 'permanent installer readiness failure logs diagnostic and automatically rolls back'
 
 if TEST_NPM_FAIL_ONCE=1 run_transaction apply "$CANDIDATE_SHA" active >/dev/null 2>&1; then
