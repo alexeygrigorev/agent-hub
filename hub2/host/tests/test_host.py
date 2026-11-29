@@ -365,6 +365,23 @@ class HostTests(unittest.TestCase):
         self.assertEqual(self.client.calls[-1][2],body)
         self.assertFalse(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
 
+    def test_reconcile_bounds_exiting_descendants_then_requires_empty_retirement(self):
+        self.bridge.offer(self.offer())
+        self.native.process.update(phase='exiting', containment_empty=False)
+        # Model a leader that exited while a descendant still owns its scope.
+        self.bridge.reconcile()
+        self.assertFalse(any(args[1] == 'kill' for args, _ in self.native.calls))
+        with self.journal.db as db:
+            db.execute('UPDATE exiting_windows SET observed_at=observed_at-60000')
+        self.bridge.reconcile()
+        self.assertTrue(any(args[1] == 'kill' for args, _ in self.native.calls))
+        self.assertEqual(self.journal.db.execute('SELECT state FROM launches').fetchone()[0], 'running')
+        self.bridge.reconcile()
+        self.assertEqual(self.journal.db.execute('SELECT state FROM launches').fetchone()[0], 'exited')
+        payload = json.loads(self.journal.db.execute("SELECT payload FROM outbox WHERE key LIKE 'finish:%'").fetchone()[0])
+        self.assertTrue(payload['native_exit_confirmed'])
+        self.assertTrue(payload['evidence']['containment_empty'])
+
     def test_reconcile_reports_bound_deleted_workspace_retirement(self):
         self.bridge.offer(self.offer())
         with self.journal.db:

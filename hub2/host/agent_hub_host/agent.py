@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from .client import ApiError, private_file, save_config
-from . import native_launch, launch_reaper, credential_delivery, resource_admission
+from . import native_launch, launch_reaper, credential_delivery, resource_admission, exiting_reaper
 from .implement_workspace import prepare_workspace, _identity_and_ref
 from .advertisement import Advertisement, INVENTORY_OVERFLOW_TAG
 from .repository_identity import QUALIFIED_WORKSPACE, REPOSITORY_IDENTITY_CAPABILITY
@@ -97,6 +97,7 @@ class Journal:
             self.db.execute("ALTER TABLE launches ADD COLUMN workspace_repair_digest TEXT")
         self.db.execute("CREATE INDEX IF NOT EXISTS launches_active ON launches(state,operation_id)")
         launch_reaper.initialize(self)
+        exiting_reaper.initialize(self)
         resource_admission.initialize(self)
 
     @property
@@ -1165,8 +1166,16 @@ class Bridge:
                 else:
                     native = self.launcher.retired(row["native_id"], dict(row))
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+                # Shell cd can move the native display workspace. A separately
+                # qualified launch origin may stop leaked exiting descendants;
+                # it cannot manufacture a finish or weaken lookup identity.
+                exiting_reaper.reap(self, row)
                 self._report_native_observation(row)
                 continue
+            if native is None and not workspace_available:
+                exiting_reaper.reap(self, row)
+            elif native is not None and exiting_reaper.reap(self, row, native):
+                continue  # Next sweep qualifies the resulting native retirement.
             if not native:
                 # Only automatic reconciliation may join a positive tombstone
                 # to the original host launch evidence. Never reuse this for a
