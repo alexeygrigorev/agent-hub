@@ -65,6 +65,56 @@ async function startOffered(f:ReturnType<typeof fixture>,sessionId:string){
  return reserved.epoch as number;
 }
 
+async function positivelyReaped(){
+ const f=fixture(),session='positive-reaped',native='11111111-2222-4333-8444-555555555555';
+ const epoch=await startClaimed(f,session,native),now=Date.now();
+ assert.equal((await f.call('/api/heartbeat','POST',{labels:[],engines:['codex'],capabilities:['headless'],native_sessions:[{
+  session_id:session,native_id:native,phase:'exited',last_activity_at:now,exit_code:0,containment_empty:true,
+ }]})).status,200);
+ assert.equal((await f.call('/_internal/reap','POST',{dry_run:false})).status,200);
+ const actor={'x-hub2-actor':JSON.stringify({id:'human:operator',kind:'operator',scopes:['operator:admin']})};
+ const view=async()=>{const r=await f.call('/api/sessions/'+session,'GET',undefined,actor);assert.equal(r.status,200);return(await r.json() as any).session;};
+ return{f,session,native,epoch,view,key:`reaped:op-${session}:${epoch}`};
+}
+
+test('positive reaped receipt confirms a stopped session without a stop ACK after restart',async()=>{
+ const {f,session,view,key}=await positivelyReaped();
+ assert.equal(f.database.prepare("SELECT COUNT(*) AS n FROM session_commands WHERE kind='stop'").get()!.n,0);
+ assert.equal((f.database.prepare('SELECT state FROM machine_outbox WHERE id=?').get(key) as any).state,'delivered');
+ // The proof must outlive the rolling native census. Absence is not the proof.
+ f.database.exec('DELETE FROM native_sessions');f.restart();
+ const actual=await view();assert.equal(actual.state,'stopped');assert.equal(actual.stop_confirmed,true);assert.equal(actual.evidence,null);
+ assert.equal(f.events.filter(e=>e.path==='/_internal/reaped').length,1);
+ assert.equal(f.database.prepare('SELECT state FROM sessions WHERE id=?').get(session)!.state,'stopped');
+});
+
+test('positive reaped receipt fences reject mismatched identity, loss, sparse ACKs and active sessions',async()=>{
+ const {f,session,epoch,view,key}=await positivelyReaped();
+ const original=f.database.prepare('SELECT * FROM machine_outbox WHERE id=?').get(key) as any;
+ const proof=JSON.parse(original.payload_json);
+ for(const patch of [{session_id:'foreign'},{machine_id:'other-host'},{intake_id:'other-intake'},
+  {native_id:'other-native'},{operation_id:'other-dispatch'},{attempt_operation_id:'other-attempt'},
+  {epoch:epoch+1},{stopped:false},{reaped:false},{reason:'native_inventory_absent'},
+  {observed_at:0},{observed_at:Date.now()+60000}]){
+  f.database.prepare('UPDATE machine_outbox SET payload_json=? WHERE id=?').run(JSON.stringify({...proof,...patch}),key);f.clearCache();
+  assert.notEqual((await view()).stop_confirmed,true,JSON.stringify(patch));
+ }
+ f.database.prepare('UPDATE machine_outbox SET payload_json=? WHERE id=?').run(original.payload_json,key);
+ for(const [field,value] of [['state','pending'],['kind','lost'],['operation_id','other-op'],['project_id','other-project'],['created_at',0]] as const){
+  f.database.prepare(`UPDATE machine_outbox SET ${field}=? WHERE id=?`).run(value,key);f.clearCache();
+  assert.notEqual((await view()).stop_confirmed,true,field);
+  f.database.prepare(`UPDATE machine_outbox SET ${field}=? WHERE id=?`).run(original[field],key);
+ }
+ f.database.prepare("UPDATE sessions SET state='running' WHERE id=?").run(session);f.clearCache();
+ assert.notEqual((await view()).stop_confirmed,true);
+ assert.equal(f.database.prepare('SELECT state FROM sessions WHERE id=?').get(session)!.state,'running');
+ f.database.prepare("UPDATE sessions SET state='stopped' WHERE id=?").run(session);
+ f.database.prepare('DELETE FROM machine_outbox WHERE id=?').run(key);
+ f.database.prepare("INSERT INTO session_commands(id,session_id,machine_id,epoch,request_key,request_digest,kind,text,state,result_json,created_at,updated_at) VALUES('sparse',?,'h1',?,'sparse','digest','stop',NULL,'acked',?, ?, ?)")
+  .run(session,epoch,JSON.stringify({stopped:true}),Date.now(),Date.now());f.clearCache();
+ assert.notEqual((await view()).stop_confirmed,true,'state and a sparse legacy ACK cannot replace the missing positive receipt');
+});
+
 test('repo label ACK binds canonical cwd for public view and qualified exit without changing request',async()=>{
  const f=fixture(),session='repo-label-lifecycle',epoch=await startOffered(f,session),frames:any[]=[];
  const socket={readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:'repo-label'}),send:(value:string)=>frames.push(JSON.parse(value))};

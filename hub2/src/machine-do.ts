@@ -2424,7 +2424,24 @@ export class MachineDO {
   private stopConfirmed(session:SessionRow):boolean{
     const row=this.db.one<{result_json:string|null}>("SELECT result_json FROM session_commands WHERE session_id=? AND machine_id=? AND epoch=? AND kind='stop' AND state='acked' ORDER BY created_at DESC LIMIT 1",
       session.id,session.machine_id,session.epoch);
-    try{return !!row?.result_json&&this.qualifiedStopResult(session,JSON.parse(row.result_json) as JsonRecord);}catch{return false;}
+    try{if(row?.result_json&&this.qualifiedStopResult(session,JSON.parse(row.result_json) as JsonRecord))return true;}catch{}
+    // recordReaped commits this receipt only after an exact native observation
+    // reports exited + containment_empty. It can win the race with /finish,
+    // leaving no stop command ACK. Preserve that positive terminal proof; neither
+    // a missing native observation nor state=stopped alone confirms anything.
+    if(session.state!=='stopped'||!session.native_id||!session.dispatch_id||!session.intake_id)return false;
+    const receipt=this.db.one<{payload_json:string;created_at:number}>(
+      "SELECT payload_json,created_at FROM machine_outbox WHERE id=? AND kind='reaped' AND state='delivered' AND operation_id=? AND project_id=?",
+      `reaped:${session.operation_id}:${session.epoch}`,session.operation_id,session.project_id);
+    const proof=this.parse(receipt?.payload_json??null);
+    return !!receipt&&isJsonRecord(proof)&&proof.stopped===true&&proof.reaped===true
+      &&['dead','idle'].includes(String(proof.reason))&&proof.session_id===session.id
+      &&proof.machine_id===session.machine_id&&proof.intake_id===session.intake_id
+      &&proof.operation_id===session.dispatch_id&&proof.attempt_operation_id===session.operation_id
+      &&proof.epoch===session.epoch&&proof.native_id===session.native_id
+      &&Number.isSafeInteger(proof.observed_at)&&Number(proof.observed_at)>=session.created_at-5000
+      &&Number(proof.observed_at)<=receipt.created_at+5000
+      &&Number.isSafeInteger(receipt.created_at)&&receipt.created_at>=session.created_at&&receipt.created_at<=Date.now()+5000;
   }
 
   private hasLaunchAdmission(session: SessionRow): boolean {
