@@ -7,7 +7,7 @@ import { sessionPurpose } from './session-purpose';
 import { isLiveActiveSession, type LiveSession } from './session-liveness';
 import { qualifiedRepositoryWorkspace, REPOSITORY_IDENTITY_CAPABILITY } from './repository-identity';
 import { ARTIFACT_BODY_LIMIT, ARTIFACT_MAX_BYTES, PREREQUISITE_HEADER } from './intake-relations';
-import type { Actor, Hub2Env, JsonRecord } from './types';
+import type { Actor, CredentialMonitorEvidence, Hub2Env, JsonRecord } from './types';
 
 const CONTROL = 'https://control.hub2.internal';
 const HOST_INSTALLER_ALIASES = new Map<string, string>([
@@ -142,7 +142,7 @@ const router = {
         if (!nonce || !/^[0-9a-f]{32}$/.test(nonce)) return error('invalid_nonce', 400);
         try {
           if (env.CREDENTIAL_MONITOR_EVIDENCE) return json(await observerBound(
-            env.CREDENTIAL_MONITOR_EVIDENCE.snapshot(nonce)), 200, { 'Cache-Control': 'no-store' });
+            env.CREDENTIAL_MONITOR_EVIDENCE.snapshot(nonce), env.CREDENTIAL_MONITOR_EVIDENCE), 200, { 'Cache-Control': 'no-store' });
         } catch (caught) { try { env.CREDENTIAL_MONITOR_EVIDENCE?.invalidate(caught instanceof ObserverDeadline ? 'snapshot_route_timeout' : 'snapshot_route_rejected'); } catch {} }
         return json({kind:'hub_alert_evidence_unavailable_v1',available:false,reason:'coverage_unknown',nonce},
           200, {'Cache-Control':'no-store'});
@@ -155,7 +155,7 @@ const router = {
         if (!nonce || !/^[0-9a-f]{32}$/.test(nonce)) return error('invalid_nonce', 400);
         const observer = env.PICKER_DIAGNOSTIC_EVIDENCE?.[producer];
         try {
-          if (observer) return json(await observerBound(observer.snapshot(nonce)), 200, {'Cache-Control': 'no-store'});
+          if (observer) return json(await observerBound(observer.snapshot(nonce), observer), 200, {'Cache-Control': 'no-store'});
         } catch (caught) { try { observer?.invalidate(caught instanceof ObserverDeadline ? 'snapshot_route_timeout' : 'snapshot_route_rejected'); } catch {} }
         return json({kind: 'hub_alert_evidence_unavailable_v1', available: false, reason: 'coverage_unknown', nonce},
           200, {'Cache-Control': 'no-store'});
@@ -944,11 +944,23 @@ async function startSession(request: Request, env: Hub2Env, actor: Actor): Promi
 
 class ObserverDeadline extends Error {}
 
+// The route backstop must outlast the observer's OWN deadline. Otherwise the
+// route invalidates permanently (dirty) a wait the observer itself would have
+// ended as a recoverable own deadline, and the observer's configured budget is
+// silently dead. Production: 150 ms observer budget + 100 ms margin = 250 ms.
+const OBSERVER_DEFAULT_BUDGET_MS = 150, OBSERVER_ROUTE_MARGIN_MS = 100, OBSERVER_MAX_BUDGET_MS = 60_000;
+export function observerRouteCutoffMs(observer: CredentialMonitorEvidence | undefined): number {
+  let budget: unknown;
+  try { budget = observer?.budgetMs; } catch { budget = undefined; }
+  return (typeof budget === 'number' && Number.isFinite(budget) && budget > 0 && budget <= OBSERVER_MAX_BUDGET_MS
+    ? budget : OBSERVER_DEFAULT_BUDGET_MS) + OBSERVER_ROUTE_MARGIN_MS;
+}
+
 /** Optional observation never becomes a second dispatch/authorization dependency. */
-async function observerBound<T>(work: Promise<T>): Promise<T> {
+async function observerBound<T>(work: Promise<T>, observer: CredentialMonitorEvidence | undefined): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try { return await Promise.race([work, new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new ObserverDeadline('observer_unavailable')), 250);
+    timer = setTimeout(() => reject(new ObserverDeadline('observer_unavailable')), observerRouteCutoffMs(observer));
   })]); } finally { if (timer !== undefined) clearTimeout(timer); }
 }
 
@@ -971,7 +983,7 @@ async function dryRunPick(request: Request, env: Hub2Env, actor: Actor): Promise
   catch { try { observer?.invalidate('dry_run_begin_failed'); } catch {} observer = undefined; }
   const observed = async (decision: 'alert' | 'observation' | null) => {
     if (!observer) return;
-    try { await observerBound(observer.finish(identity, decision)); }
+    try { await observerBound(observer.finish(identity, decision), observer); }
     catch (caught) { try { observer.invalidate(caught instanceof ObserverDeadline ? 'dry_run_finish_timeout' : 'dry_run_finish_failed'); } catch {} }
   };
   try {

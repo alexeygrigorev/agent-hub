@@ -13,6 +13,9 @@ function canonical(v: any): string {
   if (v && typeof v === 'object') return '{' + Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canonical(v[k])).join(',') + '}';
   return JSON.stringify(v);
 }
+// Semantic counts must not depend on a loaded runner meeting a wall-clock
+// deadline; see SEMANTIC_BUDGET_MS in alert-evidence.test.ts (intake 554a2e72).
+const SEMANTIC_BUDGET_MS = 30_000;
 async function fixture(t: any, options: any = {}) {
   const parent = process.env.TMPDIR ? resolve(process.env.TMPDIR) : fileURLToPath(new URL('../../.local/tmp', import.meta.url));
   await mkdir(parent,{recursive:true,mode:0o700});
@@ -32,7 +35,7 @@ async function fixture(t: any, options: any = {}) {
   const journal={kind:'hub_credential_monitor_journal_v1',source_id,enrollment_id,occurrence_count:0,started_total:0,finished_total:0};
   for(const [name,value] of [['enrollment.json',entry],['journal.json',journal]])await writeFile(join(state,name as string),canonical(value)+'\n',{mode:0o600});
   const {AlertEvidence}=await import(pathToFileURL(join(installed,'node/alert-evidence.ts')).href);
-  const load=()=>AlertEvidence.load(state,{loadedArtifacts:Object.fromEntries(artifacts.map(a=>[a.path,a.sha256])),timeoutMs:2000,...options});
+  const load=()=>AlertEvidence.load(state,{loadedArtifacts:Object.fromEntries(artifacts.map(a=>[a.path,a.sha256])),timeoutMs:SEMANTIC_BUDGET_MS,...options});
   const observer=await load();t.after(()=>observer.close());
   const run=async(n:number)=>{for(let i=0;i<n;i++){const id=observer.begin();assert.notEqual(id,null);await observer.finish(id,i%7===0?'alert':'observation');}};
   return {observer,state,run,load,AlertEvidence,journal,installed};

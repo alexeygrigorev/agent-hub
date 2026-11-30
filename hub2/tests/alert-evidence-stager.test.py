@@ -23,7 +23,7 @@ const state=process.argv[2],entry=JSON.parse(await readFile(state+'/enrollment.j
 const source=entry.artifacts.find(x=>x.path.endsWith('/hub2/node/alert-evidence.ts')).path;
 const {AlertEvidence}=await import(pathToFileURL(source).href);
 const observer=await AlertEvidence.load(state,{producer:entry.producer,
- loadedArtifacts:Object.fromEntries(entry.artifacts.map(x=>[x.path,x.sha256])),timeoutMs:2000});
+ loadedArtifacts:Object.fromEntries(entry.artifacts.map(x=>[x.path,x.sha256])),timeoutMs:30000});
 try {const batch=process.argv[3]==='coalesced'?10:1;
  for(let n=0;n<500;n+=batch){const ids=Array.from({length:batch},()=>observer.begin());if(ids.some(x=>x===null))throw Error('unexpected admission loss');
  await Promise.all(ids.map((id,j)=>observer.finish(id,(n+j)%11===0?'alert':'observation')));}
