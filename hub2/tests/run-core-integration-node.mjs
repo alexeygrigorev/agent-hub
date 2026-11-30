@@ -129,13 +129,24 @@ try{
   expect(await api(`/api/sessions/${started.id}/finish`,'POST',{...finish,evidence:{...evidence,native_deadline:{...evidence.native_deadline,exceeded:true}}},hostToken),409,'deadline cannot be exceeded before it expires');
   expect(await api(`/api/sessions/${started.id}/finish`,'POST',{...finish,epoch:finish.epoch+1},hostToken),409,'stale finish epoch');
   expect(await api(`/api/sessions/${started.id}/finish`,'POST',{...finish,operation_id:'stale-attempt'},hostToken),409,'stale finish operation');
+  // The first applied finish arms Hub's completion alarm (claim -> verification due now). The
+  // runtime sweep (1 s) then starts the verifier and requeues the intake, so on a loaded runner
+  // the claimed outcome below raced that sweep (intake 554a2e72: 'queued' on contabo-b). Hold the
+  // project alarm until the outcome is read; the explicit completion alarm step follows release.
+  expect(await fixture('project',project,'hold-alarm',{}),200,'hold project completion alarm');
+  let final;
+  try{
   expect(await fixture('project',project,'fault',{paths:['/_internal/finish']}),200,'lose successful finish forwarding response');
   expect(await api(`/api/sessions/${started.id}/finish`,'POST',finish,hostToken),202,'finish durable pending response');
   expect(await fixture('machine',machine,'due-outbox',{id:'finish:'+offer.operation_id}),200,'retry finish durable journal');
   expect(await api(`/api/sessions/${started.id}/finish`,'POST',finish,hostToken),200,'finish retry');
   if(workerCheck)expect(await fixture('machine',machine,'due-outbox',{id:'finish:'+offer.operation_id}),200,'retry second independent lost Project finish response after revoked worker replay');
   expect(await api(`/api/sessions/${started.id}/finish`,'POST',{...finish,exit_code:1},hostToken),409,'finish conflict');
-  const final=expect(await api(`/api/intakes/${created.id}?project=${encodeURIComponent(project)}`),200,'final intake');assert.equal(final.intake.status,'completed-awaiting-review');assert.notEqual(final.intake.status,'done');completedIntakeId=created.id;
+  // Regression guard: outlast at least one alarm sweep so this read proves the hold, not a fast runner.
+  await sleep(1500);
+  final=expect(await api(`/api/intakes/${created.id}?project=${encodeURIComponent(project)}`),200,'final intake');
+  }finally{measurements.completion_alarm_hold=expect(await fixture('project',project,'release-alarm',{}),200,'release project completion alarm');}
+  assert.equal(final.intake.status,'completed-awaiting-review');assert.notEqual(final.intake.status,'done');completedIntakeId=created.id;
   if(workerCheck)measurements.worker_credentials=await workerCheck.afterFinish();
   assert.equal('occupied' in expect(await api('/api/account/quota'),200,'account view has no per-session slots').account,false);
   const offers=expect(await api('/api/offers','GET',undefined,hostToken),200,'no finished offer');

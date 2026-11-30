@@ -55,6 +55,10 @@ export class CoreControl{
  alarm(){return this.core.alarm();}
 }
 export class CoreProject{
+ // While held, a runtime alarm sweep that reaches this object is deferred, not run:
+ // a test can read a state that Hub's completion alarm would otherwise replace
+ // at the next 1 s sweep tick (queued verifier start). Release runs it once.
+ private alarmHold?:{deferred:boolean};
  private core:ProjectDO;private fault={armed:false};private faults=new Set<string>();private outboundFaults=new Set<string>();private finishGate?:{entered:boolean;release?:()=>void};
  constructor(private ctx:DurableObjectState,env:any){
   const faults=this.outboundFaults,ns=new Proxy(env.MACHINES,{get(t:any,k){if(k==='get')return(id:any)=>{const stub=t.get(id);return new Proxy(stub,{get(target:any,key){if(key==='fetch')return async(input:any,init?:any)=>{const response=await target.fetch(input,init),path=new URL(typeof input==='string'?input:input.url).pathname;if(response.ok&&faults.delete(path))return Response.json({error:'fixture_lost_selected_machine_success'},{status:503});return response;};const value=target[key];return typeof value==='function'?value.bind(target):value;}});};const value=t[k];return typeof value==='function'?value.bind(t):value;}});
@@ -66,9 +70,11 @@ export class CoreProject{
   if(path==='/_fixture/release-finish-response'){this.finishGate?.release?.();return Response.json({released:true});}
   if(path==='/_fixture/outbound-fault'&&r.method==='POST'){const b=await r.json()as{paths:string[]};if(!Array.isArray(b.paths)||b.paths.some(p=>!['/_internal/reserve','/_internal/activate'].includes(p)))return Response.json({error:'invalid_fixture_fault'},{status:400});this.outboundFaults.clear();for(const p of b.paths)this.outboundFaults.add(p);return Response.json({armed:true});}
   if(path==='/_fixture/fail-next-alarm'){this.fault.armed=true;return Response.json({armed:true});}
+  if(path==='/_fixture/hold-alarm'){this.alarmHold={deferred:false};return Response.json({held:true});}
+  if(path==='/_fixture/release-alarm'){const hold=this.alarmHold;this.alarmHold=undefined;if(hold?.deferred)await this.core.alarm();return Response.json({released:true,deferred:hold?.deferred??false});}
   if(path==='/_fixture/fault'&&r.method==='POST'){const b=await r.json() as {paths:string[]};if(!Array.isArray(b.paths)||b.paths.some(p=>!['/_internal/started','/_internal/finish'].includes(p)))return Response.json({error:'invalid_fixture_fault'},{status:400});this.faults=new Set(b.paths);return Response.json({armed:true});}
   const response=await dispatch(r,this.ctx,this.core,'project');if(response.ok&&path==='/_internal/finish'&&this.finishGate&&!this.finishGate.entered){this.finishGate.entered=true;await new Promise<void>(resolve=>this.finishGate!.release=resolve);return Response.json({error:'fixture_lost_delayed_finish_success'},{status:503});}if(response.ok&&this.faults.delete(path))return Response.json({error:'fixture_lost_success_response'},{status:503});return response;
- }alarm(){return this.core.alarm();}
+ }alarm(){if(this.alarmHold){this.alarmHold.deferred=true;return Promise.resolve();}return this.core.alarm();}
 }
 export class CoreAccount{
  private core:AccountDO;private providerFailure=false;private syntheticProvider:boolean;
@@ -88,7 +94,7 @@ export class CoreMachine{
  webSocketError(s:WebSocket,e:unknown){return this.core.webSocketError(s,e);}
 }
 export default {async fetch(request:Request,env:any):Promise<Response>{
- const u=new URL(request.url),m=u.pathname.match(/^\/_fixture\/(control|project|machine|account|mailbox)\/([^/]+)\/(state|pause-normal|provider-failure|expire-quota|hold-finish-response|finish-response-state|release-finish-response|machine-deadlines|meter-invalid|outbound-fault|fault|fail-next-alarm|alarm|expire-offer|due-saga|due-outbox|clock|worker-storage|hold-worker-crypt|worker-crypt-state|release-worker-crypt|revoke-worker)$/);
+ const u=new URL(request.url),m=u.pathname.match(/^\/_fixture\/(control|project|machine|account|mailbox)\/([^/]+)\/(state|pause-normal|provider-failure|expire-quota|hold-finish-response|finish-response-state|release-finish-response|machine-deadlines|meter-invalid|outbound-fault|fault|fail-next-alarm|hold-alarm|release-alarm|alarm|expire-offer|due-saga|due-outbox|clock|worker-storage|hold-worker-crypt|worker-crypt-state|release-worker-crypt|revoke-worker)$/);
  if(!m)return worker.fetch(request,{...env,ASSETS:{fetch:async()=>new Response(env.HUB2_FIXTURE_ASSET_HTML,{headers:{'Content-Type':'text/html; charset=utf-8'}})}});
  if(request.headers.get('Authorization')!=='Bearer '+env.HUB2_DEV_OPERATOR_TOKEN)return Response.json({error:'unauthorized'},{status:401});
  const ns=({control:env.CONTROL,project:env.PROJECTS,machine:env.MACHINES,account:env.ACCOUNTS,mailbox:env.MAILBOXES} as any)[m[1]];
