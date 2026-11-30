@@ -71,7 +71,10 @@ export class CoreProject{
   if(path==='/_fixture/outbound-fault'&&r.method==='POST'){const b=await r.json()as{paths:string[]};if(!Array.isArray(b.paths)||b.paths.some(p=>!['/_internal/reserve','/_internal/activate'].includes(p)))return Response.json({error:'invalid_fixture_fault'},{status:400});this.outboundFaults.clear();for(const p of b.paths)this.outboundFaults.add(p);return Response.json({armed:true});}
   if(path==='/_fixture/fail-next-alarm'){this.fault.armed=true;return Response.json({armed:true});}
   if(path==='/_fixture/hold-alarm'){this.alarmHold={deferred:false};return Response.json({held:true});}
-  if(path==='/_fixture/release-alarm'){const hold=this.alarmHold;this.alarmHold=undefined;if(hold?.deferred)await this.core.alarm();return Response.json({released:true,deferred:hold?.deferred??false});}
+  if(path==='/_fixture/release-alarm'){const hold=this.alarmHold;let deferred=false;
+   // Drain while still held so a sweep never runs the same due action concurrently.
+   while(hold?.deferred){hold.deferred=false;deferred=true;await this.core.alarm();}
+   this.alarmHold=undefined;return Response.json({released:true,deferred});}
   if(path==='/_fixture/fault'&&r.method==='POST'){const b=await r.json() as {paths:string[]};if(!Array.isArray(b.paths)||b.paths.some(p=>!['/_internal/started','/_internal/finish'].includes(p)))return Response.json({error:'invalid_fixture_fault'},{status:400});this.faults=new Set(b.paths);return Response.json({armed:true});}
   const response=await dispatch(r,this.ctx,this.core,'project');if(response.ok&&path==='/_internal/finish'&&this.finishGate&&!this.finishGate.entered){this.finishGate.entered=true;await new Promise<void>(resolve=>this.finishGate!.release=resolve);return Response.json({error:'fixture_lost_delayed_finish_success'},{status:503});}if(response.ok&&this.faults.delete(path))return Response.json({error:'fixture_lost_success_response'},{status:503});return response;
  }alarm(){if(this.alarmHold){this.alarmHold.deferred=true;return Promise.resolve();}return this.core.alarm();}
