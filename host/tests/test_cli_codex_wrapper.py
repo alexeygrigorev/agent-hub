@@ -118,7 +118,7 @@ def world(tmp_path):
     return World(tmp_path)
 
 
-HEADLESS = ['exec', '--model', 'gpt-6.1-sol', '-c', 'model_reasoning_effort="high"', 'synthetic prompt']
+HEADLESS = ['exec', '--model', 'gpt-6.2-sol', '-c', 'model_reasoning_effort="medium"', 'synthetic prompt']
 
 
 def test_headless_execution_goes_through_gate_once_with_exact_argv_and_account_env(world):
