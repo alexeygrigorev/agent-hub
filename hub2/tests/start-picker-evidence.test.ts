@@ -238,7 +238,7 @@ test('normalization projects only safe fields and rejects mismatched or oversize
 test('a full 32-row pool stays bounded and travels separately from an 8192-byte prompt',async()=>{
   const f=fixture();
   try{
-    f.setPolicy(Array.from({length:32},(_,i)=>({...candidates[0],id:'route-'+i,model:'synthetic-model-'+i})));
+    f.setPolicy(Array.from({length:32},(_,i)=>({...candidates[0],id:'route-'+i,model:`synthetic-${String.fromCharCode(97+Math.floor(i/26))}${String.fromCharCode(97+(i%26))}-model`})));
     const own=await intake(f,'large-pool');
     const response=await f.call('/api/intakes/'+own.id+'/start','POST',{key:'large-start',workspace:'picker',prompt:'x'.repeat(8192)});
     assert.equal(response.status,201);const created=await parsed(response),reserved=f.reservations[0];
