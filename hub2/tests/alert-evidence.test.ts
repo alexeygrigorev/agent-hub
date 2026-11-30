@@ -1107,7 +1107,9 @@ async function defineTests() {
     let enteredResolve!:()=>void,releaseResolve!:()=>void,doneResolve!:()=>void,writes=0;
     const entered=new Promise<void>(r=>enteredResolve=r),held=new Promise<void>(r=>releaseResolve=r),done=new Promise<void>(r=>doneResolve=r);
     const journal=join(directory,'state/journal.json');
-    const f=await fixture(directory,{timeoutMs:2000,writer:async(value:any,handle:any)=>{
+    // A held write must outlast this budget; keep it short so the fail-open POST
+    // returns promptly (its route backstop is budget + 100 ms).
+    const f=await fixture(directory,{timeoutMs:300,writer:async(value:any,handle:any)=>{
       if(++writes===2){enteredResolve();await held;await semanticWriter(value,handle);doneResolve();}
       else await semanticWriter(value,handle);
     }});
@@ -1172,12 +1174,21 @@ async function defineTests() {
     assert.equal(observerRouteCutoffMs({budgetMs:2000}),2100);
     for(const budgetMs of [0,-1,NaN,Infinity,60_001,'2000',null])assert.equal(observerRouteCutoffMs({budgetMs}),250,String(budgetMs));
     assert.equal(observerRouteCutoffMs({get budgetMs(){throw new Error('hostile getter');}}),250);
+    // The real observer main.ts loads (no timeoutMs) declares the 150 ms budget.
+    const directory=temp();
+    try{
+      const f=await fixture(directory);await f.observer.close();
+      const {AlertEvidence}=await import(pathToFileURL(join(f.installed,'node/alert-evidence.ts')).href);
+      const production=await AlertEvidence.load(f.state,{loadedArtifacts:f.loadedArtifacts});
+      try{assert.equal(production.budgetMs,150);assert.equal(observerRouteCutoffMs(production),250);}
+      finally{await production.close();}
+    }finally{rmSync(directory,{recursive:true,force:true});}
   });
   test('loaded-runner regression: semantic contracts hold through a stall past every production budget (intake 554a2e72)',{timeout:600000},async t=>{
     // Re-run the tests that failed on contabo-b-hub-2 (run 46330904161) in a
     // child whose every fs/promises and FileHandle call, in EVERY descendant
-    // (fixture servers, Python suites and their Node children, via
-    // NODE_OPTIONS), first waits STALL ms. One fresh proof then needs far more
+    // (fixture servers and their Node children, via NODE_OPTIONS), first
+    // waits STALL ms. One fresh proof then needs far more
     // than the 150 ms proof budget and 250 ms route backstop, and the
     // 128-record verification more than the old 2000 ms fixture budget. Before
     // the fix all four failed deterministically with dry_run_finish_timeout or
@@ -1194,15 +1205,21 @@ async function defineTests() {
     assert.equal(refused.available,false,JSON.stringify(refused));
     assert.equal(refused.unavailable_reason,'persist_failed',JSON.stringify(refused));
     assert.equal(refused.unavailable_persist_error,'deadline',JSON.stringify(refused));
-    const child=spawn(process.execPath,['--experimental-transform-types','--test',
-      '--test-name-pattern=^(inflight and concurrent requests|128-request prefix rolls|live HTTP response succeeds|required Node24 lane executes)',SELF],
-      {cwd:ROOT,env:{...Object.fromEntries(Object.entries(process.env).filter(([key])=>key!=='NODE_TEST_CONTEXT')),...stalled},stdio:['ignore','pipe','pipe']});
-    let output='';child.stdout!.on('data',b=>output+=b);child.stderr!.on('data',b=>output+=b);
-    const code=await new Promise<number|null>((yes,no)=>{
-      const timer=setTimeout(()=>{child.kill('SIGTERM');no(new Error('loaded-runner regression timed out '+output));},540000);
-      child.once('error',error=>{clearTimeout(timer);no(error);});child.once('exit',code=>{clearTimeout(timer);yes(code);});});
-    assert.equal(code,0,output);
-    assert.match(output,/^ℹ pass 4$/m,output);assert.match(output,/^ℹ fail 0$/m,output);
+    // The 128-record proof needs only 5 ms per operation to exceed the old
+    // 2000 ms fixture budget; a lighter stall keeps this guard's CI cost and
+    // its own slack on a loaded runner reasonable. The Python ingress failure
+    // shared the live-HTTP fail-fixture `before` proof, so that case covers it.
+    for(const [latency,pattern,count] of [[STALL,'^(inflight and concurrent requests|live HTTP response succeeds)',2],
+      ['5','^128-request prefix rolls',1]] as const){
+      const child=spawn(process.execPath,['--experimental-transform-types','--test','--test-name-pattern='+pattern,SELF],
+        {cwd:ROOT,env:{...Object.fromEntries(Object.entries(process.env).filter(([key])=>key!=='NODE_TEST_CONTEXT')),...stalled,TEST_FS_LATENCY_MS:latency},stdio:['ignore','pipe','pipe']});
+      let output='';child.stdout!.on('data',b=>output+=b);child.stderr!.on('data',b=>output+=b);
+      const code=await new Promise<number|null>((yes,no)=>{
+        const timer=setTimeout(()=>{child.kill('SIGTERM');no(new Error('loaded-runner regression timed out '+output));},270000);
+        child.once('error',error=>{clearTimeout(timer);no(error);});child.once('exit',code=>{clearTimeout(timer);yes(code);});});
+      assert.equal(code,0,output);
+      assert.match(output,new RegExp('^ℹ pass '+count+'$','m'),output);assert.match(output,/^ℹ fail 0$/m,output);
+    }
   });
   test('inflight and concurrent requests cannot yield a complete nonce barrier',async t=>{
     const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
