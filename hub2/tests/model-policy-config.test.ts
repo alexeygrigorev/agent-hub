@@ -3,9 +3,11 @@
 // Shape rules mirror the /api/model-policy validation in hub2/src/control-do.ts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { isModelPolicyCandidateAllowed, isOrdinaryWorkModel, isThinkOnlyModel, modelPolicyCandidateViolation } from '../src/model-policy.ts';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { filterLatestModelGenerations, isDeepWorkModel, isModelPolicyCandidateAllowed, isOrdinaryWorkModel, isThinkOnlyModel, modelPolicyCandidateViolation } from '../src/model-policy.ts';
 
 const root = resolve(import.meta.dirname, '../..');
 const policy = JSON.parse(readFileSync(resolve(root, 'config/model-policy.json'), 'utf8')) as {
@@ -93,8 +95,13 @@ test('the Hub policy validator accepts the committed pool and rejects banned can
   assert.equal(modelPolicyCandidateViolation(route({engine: 'claude', model: 'fable', effort: 'medium'})), 'claude_picker_route_forbidden');
   assert.equal(modelPolicyCandidateViolation(route({model: 'gpt-6-luna', effort: 'medium'})), 'luna_effort_forbidden');
   assert.equal(modelPolicyCandidateViolation(route({model: 'gpt-6.1-sol', effort: 'max'})), 'bounded_effort_required');
+  assert.equal(modelPolicyCandidateViolation(route({model: 'gpt-6.2-sol', effort: 'high'})), 'bounded_effort_required');
+  assert.equal(modelPolicyCandidateViolation(route({model: 'gpt-6.3-sol', effort: 'high'})), 'bounded_effort_required');
   assert.equal(modelPolicyCandidateViolation(route({model: 'gpt-6-astra'})), 'bounded_effort_required');
+  assert.equal(modelPolicyCandidateViolation(route({model: 'gpt-6.2-astra', effort: 'high'})), 'bounded_effort_required');
   assert.equal(modelPolicyCandidateViolation(route({model: 'gemini-4-argon-medium', effort: 'max'})), 'bounded_effort_required');
+  assert.equal(isDeepWorkModel({engine: 'codex', model: 'gpt-6.2-sol'}), true);
+  assert.equal(isDeepWorkModel({engine: 'codex', model: 'gpt-6.3-sol'}), true);
 });
 
 test('Z.ai reaches the picker only through the GLM 5.4 zcodex route on zai-central', () => {
@@ -205,7 +212,7 @@ test('luna is max-only and one option among many, never the default', () => {
 
 test('sol, argon and astra are never routed at high effort', () => {
   for (const candidate of policy.candidates) {
-    if (!/^gpt-6(\.1)?-(sol|astra)$/.test(candidate.model) && candidate.model !== 'gemini-4-argon-medium') continue;
+    if (!/^gpt-\d+(?:\.\d+)*-(sol|astra)$/.test(candidate.model) && candidate.model !== 'gemini-4-argon-medium') continue;
     assert.ok(candidate.effort === 'low' || candidate.effort === 'medium', `${candidate.id} must stay at a bounded effort`);
   }
 });
@@ -233,4 +240,48 @@ test('The committed Z.ai route is the GLM 5.4 zcodex candidate and Go stays on M
     [{id: 'glm-flash-zcodex', engine: 'zcodex', model: 'glm-5.4', effort: 'medium', account_id: 'zai-central', weight: 1, capabilities: [], enabled: true}]);
   assert.deepEqual(policy.candidates.filter(candidate => candidate.engine === 'go').map(candidate => candidate.model),
     ['opencode-go/muse-spark-1.3-contributor']);
+});
+
+test('latest-generation filter prefers newest generation per engine and family, and CI check rejects older pins', () => {
+  const sol = policy.candidates.find(candidate => candidate.id === 'codex-sol-medium');
+  assert.equal(sol?.model, 'gpt-6.2-sol');
+  assert.equal(sol?.effort, 'medium');
+
+  const filtered = filterLatestModelGenerations([
+    {id: 'sol-61', engine: 'codex', model: 'gpt-6.1-sol', effort: 'medium', account_id: 'codex'},
+    {id: 'sol-62', engine: 'codex', model: 'gpt-6.2-sol', effort: 'medium', account_id: 'codex'},
+    {id: 'glm-53', engine: 'zcodex', model: 'glm-5.3', effort: 'medium', account_id: 'zai-central'},
+    {id: 'glm-54', engine: 'zcodex', model: 'glm-5.4', effort: 'medium', account_id: 'zai-central'},
+    {id: 'muse-12', engine: 'go', model: 'opencode-go/muse-spark-1.2-contributor', account_id: 'shared-go'},
+    {id: 'muse-13', engine: 'go', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'shared-go'},
+    {id: 'sonnet', engine: 'claude', model: 'sonnet', effort: 'medium', account_id: 'claude'},
+  ]);
+  assert.deepEqual(filtered.map(c => c.id), ['sol-62', 'glm-54', 'muse-13', 'sonnet']);
+
+  const script = resolve(root, 'scripts/check-model-generations.py');
+  const tmp = mkdtempSync(join(tmpdir(), 'hub-gen-check-'));
+  try {
+    const cachePath = join(tmp, 'models_cache.json');
+    writeFileSync(cachePath, JSON.stringify({
+      models: [
+        {slug: 'gpt-6.2-sol', visibility: 'list'},
+        {slug: 'gpt-6.1-sol', visibility: 'list'},
+        {slug: 'gpt-6.2-astra', visibility: 'list'},
+        {slug: 'gpt-6-astra', visibility: 'list'},
+        {slug: 'gpt-6-luna', visibility: 'list'},
+      ],
+    }));
+    const okOut = execFileSync('python3', [script, '--codex-cache', cachePath], {encoding: 'utf8'});
+    assert.match(okOut, /check-model-generations: OK/);
+
+    const stalePolicyPath = join(tmp, 'model-policy.json');
+    const stalePolicy = structuredClone(policy);
+    stalePolicy.candidates.find(c => c.id === 'codex-sol-medium')!.model = 'gpt-6.1-sol';
+    writeFileSync(stalePolicyPath, JSON.stringify(stalePolicy));
+    const fail = spawnSync('python3', [script, '--policy', stalePolicyPath, '--codex-cache', cachePath], {encoding: 'utf8'});
+    assert.notEqual(fail.status, 0, 'older generation pin must fail CI check');
+    assert.match(fail.stderr, /gpt-6\.1-sol.*gpt-6\.2-sol|model mismatch/);
+  } finally {
+    rmSync(tmp, {recursive: true, force: true});
+  }
 });

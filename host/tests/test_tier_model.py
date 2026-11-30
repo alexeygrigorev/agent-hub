@@ -78,7 +78,7 @@ def test_model_fail_closed_before_any_native_effect():
 
 def test_configured_model_accepts_per_session_effort_override():
     from agent_hub_host.model_contract import configured_selection
-    selection = dict(id='astra', model='gpt-6-astra', effort='low')
+    selection = dict(id='astra', model='gpt-6.2-astra', effort='low')
     assert configured_selection(selection, 'codex', 'codex')['effort'] == 'low'
     with pytest.raises(ValueError, match='model_unsupported'):
         configured_selection(dict(selection, effort='xhigh'), 'codex', 'codex')
@@ -111,9 +111,9 @@ def test_managed_execute_replaces_bundle_model(tmp_path, monkeypatch):
     monkeypatch.setattr(p.os, 'execve', lambda cmd, argv, env: calls.append(argv))
     monkeypatch.setattr(p, 'codex_launch_wrapper', lambda *a, **k: Path('/synthetic/launch-codex.sh'))
     monkeypatch.setattr(p, 'hub_launch_gate', lambda label, request=None: (True, 'ok'))
-    monkeypatch.setattr(sys, 'argv', ['execute', 'my-codex', 'exec', '--model', 'gpt-6-astra', 'check'])
+    monkeypatch.setattr(sys, 'argv', ['execute', 'my-codex', 'exec', '--model', 'gpt-6.2-astra', 'check'])
     p.execute()
-    assert native_model(calls[0]) == 'gpt-6-astra'
+    assert native_model(calls[0]) == 'gpt-6.2-astra'
     assert 'gpt-6.1-sol' not in calls[0]
 
 

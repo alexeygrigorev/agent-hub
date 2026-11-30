@@ -176,7 +176,7 @@ test('local hints bind the account and launch mode; central credential delivery 
  assert.equal(interactive.route.engine,'claude','a headless hint does not bless interactive Codex');
  f.machines.set('local-only',{machine_id:'local-only',connected:true,engines:['codex'],capabilities:[flags()[0]]});
  f.machines.get('h1').capabilities=[];
- const localChoice=await pickModelRouteDetailed(f.env,{interactive:false,model:'gpt-6.1-sol'},()=>0);
+ const localChoice=await pickModelRouteDetailed(f.env,{interactive:false,model:'gpt-6.2-sol'},()=>0);
  assert.equal(localChoice.route.machine_id,'local-only');
  assert.ok(localChoice.diagnostics.advisories?.some(row=>row.reason==='local_login_unverified'));
 });

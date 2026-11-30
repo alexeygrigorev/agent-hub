@@ -29,8 +29,8 @@ function isCarbonRoute(candidate: Pick<ModelPolicyRoute, 'id' | 'model'>): boole
 }
 
 function requiresBoundedEffort(model: string): boolean {
-  return /^gpt-6(?:\.1)?-(?:sol|astra)$/i.test(model)
-    || /^gemini-4-argon(?:-|$)/i.test(model);
+  return /^gpt-\d+(?:\.\d+)*-(?:sol|astra)$/i.test(model)
+    || /^gemini-\d+(?:\.\d+)*-argon(?:-|$)/i.test(model);
 }
 
 /** Return a stable error code for a candidate that violates operator policy. */
@@ -132,7 +132,7 @@ const NON_LUNA_MODEL_NAMES = new Set([
   "deepseek-v4-pro","fable","gemini-4-argon-contributor","gemini-4-argon-medium",
   "gemini-4-carbon-medium","gemini-4-hydrogen-medium","gemini-4-neon-high","gemini-4-neon-low","gemini-4-neon-medium","gemini-4-neon-xhigh","gemini-pro-orchestrator-neon","glm-5-2","glm-5-3",
   "glm-5-3-flash","glm-5.3-flash","glm-5.4","glm-flash","glm-flash-zcodex",
-  "gpt-6-astra","gpt-6.1-sol","grok","grok-4-7",
+  "gpt-6-astra","gpt-6.1-sol","gpt-6.2-astra","gpt-6.2-sol","grok","grok-4-7",
   "grok-4.6","hy3","hy4-preview","kimi-k2-7-code",
   "kimi-k3","longcat-2-0","mimo-v2-5","mimo-v2-5-pro",
   "mimo-v2-6-flash","mimo-v2-6-pro","minimax-m3","minimax-m3-1-flash",
@@ -163,12 +163,54 @@ export function explicitLunaIntent(candidates: readonly ModelPolicyRoute[], mode
 /** Deep-work models that a deep/complex tier hint biases toward. */
 export function isDeepWorkModel(candidate: Pick<ModelPolicyRoute, 'engine' | 'model'>): boolean {
   return (candidate.engine.toLowerCase() === 'claude' && candidate.model.toLowerCase() === 'opus')
-    || /^gpt-6(?:\.1)?-sol$/i.test(candidate.model);
+    || /^gpt-\d+(?:\.\d+)*-sol$/i.test(candidate.model);
 }
 
 /** Strong models a deep/complex/serious tier is restricted to (docs/ROUTING.md deep tier). */
 export function isStrongModel(candidate: Pick<ModelPolicyRoute, 'engine' | 'model'>): boolean {
-  return isDeepWorkModel(candidate) || /^gemini-4-argon(?:-|$)/i.test(candidate.model);
+  return isDeepWorkModel(candidate) || /^gemini-\d+(?:\.\d+)*-argon(?:-|$)/i.test(candidate.model);
+}
+
+export type ParsedModelGeneration = { family: string; version: number[] };
+
+/** Extract a comparable (family, numeric generation) pair from a versioned model ID. */
+export function parseModelGeneration(model: string): ParsedModelGeneration | null {
+  const lower = model.trim().toLowerCase();
+  const match = /^(.*?)(\d+(?:\.\d+)*)(?:-(.+))?$/.exec(lower);
+  if (!match) return null;
+  const [, rawPrefix, rawVersion, suffix = ''] = match;
+  const prefix = rawPrefix.replace(/[-_]+$/, '');
+  const version = rawVersion.split('.').map(part => Number.parseInt(part, 10));
+  if (!prefix || version.some(n => !Number.isFinite(n))) return null;
+  return { family: suffix ? `${prefix}:${suffix}` : prefix, version };
+}
+
+/** Compare two numeric generation tuples (>0 when a is newer than b). */
+export function compareModelGenerations(a: readonly number[], b: readonly number[]): number {
+  const length = Math.max(a.length, b.length);
+  for (let i = 0; i < length; i++) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+/** Keep only the newest generation per (engine, account, family, effort) when multiple versions exist. */
+export function filterLatestModelGenerations<T extends ModelPolicyRoute>(candidates: readonly T[]): T[] {
+  const latest = new Map<string, number[]>();
+  const parsed = candidates.map(candidate => {
+    const info = parseModelGeneration(candidate.model);
+    if (!info) return null;
+    const key = `${candidate.engine.toLowerCase()}\0${candidate.account_id.toLowerCase()}\0${info.family}\0${candidate.effort ?? ''}`;
+    const current = latest.get(key);
+    if (!current || compareModelGenerations(info.version, current) > 0) latest.set(key, info.version);
+    return { key, version: info.version };
+  });
+  return candidates.filter((_candidate, index) => {
+    const item = parsed[index];
+    if (!item) return true;
+    return compareModelGenerations(item.version, latest.get(item.key)!) === 0;
+  });
 }
 
 /** Elevated effort (high/max) is never part of an ordinary automatic pick; luna's max is its only mode. */

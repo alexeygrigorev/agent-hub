@@ -3,7 +3,7 @@
 // otherwise loads only Workers globals. @types/node is already a dependency.
 import { createHash } from 'node:crypto';
 import { HttpError } from './http';
-import { explicitLunaIntent, isLunaModel, matchesModelIntent, isDeepWorkModel, isElevatedEffort, isExplicitOnlyModel, isModelPolicyCandidateAllowed, isNeonPinnedOnlyModel, isNonDefaultEffort, isOrdinaryWorkModel, isStrongModel, isThinkOnlyModel } from './model-policy';
+import { explicitLunaIntent, filterLatestModelGenerations, isLunaModel, matchesModelIntent, isDeepWorkModel, isElevatedEffort, isExplicitOnlyModel, isModelPolicyCandidateAllowed, isNeonPinnedOnlyModel, isNonDefaultEffort, isOrdinaryWorkModel, isStrongModel, isThinkOnlyModel } from './model-policy';
 import { allowsAstra, sessionPurpose, type SessionPurpose } from './session-purpose';
 import {modelConstraintsAllow,normalizeModelConstraint,type ModelConstraint} from './intake-model-constraints';
 
@@ -165,7 +165,7 @@ export function eligibleCandidates(policy: RoutingPolicy, input: PickInput): Can
     && (!input.effort || input.effort === candidate.effort));
   if (!candidates.length) throw new HttpError('model_policy_unavailable', 503);
 
-  return candidates;
+  return input.model ? candidates : filterLatestModelGenerations(candidates);
 }
 
 export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {

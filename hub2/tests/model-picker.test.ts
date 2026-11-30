@@ -685,7 +685,7 @@ test('ordinary default/fix/implement in both modes and quick/daily excludes Argo
   const result=buildRoutingPool(hydrogenFixture(),{interactive,purpose,tier});
   const models=result.options.map(row=>row.value.model);
   assert(models.includes('gemini-4-hydrogen-medium'));
-  assert(models.includes('gpt-6.1-sol'));
+  assert(models.includes('gpt-6.2-sol'));
   assert(!models.includes('glm-5.3-flash'),'No zai-central in the Hub picker');
   assert(!models.some(model=>/gemini-4-(?:argon|flash)/.test(model)));
   for(const draw of [0,.25,.5,.75,.999999])assert(!/gemini-4-(?:argon|flash)/.test(weightedChoice(result.options,()=>draw).model));
@@ -696,7 +696,7 @@ test('review/think/deep and explicit Sol/Fable/Argon preserve existing selection
   const models=buildRoutingPool(hydrogenFixture(),{interactive:false,...input}).options.map(row=>row.value.model);
   assert(models.includes('gemini-4-argon-medium'));
  }
- for(const model of ['gemini-4-argon-medium','antigravity-argon-medium','gpt-6.1-sol','fable']){
+ for(const model of ['gemini-4-argon-medium','antigravity-argon-medium','gpt-6.2-sol','fable']){
   const result=buildRoutingPool(hydrogenFixture(),{interactive:false,model});
   assert(result.options.every(row=>row.value.model===model||row.value.policy_id===model));
  }
@@ -1032,7 +1032,7 @@ test('deep tier falls back to strong medium routes when the high-effort account 
  for(const id of ['claude'])snapshot.accounts.set(id,{...snapshot.accounts.get(id)!,quota:{remaining:1,captured_at:snapshot.observed_at,valid_until:snapshot.observed_at+900000}});
  const result=buildRoutingPool(snapshot,{interactive:false,tier:'deep'});
  const models=new Set(result.options.map(row=>row.value.model));
- assert.deepEqual([...models].sort(),['gemini-4-argon-medium','gpt-6.1-sol']);
+ assert.deepEqual([...models].sort(),['gemini-4-argon-medium','gpt-6.2-sol']);
  assert(result.diagnostics.advisories!.some(row=>row.reason==='deep_prefers_high_effort'));
 });
 test('high effort never joins ordinary picks or plain --model opus, and stays opt-in by effort, policy id or deep tier',()=>{
@@ -1245,4 +1245,23 @@ test('intake d3258fcc: claude engine_auth_expired routes around claude and refus
   (err:any)=>err?.code==='engine_auth_expired'&&err?.status===503);
  const managed=await pickModelRouteDetailed(env,{interactive:false,engine:'claude',model:'opus',effort:'medium',managed_credential_label:'hub-claude'},()=>0);
  assert.equal(managed.route.policy_id,'claude-opus-medium');
+});
+
+test('model picker automatically prefers the latest generation per engine and family',async()=>{
+ const policy=[
+  {id:'codex-sol-61',engine:'codex',model:'gpt-6.1-sol',effort:'medium',account_id:'codex',weight:1,capabilities:[],enabled:true},
+  {id:'codex-sol-62',engine:'codex',model:'gpt-6.2-sol',effort:'medium',account_id:'codex',weight:1,capabilities:[],enabled:true},
+  {id:'glm-53',engine:'zcodex',model:'glm-5.3',effort:'medium',account_id:'zai-central',weight:1,capabilities:[],enabled:true},
+  {id:'glm-54',engine:'zcodex',model:'glm-5.4',effort:'medium',account_id:'zai-central',weight:1,capabilities:[],enabled:true},
+ ];
+ const env=poolEnv({codex:true,'zai-central':true},{codex:90,'zai-central':90},['codex','zcodex'],policy);
+ for(const draw of [0,0.5,0.99]){
+  const picked=await pickModelRouteDetailed(env,{interactive:false},()=>draw);
+  assert.ok(['gpt-6.2-sol','glm-5.4'].includes(picked.route.model),`unexpected older generation ${picked.route.model}`);
+  assert.ok(!picked.diagnostics.pool.some(row=>row.model==='gpt-6.1-sol'||row.model==='glm-5.3'));
+ }
+ const codexOnly=await pickModelRouteDetailed(env,{interactive:false,engine:'codex'},()=>0);
+ assert.equal(codexOnly.route.model,'gpt-6.2-sol');
+ const explicitOlder=await pickModelRouteDetailed(env,{interactive:false,model:'gpt-6.1-sol'},()=>0);
+ assert.equal(explicitOlder.route.model,'gpt-6.1-sol');
 });

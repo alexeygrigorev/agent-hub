@@ -13,7 +13,7 @@
     {
       "id": "codex-sol-medium",
       "engine": "codex",
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.2-sol",
       "effort": "medium",
       "account_id": "codex",
       "weight": 1,
