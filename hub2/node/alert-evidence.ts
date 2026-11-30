@@ -462,6 +462,8 @@ export class AlertEvidence implements CredentialMonitorEvidence {
   private constructor(private store: PrivateStore, readonly enrollment: Enrollment, private journal: Journal,
     private writer: SnapshotWriter | undefined, private readonly timeoutMs: number,
     private readonly loaded: Record<string, string>) { this.boot = store.boot; }
+  /** Own wait budget; the HTTP route backstop is derived from it (worker.ts). */
+  get budgetMs(): number { return this.timeoutMs; }
 
   static async load(directory: string, options: { loadedArtifacts: Record<string, string>; producer?: Producer; writer?: SnapshotWriter; timeoutMs?: number }) {
     const producer = options.producer ?? 'credential_monitor';

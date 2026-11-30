@@ -56,6 +56,9 @@ export interface CredentialMonitorEvidence {
   finish(identity: unknown, decision: 'alert' | 'observation' | null): Promise<void>;
   invalidate(reason?: EvidenceInvalidationReason): void;
   snapshot(nonce: string): Promise<JsonRecord>;
+  /** The observer's own fail-closed wait budget (ms). Routes bound their wait
+   * just above it so their backstop never fires before this own deadline. */
+  readonly budgetMs?: number;
 }
 
 export type PickerDiagnosticProducer = 'picker_excluded' | 'picker_quota_stale';

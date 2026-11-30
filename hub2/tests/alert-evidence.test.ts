@@ -25,6 +25,16 @@ function canonical(value: any): string {
   return JSON.stringify(value);
 }
 function privateJson(path: string, value: any) { writeFileSync(path, canonical(value) + '\n', { mode: 0o600 }); chmodSync(path, 0o600); }
+// Semantic contracts (decision/queue arithmetic, fencing, identity) must not
+// depend on a loaded runner meeting a wall-clock deadline: a scheduler or IO
+// stall past a budget makes fail-closed `unavailable` the CORRECT output, which
+// is indistinguishable from coverage loss. Every recurrence of flaky hub2
+// checks (#767, 78f5c2e8, 0738b762, intake 554a2e72) was a semantic fixture
+// running under a production-sized budget: 150 ms proof, the 250 ms route
+// backstop, or 2000 ms. Semantic fixtures use this budget instead; deadline
+// enforcement itself is proven by the held-writer tests, which do not depend on
+// load. The route backstop derives from it (worker.ts observerRouteCutoffMs).
+const SEMANTIC_BUDGET_MS = 30_000;
 // Only semantic fixtures omit fsync latency. The store still owns exclusive
 // record creation, immutable names and verification of every committed record.
 async function semanticWriter(value:any,handle:any){writeFileSync(handle.fd,canonical(value)+'\n');}
@@ -62,7 +72,7 @@ async function fixture(directory: string, options: any = {}) {
   }
   const loadedArtifacts = Object.fromEntries(artifacts.map(a=>[a.path,a.sha256]));
   const {AlertEvidence} = await import(pathToFileURL(join(installed,'node/alert-evidence.ts')).href);
-  const observer = await AlertEvidence.load(state,{loadedArtifacts,...options});
+  const observer = await AlertEvidence.load(state,{loadedArtifacts,timeoutMs:SEMANTIC_BUDGET_MS,...options});
   const {default:worker} = await import(pathToFileURL(join(installed,'src/worker.ts')).href);
   const policy=JSON.parse(readFileSync(join(ROOT,'config/model-policy.json'),'utf8'));
   const candidates=policy.candidates.filter((row:any)=>['codex-sol-medium','claude-sonnet-medium'].includes(row.id));
@@ -87,11 +97,14 @@ async function fixture(directory: string, options: any = {}) {
     {method,headers:{Authorization:'Bearer '+TOKEN}}),env);
   return {observer,worker,env,post,sample,state,installed,loadedArtifacts,source_id,model};
 }
-async function serverMode(directory:string,fail:boolean,port=0,producer='credential_monitor') {
+type ServerMode='good'|'fail'|'production';
+async function serverMode(directory:string,mode:ServerMode,port=0,producer='credential_monitor') {
   // These HTTP/aggregate fixtures test transport and decision semantics, not
   // host fsync latency. Dedicated default-writer tests exercise real durability.
-  const f=await fixture(directory,fail?{producer,writer:async()=>{throw new Error('synthetic write fault');}}:
-    {producer,timeoutMs:2000,writer:semanticWriter});
+  // 'production' keeps the production 150 ms proof budget (TIMEOUT_MS); it is
+  // only the loaded-runner control, never a semantic fixture.
+  const f=await fixture(directory,mode==='fail'?{producer,timeoutMs:SEMANTIC_BUDGET_MS,writer:async()=>{throw new Error('synthetic write fault');}}:
+    {producer,timeoutMs:mode==='production'?150:SEMANTIC_BUDGET_MS,writer:semanticWriter});
   const server=createServer(async(req,res)=>{
     if(req.url==='/__fixture/idle'){await (f.observer as any).queue;res.writeHead(200);res.end('{}');return;}
     if(req.url==='/__fixture/stale'){f.model.stale=true;f.model.unhealthy=false;res.writeHead(200);res.end('{}');return;}
@@ -104,8 +117,8 @@ async function serverMode(directory:string,fail:boolean,port=0,producer='credent
   server.listen(port,'127.0.0.1',()=>console.log(JSON.stringify({port:(server.address() as any).port,source_id:f.source_id,release_sha:RELEASE,producer})));
   process.on('SIGTERM',()=>server.close(()=>process.exit(0)));
 }
-async function startServerChild(directory:string,fail=false) {
-  const child=spawn(process.execPath,['--experimental-transform-types',SELF,'--fixture-server',directory,fail?'fail':'good'],{stdio:['ignore','pipe','pipe'],env:syntheticEnvironment(directory)});
+async function startServerChild(directory:string,fail=false,mode:ServerMode=fail?'fail':'good',extra:NodeJS.ProcessEnv={}) {
+  const child=spawn(process.execPath,['--experimental-transform-types',SELF,'--fixture-server',directory,mode],{stdio:['ignore','pipe','pipe'],env:{...syntheticEnvironment(directory),...extra}});
   let log='',errors='';child.stderr!.on('data',b=>errors+=b);
   const info=await new Promise<any>((resolveInfo,reject)=>{
     const timer=setTimeout(()=>{child.kill('SIGKILL');reject(new Error('fixture startup timed out '+errors));},6000);
@@ -766,7 +779,7 @@ async function defineTests() {
   });
   test('persist diagnostics never overwrite earlier faults and leave healthy seventeen bytes unchanged',async t=>{
     const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
-    const f=await fixture(directory,{producer:'picker_excluded',timeoutMs:2000,writer:semanticWriter});t.after(()=>f.observer.close());
+    const f=await fixture(directory,{producer:'picker_excluded',timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});t.after(()=>f.observer.close());
     const healthy=await f.observer.snapshot(NONCE);assert.equal(Object.keys(healthy).length,17);
     assert.deepEqual(Object.keys(healthy).filter(key=>key.startsWith('unavailable')),[]);
     const before=JSON.stringify(healthy),again=await f.observer.snapshot(NONCE);again.observed_at_ms=healthy.observed_at_ms;
@@ -779,7 +792,7 @@ async function defineTests() {
     const first=await f.observer.snapshot(NONCE);assert.equal(first.unavailable_reason,'picker_pool_failed');
     assert.ok(!('unavailable_persist_stage' in first));assert.ok(!('unavailable_persist_error' in first));
     const fallbackDirectory=temp();t.after(()=>rmSync(fallbackDirectory,{recursive:true,force:true}));
-    const fallback=await fixture(fallbackDirectory,{timeoutMs:2000,writer:semanticWriter});t.after(()=>fallback.observer.close());
+    const fallback=await fixture(fallbackDirectory,{timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});t.after(()=>fallback.observer.close());
     fallback.observer.invalidate('persist_failed');const unspecified=await fallback.observer.snapshot(NONCE);
     assert.equal(unspecified.unavailable_persist_stage,'unspecified');assert.equal(unspecified.unavailable_persist_error,'opaque');
   });
@@ -790,7 +803,7 @@ async function defineTests() {
       'snapshot_route_timeout','snapshot_route_rejected','dry_run_begin_failed','dry_run_finish_timeout','dry_run_finish_failed'];
     for(const reason of reasons){
       const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
-      const f=await fixture(directory,{producer:'picker_excluded',timeoutMs:2000,writer:semanticWriter});t.after(()=>f.observer.close());
+      const f=await fixture(directory,{producer:'picker_excluded',timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});t.after(()=>f.observer.close());
       const healthy=await f.observer.snapshot(NONCE);assert.equal(healthy.complete,true);assert.equal(Object.keys(healthy).length,17);
       f.observer.invalidate(reason);const first=await f.observer.snapshot(NONCE);
       assert.equal(first.unavailable_reason,reason);assert.equal(first.unavailable_phase,'runtime');assert.equal(first.available,false);
@@ -800,8 +813,8 @@ async function defineTests() {
   });
   test('first fault shared predecision pool failure poisons both real witnesses without changing business error',async t=>{
     const first=temp(),second=temp();t.after(()=>{rmSync(first,{recursive:true,force:true});rmSync(second,{recursive:true,force:true});});
-    const e=await fixture(first,{producer:'picker_excluded',timeoutMs:2000,writer:semanticWriter});
-    const q=await fixture(second,{producer:'picker_quota_stale',timeoutMs:2000,writer:semanticWriter});
+    const e=await fixture(first,{producer:'picker_excluded',timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});
+    const q=await fixture(second,{producer:'picker_quota_stale',timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});
     t.after(()=>e.observer.close());t.after(()=>q.observer.close());
     e.env.PICKER_DIAGNOSTIC_EVIDENCE.picker_quota_stale=q.observer;
     e.env.MACHINES={idFromName:(id:string)=>id,get:()=>({fetch:async()=>Response.json({connected:false,engines:[]})})};
@@ -814,7 +827,7 @@ async function defineTests() {
   test('first fault real snapshot routes distinguish rejected promise from original deadline',async t=>{
     for(const producer of ['credential_monitor','picker_excluded'])for(const mode of ['rejected','timeout']){
       const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
-      const f=await fixture(directory,{producer,timeoutMs:2000,writer:semanticWriter});t.after(()=>f.observer.close());
+      const f=await fixture(directory,{producer,timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});t.after(()=>f.observer.close());
       let reason:string|undefined;
       const observer={begin:()=>1,finish:async()=>{},invalidate:(value:string)=>{reason??=value;},snapshot:async()=>{
         if(reason)return {kind:'hub_alert_evidence_unavailable_v1',available:false,reason:'coverage_unknown',nonce:NONCE,
@@ -832,7 +845,7 @@ async function defineTests() {
   test('first fault dry run observer errors retain primary response with bounded stage reasons',async t=>{
     for(const mode of ['begin','sync_finish','async_finish','timeout']){
       const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
-      const f=await fixture(directory,{timeoutMs:2000,writer:semanticWriter});t.after(()=>f.observer.close());f.model.unhealthy=false;
+      const f=await fixture(directory,{timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});t.after(()=>f.observer.close());f.model.unhealthy=false;
       let reason:string|undefined,finishes=0;
       f.env.CREDENTIAL_MONITOR_EVIDENCE={begin:()=>{if(mode==='begin')throw new Error('TOKEN=synthetic-begin');return 1;},
         finish:()=>{finishes++;if(mode==='sync_finish')throw new Error('TOKEN=synthetic-finish');
@@ -847,7 +860,7 @@ async function defineTests() {
   test('unavailable reason: first runtime fault is closed, sticky and never changes healthy shape',async t=>{
     for(const producer of ['credential_monitor','picker_excluded']){
       const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
-      const f=await fixture(directory,{producer,timeoutMs:2000,writer:semanticWriter});t.after(()=>f.observer.close());
+      const f=await fixture(directory,{producer,timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});t.after(()=>f.observer.close());
       const healthy=await f.observer.snapshot(NONCE);
       assert.equal(healthy.complete,true);assert.equal(Object.keys(healthy).length,17);
       assert.ok(!('unavailable_phase' in healthy));assert.ok(!('unavailable_reason' in healthy));
@@ -889,7 +902,7 @@ async function defineTests() {
   test('diagnostic authorities observe real picker decisions without a marked monitor POST or redraw',async t=>{
     for(const producer of ['picker_excluded','picker_quota_stale']){
       const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
-      const f=await fixture(directory,{producer,timeoutMs:2000,writer:semanticWriter});t.after(()=>f.observer.close());
+      const f=await fixture(directory,{producer,timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});t.after(()=>f.observer.close());
       f.model.stale=producer==='picker_quota_stale';
       const primary=await f.post(false);assert.equal(primary.status,200);
       const body=await primary.json() as any;
@@ -912,7 +925,7 @@ async function defineTests() {
   });
   test('diagnostic excluded counter follows console exclusions, not monitor advisory projection',async t=>{
     const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
-    const f=await fixture(directory,{producer:'picker_excluded',timeoutMs:2000,writer:semanticWriter});t.after(()=>f.observer.close());
+    const f=await fixture(directory,{producer:'picker_excluded',timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});t.after(()=>f.observer.close());
     f.model.excludeOne=false; // All unusable credentials use the existing advisory fallback.
     const body=await (await f.post(false)).json() as any;assert.ok(body.excluded.length>0);
     await (f.observer as any).queue;
@@ -954,7 +967,7 @@ async function defineTests() {
   });
   test('diagnostic decisions remain counted when selection fails after the console decisions',async t=>{
     const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
-    const f=await fixture(directory,{producer:'picker_excluded',timeoutMs:2000,writer:semanticWriter});t.after(()=>f.observer.close());
+    const f=await fixture(directory,{producer:'picker_excluded',timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});t.after(()=>f.observer.close());
     const {pickModelRouteDetailed}=await import(pathToFileURL(join(f.installed,'src/model-picker.ts')).href);
     await assert.rejects(pickModelRouteDetailed(f.env,{},()=>{throw new Error('synthetic post-decision failure');}),/post-decision/);
     await (f.observer as any).queue;
@@ -962,7 +975,7 @@ async function defineTests() {
   });
   test('diagnostic inflight calls, nonce authorization and missing configuration remain explicit',async t=>{
     const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
-    const f=await fixture(directory,{producer:'picker_excluded',timeoutMs:2000,writer:semanticWriter});t.after(()=>f.observer.close());
+    const f=await fixture(directory,{producer:'picker_excluded',timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});t.after(()=>f.observer.close());
     let release!:()=>void,entered!:()=>void;const gate=new Promise<void>(yes=>release=yes),started=new Promise<void>(yes=>entered=yes);
     f.model.beforeRead=async()=>{entered();await gate;};t.after(()=>release());
     const request=f.post(false);await started;
@@ -979,13 +992,13 @@ async function defineTests() {
   });
   test('diagnostic enrollment identity, five loaded artifacts, immutable history and restart fencing',async t=>{
     const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
-    const f=await fixture(directory,{producer:'picker_excluded',timeoutMs:2000,writer:semanticWriter});
+    const f=await fixture(directory,{producer:'picker_excluded',timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});
     await f.post(false);await (f.observer as any).queue;
     const before=await f.observer.snapshot(NONCE);assert.equal(before.complete,true);
     const {AlertEvidence}=await import(pathToFileURL(join(f.installed,'node/alert-evidence.ts')).href);
     await f.observer.close();
     // Same immutable state, new incarnation: never continuity across restarts.
-    const again=await AlertEvidence.load(f.state,{producer:'picker_excluded',loadedArtifacts:f.loadedArtifacts,timeoutMs:2000});
+    const again=await AlertEvidence.load(f.state,{producer:'picker_excluded',loadedArtifacts:f.loadedArtifacts,timeoutMs:SEMANTIC_BUDGET_MS});
     t.after(()=>again.close());const after=await again.snapshot(NONCE);assert.equal(after.complete,true);assert.notEqual(after.epoch,before.epoch);
     await assert.rejects(AlertEvidence.load(f.state,{producer:'picker_quota_stale',loadedArtifacts:f.loadedArtifacts}),/unavailable/);
     await assert.rejects(AlertEvidence.load(f.state,{loadedArtifacts:f.loadedArtifacts}),/unavailable/);
@@ -998,7 +1011,7 @@ async function defineTests() {
     const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
     // Decision/queue semantics use a deterministic writer; real durability is
     // exercised separately without assuming a 200 HTTP receipt means fsync.
-    const f=await fixture(directory,{timeoutMs:2000,writer:semanticWriter});t.after(()=>f.observer.close());
+    const f=await fixture(directory,{timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});t.after(()=>f.observer.close());
     const plain=await (await f.post(false)).json() as any;
     const marked=await (await f.post()).json() as any;
     assert.ok(marked.excluded.length>0);assert.deepEqual(marked.excluded,plain.excluded);
@@ -1023,7 +1036,7 @@ async function defineTests() {
   test('canonical corruption before a marked POST cannot heal the persisted journal',async t=>{
     for (const corruption of ['empty','source','stale','prior']) {
       const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
-      const f=await fixture(directory,{timeoutMs:2000});t.after(()=>f.observer.close());
+      const f=await fixture(directory,{timeoutMs:SEMANTIC_BUDGET_MS});t.after(()=>f.observer.close());
       // A successful fail-open HTTP receipt is not a durability barrier. Use
       // the actual writer directly with a fixture IO budget, then require a
       // complete idle snapshot before injecting independent corruption.
@@ -1152,17 +1165,56 @@ async function defineTests() {
     assert.equal(code,0,output);
     assert.match(output,/^ℹ pass 2$/m,output);assert.match(output,/^ℹ fail 0$/m,output);
   });
+  test('route backstop outlasts the observer own budget; production stays 250 ms',async()=>{
+    const {observerRouteCutoffMs}=await import(pathToFileURL(join(ROOT,'hub2/src/worker.ts')).href);
+    assert.equal(observerRouteCutoffMs(undefined),250);
+    assert.equal(observerRouteCutoffMs({budgetMs:150}),250,'production 150 ms proof budget');
+    assert.equal(observerRouteCutoffMs({budgetMs:2000}),2100);
+    for(const budgetMs of [0,-1,NaN,Infinity,60_001,'2000',null])assert.equal(observerRouteCutoffMs({budgetMs}),250,String(budgetMs));
+    assert.equal(observerRouteCutoffMs({get budgetMs(){throw new Error('hostile getter');}}),250);
+  });
+  test('loaded-runner regression: semantic contracts hold through a stall past every production budget (intake 554a2e72)',{timeout:600000},async t=>{
+    // Re-run the tests that failed on contabo-b-hub-2 (run 46330904161) in a
+    // child whose every fs/promises and FileHandle call, in EVERY descendant
+    // (fixture servers, Python suites and their Node children, via
+    // NODE_OPTIONS), first waits STALL ms. One fresh proof then needs far more
+    // than the 150 ms proof budget and 250 ms route backstop, and the
+    // 128-record verification more than the old 2000 ms fixture budget. Before
+    // the fix all four failed deterministically with dry_run_finish_timeout or
+    // persist_failed/deadline, exactly as on the runner.
+    const STALL='20',preload=pathToFileURL(join(ROOT,'hub2/tests/fs-latency.mjs')).href;
+    const stalled={TEST_FS_LATENCY_MS:STALL,NODE_OPTIONS:[process.env.NODE_OPTIONS,'--import='+preload].filter(Boolean).join(' ')};
+    // Control: the same stall really defeats a production-budget observer. It
+    // must fail closed with its OWN deadline (not a route invalidation), so the
+    // guard cannot pass merely because the stall stopped biting.
+    const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
+    const control=await startServerChild(directory,false,'production',stalled);t.after(()=>stop(control.child));
+    const headers={Authorization:'Bearer '+TOKEN};
+    const refused=await (await fetch(control.base+'/api/model-picker/credential-monitor-evidence?nonce='+NONCE,{headers})).json() as any;
+    assert.equal(refused.available,false,JSON.stringify(refused));
+    assert.equal(refused.unavailable_reason,'persist_failed',JSON.stringify(refused));
+    assert.equal(refused.unavailable_persist_error,'deadline',JSON.stringify(refused));
+    const child=spawn(process.execPath,['--experimental-transform-types','--test',
+      '--test-name-pattern=^(inflight and concurrent requests|128-request prefix rolls|live HTTP response succeeds|required Node24 lane executes)',SELF],
+      {cwd:ROOT,env:{...Object.fromEntries(Object.entries(process.env).filter(([key])=>key!=='NODE_TEST_CONTEXT')),...stalled},stdio:['ignore','pipe','pipe']});
+    let output='';child.stdout!.on('data',b=>output+=b);child.stderr!.on('data',b=>output+=b);
+    const code=await new Promise<number|null>((yes,no)=>{
+      const timer=setTimeout(()=>{child.kill('SIGTERM');no(new Error('loaded-runner regression timed out '+output));},540000);
+      child.once('error',error=>{clearTimeout(timer);no(error);});child.once('exit',code=>{clearTimeout(timer);yes(code);});});
+    assert.equal(code,0,output);
+    assert.match(output,/^ℹ pass 4$/m,output);assert.match(output,/^ℹ fail 0$/m,output);
+  });
   test('inflight and concurrent requests cannot yield a complete nonce barrier',async t=>{
     const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
     // Decision/queue semantics use a deterministic writer; real durability is
     // exercised separately without assuming a 200 HTTP receipt means fsync.
-    const f=await fixture(directory,{timeoutMs:2000,writer:semanticWriter});t.after(()=>f.observer.close());
+    const f=await fixture(directory,{timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});t.after(()=>f.observer.close());
     const identity=f.observer.begin();
     assert.equal((await f.observer.snapshot(NONCE)).available,false);
     await f.observer.finish(identity,'observation');
     await Promise.all([f.post(),f.post(),f.post()]);
     const proof=await (await f.sample()).json() as any;
-    assert.equal(proof.complete,true);assert.equal(proof.started_total,4);assert.equal(proof.finished_total,4);assert.equal(proof.occurrence_count,3);
+    assert.equal(proof.complete,true,JSON.stringify(proof));assert.equal(proof.started_total,4);assert.equal(proof.finished_total,4);assert.equal(proof.occurrence_count,3);
   });
   test('auth, method and nonce fences do not create producer observations',async t=>{
     const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
@@ -1187,12 +1239,12 @@ async function defineTests() {
   test('128-request prefix rolls forward without evicting historical evidence',async t=>{
     const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
     let journal='';
-    const f=await fixture(directory,{timeoutMs:2000,writer:semanticWriter});t.after(()=>f.observer.close());
+    const f=await fixture(directory,{timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});t.after(()=>f.observer.close());
     journal=join(f.state,'journal.json');
     for(let n=0;n<128;n++){const identity=f.observer.begin();await f.observer.finish(identity,'observation');}
-    const before=await f.observer.snapshot(NONCE);assert.equal(before.complete,true);assert.equal(before.started_total,128);
+    const before=await f.observer.snapshot(NONCE);assert.equal(before.complete,true,JSON.stringify(before));assert.equal(before.started_total,128);
     const next=f.observer.begin();assert.notEqual(next,null);await f.observer.finish(next,'observation');
-    const after=await f.observer.snapshot(NONCE);assert.equal(after.complete,true);assert.equal(after.started_total,129);
+    const after=await f.observer.snapshot(NONCE);assert.equal(after.complete,true,JSON.stringify(after));assert.equal(after.started_total,129);
     assert.equal(after.epoch,before.epoch,'rolling storage never resets the interval');
     assert.equal((await f.post()).status,200);await (f.observer as any).queue;
     assert.equal(JSON.parse(readFileSync(journal,'utf8')).started_total,0);
@@ -1222,7 +1274,7 @@ async function defineTests() {
   test('immutable snapshot identity and exclusive names cannot be replaced or healed',async t=>{
     for(const fault of ['symlink','hardlink','mode','missing','collision']){
       const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
-      const f=await fixture(directory,{timeoutMs:2000,writer:semanticWriter});t.after(()=>f.observer.close());
+      const f=await fixture(directory,{timeoutMs:SEMANTIC_BUDGET_MS,writer:semanticWriter});t.after(()=>f.observer.close());
       const {symlinkSync,linkSync}=await import('node:fs');
       if(fault==='collision'){
         const record=join(f.state,`snapshot-${f.observer.boot}-1.json`);privateJson(record,{});
@@ -1260,13 +1312,13 @@ async function defineTests() {
     const one=await startServerChild(directory,true);t.after(()=>stop(one.child));
     const headers={Authorization:'Bearer '+TOKEN,'X-Hub-Alert-Producer':'credential_monitor','Content-Type':'application/json'};
     const before=await (await fetch(one.base+'/api/model-picker/credential-monitor-evidence?nonce='+NONCE,{headers})).json() as any;
-    assert.equal(before.complete,true);
+    assert.equal(before.complete,true,JSON.stringify(before));
     const response=await fetch(one.base+'/api/model-picker/pick',{method:'POST',headers,body:'{}'});
     assert.equal(response.status,200);assert.ok((await response.json() as any).excluded.length);
     await stop(one.child,'SIGKILL');
     const two=await startServerChild(directory);t.after(()=>stop(two.child));
     const after=await (await fetch(two.base+'/api/model-picker/credential-monitor-evidence?nonce='+NONCE,{headers})).json() as any;
-    assert.equal(after.complete,true);assert.notEqual(before.controller_id,after.controller_id);assert.notEqual(before.epoch,after.epoch);
+    assert.equal(after.complete,true,JSON.stringify(after));assert.notEqual(before.controller_id,after.controller_id);assert.notEqual(before.epoch,after.epoch);
     // An acceptance interval cannot substitute this new epoch for its baseline.
   });
   test('required Node24 lane executes both targeted Python ingress/evidence suites',async()=>{
@@ -1392,5 +1444,5 @@ async function defineTests() {
   });
 }
 if(process.argv.includes('--fixture-server')){
-  const index=process.argv.indexOf('--fixture-server');await serverMode(resolve(process.argv[index+1]),process.argv[index+2]==='fail',Number(process.argv[index+3] || 0),process.argv[index+4] || 'credential_monitor');
+  const index=process.argv.indexOf('--fixture-server');await serverMode(resolve(process.argv[index+1]),process.argv[index+2] as ServerMode,Number(process.argv[index+3] || 0),process.argv[index+4] || 'credential_monitor');
 }else {await import('./alert-evidence-capacity.test.ts');await defineTests();}
