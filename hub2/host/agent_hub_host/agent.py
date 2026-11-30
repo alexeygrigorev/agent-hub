@@ -1272,6 +1272,12 @@ class Bridge:
             code = native_returncode(exit_info)
             if code is None:
                 continue
+            if self._stop_in_flight(row['session_id']):
+                # The signal that implements an in-flight STOP ends the workload. Its exit
+                # receipt must not overtake the STOP ACK in the outbox: the server refuses a
+                # STOP ACK for a session already finished (409 stale_command) and the stop
+                # would stay pending. The next sweep reports the exit once the ACK is journaled.
+                continue
             launcher_state = (
                 "retired-finished" if not workspace_available or native.get("retirement") == "verified_origin"
                 else self.launcher.finalize(row["native_id"], {"tag": row["tag"], "workspace": row["workspace"]})
@@ -1520,6 +1526,28 @@ class Bridge:
             return {**metadata,'error':reason,'reason':reason}
 
     def command(self, command):
+        """Run one server command; a STOP marks its session in flight until its ACK is journaled."""
+        session = command.get('session_id') if command.get('kind') == 'stop' else None
+        if not isinstance(session, str):
+            return self._run_command(command)
+        with self._stop_inflight_lock:
+            counts = self.__dict__.setdefault('_stop_inflight', {})
+            counts[session] = counts.get(session, 0) + 1
+        try:
+            return self._run_command(command)
+        finally:
+            with self._stop_inflight_lock:
+                counts[session] -= 1
+                if not counts[session]:
+                    del counts[session]
+
+    _stop_inflight_lock = threading.Lock()
+
+    def _stop_in_flight(self, session_id):
+        with self._stop_inflight_lock:
+            return self.__dict__.get('_stop_inflight', {}).get(session_id, 0) > 0
+
+    def _run_command(self, command):
         if command.get("target_kind") == "native":
             return self.native_command(command)
         identity = command.get("id")
