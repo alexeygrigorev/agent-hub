@@ -161,8 +161,27 @@ class ImplementWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.git(wt, 'rev-parse', 'HEAD'), expected)
         self.assertEqual((wt / 'tracked').read_text(), 'master')
 
-    def test_detached_intake_worktree_uses_enrolled_root_without_nested_worktree(self):
-        wt = prepare_workspace(self.shared, 'implement', 'intake-detached', 'org/repo', intake_worktree='detached')
+    def test_detached_start_creates_fresh_worktree_from_origin_main(self):
+        (self.seed / 'tracked').write_text('fresh-main')
+        self.git(self.seed, 'commit', '-am', 'advance origin')
+        self.git(self.seed, 'push', 'origin', 'main')
+        expected = self.git(self.seed, 'rev-parse', 'HEAD')
+        wt = prepare_workspace(self.shared, 'implement', 'intake-detached', 'org/repo',
+                               intake_worktree='detached', launch_key='session-a')
+        self.assertNotEqual(wt, self.shared.resolve())
+        self.assertEqual(self.git(wt, 'rev-parse', 'HEAD'), expected)
+        self.assertEqual(self.git(wt, 'branch', '--show-current'), '')
+        self.assertEqual(self.git(self.shared, 'branch', '--show-current'), 'old-merged-feature')
+        # Replay of the same launch reuses its own worktree; another launch gets a new one.
+        self.assertEqual(prepare_workspace(self.shared, 'implement', 'intake-detached', 'org/repo',
+                                           intake_worktree='detached', launch_key='session-a'), wt)
+        other = prepare_workspace(wt, 'implement', 'intake-detached', 'org/repo',
+                                  intake_worktree='detached', launch_key='session-b')
+        self.assertNotIn(other, {wt, self.shared.resolve()})
+        self.assertEqual(self.git(other, 'rev-parse', 'HEAD'), expected)
+
+    def test_exact_cwd_runs_in_that_directory_without_nested_worktree(self):
+        wt = prepare_workspace(self.shared, 'implement', 'intake-cwd', 'org/repo', exact_cwd=True)
         self.assertEqual(wt, self.shared.resolve())
         self.assertFalse((self.shared / '.local' / 'hub-worktrees').exists())
 

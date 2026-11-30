@@ -747,6 +747,8 @@ class Bridge:
                 session_is_dead=self.is_session_dead,
                 allowed_roots=self.roots,
                 intake_worktree=offer['launch'].get('intake_worktree'),
+                exact_cwd=offer['launch'].get('exact_cwd') is True,
+                launch_key=offer.get('session_id'),
             )
         launch['workspace'] = str(workspace)
         requested_workspace = offer['launch']['workspace']

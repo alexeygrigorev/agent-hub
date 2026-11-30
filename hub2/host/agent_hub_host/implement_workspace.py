@@ -656,11 +656,49 @@ def _discard_retired_husk(root, target):
     return True
 
 
-def prepare_workspace(workspace, purpose, intake_id, project_id, *, session_is_dead=None, allowed_roots=None, intake_worktree=None):
+def _prepare_detached_worktree(root, launch_key):
+    """Create (or reuse this launch's own) detached worktree at fresh origin/<default>.
+
+    Never returns `root` itself or any worktree this launch did not create.
+    """
+    if _is_plain_directory(root):
+        raise ValueError('detached_worktree_requires_git_repository')
+    digest = hashlib.sha256(str(launch_key).encode()).hexdigest()[:24]
+    directory = root / '.local' / 'hub-worktrees'
+    target = directory / ('detached-' + digest)
+    with _LOCK, _repository_lock(root):
+        if target.is_symlink():
+            raise ValueError(f'implement_worktree_path_untrusted worktree={target}')
+        if target.exists():
+            # Idempotent replay of the same launch only: must be a detached worktree of its own.
+            if (Path(_git(target, 'rev-parse', '--show-toplevel')).resolve() != target.resolve()
+                    or _symbolic_head(target) is not None):
+                raise ValueError(f'implement_worktree_owner_conflict worktree={target}')
+            return target.resolve()
+        if not directory.resolve().parent.parent.samefile(root):
+            raise ValueError(f'implement_worktree_path_untrusted worktree={directory}')
+        directory.mkdir(parents=True, exist_ok=True)
+        default_branch = _default_origin_branch(root)
+        _git(root, 'fetch', '--no-tags', 'origin',
+             f'+refs/heads/{default_branch}:refs/remotes/origin/{default_branch}')
+        base = _git(root, 'rev-parse', '--verify', f'refs/remotes/origin/{default_branch}^{{commit}}')
+        _git(root, 'worktree', 'add', '--detach', str(target), base)
+        if _git(target, 'rev-parse', 'HEAD') != base or _symbolic_head(target) is not None:
+            raise ValueError('implement_worktree_branch_changed')
+        return target.resolve()
+
+
+def prepare_workspace(workspace, purpose, intake_id, project_id, *, session_is_dead=None, allowed_roots=None,
+                      intake_worktree=None, exact_cwd=False, launch_key=None):
     """A bound continuation preserves all commits and dirty files, even offline."""
     root = Path(workspace).resolve(strict=True)
-    if purpose in {'review', 'think'} or intake_worktree == 'detached':
+    if exact_cwd or purpose in {'review', 'think'}:
+        # An explicit --cwd is the directory the operator chose: run exactly there.
         return root
+    if intake_worktree == 'detached':
+        if not launch_key:
+            raise ValueError('detached_worktree_requires_launch_key')
+        return _prepare_detached_worktree(root, launch_key)
     if purpose not in {None, 'implement', 'fix'}:
         raise ValueError('invalid_session_purpose')
     identity, digest, ref = _identity_and_ref(intake_id, project_id)
