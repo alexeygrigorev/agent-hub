@@ -194,3 +194,14 @@ test('repo-less scratch sessions use hub/scratch without requiring a registered 
   assert.equal(bad.status, 400);
   assert.equal(((await bad.json()) as any).error, 'invalid_workspace');
 });
+
+test('--cwd is forwarded as exact_cwd so the host never nests a worktree under it; label starts are not exact', async () => {
+  const f = fixture();
+  assert.equal((await f.start({ repo: 'org/app', cwd: '/home/user/work/2026-11-30-task' })).status, 201);
+  assert.equal(f.projectCalls.find(c => c.path.endsWith('/start'))!.body.exact_cwd, true);
+  const g = fixture();
+  assert.equal((await g.start({ repo: 'org/app', intake_worktree: 'detached' })).status, 201);
+  const body = g.projectCalls.find(c => c.path.endsWith('/start'))!.body;
+  assert.equal(body.exact_cwd, undefined);
+  assert.equal(body.intake_worktree, 'detached');
+});

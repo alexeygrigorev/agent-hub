@@ -885,6 +885,8 @@ export class ProjectDO {
     const intakeWorktree = body.intake_worktree === undefined ? undefined : body.intake_worktree;
     if (intakeWorktree !== undefined && intakeWorktree !== 'detached' && intakeWorktree !== 'successor')
       return error('invalid_intake_worktree', 400);
+    if (body.exact_cwd !== undefined && typeof body.exact_cwd !== 'boolean') return error('invalid_exact_cwd', 400);
+    const exactCwd = body.exact_cwd === true;
     if(verificationOf!==undefined&&purpose!=='review')return error('verification_purpose_required',400);
     const reasonInput = body.override_reason === undefined ? body.reason : body.override_reason;
     const prompt = typeof body.prompt === 'string' ? body.prompt : intake.text;
@@ -1103,6 +1105,7 @@ export class ProjectDO {
       prompt, interactive, purpose, with_goal:withGoal, timeout_seconds: Number(timeoutSeconds), start_deadline_at: Date.now()+120_000,
       ...(orchestrator ? { orchestrator: true } : {}),
       ...(intakeWorktree !== undefined ? { intake_worktree: intakeWorktree } : {}),
+      ...(exactCwd ? { exact_cwd: true } : {}),
       ...(route.engine.toLowerCase() === 'shell' ? { shell_reason: overrideReason, ...(interactive && actor ? { shell_actor_id: actor.id } : {}) } : {}),
       ...(managedLabel!==undefined?{managed_credential_label:managedLabel}:{}),
     };

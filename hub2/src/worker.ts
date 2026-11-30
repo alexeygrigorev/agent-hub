@@ -917,6 +917,8 @@ async function startSession(request: Request, env: Hub2Env, actor: Actor): Promi
     ...(text('tier') ? { tier: text('tier') } : {}),
     ...(text('engine_override_reason') ? { override_reason: text('engine_override_reason') } : {}),
     ...(intakeWorktree ? { intake_worktree: intakeWorktree } : {}),
+    // An explicit --cwd is the exact directory to run in: the host must not nest a worktree under it.
+    ...(cwd !== undefined && !isScratch ? { exact_cwd: true } : {}),
     ...(requiredCapabilities ? { required_capabilities: requiredCapabilities } : {}),
   };
   const started = await call(`/api/intakes/${encodeURIComponent(intakeId)}/start`, start);
