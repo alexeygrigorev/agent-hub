@@ -123,7 +123,8 @@ const ENGINE_LOGIN_TTL_MS = 10 * 60_000;
 // loud-backlog thresholds, and retention of saved idempotency rows.
 const ONCALL_QUEUE_LIMIT = 5000;
 const ONCALL_BACKLOG_ALERT_PENDING = 50;
-const ONCALL_BACKLOG_ALERT_AGE_MS = 15 * 60_000;
+const ONCALL_BACKLOG_ALERT_AGE_MS = 10 * 60_000;
+const ONCALL_POLLER_STALE_MS = 5 * 60_000;
 const ONCALL_SAVED_RETENTION_MS = 30 * 24 * 3_600_000;
 
 type PairingRow = { id: string; machine_id: string; alias: string; code_hash: string; scopes_json: string; expires_at: number; used_at: number | null };
@@ -183,6 +184,7 @@ export class ControlDO {
       if (url.pathname === '/_oncall/config' && request.method === 'POST') return await this.configureOncall(request);
       if (url.pathname === '/_oncall/ingest' && request.method === 'POST') return await this.ingestOncall(request);
       if (url.pathname === '/_oncall/offers' && request.method === 'GET') return await this.oncallOffers(request);
+      if (url.pathname === '/_oncall/health' && request.method === 'GET') return await this.oncallHealth(request);
       const oncallDelivery = url.pathname.match(/^\/_oncall\/deliveries\/([0-9a-f-]{36})\/(ack|nack)$/i);
       if (oncallDelivery && request.method === 'POST')
         return await this.finishOncallDelivery(request, oncallDelivery[1], oncallDelivery[2] as 'ack' | 'nack');
@@ -1033,9 +1035,33 @@ export class ControlDO {
     console.error('[hub2] ONCALL_BACKLOG alert=dev@dtcdev.click', JSON.stringify({ ...backlog, limit: ONCALL_QUEUE_LIMIT }));
   }
 
+  /** Drain health for an external watchdog (Dapier): queue age and the host
+   * poller's last poll. Counts and ages only, never mail content. Either the
+   * ingest or the poll credential may read it. */
+  private async oncallHealth(request: Request): Promise<Response> {
+    if (!(await this.oncallAuthorized(request, 'ingest_token_hash')) &&
+        !(await this.oncallAuthorized(request, 'poll_token_hash'))) return error('unauthorized', 401);
+    const now = Date.now();
+    const { pending, oldest } = this.oncallBacklog();
+    const last = await this.ctx.storage.get('oncall_last_poll_at');
+    const lastPoll = typeof last === 'number' ? last : null;
+    const oldestPendingMs = oldest === null ? 0 : now - oldest;
+    const pollAgeMs = lastPoll === null ? null : now - lastPoll;
+    const problems: string[] = [];
+    if (oldest !== null && oldestPendingMs >= ONCALL_BACKLOG_ALERT_AGE_MS) problems.push('backlog_stale');
+    if (pollAgeMs === null || pollAgeMs >= ONCALL_POLLER_STALE_MS) problems.push('poller_stale');
+    return json({
+      healthy: problems.length === 0, problems, pending, oldest_pending_ms: oldestPendingMs,
+      last_poll_at: lastPoll, poll_age_ms: pollAgeMs,
+      thresholds: { backlog_age_ms: ONCALL_BACKLOG_ALERT_AGE_MS, poller_stale_ms: ONCALL_POLLER_STALE_MS },
+    });
+  }
+
   private async oncallOffers(request: Request): Promise<Response> {
     if (!(await this.oncallAuthorized(request, 'poll_token_hash'))) return error('unauthorized', 401);
     const now = Date.now();
+    // Poller heartbeat: every authenticated poll counts, even an empty one.
+    await this.ctx.storage.put('oncall_last_poll_at', now);
     const rows = this.db.all<{ id: string; payload_json: string; attempts: number }>(
       "SELECT id,payload_json,attempts FROM oncall_alert_deliveries WHERE (status='pending' AND available_at<=?) OR (status='leased' AND lease_until<=?) ORDER BY created_at,id LIMIT 10",
       now, now);

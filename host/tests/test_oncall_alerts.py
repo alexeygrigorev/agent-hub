@@ -118,6 +118,118 @@ class OncallAlertsTests(unittest.TestCase):
             "POST", f"/api/oncall-alerts/{delivery_id}/ack", {"lease_token": lease_token}, self.token,
         )
 
+    def _principal_offer(self, drill=False):
+        return {
+            "delivery_id": "12345678-1234-1234-1234-123456789abc",
+            "lease_token": "lease-token-" + "y" * 40,
+            "payload": {
+                "from": "Alexey <alexey@datatalks.club>", "to": "dev@dtcdev.click",
+                "subject": "[drill] canary" if drill else "Please look at X",
+                "message_id": "<principal-1@example.invalid>", "text": "Body of the request",
+                "dev_work": {"handler": "hetzner_session", "reason": "principal_mail", "drill": drill},
+            },
+        }
+
+    def test_principal_mail_starts_one_work_session_before_inbox_save_and_ack(self):
+        offer = self._principal_offer()
+        order = []
+        request = Mock(side_effect=lambda method, path, payload, token: (
+            order.append(path) or ({"offers": [offer]} if method == "GET" else {"saved": True})))
+        starter = Mock(side_effect=lambda *a, **k: order.append("start") or {
+            "handler": "hub_session", "session_id": "s"})
+        helper = Mock(side_effect=lambda *a: order.append("helper") or True)
+        result = oncall_alerts.poll_once(str(self.journal), request=request, helper_runner=helper,
+                                         dev_work_starter=starter)
+        self.assertEqual(result["saved"], 1)
+        self.assertEqual(result["errors"], 0)
+        starter.assert_called_once()
+        self.assertEqual(order, ["/api/oncall-alerts/offers", "start", "helper", "helper",
+                                 f"/api/oncall-alerts/{offer['delivery_id']}/ack"])
+
+    def test_principal_mail_without_a_started_session_is_nacked_for_retry(self):
+        offer = self._principal_offer()
+        request = Mock(side_effect=lambda method, path, payload, token: (
+            {"offers": [offer]} if method == "GET" else {"retry": True}))
+        helper = Mock(return_value=True)
+        result = oncall_alerts.poll_once(str(self.journal), request=request, helper_runner=helper,
+                                         dev_work_starter=Mock(return_value=None))
+        self.assertEqual(result, {"disabled": False, "offers": 1, "saved": 0, "errors": 1})
+        helper.assert_not_called()
+        request.assert_called_with("POST", f"/api/oncall-alerts/{offer['delivery_id']}/nack",
+                                   {"lease_token": offer["lease_token"]}, self.token)
+
+    def test_routine_mail_never_starts_a_work_session(self):
+        offer = self._principal_offer()
+        del offer["payload"]["dev_work"]
+        request = Mock(side_effect=lambda method, path, payload, token: (
+            {"offers": [offer]} if method == "GET" else {"saved": True}))
+        starter = Mock()
+        oncall_alerts.poll_once(str(self.journal), request=request, helper_runner=Mock(return_value=True),
+                                dev_work_starter=starter)
+        starter.assert_not_called()
+
+    def _completed(self, argv, code=0, stdout=""):
+        import subprocess
+        return subprocess.CompletedProcess(argv, code, stdout, "")
+
+    def test_start_dev_work_uses_hub_once_and_queues_a_developer_notice(self):
+        offer = self._principal_offer(drill=True)
+        session = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        calls = []
+
+        def runner(argv, timeout):
+            calls.append(argv)
+            if argv[:3] == ["hub", "sessions", "start"]:
+                brief = Path(argv[argv.index("--brief-file") + 1]).read_text()
+                self.assertIn("DRILL", brief)
+                self.assertIn("Do NOT perform any task actions", brief)
+                self.assertIn("Body of the request", brief)
+                return self._completed(argv, 0, json.dumps({"session_id": session}))
+            return self._completed(argv)
+
+        work = offer["payload"]["dev_work"]
+        record = oncall_alerts.start_dev_work(str(self.journal), offer["payload"], work,
+                                              offer["delivery_id"], runner=runner)
+        self.assertEqual(record["handler"], "hub_session")
+        self.assertEqual(record["session_id"], session)
+        self.assertTrue(record["drill"])
+        self.assertIn("--machine", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--machine") + 1], "hetzner-aplexer")
+        notice = calls[1]
+        self.assertEqual(notice[:5], ["hub", "msg", "send", "--to", "agent:dev"])
+        self.assertIn(session, notice[-1])
+        self.assertIn("[DRILL]", notice[-1])
+        # A replayed lease recalls the journaled handler instead of starting another doer.
+        again = oncall_alerts.start_dev_work(str(self.journal), offer["payload"], work,
+                                             offer["delivery_id"], runner=Mock(side_effect=AssertionError))
+        self.assertEqual(again["session_id"], session)
+
+    def test_start_dev_work_falls_back_to_aplexer_only_when_hub_did_not_accept(self):
+        offer = self._principal_offer()
+        calls = []
+
+        def runner(argv, timeout):
+            calls.append(argv[:3])
+            if argv[:3] == ["hub", "sessions", "start"]:
+                return self._completed(argv, 1, "")
+            return self._completed(argv, 0, "{}")
+
+        with patch.object(oncall_alerts.Path, "home", return_value=self.root):
+            record = oncall_alerts.start_dev_work(str(self.journal), offer["payload"],
+                                                  offer["payload"]["dev_work"], offer["delivery_id"], runner=runner)
+        self.assertEqual(record["handler"], "aplexer")
+        self.assertEqual(calls, [["hub", "sessions", "start"], ["aplexer", "start", "--json"],
+                                 ["hub", "msg", "send"]])
+
+    def test_start_dev_work_returns_none_when_no_path_started(self):
+        offer = self._principal_offer()
+        runner = Mock(side_effect=lambda argv, timeout: self._completed(argv, 1, ""))
+        with patch.object(oncall_alerts.Path, "home", return_value=self.root):
+            self.assertIsNone(oncall_alerts.start_dev_work(
+                str(self.journal), offer["payload"], offer["payload"]["dev_work"], offer["delivery_id"],
+                runner=runner))
+        self.assertFalse(list((self.journal / oncall_alerts.DEV_WORK_DIR).glob("*.json")))
+
     def test_failed_inbox_save_nacks_but_still_attempts_orchestrator_helper(self):
         calls = []
 

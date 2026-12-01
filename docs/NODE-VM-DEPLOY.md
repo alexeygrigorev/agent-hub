@@ -257,8 +257,26 @@ acknowledges that delivery without writing it to either inbox.
 
 Poll failures exit nonzero and log counts or error types to the user journal.
 Hub2 also logs `ONCALL_BACKLOG` when the queue reaches 50 pending deliveries
-or the oldest pending delivery reaches 15 minutes. The age check runs even
+or the oldest pending delivery reaches 10 minutes. The age check runs even
 when no new mail arrives.
+
+Every authenticated offers poll records the poller heartbeat.
+`GET /api/oncall-alerts/health` (ingest or poll bearer) returns counts and
+ages only: `pending`, `oldest_pending_ms`, `poll_age_ms` and `problems`
+(`backlog_stale` at 10 minutes, `poller_stale` at 5 minutes). Dapier's
+scheduled `hub-oncall-watchdog` workflow reads it from AWS and mails
+dev@dtcdev.click and Alexey when the drain stalls, the poller heartbeat is
+stale or Hub is unreachable, so a dead Hetzner host or poller is loud.
+
+Mail the principal sends to dev@ arrives with `dev_work.handler =
+"hetzner_session"`. Before saving it to the inboxes the poller starts exactly
+one Hetzner work session (`hub sessions start --machine hetzner-aplexer
+--scratch --headless`, idempotent key `dev-mail-<delivery key>`; `aplexer
+start -- aplexer task run` only when Hub did not accept the start), journals
+the handler under `<journal>/dev-mail-sessions/<delivery key>.json`, and
+queues a `hub msg send --to agent:dev` notice so the Developer supervises
+instead of doing the work. If no path starts, the delivery is nacked and
+retried; the watchdog's backlog alarm covers a persistent failure.
 
 ## Backup (works with the Node deployment)
 

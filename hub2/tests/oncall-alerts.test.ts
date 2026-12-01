@@ -202,3 +202,55 @@ test('one stalled delivery raises an age alert without another ingest', async (t
     await rm(singleDir, { recursive: true, force: true });
   }
 });
+
+test('drain health reports backlog age and a stale poller heartbeat without mail content', async () => {
+  const healthDir = await mkdtemp(resolve(root, '.local/tmp/oncall-health-'));
+  const single = await createFixture({ ...spec, dataDir: healthDir });
+  const realNow = Date.now.bind(Date);
+  try {
+    const tokens = await json(await single.fetch('/api/oncall-alerts/config', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${spec.env.HUB2_BOOTSTRAP_TOKEN}` },
+      body: '{}',
+    }));
+    const health = async (token: string) => single.fetch('/api/oncall-alerts/health', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const anonymous = await single.fetch('/api/oncall-alerts/health');
+    assert.equal(anonymous.status, 401, await anonymous.clone().text());
+    assert.equal((await health('x'.repeat(40))).status, 401);
+
+    const never = await json(await health(tokens.ingest_token));
+    assert.deepEqual(never.problems, ['poller_stale']);
+    assert.equal(never.last_poll_at, null);
+    assert.equal(never.pending, 0);
+
+    assert.equal((await single.fetch('/api/oncall-alerts/offers', {
+      headers: { Authorization: `Bearer ${tokens.poll_token}` },
+    })).status, 200);
+    const fresh = await json(await health(tokens.poll_token));
+    assert.equal(fresh.healthy, true);
+    assert.deepEqual(fresh.problems, []);
+
+    assert.equal((await single.fetch('/webhooks/oncall', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokens.ingest_token}`, 'X-Delivery-Id': 'health-canary' },
+      body: JSON.stringify({ subject: 'secret subject', text: 'secret body' }),
+    })).status, 202);
+    const later = realNow() + 11 * 60_000;
+    Date.now = () => later;
+    const response = await health(tokens.ingest_token);
+    const raw = await response.text();
+    assert.ok(!raw.includes('secret'));
+    const stale = JSON.parse(raw);
+    assert.equal(stale.healthy, false);
+    assert.deepEqual(stale.problems, ['backlog_stale', 'poller_stale']);
+    assert.equal(stale.pending, 1);
+    assert.ok(stale.oldest_pending_ms >= 10 * 60_000);
+    assert.ok(stale.poll_age_ms >= 10 * 60_000);
+  } finally {
+    Date.now = realNow;
+    await single.dispose();
+    await rm(healthDir, { recursive: true, force: true });
+  }
+});

@@ -27,6 +27,7 @@ const bootstrapPublicMethods: Readonly<Record<string, readonly string[]>> = {
   '/api/token/revoke': ['POST'],
   '/api/oncall-alerts/config': ['POST'],
   '/api/oncall-alerts/offers': ['GET'],
+  '/api/oncall-alerts/health': ['GET'],
   '/webhooks/oncall': ['POST'],
 };
 
