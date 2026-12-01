@@ -142,18 +142,34 @@ class EffortAndInteractiveTest(unittest.TestCase):
         base = ['agy', '--model', 'gemini-pro-orchestrator-neon', '--dangerously-skip-permissions', '-p', 'goal']
         # agy rejects --effort for the orchestrator, so none is passed.
         self.assertEqual(nl.headless_effort_argv('antigravity', base, 'medium'), base)
+        # Effort baked into the model name (neon family, intake 4b6f6d3f): the
+        # policy effort is nominal, so no redundant --effort flag is passed.
         xhigh = ['agy', '--model', 'gemini-4-neon-xhigh', '-p', 'goal']
-        argv = nl.headless_effort_argv('antigravity', xhigh, 'max')
-        self.assertEqual(argv[argv.index('--effort') + 1], 'xhigh')
+        self.assertEqual(nl.headless_effort_argv('antigravity', xhigh, 'max'), xhigh)
         med = ['agy', '--model', 'gemini-4-neon-medium', '-p', 'goal']
-        self.assertEqual(nl.headless_effort_argv('antigravity', med, 'medium')[3:5], ['--effort', 'medium'])
+        self.assertEqual(nl.headless_effort_argv('antigravity', med, 'medium'), med)
+        argon = ['agy', '--model', 'gemini-4-argon-medium', '-p', 'goal']
+        self.assertEqual(nl.headless_effort_argv('antigravity', argon, 'medium'), argon)
 
     def test_headless_effort_antigravity_orchestrator_profile_route_has_no_effort(self):
         # The profile/task-run path builds --engine-arg flags from a model-only argv.
         orch = nl.headless_effort_argv('antigravity', ['--model', 'gemini-pro-orchestrator-neon', 'prompt'], 'medium')
         self.assertNotIn('--effort', orch)
         med = nl.headless_effort_argv('antigravity', ['--model', 'gemini-4-neon-medium', 'prompt'], 'medium')
-        self.assertEqual(med[2:4], ['--effort', 'medium'])
+        self.assertNotIn('--effort', med)
+        argon = nl.headless_effort_argv('antigravity', ['--model', 'gemini-4-argon-medium', 'prompt'], 'medium')
+        self.assertNotIn('--effort', argon)
+
+    def test_antigravity_effort_capability_table(self):
+        # Intake 4b6f6d3f AC2: agy rejects --effort for argon-medium and for any
+        # model whose effort is baked into its name; the flag is omitted there.
+        self.assertFalse(nl.antigravity_effort_supported('gemini-4-argon-medium'))
+        self.assertFalse(nl.antigravity_effort_supported('gemini-pro-orchestrator-neon'))
+        for model in ('gemini-4-neon-medium', 'gemini-4-neon-xhigh', 'gemini-4-hydrogen-medium',
+                      'gemini-4-argon-low', 'GEMINI-4-NEON-MEDIUM'):
+            self.assertFalse(nl.antigravity_effort_supported(model), model)
+        self.assertTrue(nl.antigravity_effort_supported('gemini-4-unknown'))
+        self.assertTrue(nl.antigravity_effort_supported(''))
 
     def test_interactive_removes_exec_and_keeps_model(self):
         base = nl.adapter_argv('zai', 'goal', 'glm-5.3-flash')
@@ -1245,8 +1261,9 @@ class HeadlessStreamOutputTests(unittest.TestCase):
                                         '--output-format', 'stream-json', '--verbose', prompt])
             with self.subTest(provider='antigravity', effort=effort):
                 child, prompt = self.launch('antigravity', effort=effort)
+                # Argon-medium carries its effort in the model name (intake 4b6f6d3f):
+                # agy rejects --effort for it, so the flag is omitted.
                 self.assertEqual(child, ['agy', '--model', self.MODELS['antigravity'], '--dangerously-skip-permissions',
-                                        *(['--effort', effort] if effort else []),
                                         '--output-format', 'stream-json', '-p', prompt])
 
     def test_local_profile_launch_forwards_stream_flags_and_preserves_first_action(self):
@@ -1255,10 +1272,13 @@ class HeadlessStreamOutputTests(unittest.TestCase):
                 with self.subTest(provider=provider, effort=effort):
                     child, _ = self.launch(provider, effort=effort, local=True)
                     flags = [arg.split('=', 1)[1] for arg in child if arg.startswith('--engine-arg=')]
+                    # Argon-medium carries its effort in the model name (intake 4b6f6d3f):
+                    # agy rejects --effort for it, so the flag is omitted.
+                    want_effort = effort and not (provider == 'antigravity' and effort == 'medium')
                     self.assertEqual(flags, ['--model', self.MODELS[provider], '--output-format', 'stream-json',
                                              *(['--verbose'] if provider == 'claude' else []),
                                              *(['--setting-sources', 'user'] if provider == 'claude' else []),
-                                             *(['--effort', effort] if effort else [])])
+                                             *(['--effort', effort] if want_effort else [])])
                     self.assertEqual(child[:3], ['synthetic-aplexer', 'task', 'run'])
                     selector = '--profile' if provider == 'antigravity' else '--engine'
                     self.assertEqual(child[child.index(selector) + 1],
@@ -1273,7 +1293,9 @@ class HeadlessStreamOutputTests(unittest.TestCase):
                               else ['agy', '--model', self.MODELS[provider], '--dangerously-skip-permissions'])
                     trust = (['--settings', json.dumps({'trustedWorkspaces': [self.workspace]}, separators=(',', ':'))]
                              if provider == 'antigravity' else [])
-                    self.assertEqual(child, [*prefix, *(['--effort', effort] if effort else []), *trust, *(['--prompt-interactive'] if provider == 'antigravity' else []), prompt])
+                    # Argon-medium carries its effort in the model name (intake 4b6f6d3f).
+                    want_effort = effort and not (provider == 'antigravity' and effort == 'medium')
+                    self.assertEqual(child, [*prefix, *(['--effort', effort] if want_effort else []), *trust, *(['--prompt-interactive'] if provider == 'antigravity' else []), prompt])
 
     def test_headless_and_profile_antigravity_argv_carry_no_trust_settings(self):
         for local in (False, True):
@@ -1335,12 +1357,14 @@ class AntigravityWorkspaceTrustTests(unittest.TestCase):
                 for implied in (self.root / 'requested-base', self.root, workspace.parent, Path.home()):
                     self.assertNotIn(str(implied), self.settings_of(child)['trustedWorkspaces'])
                 self.assertEqual(child[:4], ['agy', '--model', self.MODEL, '--dangerously-skip-permissions'])
-                self.assertEqual(child[4:6], ['--effort', 'medium'])
-                self.assertEqual(child[6], '--settings')
+                # Argon-medium carries its effort in the model name (intake 4b6f6d3f):
+                # agy rejects --effort, so trust settings follow the permissions flag.
+                self.assertNotIn('--effort', child)
+                self.assertEqual(child[4], '--settings')
                 self.assertEqual(child[-2], '--prompt-interactive')
                 self.assertTrue(child[-1].startswith('do the scoped work'))
                 self.assertEqual(nl.native_command_model(child), self.MODEL)
-                self.assertEqual(nl.command_effort(child), 'medium')
+                self.assertIsNone(nl.command_effort(child))
                 self.assertEqual(receipt['session_id'], 'd6cf9872-8597-48a5-be64-990cdef4db31')
                 self.assertTrue(receipt['interactive_verified'] and receipt['model_verified'] and receipt['effort_verified'])
                 self.assertEqual(captured['options']['cwd'], str(workspace))
@@ -1439,7 +1463,8 @@ class AntigravityWorkspaceTrustTests(unittest.TestCase):
                 self.assertEqual(child[-2:], ['--prompt-interactive', nl.aplexer_prompt(direct_prompt)])
                 self.assertEqual(self.settings_of(child), {'trustedWorkspaces': [str(workspace)]})
                 self.assertEqual(nl.native_command_model(child), self.MODEL)
-                self.assertEqual(nl.command_effort(child), 'medium')
+                # Argon-medium carries its effort in the model name (intake 4b6f6d3f).
+                self.assertIsNone(nl.command_effort(child))
 
         merged = nl.antigravity_trust_argv(
             ['agy', '--model', self.MODEL, '--settings', '{"theme":"dark"}', '--prompt-interactive', '--settings=bad'],

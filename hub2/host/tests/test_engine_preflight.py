@@ -63,7 +63,32 @@ class EnginePreflightRefusalTest(unittest.TestCase):
         self.assertEqual({k: frame[k] for k in ('type', 'stage', 'reason', 'session_id', 'operation_id', 'epoch')},
                          {'type': 'host.error', 'stage': 'host_runtime', 'reason': 'engine_auth_check_unavailable',
                           'session_id': 'sess-1', 'operation_id': 'op-1', 'epoch': 2})
-        self.assertEqual(frame['detail'], agent.HOST_FAILURE_DETAILS['engine_auth_check_unavailable'])
+        # Intake 4b6f6d3f AC3: the closed step/failure facts name why it refused.
+        self.assertEqual(frame['detail'], agent.HOST_FAILURE_DETAILS['engine_auth_check_unavailable']
+                         + ' (step=model_list failure=model_unavailable)')
+        self.assertEqual(self.bridge._engine_preflight_details['sess-1'], frame['detail'])
+
+    def test_bootstrap_refusal_withdraws_go_from_placement_for_a_bounded_time(self):
+        # Intake 4b6f6d3f AC3: the go engine is marked unavailable for placement
+        # instead of failing every following start on this host.
+        self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge), set())
+        self.refusal(CHECK)
+        self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge), {'go'})
+        since = self.bridge._engine_preflight_holds['go']
+        self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge, since + agent.ENGINE_PREFLIGHT_HOLD_S - 1), {'go'})
+        self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge, since + agent.ENGINE_PREFLIGHT_HOLD_S), set())
+
+    def test_claude_banner_does_not_hold_the_go_engine(self):
+        self.refusal('Not logged in · Please run /login\n')
+        self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge), set())
+
+    def test_preflight_facts_are_closed(self):
+        self.assertEqual(agent.engine_preflight_facts(
+            '{"event": "opencode_auth_check_unavailable", "step": "auth_export", "failure": "spawn_error", "exit_code": 3}\n'),
+            ['step=auth_export', 'failure=spawn_error', 'exit_code=3'])
+        self.assertEqual(agent.engine_preflight_facts(
+            '{"event": "opencode_auth_check_unavailable", "step": "C:\\\\secret path", "failure": 7}\n'), [])
+        self.assertIsNone(agent.engine_preflight_facts('plain text\n'))
 
     def test_a_worker_that_proved_it_was_live_is_never_a_preflight_refusal(self):
         (Path(self.dir.name) / '.local').mkdir()

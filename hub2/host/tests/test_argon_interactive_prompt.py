@@ -9,7 +9,10 @@ class ArgonInteractivePromptTests(unittest.TestCase):
         self.assertEqual(argv[-2:],['--prompt-interactive',prompt])
         self.assertNotIn('-p',argv)
         self.assertEqual(argv[argv.index('--model')+1],'gemini-4-argon-medium')
-        self.assertEqual(argv[argv.index('--effort')+1],'medium')
+        # Argon-medium carries its effort in the model name (intake 4b6f6d3f):
+        # agy rejects --effort, so the flag is omitted and the policy effort
+        # stays nominal in the launch spec.
+        self.assertNotIn('--effort',argv)
         self.assertEqual(headless[-2:],['-p',prompt])
 
     def test_claude_interactive_keeps_existing_positional_prompt(self):

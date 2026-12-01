@@ -167,6 +167,25 @@ class HostTests(unittest.TestCase):
         self.assertNotIn('custom-secret-profile', json.dumps(captured[-1]))
         self.assertNotIn('custom-account', json.dumps(captured[-1]))
 
+    def test_heartbeat_withdraws_preflight_held_engine_from_placement(self):
+        # Intake 4b6f6d3f AC3: after the go bootstrap refused its auth preflight,
+        # the host stops advertising go (engine, modes and source hint) until the hold ends.
+        from agent_hub_host import agent as agent_module
+        from agent_hub_host.native_launch import LOCAL_ROUTES
+        captured = []
+        self.client.heartbeat = lambda *args, **kw: captured.append((args, kw))
+        self.bridge.launcher.config = {'routes': {k: dict(v) for k, v in LOCAL_ROUTES.items()}}
+        self.bridge.engines = {'codex', 'go'}
+        self.bridge.launcher.capabilities = lambda: {'codex': {'headless'}, 'go': {'headless'}}
+        self.bridge._engine_preflight_holds = {'go': time.monotonic()}
+        self.bridge.heartbeat([], include_native_sessions=False)
+        self.assertEqual(captured[-1][0][1], ['codex'])
+        self.assertFalse(any(':go' in v for v in captured[-1][0][2]))
+        self.bridge._engine_preflight_holds = {'go': time.monotonic() - agent_module.ENGINE_PREFLIGHT_HOLD_S}
+        self.bridge.heartbeat([], include_native_sessions=False)
+        self.assertEqual(captured[-1][0][1], ['codex', 'go'])
+        self.assertIn('credentials:local:headless:go:shared-go', captured[-1][0][2])
+
     def test_scoped_missing_local_claude_keeps_engine_modes_and_unverified_source_hint(self):
         from agent_hub_host.native_launch import LOCAL_ROUTES
         captured = []

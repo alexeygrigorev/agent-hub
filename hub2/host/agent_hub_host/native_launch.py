@@ -407,8 +407,26 @@ def _headless_insert_flags(provider, argv, flags):
     return [*argv[:index], *flags, *argv[index:]]
 
 
-# agy: `--effort` is rejected for the Neon orchestrator (verified agy 1.5.14 on hetzner).
-ANTIGRAVITY_NO_EFFORT_MODELS = frozenset({'gemini-pro-orchestrator-neon'})
+# agy: `--effort` is rejected for the Neon orchestrator (verified agy 1.5.14 on hetzner)
+# and for gemini-4-argon-medium (desktop DESKTOP-FP4OP26, intake 4b6f6d3f). Any
+# antigravity model whose effort is baked into its name (e.g. *-medium, *-high,
+# *-xhigh) carries its policy effort nominally; passing a redundant --effort
+# risks rejection, so it is omitted and the effort stays in the launch spec.
+ANTIGRAVITY_NO_EFFORT_MODELS = frozenset({'gemini-pro-orchestrator-neon', 'gemini-4-argon-medium'})
+_BAKED_EFFORT_RE = re.compile(r'-(low|medium|high|max|xhigh)(?:-|$)', re.IGNORECASE)
+
+
+def antigravity_effort_supported(model):
+    """True when agy accepts an explicit --effort flag for this model."""
+    if not isinstance(model, str) or not model:
+        return True
+    if model in ANTIGRAVITY_NO_EFFORT_MODELS:
+        return False
+    # Effort baked into the model name (argon/neon/hydrogen families) means the
+    # policy effort is nominal; never risk a redundant flag agy may reject.
+    if _BAKED_EFFORT_RE.search(model):
+        return False
+    return True
 
 
 def headless_effort_argv(provider, argv, effort):
@@ -419,7 +437,7 @@ def headless_effort_argv(provider, argv, effort):
         flags = ['-c', 'model_reasoning_effort=' + json.dumps(value)]
     elif provider == 'antigravity' and effort in {'low', 'medium', 'high', 'max'}:
         model = next((argv[i + 1] for i, v in enumerate(argv[:-1]) if v == '--model'), '')
-        if model in ANTIGRAVITY_NO_EFFORT_MODELS:
+        if not antigravity_effort_supported(model):
             return list(argv)  # agy rejects --effort for these models; their policy effort is nominal
         flags = ['--effort', 'xhigh' if effort == 'max' else effort]
     elif provider == 'claude' and effort in {'low', 'medium', 'high', 'max'}:
@@ -458,7 +476,7 @@ def interactive_argv(provider, argv, prompt, *, model, effort=None, with_goal=Fa
         if effort is not None:
             if effort not in {'low', 'medium', 'high', 'max'}:
                 raise ValueError('interactive_effort_unsupported')
-            if provider == 'antigravity' and model in ANTIGRAVITY_NO_EFFORT_MODELS:
+            if provider == 'antigravity' and not antigravity_effort_supported(model):
                 pass
             else:
                 result += ['--effort', 'xhigh' if provider == 'antigravity' and effort == 'max' else effort]
@@ -1593,8 +1611,13 @@ class NativeLauncher:
         if not local and native_command_model(start_json.get("command")) != specification["model"]:
             raise RuntimeError("native_model_mismatch")
         if not local and specification.get("effort") is not None and command_effort(start_json.get("command")) != (
-                'xhigh' if specification["effort"] == 'max' and provider in {'codex', 'zai'} else specification["effort"]):
-            raise RuntimeError("native_effort_mismatch")
+                'xhigh' if specification["effort"] == 'max' and provider in {'codex', 'zai', 'antigravity'} else specification["effort"]):
+            # Antigravity models with baked-in effort (argon, neon, hydrogen) or on the
+            # no-effort list omit --effort; their policy effort is nominal. A missing
+            # flag there is the verified command, not a mismatch.
+            if not (provider == 'antigravity' and command_effort(start_json.get("command")) is None
+                    and not antigravity_effort_supported(specification.get("model"))):
+                raise RuntimeError("native_effort_mismatch")
         if local and start_json.get("command") != child:
             raise RuntimeError("native_profile_command_mismatch")
         if specification.get("interactive") and start_json.get("command") != child:

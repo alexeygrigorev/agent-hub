@@ -379,6 +379,37 @@ _CLAUDE_AUTH_FAILURE_PATTERNS = (
 )
 
 
+# Intake 4b6f6d3f AC3: an engine whose bootstrap refused to start (e.g. the go
+# engine's OpenCode auth preflight on DESKTOP-FP4OP26) is withdrawn from this
+# host's advertised engines for a bounded time, so Hub stops placing sessions on
+# it instead of failing the next start the same way. Bootstrap events come only
+# from the managed OpenCode (go) engine; Claude login banners keep their own
+# auth:expired:l:claude path.
+ENGINE_PREFLIGHT_HOLD_S = 30 * 60
+ENGINE_PREFLIGHT_EVENT_ENGINE = 'go'
+_PREFLIGHT_FACT = re.compile(r'[a-z][a-z_]{0,39}')
+
+
+def engine_preflight_facts(output):
+    """Closed, secret-free facts (step/failure/exit_code) of the last bootstrap event."""
+    for line in reversed((output or '').splitlines()[-64:]):
+        line = line.strip()
+        if not line.startswith('{"event"'):
+            continue
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if not (isinstance(value, dict) and value.get('event') in ENGINE_PREFLIGHT_EVENTS):
+            continue
+        facts = [f'{key}={value[key]}' for key in ('step', 'failure')
+                 if isinstance(value.get(key), str) and _PREFLIGHT_FACT.fullmatch(value[key])]
+        if type(value.get('exit_code')) is int and -255 <= value['exit_code'] <= 255:
+            facts.append(f"exit_code={value['exit_code']}")
+        return facts
+    return None
+
+
 def engine_preflight_failure(output):
     """Typed engine auth/preflight refusal from a task's stdout, else None.
 
@@ -1308,6 +1339,11 @@ class Bridge:
             if runtime_failure in HOST_FAILURE_DETAILS:
                 payload['failure_reason'] = runtime_failure
                 payload['detail'] = HOST_FAILURE_DETAILS[runtime_failure]
+                preflight_details = getattr(self, '_engine_preflight_details', None)
+                if isinstance(preflight_details, dict):
+                    detailed = preflight_details.pop(row['session_id'], None)
+                    if isinstance(detailed, str) and detailed.startswith(payload['detail']):
+                        payload['detail'] = detailed
             if code != 0:
                 diagnostic = self._exit_diagnostic(row, native, code)
                 if diagnostic:
@@ -1395,8 +1431,9 @@ class Bridge:
             if (Path(row['workspace']) / '.local' / f"first-action-hub2-{row['session_id']}.json").exists():
                 return None
             from .task_output import capture_task_output
-            reason = engine_preflight_failure(capture_task_output(
-                'hub2-' + row['session_id'], row, row['native_id'], 16384, retained_only=True))
+            output = capture_task_output(
+                'hub2-' + row['session_id'], row, row['native_id'], 16384, retained_only=True)
+            reason = engine_preflight_failure(output)
         except (RuntimeError, ValueError, OSError):
             return None
         if reason is None:
@@ -1404,6 +1441,20 @@ class Bridge:
         if reason == 'engine_auth_expired':
             self._claude_auth_cache = None
         detail = HOST_FAILURE_DETAILS[reason]
+        facts = engine_preflight_facts(output)
+        if facts is not None:
+            # The bootstrap event names its step and failure class; keep them so
+            # the session detail says why the engine refused (fail loudly).
+            if facts:
+                detail = f"{detail} ({' '.join(facts)})"
+            holds = getattr(self, '_engine_preflight_holds', None)
+            if not isinstance(holds, dict):
+                holds = self._engine_preflight_holds = {}
+            holds[ENGINE_PREFLIGHT_EVENT_ENGINE] = time.monotonic()
+            details = getattr(self, '_engine_preflight_details', None)
+            if not isinstance(details, dict):
+                details = self._engine_preflight_details = {}
+            details[row['session_id']] = detail
         logging.getLogger(__name__).error(
             'ENGINE PREFLIGHT FAILED session=%s operation=%s stage=host_runtime reason=%s detail=%s',
             row['session_id'], row['operation_id'], reason, detail)
@@ -2207,9 +2258,21 @@ class Bridge:
             threading.Thread(target=_refresh, name='hub2-claude-auth-probe', daemon=True).start()
         return cached[0] if cached is not None else 'unknown'
 
+    def preflight_held_engines(self, now=None):
+        """Engines withdrawn from placement after a bootstrap preflight refusal."""
+        holds = getattr(self, '_engine_preflight_holds', None)
+        if not isinstance(holds, dict):
+            return set()
+        now = time.monotonic() if now is None else now
+        for engine, since in list(holds.items()):
+            if now - since >= ENGINE_PREFLIGHT_HOLD_S:
+                holds.pop(engine, None)
+        return set(holds)
+
     def heartbeat(self,labels,include_native_sessions=True):
         available=self.launcher.capabilities()
-        engines=sorted(engine for engine in self.engines.intersection(available) if available[engine])
+        held=self.preflight_held_engines()
+        engines=sorted(engine for engine in self.engines.intersection(available) if available[engine] and engine not in held)
         # One complete mode declaration per engine; old generic/scoped hints keep
         # their meaning for consumers and hosts that do not know this declaration.
         modes = ['modes:v1:'+engine+':'+''.join(short for mode,short in

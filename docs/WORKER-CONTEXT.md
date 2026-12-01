@@ -49,8 +49,11 @@ run. Cross-project targets keep Control's original `missing scope intake:read` r
 Normal headless workers (`--purpose implement|fix|review|think`, non-interactive) receive a
 least-privilege single-intake token (`intake:read`, `intake:append`, `intake:create`,
 `routing:read`, `claim:read`, `claim:write`, `message:read`, `message:send`, own mailbox, and
-`worker_project:<project>`). They cannot list or start other sessions, read fleet quota or repos,
-or read unrelated intakes (HTTP 403).
+`worker_project:<project>`) plus `session:start` restricted to child intakes of their own intake
+(intake 4b6f6d3f AC5): `hub sessions start --machine <host> ...` from a worker creates a carrier
+intake parented to the worker's intake and starts it on any machine, and the worker can read and
+append to that child. Workers still cannot start their own or any unrelated intake, list sessions,
+read fleet quota or repos, or read unrelated intakes (HTTP 403).
 
 When an operator starts a managed orchestrator session — signalled by `--interactive`,
 `--with-goal`, or `--purpose orchestrate` (excluding `shell` sessions) — Hub issues an

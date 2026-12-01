@@ -2780,6 +2780,11 @@ export class ProjectDO {
     const projectAllowed = hasScope(actor, `worker_project:${intake.project}`) || (hasScope(actor, 'session:list') && hasScope(actor, 'repos:write'));
     if (!projectAllowed) return false;
     if (actor.resource_id === intake.id) return false;
+    // Intake 4b6f6d3f AC5: a least-privilege worker token (session:start without
+    // session:list) may only start a true child of its own intake, never an
+    // intake it merely created. Orchestrators keep the broader owner-or-child rule.
+    if (!hasScope(actor, 'session:list') && !hasScope(actor, 'operator:admin'))
+      return !!actor.resource_id && intake.parent_intake_id === actor.resource_id;
     return intake.owner_actor_id === actor.id || (!!actor.resource_id && intake.parent_intake_id === actor.resource_id);
   }
 

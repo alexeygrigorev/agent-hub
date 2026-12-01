@@ -4,7 +4,7 @@
 //   and intake show/append for the linked parent intake and its child intakes (full and short id).
 // - Unrelated intakes still 403 even for orchestrators.
 // - Normal implement / headless workers stay least-privilege (single-intake) and 403 on
-//   sessions list/start/show/stop, quota, repos list/add, and unrelated intakes.
+//   sessions list/show/stop and on starting anything but a child of their own intake, quota, repos list/add, and unrelated intakes.
 // - Child sessions started by an orchestrator cannot escalate to orchestrator tokens.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -420,12 +420,25 @@ test('AC3 regression: normal implement / headless worker stays least-privilege a
 
   // Least-privilege 403 assertions (AC3)
   assert.equal((await api('/api/sessions', 'GET', undefined, workerToken)).status, 403, 'worker 403 on sessions list');
-  assert.equal((await api('/api/sessions', 'POST', {
-    key: 'worker-try-start',
+  // Intake 4b6f6d3f AC5: a session token may start a child session for its own
+  // intake (the carrier intake Hub creates is a child of the session's intake),
+  // but never an unrelated intake.
+  const childStart = await api('/api/sessions', 'POST', {
+    key: 'worker-child-start',
     repo: PROJECT,
     workspace: '/synthetic/sub',
-    brief: 'Try to start a child',
-  }, workerToken)).status, 403, 'worker 403 on sessions start');
+    brief: 'Start a child of my own intake',
+  }, workerToken);
+  const childBody = await data(childStart);
+  assert.equal(childStart.status, 201, 'worker starts a child session: ' + JSON.stringify(childBody));
+  const childIntake = await data(await api('/api/intakes/' + childBody.intake_id, 'GET', undefined, workerToken));
+  assert.equal(childIntake.intake.parent_intake_id, ownIntake.id, 'child carrier intake is parented to the worker intake');
+  assert.equal((await api('/api/sessions', 'POST', {
+    key: 'worker-try-unrelated-start',
+    intake_task_id: unrelatedIntake.id,
+    workspace: '/synthetic/sub',
+    brief: 'Try to start an unrelated intake',
+  }, workerToken)).status, 403, 'worker 403 on unrelated intake session start');
   assert.equal((await api('/api/intakes/' + unrelatedIntake.id + '/start?project=' + encodeURIComponent(PROJECT), 'POST', {
     key: 'worker-try-intake-start',
     workspace: '/synthetic/sub',

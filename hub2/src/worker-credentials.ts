@@ -63,6 +63,11 @@ export class WorkerCredentials {
       'claim:read', 'claim:write',
       'message:read', 'message:send', 'mailbox:' + actor,
       'worker_project:' + projectId,
+      // Intake 4b6f6d3f AC5: an orchestrating session token can start child
+      // sessions (session:start) for its own intake on another machine. The
+      // grant is still least-privilege: ProjectDO only allows a bare worker
+      // token to start a true child of its own intake (parent == own intake).
+      'session:start',
     ];
     if (role !== 'orchestrator') return base;
     return [
