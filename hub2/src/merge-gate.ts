@@ -71,8 +71,19 @@ const DIRECT_MAIN = /\b(?:direct(?:ly)?[- ](?:to[- ])?(?:push(?:es|ed|ing)?[- ](
 /** True when the requester's own brief (title, text, acceptance criteria; never
  * worker-written records) explicitly orders direct pushes to main. */
 export function directMainAllowed(title: string, text: string, criteria: string[]): boolean {
-  return DIRECT_MAIN.test([title, text, ...criteria].join('\n'));
+  const all = [title, text, ...criteria].join('\n');
+  const re = new RegExp(DIRECT_MAIN.source, 'gi');
+  for (let m = re.exec(all); m; m = re.exec(all)) {
+    // A prohibition ("Do not push directly to main", "direct pushes to main are forbidden") is not an order.
+    const before = all.slice(Math.max(0, m.index - 40), m.index).split(/[.\n;]/).pop() ?? '';
+    const after = all.slice(m.index + m[0].length, m.index + m[0].length + 40).split(/[.\n;]/)[0];
+    if (NEGATED_BEFORE.test(before) || NEGATED_AFTER.test(after)) continue;
+    return true;
+  }
+  return false;
 }
+const NEGATED_BEFORE = /\b(?:not|never|no|don'?t|doesn'?t|without|avoid|forbid|prohibit|disallow|instead of|rather than|except)\b[^.\n]*$/i;
+const NEGATED_AFTER = /^\W*(?:\w+ ){0,3}(?:is |are |was |must be |will be )?(?:not (?:allowed|permitted)|forbidden|prohibited|disallowed|banned|denied)\b/i;
 
 export const isDirectMain = (e: Record<string, unknown>): boolean => e.merge_path === 'direct_main';
 

@@ -13,6 +13,10 @@ test('direct-main brief detection reads only explicit orders', () => {
   assert.ok(directMainAllowed('t', 'The owner orders straight-to-main pushes with no PR', []));
   assert.ok(directMainAllowed('t', 'x', ['commit direct-main on bots-management']));
   assert.ok(!directMainAllowed('Fix gate', 'Merge through a PR', ['tests green']));
+  assert.ok(!directMainAllowed('t', 'x', ['Merge by PR. Do not push directly to main.']));
+  assert.ok(!directMainAllowed('t', 'Never commit straight to main', []));
+  assert.ok(!directMainAllowed('t', 'Direct pushes to main are forbidden', []));
+  assert.ok(directMainAllowed('t', 'Merge by PR is skipped. Push directly to main, no PR.', []));
 });
 
 test('allowed: exact SHA in unprotected main with green exact-SHA checks, no PR', () => {
