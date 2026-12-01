@@ -564,7 +564,9 @@ class Bridge:
                     and self.advertisement.resolve_alias(raw_workspace) is None):
                 workspace = self.resolve_workspace(raw_workspace, session_id=offer.get("session_id"))
             else:
-                workspace = self.resolve_workspace(raw_workspace, clone_url=launch.get("repository_clone_url"))
+                clone_url = launch.get("repository_clone_url")
+                workspace = (self.resolve_workspace(raw_workspace, clone_url=clone_url) if clone_url is not None
+                             else self.resolve_workspace(raw_workspace))
         except ValueError as exc:
             if not (type(exc) is ValueError and len(exc.args) == 1
                     and type(exc.args[0]) is str and exc.args[0] == "workspace_unavailable"):
