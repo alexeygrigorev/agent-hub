@@ -18,6 +18,9 @@ export type MergeEvidence = {
   merge_commit_sha?: string;
   main_head_sha?: string;
   merge_commit_in_main?: boolean;
+  /** `direct_main`: no PR; the SHA itself was pushed to an unprotected main. */
+  merge_path?: 'direct_main';
+  main_protected?: boolean;
   observation_error?: string;
   checked_at: string;
 };
@@ -41,6 +44,8 @@ export function mergeEvidenceShapeError(value: unknown): string | undefined {
   for (const field of ['checks_total','checks_successful','checks_pending','checks_failed'] as const)
     if (e[field] !== undefined && (!Number.isSafeInteger(e[field]) || Number(e[field]) < 0)) return `${field} must be a non-negative integer`;
   if (e.merge_commit_in_main !== undefined && typeof e.merge_commit_in_main !== 'boolean') return 'merge_commit_in_main must be boolean';
+  if (e.merge_path !== undefined && e.merge_path !== 'direct_main') return 'merge_path must be direct_main';
+  if (e.main_protected !== undefined && typeof e.main_protected !== 'boolean') return 'main_protected must be boolean';
   if (typeof e.checked_at !== 'string' || e.checked_at.length > 80 || !Number.isFinite(Date.parse(e.checked_at))) return 'checked_at is required';
   return undefined;
 }
@@ -60,11 +65,42 @@ export function readOnlyBrief(title: string, text: string, criteria: string[]): 
   return /\b(read[- ]only|report[- ]only|draft[- ]only|status report|no code|without (?:changing|touching) (?:any )?code|no pr)\b/.test(all);
 }
 
+
+const DIRECT_MAIN = /\b(?:direct(?:ly)?[- ](?:to[- ])?(?:push(?:es|ed|ing)?[- ](?:to[- ])?)?(?:the )?(?:main|master)|(?:push(?:es|ed|ing)?|commit(?:s|ted|ting)?)[^.\n]{0,40}\b(?:straight|directly)[- ](?:to[- ])?(?:main|master)|straight[- ]to[- ](?:main|master)|push(?:es|ed|ing)? (?:directly )?(?:to|onto) (?:the )?(?:main|master)|direct (?:push|commit)s? (?:to|onto) (?:the )?(?:main|master))/i;
+
+/** True when the requester's own brief (title, text, acceptance criteria; never
+ * worker-written records) explicitly orders direct pushes to main. */
+export function directMainAllowed(title: string, text: string, criteria: string[]): boolean {
+  return DIRECT_MAIN.test([title, text, ...criteria].join('\n'));
+}
+
+export const isDirectMain = (e: Record<string, unknown>): boolean => e.merge_path === 'direct_main';
+
+/** Direct-to-main observation: the exact SHA is on an unprotected main with
+ * green checks on that same SHA. There is no PR, so none is invented. */
+function directMainProblems(e: Record<string, unknown>, allowed: boolean): string[] {
+  const problems: string[] = [];
+  if (!allowed) problems.push('direct-to-main evidence is not allowed: the intake does not explicitly order direct pushes to main; merge through a PR');
+  if (e.base_ref !== 'main' && e.base_ref !== 'master') problems.push('the direct commit base is not main or master');
+  if (e.main_protected !== false) problems.push('main is protected (or its protection is unknown), so direct pushes are not allowed; merge through a PR');
+  for (const name of ['head_sha', 'checks_head_sha', 'merge_commit_sha', 'main_head_sha'] as const)
+    if (typeof e[name] !== 'string' || !SHA.test(e[name] as string)) problems.push(`${name} must be a full commit SHA`);
+  const sha = String(e.head_sha).toLowerCase();
+  if (String(e.checks_head_sha).toLowerCase() !== sha) problems.push('checks are not for the exact pushed SHA');
+  if (String(e.merge_commit_sha).toLowerCase() !== sha) problems.push('the verified commit is not the pushed SHA');
+  if (e.checks_state !== 'success' || !Number.isSafeInteger(e.checks_total) || Number(e.checks_total) < 1
+    || e.checks_successful !== e.checks_total || e.checks_pending !== 0 || e.checks_failed !== 0)
+    problems.push('all checks must be green for the exact pushed SHA');
+  if (e.merge_commit_in_main !== true) problems.push('the pushed SHA is not present in origin/main');
+  return problems;
+}
+
 export function mergeEvidenceError(value: unknown): string | undefined {
   const shape = mergeEvidenceShapeError(value);
   if (shape) return shape;
   const e = value as Record<string, unknown>;
   if (typeof e.repository !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(e.repository)) return 'repository must be owner/name';
+  if (isDirectMain(e)) return directMainProblems(e, true)[0];
   if (typeof e.pr_url !== 'string' || !GITHUB_PR.test(e.pr_url)) return 'pr_url must identify a GitHub pull request';
   if (e.base_ref !== 'main' && e.base_ref !== 'master') return 'pull request base_ref must be main or master';
   if (typeof e.merged_at !== 'string' || !e.merged_at.trim() || !Number.isFinite(Date.parse(e.merged_at))) return 'pull request must be merged';
@@ -82,7 +118,7 @@ export function mergeEvidenceError(value: unknown): string | undefined {
   return undefined;
 }
 
-export function mergeGate(required: boolean, value: unknown, expectedRepository?: string): MergeGateResult {
+export function mergeGate(required: boolean, value: unknown, expectedRepository?: string, directAllowed = false): MergeGateResult {
   if (!required) return {required:false,ok:true,problems:[]};
   const shape = mergeEvidenceShapeError(value);
   if (shape) return {required:true,ok:false,problems:[shape]};
@@ -91,6 +127,10 @@ export function mergeGate(required: boolean, value: unknown, expectedRepository?
   if (typeof e.repository !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(e.repository)) problems.push('repository identity is unknown');
   else if (expectedRepository && e.repository.toLowerCase() !== expectedRepository.toLowerCase())
     problems.push(`merge evidence is for ${e.repository}, expected ${expectedRepository}`);
+  if (isDirectMain(e)) {
+    problems.push(...directMainProblems(e, directAllowed));
+    return problems.length ? {required:true,ok:false,evidence:value as MergeEvidence,problems} : {required:true,ok:true,evidence:value as MergeEvidence,problems:[]};
+  }
   if (typeof e.pr_url !== 'string' || !GITHUB_PR.test(e.pr_url)) problems.push('a GitHub pull request is not identified');
   else if (typeof e.repository === 'string' && !e.pr_url.toLowerCase().startsWith(`https://github.com/${e.repository.toLowerCase()}/pull/`))
     problems.push(`the pull request ${e.pr_url} is not in ${e.repository}`);
@@ -125,22 +165,24 @@ export function mergeGate(required: boolean, value: unknown, expectedRepository?
  * blocks an older pass. A PR outside the intake's project must also be cited
  * in the intake (its text, a note or a DONE record), tying it to this work. */
 export function mergeGateAll(required: boolean, newestFirst: unknown[], expectedRepository?: string,
-  cited: (prUrl: string) => boolean = () => true): MergeGateResult {
+  cited: (prUrl: string) => boolean = () => true, directAllowed = false): MergeGateResult {
   if (!required) return {required:false,ok:true,problems:[]};
   const records = newestFirst.filter(v => !mergeEvidenceShapeError(v)) as Record<string, unknown>[];
   if (!records.length) return mergeGate(true, newestFirst[0], expectedRepository);
   const latest = new Map<string, Record<string, unknown>>();
   let newerIdentified = false;
   for (const e of records) {
-    const identified = typeof e.pr_url === 'string' && GITHUB_PR.test(e.pr_url);
+    const identified = isDirectMain(e) || (typeof e.pr_url === 'string' && GITHUB_PR.test(e.pr_url));
     if (!identified && newerIdentified) continue;
     newerIdentified ||= identified;
     const repo = String(e.repository).toLowerCase();
     if (!latest.has(repo)) latest.set(repo, e);
   }
   const results = [...latest.values()].map(e => {
-    const r = mergeGate(true, e);
+    const r = mergeGate(true, e, undefined, directAllowed);
     const foreign = expectedRepository && String(e.repository).toLowerCase() !== expectedRepository.toLowerCase();
+    if (foreign && isDirectMain(e) && !cited(String(e.head_sha)))
+      return {...r, ok:false, problems:[...r.problems, `the commit ${e.head_sha} is outside ${expectedRepository} and not cited in the intake; cite it in a note or the DONE record`]};
     if (foreign && typeof e.pr_url === 'string' && GITHUB_PR.test(e.pr_url) && !cited(e.pr_url.split('?')[0]))
       return {...r, ok:false, problems:[...r.problems, `the pull request ${e.pr_url.split('?')[0]} is outside ${expectedRepository} and not cited in the intake; cite it in a note or the DONE record`]};
     return r;

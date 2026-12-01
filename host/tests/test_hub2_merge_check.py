@@ -150,5 +150,46 @@ class CliTests(unittest.TestCase):
         self.assertEqual(request.call_args_list[1].args, ('POST', '/api/intake/tasks/i-1/reevaluate', {'key': 'r-1', 'reason': 'PR merged'}))
 
 
+class DirectMainTests(unittest.TestCase):
+    class Gh(FakeGh):
+        def __init__(self, protected=False, **kw):
+            super().__init__(**kw)
+            self.protected = protected
+
+        def __call__(self, argv, **kw):
+            if argv[-1].endswith(f'/commits/{HEAD}'):
+                self.calls.append(argv)
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({'sha': HEAD, 'commit': {'committer': {'date': '2026-12-01T00:00:00Z'}}}), stderr='')
+            if argv[-1].endswith('/branches/main'):
+                self.calls.append(argv)
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({'commit': {'sha': MAIN}, 'protected': self.protected}), stderr='')
+            return super().__call__(argv, **kw)
+
+    def test_exact_sha_on_unprotected_main_is_direct_evidence_without_pr(self):
+        e = hme.collect_direct(REPO, HEAD, runner=self.Gh(), now=NOW)
+        self.assertEqual((e['merge_path'], e['head_sha'], e['checks_head_sha'], e['merge_commit_sha'], e['main_protected']), ('direct_main', HEAD, HEAD, HEAD, False))
+        self.assertEqual((e['checks_state'], e['merge_commit_in_main']), ('success', True))
+        self.assertNotIn('pr_url', e); self.assertNotIn('observation_error', e)
+
+    def test_protected_main_diverged_and_red_checks_are_recorded_honestly(self):
+        self.assertTrue(hme.collect_direct(REPO, HEAD, runner=self.Gh(protected=True))['main_protected'])
+        self.assertFalse(hme.collect_direct(REPO, HEAD, runner=self.Gh(compare='diverged'))['merge_commit_in_main'])
+        self.assertEqual(hme.collect_direct(REPO, HEAD, runner=self.Gh(runs=(('completed', 'failure'),)))['checks_state'], 'failure')
+        self.assertEqual(hme.collect_direct(REPO, HEAD, runner=self.Gh(runs=()))['checks_state'], 'failure')
+        self.assertIn('full commit SHA', hme.collect_direct(REPO, 'abc123')['observation_error'])
+
+    def test_cli_with_sha_and_no_pr_uses_direct_path_and_keeps_dry_run(self):
+        parser = argparse.ArgumentParser()
+        intake.add_commands(parser.add_subparsers(dest='cmd', required=True))
+        args = parser.parse_args(['intake', 'merge-check', 'i-1', '--sha', HEAD, '--dry-run'])
+        with patch.object(intake, 'request', return_value={'intake': {'id': 'i-1', 'project': REPO}}), \
+                patch.object(hme, 'collect_direct', return_value={'kind': 'merge_gate'}) as direct, \
+                patch.object(hme, 'collect') as pr:
+            result = intake.execute(args)
+        direct.assert_called_once_with(REPO, HEAD)
+        pr.assert_not_called()
+        self.assertTrue(result['dry_run'])
+
+
 if __name__ == '__main__':
     unittest.main()

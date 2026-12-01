@@ -177,3 +177,55 @@ def collect(repository: str, pr: Optional[str], runner: Callable = subprocess.ru
     if errors:
         evidence['observation_error'] = '; '.join(errors)[:1000]
     return evidence
+
+
+def collect_direct(repository: str, sha: str, runner: Callable = subprocess.run,
+                   now: Callable = lambda: datetime.now(timezone.utc)) -> dict:
+    """Evidence for work pushed straight to main (no PR exists, none is invented).
+
+    Everything is read from GitHub for the exact SHA: the commit, its own check
+    runs and statuses, whether main is unprotected, and ancestry in main. Hub
+    additionally requires the intake itself to order direct pushes to main.
+    """
+    checked_at = now().isoformat().replace('+00:00', 'Z')
+    if not isinstance(repository, str) or not REPO.fullmatch(repository):
+        return {'kind': 'merge_gate', 'repository': 'unknown/unknown', 'checked_at': checked_at,
+                'observation_error': 'the intake project is not a GitHub owner/name repository'}
+    sha = str(sha or '').lower()
+    evidence = {'kind': 'merge_gate', 'merge_path': 'direct_main', 'repository': repository, 'checked_at': checked_at,
+                'base_ref': 'main', 'merged_at': None, 'head_sha': sha, 'checks_head_sha': '', 'checks_state': 'unknown',
+                'checks_total': 0, 'checks_successful': 0, 'checks_pending': 0, 'checks_failed': 0,
+                'merge_commit_sha': '', 'main_head_sha': '', 'merge_commit_in_main': False, 'main_protected': True}
+    errors = []
+    if not SHA.fullmatch(sha):
+        evidence['head_sha'] = ''
+        errors.append('--sha must be a full commit SHA for direct-to-main evidence')
+    else:
+        commit = _gh(runner, ['api', f'repos/{repository}/commits/{sha}'])
+        got = str(commit.get('sha') or '').lower() if isinstance(commit, dict) else ''
+        if got != sha:
+            errors.append(f'commit {sha} of {repository} could not be read')
+        else:
+            evidence['merge_commit_sha'] = got
+            date = (((commit.get('commit') or {}).get('committer') or {}).get('date'))
+            evidence['merged_at'] = date if isinstance(date, str) and date else None
+            checks = _checks(repository, sha, runner)
+            if checks.get('observation_error'):
+                errors.append(checks.pop('observation_error'))
+            evidence.update(checks)
+    branch = _gh(runner, ['api', f'repos/{repository}/branches/main'])
+    main_sha = str(((branch or {}).get('commit') or {}).get('sha') or '').lower() if isinstance(branch, dict) else ''
+    if not SHA.fullmatch(main_sha):
+        errors.append(f'main of {repository} could not be read')
+    else:
+        evidence['main_head_sha'] = main_sha
+        evidence['main_protected'] = branch.get('protected') is not False
+        if SHA.fullmatch(sha) and evidence['merge_commit_sha']:
+            compare = _gh(runner, ['api', f'repos/{repository}/compare/{sha}...{main_sha}'])
+            if isinstance(compare, dict) and compare.get('status') in {'ahead', 'identical'}:
+                evidence['merge_commit_in_main'] = True
+            elif not isinstance(compare, dict):
+                errors.append('ancestry of the commit in main could not be read')
+    if errors:
+        evidence['observation_error'] = '; '.join(errors)[:1000]
+    return evidence

@@ -16,7 +16,7 @@ import { pickCommittedModelRoute, type PickedRoute, type PickDiagnostics } from 
 import {buildStartPickerEvidence, normalizeStartPickerEvidence} from './start-picker-evidence';
 import { isOrchestratorLaunch, sessionPurpose } from './session-purpose';
 import {inheritedModelConstraints,normalizeModelConstraint,type InheritedModelConstraint} from './intake-model-constraints';
-import { codeTask, mergeEvidenceShapeError, mergeGateAll, mergeGaps, readOnlyBrief } from './merge-gate';
+import { codeTask, directMainAllowed, mergeEvidenceShapeError, mergeGateAll, mergeGaps, readOnlyBrief } from './merge-gate';
 import { nativeReturncode } from './native-exit';
 import { HOST_INVENTORY_LOST_MS } from './session-liveness';
 import { PROJECT_WORK_SCHEMA, ProjectWork, type ProjectWorkHooks } from './project-work';
@@ -681,7 +681,9 @@ export class ProjectDO {
         if(!/[0-9]/.test(corpus.charAt(at+needle.length)))return true;
       return false;
     };
-    return mergeGateAll(true,this.mergeEvidenceRecords(intake.id),intake.project,cited);
+    let criteria:string[]=[];
+    try{const parsed=JSON.parse(intake.acceptance_criteria_json);if(Array.isArray(parsed))criteria=parsed.filter((c:unknown):c is string=>typeof c==='string');}catch{}
+    return mergeGateAll(true,this.mergeEvidenceRecords(intake.id),intake.project,cited,directMainAllowed(intake.title,intake.text,criteria));
   }
 
   /** The independent verifier passed every criterion and only the merge gate

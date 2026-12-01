@@ -598,9 +598,16 @@ def _hub2_merge_check(args, intake):
         raise IntakeInputError('--pr URL must be https://github.com/<owner>/<repo>/pull/<number>')
     if cited:
         repository = cited.group(1)
-    if not pr:
-        pr = hub2_merge_evidence.find_pr(repository, _hub2_events(intake_id))
-    evidence = hub2_merge_evidence.collect(repository, pr)
+    shas = [str(x) for x in (args.sha or [])]
+    if not pr and shas:
+        # Direct-to-main: an explicit --sha and no PR. Hub still requires the intake to order it.
+        if len(shas) != 1:
+            raise IntakeInputError('direct-to-main merge-check takes exactly one --sha')
+        evidence = hub2_merge_evidence.collect_direct(repository, shas[0])
+    else:
+        if not pr:
+            pr = hub2_merge_evidence.find_pr(repository, _hub2_events(intake_id))
+        evidence = hub2_merge_evidence.collect(repository, pr)
     if args.dry_run:
         return {'dry_run': True, 'intake_id': intake_id, 'evidence': evidence}
     key = args.key or 'merge-check-' + _random_hex()

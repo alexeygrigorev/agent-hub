@@ -123,3 +123,15 @@ An independent verification pass for code work whose merge gate holds now ends
 the intake `accepted` without a manual review step. A verifier that exits
 without a usable verdict is retried once and then escalated with the exact
 cause (malformed verdict, wrong record kind, or its last note).
+
+### Direct-to-main (no PR)
+
+`hub intake merge-check <id> --sha <full sha> [--dry-run]` with no `--pr` records
+`merge_path:"direct_main"` evidence. The CLI reads, through `gh` for that exact
+SHA: the commit, its check runs and statuses, `main` (`protected` must be
+`false`) and the compare ancestry of the SHA in `main`. No PR is invented. Hub
+passes it only when the intake's own title, text or acceptance criteria
+explicitly order direct pushes to main (worker-written notes never count), the
+checks are green on that exact SHA (zero checks never count), main is
+unprotected and the SHA is in main. A foreign-repository SHA must be cited in
+the intake. PR evidence and its rules are unchanged; `--pr` always wins.
