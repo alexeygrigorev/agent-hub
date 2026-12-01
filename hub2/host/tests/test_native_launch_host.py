@@ -2106,6 +2106,39 @@ class AntigravityFirstRunBlockTests(unittest.TestCase):
             self.assertNotIn('launch_failed', payload)
 
 
+class AplexerSiblingBinaryTests(unittest.TestCase):
+    """Intake 4b6f6d3f: the Windows installer drops the aplexer release bin from
+    PATH; agy ships there, so antigravity must still be found and advertised."""
+
+    def test_agy_beside_aplexer_is_advertised_and_launched_without_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / 'releases' / 'r1' / 'bin'
+            bin_dir.mkdir(parents=True)
+            aplexer = bin_dir / 'a'
+            agy = bin_dir / ('agy.exe' if os.name == 'nt' else 'agy')
+            for path in (aplexer, agy):
+                path.write_text('#!/bin/sh\nexit 0\n')
+                path.chmod(0o700)
+            launcher = nl.NativeLauncher({}, aplexer=str(aplexer))
+            with mock.patch.object(nl.shutil, 'which', return_value=None), \
+                 mock.patch.dict(os.environ, {'PATH': '/usr/bin:/bin'}):
+                self.assertEqual(launcher.engine_binary('antigravity'), str(agy))
+                self.assertIn('antigravity', launcher.capabilities())
+                self.assertIsNone(launcher.engine_binary('zai'))
+
+    def test_path_binary_wins_and_missing_sibling_stays_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            aplexer = Path(tmp) / 'a'
+            aplexer.write_text('#!/bin/sh\nexit 0\n')
+            aplexer.chmod(0o700)
+            launcher = nl.NativeLauncher({}, aplexer=str(aplexer))
+            with mock.patch.object(nl.shutil, 'which', return_value=None):
+                self.assertIsNone(launcher.engine_binary('antigravity'))
+                self.assertNotIn('antigravity', launcher.capabilities())
+            with mock.patch.object(nl.shutil, 'which', return_value='/opt/agy'):
+                self.assertEqual(launcher.engine_binary('antigravity'), '/opt/agy')
+
+
 class GoBinaryAndPreflightTests(unittest.TestCase):
     def test_resolve_engine_binary_finds_managed_opencode_without_shell_path(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -207,6 +207,27 @@ def resolve_interactive_shell_command(environ=None):
     return None
 
 
+def aplexer_sibling_binary(provider, aplexer):
+    """Return an engine binary shipped next to the aplexer executable, if any.
+
+    The aplexer release bin directory carries agy. On Windows the host installer
+    (Install-OperatorCli) removes legacy Programs/agent-hub/releases/*/bin entries
+    from the user PATH, so after an update DESKTOP-FP4OP26 no longer found agy on
+    PATH and silently stopped advertising antigravity (intake 4b6f6d3f)."""
+    binary = PROVIDER_BINARIES.get(provider, "")
+    if not binary or not aplexer:
+        return None
+    located = aplexer if os.path.isabs(str(aplexer)) else shutil.which(str(aplexer))
+    if not located:
+        return None
+    directory = Path(located).parent
+    for name in ((binary + '.exe', binary + '.cmd', binary) if os.name == 'nt' else (binary,)):
+        candidate = directory / name
+        if _is_executable_file(candidate):
+            return str(candidate)
+    return None
+
+
 def resolve_engine_binary(provider, environ=None):
     """Resolve an engine binary by PATH, managed install, or known nvm path."""
     binary = PROVIDER_BINARIES.get(provider, "")
@@ -1170,13 +1191,17 @@ class NativeLauncher:
         clean = ''.join(c for c in raw if c in '\n\t' or ord(c) >= 32 and not 127 <= ord(c) <= 159)
         return {'output': clean.encode('utf8')[:4096].decode('utf8', errors='ignore')}
 
+    def engine_binary(self, provider):
+        """PATH/managed resolution first, then the binary shipped beside aplexer."""
+        return resolve_engine_binary(provider) or aplexer_sibling_binary(provider, self.native_binary)
+
     def capabilities(self):
         shell_modes = {"headless", "interactive"} if resolve_interactive_shell_command() else {"headless"}
         result = {"shell": shell_modes}
         for engine, route in self.config.get("routes", {}).items():
             provider = route.get("provider") if isinstance(route, dict) else None
             supported = set(PROVIDER_CAPABILITIES.get(provider, set()))
-            binary_path = resolve_engine_binary(provider)
+            binary_path = self.engine_binary(provider)
             available = bool(binary_path)
             if self.config.get('private_provider_homes') and provider == 'claude':
                 available = provider_home.claude_install_available()
@@ -1462,7 +1487,7 @@ class NativeLauncher:
                 # Only the SDK executable changes; model, effort and prompt argv stay.
                 child[0] = codex_wrapper
             elif self.runner is subprocess.run:
-                resolved_bin = resolve_engine_binary(provider)
+                resolved_bin = self.engine_binary(provider)
                 if not resolved_bin:
                     raise RuntimeError('engine_binary_unavailable')
                 child[0] = resolved_bin
