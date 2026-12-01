@@ -175,6 +175,27 @@ class WindowsSelfUpdateTests(unittest.TestCase):
                              ('update', 'https://hub.example', version))
             self.assertEqual(json.loads(out.getvalue())['host_version'], version)
 
+    def test_self_update_installer_breaks_away_from_the_scheduled_task_job(self):
+        # Intake 4b6f6d3f AC7: Task Scheduler ends the action's job; the detached
+        # installer must break away or it dies before logging anything.
+        version, files = release_files()
+        spawn = Mock()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(windows_host, 'state_root', return_value=Path(directory)), \
+                patch.object(windows_host, 'host_release', return_value=('c' * 40, 1)):
+            windows_host.windows_self_update('https://hub.example', opener=opener_for(files), spawn=spawn, out=io.StringIO())
+        self.assertEqual(spawn.call_count, 1)
+        self.assertTrue(spawn.call_args.kwargs['creationflags'] & windows_host.CREATE_BREAKAWAY_FROM_JOB)
+        # A job that forbids breakaway refuses the spawn; fall back without it.
+        spawn = Mock(side_effect=[PermissionError(5, 'Access is denied'), None])
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(windows_host, 'state_root', return_value=Path(directory)), \
+                patch.object(windows_host, 'host_release', return_value=('c' * 40, 1)):
+            self.assertEqual(windows_host.windows_self_update('https://hub.example', opener=opener_for(files),
+                                                              spawn=spawn, out=io.StringIO()), 0)
+        self.assertEqual(spawn.call_count, 2)
+        self.assertFalse(spawn.call_args.kwargs['creationflags'] & windows_host.CREATE_BREAKAWAY_FROM_JOB)
+
     def test_self_update_is_a_no_op_when_current(self):
         version, files = release_files()
         spawn = Mock()

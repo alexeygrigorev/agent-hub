@@ -542,6 +542,24 @@ class Bridge:
             raise RuntimeError("native_identity_mismatch")
         return row
 
+    # Intake 4b6f6d3f AC1: on DESKTOP-FP4OP26 the post-start `aplexer status`
+    # sometimes exceeded 30 s under load. The raw TimeoutExpired aborted a native
+    # that had started and was reported as host_operation_failed
+    # (stage=host_launch_uncertain error_class=timeout). Re-observe the started
+    # native with growing bounds before giving up, and then give up typed.
+    LAUNCH_CONFIRM_TIMEOUTS = (30, 60, 90)
+
+    def confirm_launched(self, native_id, expected):
+        for index, timeout in enumerate(self.LAUNCH_CONFIRM_TIMEOUTS):
+            try:
+                return (self.lookup(native_id, expected) if index == 0
+                        else self.lookup(native_id, expected, timeout=timeout))
+            except subprocess.TimeoutExpired:
+                logging.getLogger(__name__).warning(
+                    'Native status timed out after start native=%s attempt=%s timeout_s=%s',
+                    native_id, index + 1, timeout)
+        raise RuntimeError('launch_outcome_uncertain')
+
     def validate_launch(self, offer):
         if (not re.fullmatch(r"[A-Za-z0-9-]{1,80}", str(offer.get("session_id", "")))
                 or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", str(offer.get("operation_id", "")))):
@@ -899,7 +917,7 @@ class Bridge:
                     return None
             try:
                 receipt = self.launcher.launch(task_id, launch)
-                native = self.lookup(receipt["session_id"], {"tag": tag, "workspace": launch["workspace"]})
+                native = self.confirm_launched(receipt["session_id"], {"tag": tag, "workspace": launch["workspace"]})
                 if not native or native["id"] != receipt["session_id"]:
                     raise RuntimeError("launch_outcome_uncertain")
             except Exception as error:

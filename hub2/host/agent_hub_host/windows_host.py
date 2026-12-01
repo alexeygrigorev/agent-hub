@@ -25,6 +25,7 @@ LOG_BACKUPS = 3
 MAX_MANIFEST = 128 * 1024
 MAX_INSTALLER = 512 * 1024
 INSTALLER = 'host-install.ps1'
+CREATE_BREAKAWAY_FROM_JOB = getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0x01000000)
 CREDENTIAL_MODES = ('local', 'central')
 
 
@@ -45,7 +46,15 @@ def configure_logging(log_file=None, stream=None):
     root.setLevel(logging.INFO)
     formatter = logging.Formatter(LOG_FORMAT)
     if not any(getattr(handler, '_hub2_stderr', False) for handler in root.handlers):
-        handler = logging.StreamHandler(stream or sys.stderr)
+        target = stream or sys.stderr
+        # A redirected Windows stderr is cp1252: logging a Cyrillic session name
+        # raised UnicodeEncodeError inside every such record (intake 4b6f6d3f).
+        if stream is None and hasattr(target, 'reconfigure'):
+            try:
+                target.reconfigure(errors='backslashreplace')
+            except (ValueError, OSError):
+                pass
+        handler = logging.StreamHandler(target)
         handler._hub2_stderr = True
         handler.setFormatter(formatter)
         root.addHandler(handler)
@@ -145,9 +154,17 @@ def windows_self_update(base_url, force=False, opener=urlopen, spawn=subprocess.
     env = {**os.environ, 'HUB_BASE_URL': base_url.rstrip('/'), 'HUB2_INSTALL_MODE': 'update',
            'HUB2_EXPECTED_HOST_VERSION': version}
     flags = getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
-    spawn(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', temporary],
-          env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-          creationflags=flags, close_fds=True)
+    argv = ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', temporary]
+    options = dict(env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+    # Intake 4b6f6d3f AC7: the daily AgentHub2HostUpdate task runs this process
+    # inside Task Scheduler's job object, which terminates the whole tree when
+    # the action exits. The detached installer died before its first log line,
+    # so DESKTOP-FP4OP26 never updated itself. Break away from that job; if the
+    # job forbids breakaway, keep the previous (interactive-safe) behaviour.
+    try:
+        spawn(argv, creationflags=flags | CREATE_BREAKAWAY_FROM_JOB, **options)
+    except OSError:
+        spawn(argv, creationflags=flags, **options)
     print(json.dumps({'updated': 'started', 'from': current, 'host_version': version,
                       'log': str(state_root() / 'install.log')}), file=out)
     return 0
