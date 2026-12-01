@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import select
 from pathlib import Path
 import socket
 import tempfile
@@ -14,12 +15,16 @@ import unittest
 from unittest.mock import patch
 
 from agent_hub_host import alert_broker as broker_module
+from dilated_clock import DilatedClock
 
 ROOT=Path(__file__).resolve().parents[3]
 SOURCE=ROOT/'scripts/hub-quota-publish.py'
 CLIENT=ROOT/'scripts/hub_alert_client.py'
 spec=importlib.util.spec_from_file_location('quota_positive_source',SOURCE)
 quota=importlib.util.module_from_spec(spec);spec.loader.exec_module(quota)
+# Hang bounds of the test itself stay on the real clock; only the protocol
+# windows of the broker and the in-process client are dilated.
+REAL_MONOTONIC,REAL_SELECT=time.monotonic,select.select
 
 
 class Manager:
@@ -42,11 +47,16 @@ class Tests(unittest.TestCase):
         self.sink=self.root/'sink';self.mail_count=self.root/'mail-count'
         self.sink.write_text('#!/usr/bin/python3\nfrom pathlib import Path\np=Path('+repr(str(self.mail_count))+')\np.write_text(str(int(p.read_text())+1) if p.exists() else "1")\n')
         self.sink.chmod(0o700)
+        # The broker owner holds a fixed 150 ms window per connection and the
+        # in-process client a 150 ms budget per frame, both on this process's
+        # clock. A loaded runner can stall either past 150 ms and drop frames,
+        # so dilate the clock process-wide before the broker starts.
+        self.enterContext(DilatedClock().installed())
         pins={role:broker_module.ram.SourcePin(1,2,'a'*64) for role in broker_module.ram.ROLES}
         self.broker=broker_module.Broker(self.observer_dir,pins,collector_factory=Manager)
         self.broker.start();self.addCleanup(self.broker.close)
-        deadline=time.monotonic()+1
-        while self.broker.collector is None and not self.broker.closed and time.monotonic()<deadline:time.sleep(.001)
+        deadline=REAL_MONOTONIC()+30
+        while self.broker.collector is None and not self.broker.closed and REAL_MONOTONIC()<deadline:time.sleep(.001)
         self.assertIsNotNone(self.broker.collector)
 
     def main(self,extra=()):
@@ -107,9 +117,12 @@ class Tests(unittest.TestCase):
     def test_stalled_ack_keeps_original_mail_and_state_once(self):
         self.seed();sock=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET)
         path=self.root/'stall.sock';sock.bind(str(path));sock.listen(8)
+        # No broker answers here: the real 150 ms budget is what this test bounds,
+        # so it runs on the real clock.
         try:
-            start=time.monotonic();rc,value=self.main(['--alert-broker-socket',str(path)])
-            self.assertLess(time.monotonic()-start,2)
+            with patch('time.monotonic',REAL_MONOTONIC),patch('select.select',REAL_SELECT):
+                start=REAL_MONOTONIC();rc,value=self.main(['--alert-broker-socket',str(path)])
+            self.assertLess(REAL_MONOTONIC()-start,2)
         finally:sock.close()
         self.assertEqual(rc,2);self.assertTrue(value['alert_sent']);self.assertEqual(self.mail_count.read_text(),'1')
         self.assertEqual(quota.read_state(self.state,quota.now_ms())['alerted'],['gemini'])
