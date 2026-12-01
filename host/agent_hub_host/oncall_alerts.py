@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import urllib.request
 from typing import Any, Callable, Optional
 
@@ -16,6 +19,7 @@ HUB_URL = "https://hub.dtcdev.click"
 CONFIG_NAME = "oncall-alerts.json"
 CONFIG_LIMIT = 4096
 DELIVERY_RE = re.compile(r"^[0-9a-f-]{36}$", re.IGNORECASE)
+DELIVERY_KEY_RE = re.compile(r"[0-9a-f]{64}")
 HELPER_TIMEOUT_S = 150
 HELPERS = (
     ("oncall", "oncall-send"),
@@ -125,6 +129,7 @@ def poll_once(
     *,
     request: Optional[Callable[[str, str, Optional[dict[str, Any]], str], Any]] = None,
     helper_runner: Optional[Callable[[str, str, str], bool]] = None,
+    exclude_delivery_keys: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Claim a bounded batch, save to both role inboxes, then acknowledge."""
     config = _load_config(journal_dir)
@@ -148,8 +153,20 @@ def poll_once(
                 not isinstance(lease_token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", lease_token):
             errors += 1
             continue
+        payload = offer.get("payload")
+        # Dapier derives the delivery key from the trimmed Message-ID. Use
+        # the same derivation so the poller works against older Hub servers.
+        if exclude_delivery_keys and isinstance(payload, dict):
+            message_id = str(payload.get("message_id") or "").strip()
+            if message_id and hashlib.sha256(message_id.encode("utf-8")).hexdigest() in exclude_delivery_keys:
+                try:
+                    request("POST", f"/api/oncall-alerts/{delivery_id}/ack", {"lease_token": lease_token}, token)
+                    print("oncall poller: excluded delivery acknowledged without inbox delivery", flush=True)
+                except Exception:
+                    errors += 1
+                continue
         try:
-            body = _render_alert(offer.get("payload"), delivery_id)
+            body = _render_alert(payload, delivery_id)
         except ValueError:
             errors += 1
             try:
@@ -175,3 +192,29 @@ def poll_once(
             # Inbox markers make the next lease replay safe after a lost ACK.
             errors += 1
     return {"disabled": False, "offers": min(len(offers), 10), "saved": saved, "errors": errors}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Drain one batch of durable Hub2 oncall alerts.")
+    parser.add_argument("--journal-dir", required=True, help="Private directory containing oncall-alerts.json")
+    parser.add_argument("--exclude-delivery-key", action="append", default=[], metavar="SHA256",
+                        help="Acknowledge this Dapier delivery without writing either inbox")
+    args = parser.parse_args()
+    if any(not DELIVERY_KEY_RE.fullmatch(key) for key in args.exclude_delivery_key):
+        parser.error("--exclude-delivery-key must be a lowercase SHA256 digest")
+    try:
+        result = poll_once(args.journal_dir, exclude_delivery_keys=frozenset(args.exclude_delivery_key))
+    except Exception as error:
+        print(f"oncall poller failed: {type(error).__name__}", file=sys.stderr)
+        return 1
+    if result["disabled"]:
+        print("oncall poller failed: oncall-alerts.json is missing", file=sys.stderr)
+        return 1
+    if result["offers"] or result["errors"]:
+        print(f"oncall poller: offers={result['offers']} saved={result['saved']} errors={result['errors']}",
+              file=sys.stderr if result["errors"] else sys.stdout)
+    return int(result["errors"] > 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

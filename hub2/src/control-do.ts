@@ -999,20 +999,26 @@ export class ControlDO {
       if (prior) return safeEqual(prior.payload_digest, digest)
         ? { delivery_id: prior.id, status: prior.status, replay: true }
         : { conflict: true };
-      const pending = this.db.one<{ total: number; oldest: number | null }>("SELECT COUNT(*) AS total,MIN(created_at) AS oldest FROM oncall_alert_deliveries WHERE status<>'saved'");
-      const total = Number(pending?.total || 0);
-      if (total >= ONCALL_QUEUE_LIMIT) throw new HttpError('oncall_queue_full', 503);
+      const { pending, oldest } = this.oncallBacklog();
+      if (pending >= ONCALL_QUEUE_LIMIT) throw new HttpError('oncall_queue_full', 503);
       // Saved rows keep only their idempotency key; drop old ones in bounded
       // batches so the table cannot grow for ever.
       this.db.run("DELETE FROM oncall_alert_deliveries WHERE id IN (SELECT id FROM oncall_alert_deliveries WHERE status='saved' AND saved_at<? LIMIT 100)", now - ONCALL_SAVED_RETENTION_MS);
       this.db.run('INSERT INTO oncall_alert_deliveries(id,delivery_key,payload_json,payload_digest,status,attempts,available_at,created_at,updated_at) VALUES(?,?,?,?,\'pending\',0,?,?,?)',
         id, deliveryKey, canonicalPayload, digest, now, now, now);
       return { delivery_id: id, status: 'pending', replay: false,
-        backlog: { pending: total + 1, oldest_pending_ms: pending?.oldest == null ? 0 : now - Number(pending.oldest) } };
+        backlog: { pending: pending + 1, oldest_pending_ms: oldest === null ? 0 : now - oldest } };
     });
     if ('conflict' in result) return error('delivery_id_conflict', 409);
-    // The delivery is committed; a failed alert bookkeeping write must not turn it into a 500.
-    if ('backlog' in result && result.backlog) await this.oncallBacklogAlert(result.backlog, now).catch(caught => console.error('[hub2] oncall backlog alert failed', caught instanceof Error ? caught.message : ''));
+    // The delivery is committed; alert bookkeeping must not turn it into a 500.
+    if ('backlog' in result && result.backlog) {
+      try {
+        await this.oncallBacklogAlert(result.backlog, now);
+        await this.scheduleWake();
+      } catch {
+        console.error('[hub2] oncall backlog alert scheduling failed');
+      }
+    }
     return json(result, 202);
   }
 
@@ -1766,9 +1772,27 @@ export class ControlDO {
     });
   }
 
+  private oncallBacklog(): { pending: number; oldest: number | null } {
+    return this.db.one<{ pending: number; oldest: number | null }>(
+      "SELECT COUNT(*) AS pending,MIN(created_at) AS oldest FROM oncall_alert_deliveries WHERE status<>'saved'",
+    ) ?? { pending: 0, oldest: null };
+  }
+
   private async scheduleWake():Promise<void>{
-    const row=this.db.one<{next_attempt:number}>('SELECT next_attempt FROM mailbox_wakes ORDER BY next_attempt,owner LIMIT 1');
-    this.db.alarmOperation();if(row)await this.ctx.storage.setAlarm(Math.max(Date.now()+1,row.next_attempt));else await this.ctx.storage.deleteAlarm();
+    let oncallDue = Infinity;
+    // Older bootstrap schemas predate the durable oncall queue.
+    if (this.db.schemaVersion >= 2) {
+      const { oldest } = this.oncallBacklog();
+      if (oldest !== null) {
+        const last = await this.ctx.storage.get('oncall_backlog_alerted_at');
+        oncallDue = Math.max(oldest, typeof last === 'number' ? last : 0) + ONCALL_BACKLOG_ALERT_AGE_MS;
+      }
+    }
+    const wake = this.db.one<{next_attempt: number}>('SELECT next_attempt FROM mailbox_wakes ORDER BY next_attempt,owner LIMIT 1');
+    const next = Math.min(wake?.next_attempt ?? Infinity, oncallDue);
+    this.db.alarmOperation();
+    if (Number.isFinite(next)) await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, next));
+    else await this.ctx.storage.deleteAlarm();
   }
   async alarm():Promise<void>{
     await this.ready;
@@ -1781,6 +1805,13 @@ export class ControlDO {
         if(result.next===null)this.db.run('DELETE FROM mailbox_wakes WHERE owner=? AND revision=?',row.owner,row.revision);
         else this.db.run('UPDATE mailbox_wakes SET after_id=?,next_attempt=?,attempt=0 WHERE owner=? AND revision=?',result.next,Date.now()+1,row.owner,row.revision);
       }catch{this.db.run('UPDATE mailbox_wakes SET attempt=attempt+1,next_attempt=? WHERE owner=? AND revision=?',Date.now()+Math.min(300000,1000*2**Math.min(row.attempt,8)),row.owner,row.revision);}
+    }
+    if (this.db.schemaVersion >= 2) {
+      const { pending, oldest } = this.oncallBacklog();
+      if (oldest !== null) {
+        const now = Date.now();
+        await this.oncallBacklogAlert({ pending, oldest_pending_ms: now - oldest }, now);
+      }
     }
     await this.scheduleWake();
   }

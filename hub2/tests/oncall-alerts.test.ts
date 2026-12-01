@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createFixture, restartFixture } from './node-fixture.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
@@ -172,4 +173,32 @@ test('oncall ingest and offers refuse missing bearer credentials', async () => {
     body: '{}',
   })).status, 401);
   assert.equal((await fixture.fetch('/api/oncall-alerts/offers')).status, 401);
+});
+
+test('one stalled delivery raises an age alert without another ingest', async (t) => {
+  const singleDir = await mkdtemp(resolve(root, '.local/tmp/oncall-age-'));
+  const single = await createFixture({ ...spec, dataDir: singleDir });
+  const realNow = Date.now.bind(Date);
+  const errors = t.mock.method(console, 'error');
+  try {
+    const tokens = await json(await single.fetch('/api/oncall-alerts/config', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${spec.env.HUB2_BOOTSTRAP_TOKEN}` },
+      body: '{}',
+    }));
+    const response = await single.fetch('/webhooks/oncall', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokens.ingest_token}`, 'X-Delivery-Id': 'one-stalled-delivery' },
+      body: '{}',
+    });
+    assert.equal(response.status, 202);
+    t.mock.method(Date, 'now', () => realNow() + 16 * 60_000);
+    const alerted = () => errors.mock.calls.some(({ arguments: args }) =>
+      String(args[0]).includes('ONCALL_BACKLOG') && String(args[1]).includes('"pending":1,'));
+    for (let attempt = 0; attempt < 30 && !alerted(); attempt++) await delay(100);
+    assert.ok(alerted(), 'the alarm should report a single stalled delivery');
+  } finally {
+    await single.dispose();
+    await rm(singleDir, { recursive: true, force: true });
+  }
 });

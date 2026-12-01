@@ -1,9 +1,10 @@
+import hashlib
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent_hub_host import oncall_alerts, private_fs
 
@@ -94,6 +95,28 @@ class OncallAlertsTests(unittest.TestCase):
 
             with patch.object(oncall_alerts.subprocess, "run", side_effect=should_not_run):
                 self.assertTrue(oncall_alerts._run_helper("oncall", "oncall-send", body))
+
+    def test_excluded_delivery_is_acknowledged_without_rendering_or_saving(self):
+        message_id = "<excluded@canary.invalid>"
+        delivery_id = "12345678-1234-1234-1234-123456789abc"
+        lease_token = "lease-token-" + "y" * 40
+        with patch.object(oncall_alerts, "_render_alert") as render:
+            request = Mock(side_effect=[{"offers": [{
+                "delivery_id": delivery_id,
+                "lease_token": lease_token,
+                "payload": {"message_id": f" {message_id} "},
+            }]}, {"saved": True}])
+            helper = Mock()
+            result = oncall_alerts.poll_once(
+                str(self.journal), request=request, helper_runner=helper,
+                exclude_delivery_keys=frozenset({hashlib.sha256(message_id.encode()).hexdigest()}),
+            )
+        self.assertEqual(result, {"disabled": False, "offers": 1, "saved": 0, "errors": 0})
+        render.assert_not_called()
+        helper.assert_not_called()
+        request.assert_called_with(
+            "POST", f"/api/oncall-alerts/{delivery_id}/ack", {"lease_token": lease_token}, self.token,
+        )
 
     def test_failed_inbox_save_nacks_but_still_attempts_orchestrator_helper(self):
         calls = []

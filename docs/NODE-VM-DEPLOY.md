@@ -221,13 +221,14 @@ is provisioned on the VM out of band and never lives in Git. Run
 
 `POST https://hub.dtcdev.click/webhooks/oncall` is served by this Hub2 Node
 service on the GCP VM. It stores each authenticated alert in the ControlDO
-SQLite database before returning success. Dapier keeps the existing Developer
-webhook as its first destination and posts the same event to this endpoint as
-its second destination. A stable `X-Delivery-Id` makes Dapier retries
-idempotent.
+SQLite database before returning success. Dapier posts every dev@ event to
+this endpoint and wakes Developer for mail selected by its classifier. A
+stable `X-Delivery-Id` makes Dapier retries idempotent.
 
-The host session service polls `/api/oncall-alerts/offers` with a separate
-poll token, then runs `~/bin/oncall-send` and `~/bin/orch-send`. Those helpers
+The dedicated `agent-hub-oncall-poller.timer` on the inbox host runs the
+poller from the released Hub CLI zipapp. The poller calls
+`/api/oncall-alerts/offers` with a separate poll token, then runs
+`~/bin/oncall-send` and `~/bin/orch-send`. Those helpers
 write their inbox files before attempting session wake, so a stopped
 `oncall-engineer` still leaves the alert in the inbox. Provision the token
 pair once with `POST /api/oncall-alerts/config`: while release mode is
@@ -235,9 +236,29 @@ pair once with `POST /api/oncall-alerts/config`: while release mode is
 operator-admin credential. The response displays the ingest and poll tokens
 once. Store only the ingest token in Dapier's private
 `dev-mailbox/oncall_webhook_token` storage value. Store the poll token in the
-host's private `<journal_dir>/oncall-alerts.json` file with shape
+host's private `~/.config/agent-hub/oncall-alerts.json` file with shape
 `{"poll_token":"<one-time-token>"}` and owner-only permissions. Never commit
 or include either token in reports.
+
+On the host that owns both inboxes, install the two
+`deploy/agent-hub-oncall-poller.{service,timer}` files from the accepted
+release into `~/.config/systemd/user/`. Confirm the released zipapp at
+`~/.local/share/agent-hub2/current/hub.pyz` provides the poller, run
+`systemctl --user daemon-reload`, then enable the timer with
+`systemctl --user enable --now agent-hub-oncall-poller.timer`.
+The timer needs a lingering user manager and owner-only oncall configuration.
+The inactive legacy session supervisor can keep its original journal config
+for reference. Run a single drain on the inbox host at a time.
+
+If a specific historical delivery must be skipped when recovering a backlog,
+set `HUB_ONCALL_POLLER_ARGS=--exclude-delivery-key <SHA256>` in
+`~/.config/agent-hub/oncall-poller.env` before starting the timer. The poller
+acknowledges that delivery without writing it to either inbox.
+
+Poll failures exit nonzero and log counts or error types to the user journal.
+Hub2 also logs `ONCALL_BACKLOG` when the queue reaches 50 pending deliveries
+or the oldest pending delivery reaches 15 minutes. The age check runs even
+when no new mail arrives.
 
 ## Backup (works with the Node deployment)
 

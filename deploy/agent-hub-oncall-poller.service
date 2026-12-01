@@ -1,0 +1,13 @@
+[Unit]
+Description=Deliver Hub2 oncall alerts to local inboxes
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONPATH=%h/.local/share/agent-hub2/current/hub.pyz
+EnvironmentFile=-%h/.config/agent-hub/oncall-poller.env
+ExecStart=/usr/bin/python3 -m agent_hub_host.oncall_alerts --journal-dir %h/.config/agent-hub $HUB_ONCALL_POLLER_ARGS
+TimeoutStartSec=360s
+SyslogLevelPrefix=yes
