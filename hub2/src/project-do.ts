@@ -9,6 +9,7 @@ import { MeteredDb, initializeSchema } from './db';
 import { hostSupportsEngineMode } from './routing-pool';
 import { SqlReceiptMeter, SQL_PROBE_HEADER, wrapSqlNamespaces } from './sql-receipt';
 import { sha256Hex } from './crypto';
+import { qualifiedRepositoryWorkspace, repositoryCloneUrl } from './repository-identity';
 import { actorFrom, bodyObject, boundedString, error, forbiddenScope, hasScope, HttpError, json } from './http';
 import { advanceDispatch } from './dispatch';
 import { pickCommittedModelRoute, type PickedRoute, type PickDiagnostics } from './model-picker';
@@ -901,6 +902,11 @@ export class ProjectDO {
     const workspaceLabel = typeof workspace === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(workspace);
     if (typeof workspace !== 'string' || workspace.length > 1024
       || (!absoluteWorkspace && !workspaceLabel) || workspace.includes('\0')) return error('invalid_workspace', 400);
+    // Clone source for a repo-only start: only the exact registry origin of the
+    // qualified workspace token, so a host never clones anything else for it.
+    const cloneUrl = body.repository_clone_url;
+    if (cloneUrl !== undefined && (repositoryCloneUrl(cloneUrl) === undefined
+      || await qualifiedRepositoryWorkspace(cloneUrl) !== workspace)) return error('invalid_repository_clone_url', 400);
     if (machineInput !== undefined && (typeof machineInput !== 'string' || !/^[A-Za-z0-9_.-]{1,80}$/.test(machineInput))) return error('invalid_machine_id', 400);
     if (engineInput !== undefined && (typeof engineInput !== 'string' || !/^[A-Za-z0-9_.-]{1,48}$/.test(engineInput))) return error('invalid_engine', 400);
     if (modelInput !== undefined && (typeof modelInput !== 'string' || modelInput.length < 1 || modelInput.length > 128)) return error('invalid_model', 400);
@@ -940,6 +946,7 @@ export class ProjectDO {
     };
     const digest = await sha256Hex(JSON.stringify({
       intake_id: intakeId, criteria, workspace, prompt, interactive,with_goal:withGoal, timeout_seconds: Number(timeoutSeconds), route: requestedRoute,
+      ...(typeof cloneUrl === 'string' ? { repository_clone_url: cloneUrl } : {}),
     }));
     const scope = `session:start:${intakeId}`;
     const prior = this.idempotent(scope, key, digest);
@@ -1051,6 +1058,7 @@ export class ProjectDO {
           ...(verificationOf!==undefined?{exclude_policy_ids:excludedPolicyIds}:{}),
           ...(fallbackStart&&excludedPolicyIds.length?{exclude_policy_ids:excludedPolicyIds}:{}),
           interactive, purpose, with_goal: withGoal, required_capabilities: requiredCapabilities, workspace,
+          ...(typeof cloneUrl === 'string' ? { repository_clone_url: cloneUrl } : {}),
           ...(managedLabel!==undefined?{managed_credential_label:'hub-claude' as const}:{}),
         }, {project_id:intake.project,operation_id:operationId,attempt:0});
       route=picked.route;diagnostics=picked.diagnostics;
@@ -1106,6 +1114,7 @@ export class ProjectDO {
       ...(orchestrator ? { orchestrator: true } : {}),
       ...(intakeWorktree !== undefined ? { intake_worktree: intakeWorktree } : {}),
       ...(exactCwd ? { exact_cwd: true } : {}),
+      ...(typeof cloneUrl === 'string' ? { repository_clone_url: cloneUrl } : {}),
       ...(route.engine.toLowerCase() === 'shell' ? { shell_reason: overrideReason, ...(interactive && actor ? { shell_actor_id: actor.id } : {}) } : {}),
       ...(managedLabel!==undefined?{managed_credential_label:managedLabel}:{}),
     };
@@ -1563,6 +1572,7 @@ export class ProjectDO {
       const picked=await pickCommittedModelRoute(this.env,{interactive:launch.interactive===true,
         ...(modelConstraints.length?{model_constraints:modelConstraints.map(row=>row.constraint)}:{}),
         ...(typeof launch.workspace==='string'?{workspace:launch.workspace}:{}),
+        ...(typeof launch.repository_clone_url==='string'?{repository_clone_url:launch.repository_clone_url}:{}),
         purpose: sessionPurpose(launch.purpose),
         with_goal:launch.with_goal===true,required_capabilities:route.required_capabilities,exclude_policy_ids:tried},
         {project_id:intake.project,operation_id:saga.operation_id,attempt:1,previous_picker:route.picker});
@@ -2323,6 +2333,7 @@ export class ProjectDO {
         ...(Array.isArray(route?.required_capabilities)?{required_capabilities:route!.required_capabilities}:{}),
         // A session killed at its deadline gets more time, within the start limit.
         timeout_seconds:record.reason===DEADLINE_REASON?Math.min(7200,timeout*2):timeout};
+      if(typeof launch.repository_clone_url==='string'&&body.workspace===launch.workspace)body.repository_clone_url=launch.repository_clone_url;
       // Budget the whole continuation launch (same fields the start builds) in
       // escaped-JSON bytes so the complete contract still fits the Machine limit.
       const criteria=this.parse(intake.acceptance_criteria_json),next={...launch,workspace:body.workspace,timeout_seconds:body.timeout_seconds,prompt:''};
@@ -2566,6 +2577,7 @@ export class ProjectDO {
       ...(shell?{exclude_machine_ids:[row.saga_machine_id]}:{}),
       // A session killed at its deadline gets more time, within the start limit.
       timeout_seconds:reason===DEADLINE_REASON?Math.min(7200,timeout*2):timeout};
+    if(typeof launch.repository_clone_url==='string'&&body.workspace===launch.workspace)body.repository_clone_url=launch.repository_clone_url;
     const criteria=this.parse(intake.acceptance_criteria_json);
     const budget=continuationBudget({...launch,workspace:body.workspace,timeout_seconds:body.timeout_seconds,prompt:''} as JsonRecord,row.id,Array.isArray(criteria)?criteria.map(String):[]);
     body.prompt=retryPrompt(row.id,attempt,MAX_AUTO_RETRIES,sagaSession,reason,basePrompt(String(launch.prompt??''))||intake.text,

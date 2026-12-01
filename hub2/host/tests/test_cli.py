@@ -232,7 +232,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(body["engines"], ["shell"])
         expected_shell_modes = "modes:v1:shell:hi" if "interactive" in body["capabilities"][1] or body["capabilities"][1] == "modes:v1:shell:hi" else "modes:v1:shell:h"
         self.assertIn(body["capabilities"][1], ("modes:v1:shell:hi", "modes:v1:shell:h"))
-        self.assertEqual(body["capabilities"], ["headless", expected_shell_modes, "repo-identity:v1", "workspace-preflight:v1", "session-wakes:strict-inbox:v1"])
+        self.assertEqual(body["capabilities"], ["headless", expected_shell_modes, "repo-identity:v1", "workspace-preflight:v1", "session-wakes:strict-inbox:v1", "repo-clone:v1"])
         self.assertNotIn("native_sessions", body)
         journal.assert_not_called()
         refresh.assert_not_called()

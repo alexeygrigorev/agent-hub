@@ -155,6 +155,15 @@ class Advertisement:
             raise ValueError('workspace_identity_unavailable')
         return current
 
+    def repository_missing(self, token):
+        """True only when a complete observation has no checkout for `token`.
+
+        An overflowing inventory or a digest shared by several origins is not
+        absence; those stay unresolved rather than triggering a clone.
+        """
+        _clones, origins, overflow = self._observe()
+        return not overflow and token not in origins
+
     def resolve_alias(self, label):
         for name, path in self.workspaces.items():
             if name.casefold() == label.casefold():

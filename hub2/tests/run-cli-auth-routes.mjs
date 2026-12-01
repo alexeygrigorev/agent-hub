@@ -1,6 +1,6 @@
 // Real Node/SQLite routes plus the installed Python CLI, with synthetic credentials.
 import assert from 'node:assert/strict';
-import { qualifiedRepositoryWorkspace, REPOSITORY_IDENTITY_CAPABILITY } from '../src/repository-identity.ts';
+import { qualifiedRepositoryWorkspace, REPOSITORY_CLONE_CAPABILITY, REPOSITORY_IDENTITY_CAPABILITY } from '../src/repository-identity.ts';
 import WebSocket from 'ws';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -177,6 +177,22 @@ try {
   assert.equal(oldHostRepoOnly.status, 503);
   const repositoryWorkspace = await qualifiedRepositoryWorkspace('https://github.com/owner/repo');
   assert(repositoryWorkspace);
+  const heartbeat = capabilities => fixture.fetch('/api/heartbeat',{method:'POST',headers:{Authorization:'Bearer '+machine,'Content-Type':'application/json'},
+    body:JSON.stringify({labels:[],engines:['codex'],capabilities,native_sessions:[]})});
+  // A repo-identity host without the checkout and without repo-clone:v1 keeps refusing.
+  assert.equal((await heartbeat(['headless',REPOSITORY_IDENTITY_CAPABILITY])).status,200);
+  const noCheckout = await start({ ...base, key: 'start-no-checkout-01', workspace: undefined });
+  assert.equal(noCheckout.status, 400); assert.equal((await noCheckout.json()).error, 'repository_checkout_missing');
+  // A host that can clone takes the repo-only start; the offer carries the registry clone source.
+  assert.equal((await heartbeat(['headless',REPOSITORY_IDENTITY_CAPABILITY,REPOSITORY_CLONE_CAPABILITY])).status,200);
+  const cloneStart = await start({ ...base, key: 'start-repo-clone-01', workspace: undefined });
+  const cloneBody = await cloneStart.json();
+  assert([201, 202].includes(cloneStart.status), 'clone start status ' + cloneStart.status + ' ' + JSON.stringify(cloneBody));
+  const cloneOffer = ((await (await fixture.fetch('/api/offers',{headers:{Authorization:'Bearer '+machine}})).json()).offers || [])
+    .find(offer => offer.session_id === cloneBody.id);
+  assert(cloneOffer, 'clone start is offered to the clone-capable host');
+  assert.equal(cloneOffer.launch.workspace, repositoryWorkspace);
+  assert.equal(cloneOffer.launch.repository_clone_url, 'https://github.com/owner/repo');
   assert.equal((await fixture.fetch('/api/heartbeat',{method:'POST',headers:{Authorization:'Bearer '+machine,'Content-Type':'application/json'},
     body:JSON.stringify({labels:[],engines:['codex'],capabilities:['headless',REPOSITORY_IDENTITY_CAPABILITY,
       'workspace:'+repositoryWorkspace],native_sessions:[]})})).status,200);
@@ -226,7 +242,7 @@ try {
   assert.equal(JSON.parse(await cli('auth', 'status', '--json')).isAdmin, true);
   assert.match(await cli('quota'), /72%/);
   const listed = JSON.parse(await cli('sessions', 'list', '--json'));
-  assert.equal(listed.sessions.length, 7, 'two seeded sessions and five accepted starts are listed');
+  assert.equal(listed.sessions.length, 8, 'two seeded sessions and six accepted starts are listed');
   assert.equal(JSON.parse(await cli('repos', 'list')).items[0].canonical_name, 'owner/repo');
   // curl exercises the same HTTP front used by the CLI.
   assert.equal(JSON.parse(await command('curl', ['-fsS', '-H', 'Authorization: Bearer ' + token, fixture.origin + '/api/auth/me'])).actor, 'human:cli-user');

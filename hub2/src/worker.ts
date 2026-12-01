@@ -5,7 +5,7 @@ import { bodyObject, boundedText, error, forbiddenScope, hasScope, HttpError, HU
 import { pickModelRouteDetailed, simulateModelRoutes, type PickInput } from './model-picker';
 import { sessionPurpose } from './session-purpose';
 import { isLiveActiveSession, type LiveSession } from './session-liveness';
-import { qualifiedRepositoryWorkspace, REPOSITORY_IDENTITY_CAPABILITY } from './repository-identity';
+import { qualifiedRepositoryWorkspace, repositoryCloneUrl, REPOSITORY_IDENTITY_CAPABILITY } from './repository-identity';
 import { ARTIFACT_BODY_LIMIT, ARTIFACT_MAX_BYTES, PREREQUISITE_HEADER } from './intake-relations';
 import type { Actor, CredentialMonitorEvidence, Hub2Env, JsonRecord } from './types';
 
@@ -876,6 +876,7 @@ async function startSession(request: Request, env: Hub2Env, actor: Actor): Promi
   }
   let workspace = isScratch ? 'scratch' : (cwd ?? label);
   let requiredCapabilities = Array.isArray(body.needs) ? body.needs : undefined;
+  let cloneUrl: string | undefined;
   const repoOnly = !isScratch && workspace === undefined && (requestedProject !== undefined || taskRef !== undefined);
   if (repoOnly) {
     // Identity is derived only from the registry's canonical record. Alias and
@@ -886,6 +887,9 @@ async function startSession(request: Request, env: Hub2Env, actor: Actor): Promi
     if (!qualified) return error('repository_identity_unavailable', 409);
     workspace = qualified;
     requiredCapabilities = [...new Set([...(requiredCapabilities || []), REPOSITORY_IDENTITY_CAPABILITY])];
+    // A host with no checkout may clone this exact registry origin under its
+    // enrolled root (repo-clone:v1); unsafe registry URLs simply omit it.
+    cloneUrl = repositoryCloneUrl(repoCanonicalUrl);
   }
   if (!workspace)
     return error('workspace_required', 400, 'pass --repo owner/name to use that repository workspace, --workspace <registered label or absolute target-host path>, or --scratch for a repo-less session');
@@ -923,6 +927,7 @@ async function startSession(request: Request, env: Hub2Env, actor: Actor): Promi
     // An explicit --cwd is the exact directory to run in: the host must not nest a worktree under it.
     ...(cwd !== undefined && !isScratch ? { exact_cwd: true } : {}),
     ...(requiredCapabilities ? { required_capabilities: requiredCapabilities } : {}),
+    ...(cloneUrl ? { repository_clone_url: cloneUrl } : {}),
   };
   const started = await call(`/api/intakes/${encodeURIComponent(intakeId)}/start`, start);
   const session = started.data.session as JsonRecord | undefined;

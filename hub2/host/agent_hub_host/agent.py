@@ -19,6 +19,7 @@ from . import native_launch, launch_reaper, credential_delivery, resource_admiss
 from .implement_workspace import prepare_workspace, _identity_and_ref
 from .advertisement import Advertisement, INVENTORY_OVERFLOW_TAG
 from .repository_identity import QUALIFIED_WORKSPACE, REPOSITORY_IDENTITY_CAPABILITY
+from .repository_clone import REPOSITORY_CLONE_CAPABILITY, clone_repository
 from .native_launch import (NativeLauncher, LOCAL_ROUTES, UUID_RE, canonical,
                             detect_antigravity_first_run_block, native_returncode,
                             same_workspace, spawn_environment)
@@ -346,6 +347,9 @@ HOST_FAILURE_DETAILS = {'access_lifetime_insufficient': 'Provider credential pre
  'refresh_invalid': 'Provider credential preparation was refused.',
  'refresh_outcome_uncertain': 'Provider credential preparation was refused.',
  'refresh_refused': 'Provider credential preparation was refused.',
+ 'repository_clone_failed': 'Repository clone under the enrolled root failed.',
+ 'repository_clone_target_conflict': 'Clone target under the enrolled root exists and is not this repository.',
+ 'repository_clone_url_invalid': 'Repository clone source is invalid.',
  'task_output_unavailable': 'Task output is unavailable.',
  'unsupported_opencode_model': 'Launch preparation was refused.',
  'unverified_receipt': 'Launch preparation was refused.',
@@ -560,7 +564,7 @@ class Bridge:
                     and self.advertisement.resolve_alias(raw_workspace) is None):
                 workspace = self.resolve_workspace(raw_workspace, session_id=offer.get("session_id"))
             else:
-                workspace = self.resolve_workspace(raw_workspace)
+                workspace = self.resolve_workspace(raw_workspace, clone_url=launch.get("repository_clone_url"))
         except ValueError as exc:
             if not (type(exc) is ValueError and len(exc.args) == 1
                     and type(exc.args[0]) is str and exc.args[0] == "workspace_unavailable"):
@@ -642,7 +646,7 @@ class Bridge:
         scratch_root = self._scratch_root()
         return scratch_root.is_dir() and workspace.is_relative_to(scratch_root)
 
-    def resolve_workspace(self, value, session_id=None):
+    def resolve_workspace(self, value, session_id=None, clone_url=None):
         if not isinstance(value, str) or not value or len(value) > 1024 or "\0" in value:
             raise ValueError("invalid_workspace")
         candidate = Path(value)
@@ -665,6 +669,12 @@ class Bridge:
         if QUALIFIED_WORKSPACE.fullmatch(value.lower()):
             if value != value.lower():
                 raise ValueError("workspace_identity_unavailable")
+            if clone_url is not None and self.advertisement.repository_missing(value):
+                # repo-clone:v1: Hub placed this start here although no checkout
+                # exists; clone the exact registry origin under the first root,
+                # then resolve from a fresh observation like any other checkout.
+                clone_repository(self.roots, value, clone_url,
+                                 runner=getattr(self, 'repository_clone_runner', subprocess.run))
             return self.advertisement.resolve_repository(value)
 
         alias = self.advertisement.resolve_alias(value)
@@ -2366,6 +2376,10 @@ class Bridge:
         # A full host truthfully defers wakes while ordinary work stays usable.
         if len(capabilities) < 32:
             capabilities.append('session-wakes:strict-inbox:v1' if self.strict_wake_supported() else 'session-wakes:v1')
+        # Clone-on-start for repo-only launches; it extends repo-identity:v1 and
+        # takes only a free slot, never evicting an existing observation.
+        if len(capabilities) < 32 and REPOSITORY_IDENTITY_CAPABILITY in capabilities and getattr(self, 'roots', None):
+            capabilities.append(REPOSITORY_CLONE_CAPABILITY)
         # Workspace inventory has its own protocol allowance; repository count
         # must never evict engine/credential hints or silently lose clone labels.
         capabilities.extend(workspace_tags)

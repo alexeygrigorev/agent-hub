@@ -2,6 +2,19 @@
 export const QUALIFIED_REPOSITORY_PREFIX = 'repo-';
 export const QUALIFIED_REPOSITORY_WORKSPACE = /^repo-[0-9a-f]{59}$/;
 export const REPOSITORY_IDENTITY_CAPABILITY = 'repo-identity:v1';
+/** Host can clone a missing registered repository under its first enrolled root. */
+export const REPOSITORY_CLONE_CAPABILITY = 'repo-clone:v1';
+// Credential-free public HTTPS GitHub origin only: no userinfo, port, query,
+// fragment or extra path. The host applies the same rule before `git clone`.
+const REPOSITORY_CLONE_URL = /^https:\/\/github\.com\/[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
+
+/** The registry URL a host may clone from, or undefined when it is not a safe clone source. */
+export function repositoryCloneUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !REPOSITORY_CLONE_URL.test(value)) return undefined;
+  const [owner, name] = value.slice('https://github.com/'.length).split('/');
+  if ([owner, name].some(part => part === '.' || part === '..' || part.startsWith('-'))) return undefined;
+  return normalizeRepositoryOrigin(value) ? value : undefined;
+}
 
 /**
  * Normalize a registry URL or local Git remote URL to a credential-free key.

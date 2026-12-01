@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {buildRoutingPool, type RoutingSnapshot} from '../src/routing-pool.ts';
-import {normalizeRepositoryOrigin, qualifiedRepositoryWorkspace} from '../src/repository-identity.ts';
+import {normalizeRepositoryOrigin, qualifiedRepositoryWorkspace, repositoryCloneUrl} from '../src/repository-identity.ts';
 
 function fixture(): RoutingSnapshot {
   const now = Date.now();
@@ -92,4 +92,42 @@ test('qualified repository requirement rejects old hosts that forge its token th
   assert.throws(() => buildRoutingPool(snapshot, {interactive: false, workspace: token}),
     (err: any) => err?.code === 'repository_checkout_missing' && err?.status === 400
       && err?.detail === 'no checkout under enrolled roots; pass --cwd after creating it');
+});
+
+test('repo-only start with a clone source places on a repo-clone:v1 host only when no host has the checkout', () => {
+  const token = 'repo-948832775e82e294b99d190121d47ac86ec4986811a36b2c505e3a6f802';
+  const clone_url = 'https://github.com/AI-Shipping-Labs/Website';
+  const snapshot = fixture();
+  snapshot.machines.set('cloner', {...snapshot.machines.get('linux')!,
+    capabilities: ['headless', 'effort:codex', 'effort:antigravity', 'repo-identity:v1', 'repo-clone:v1']});
+  snapshot.machines.set('no-clone', {...snapshot.machines.get('linux')!,
+    capabilities: ['headless', 'effort:codex', 'effort:antigravity', 'repo-identity:v1']});
+  // A clone-capable host without the clone source still fails closed.
+  assert.throws(() => buildRoutingPool(snapshot, {interactive: false, workspace: token}),
+    (err: any) => err?.code === 'repository_checkout_missing' && err?.status === 400);
+  const cloned = buildRoutingPool(snapshot, {interactive: false, workspace: token, repository_clone_url: clone_url});
+  assert.ok(cloned.options.length > 0);
+  assert.ok(cloned.options.every(row => row.value.machine_id === 'cloner'));
+
+  // An existing checkout anywhere wins over cloning.
+  snapshot.machines.set('checkout', {...snapshot.machines.get('linux')!,
+    capabilities: ['headless', 'effort:codex', 'effort:antigravity', 'repo-identity:v1', `workspace:${token}`]});
+  const existing = buildRoutingPool(snapshot, {interactive: false, workspace: token, repository_clone_url: clone_url});
+  assert.ok(existing.options.every(row => row.value.machine_id === 'checkout'));
+
+  // An explicit machine is respected: it clones there, or refuses when it cannot clone.
+  const pinned = buildRoutingPool(snapshot, {interactive: false, workspace: token, repository_clone_url: clone_url, machine_id: 'cloner'});
+  assert.ok(pinned.options.length > 0 && pinned.options.every(row => row.value.machine_id === 'cloner'));
+  assert.throws(() => buildRoutingPool(snapshot, {interactive: false, workspace: token, repository_clone_url: clone_url, machine_id: 'no-clone'}),
+    (err: any) => err?.code === 'repository_checkout_missing' && err?.status === 400);
+});
+
+test('repository clone source accepts only credential-free public HTTPS GitHub origins', () => {
+  assert.equal(repositoryCloneUrl('https://github.com/owner/repo'), 'https://github.com/owner/repo');
+  assert.equal(repositoryCloneUrl('https://github.com/owner/repo.git'), 'https://github.com/owner/repo.git');
+  for (const value of ['http://github.com/owner/repo', 'git@github.com:owner/repo.git', 'ssh://github.com/owner/repo',
+    'https://user:secret@github.com/owner/repo', 'https://github.com:443/owner/repo', 'https://github.com/owner/repo?x=1',
+    'https://github.com/owner/repo#x', 'https://github.com/owner/repo/extra', 'https://gitlab.com/owner/repo',
+    'https://github.com/owner/..', 'https://github.com/owner/-repo', 'file:///tmp/repo', 42, undefined])
+    assert.equal(repositoryCloneUrl(value), undefined, String(value));
 });

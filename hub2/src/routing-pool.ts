@@ -43,9 +43,12 @@ export type PickInput = {
   tier?: string; interactive: boolean; with_goal?: boolean; required_capabilities?: string[]; exclude_policy_ids?: string[];
   /** Launch workspace: a label or an absolute path on the target host. */
   workspace?: string;
+  /** Registry origin a repo-clone:v1 host may clone when no host has the qualified checkout. */
+  repository_clone_url?: string;
 };
 
 const REPOSITORY_IDENTITY_CAPABILITY = 'repo-identity:v1';
+const REPOSITORY_CLONE_CAPABILITY = 'repo-clone:v1';
 const QUALIFIED_REPOSITORY_WORKSPACE = /^repo-[0-9a-f]{59}$/i;
 function isQualifiedRepositoryWorkspace(value: string | undefined): boolean {
   return !!value && QUALIFIED_REPOSITORY_WORKSPACE.test(value);
@@ -351,11 +354,15 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
       // Repo-only selectors are identities, not optional placement hints. Use
       // only hosts that satisfy the ordinary engine/capability checks and also
       // advertise the exact token; old hosts fail closed with no basename path.
-      pool = pool.flatMap(row => {
+      const restrict = (capability: string) => pool.flatMap(row => {
         const hosts = (compatible.get(row.candidate.id) || []).filter(id =>
-          machines.get(id)?.capabilities?.includes(label));
+          machines.get(id)?.capabilities?.includes(capability));
         return hosts.length ? [{...row, hosts}] : [];
       });
+      const checkouts = restrict(label);
+      // No existing checkout anywhere: a host that can clone the registry
+      // origin under its enrolled root takes the start instead of refusing.
+      pool = checkouts.length || !input.repository_clone_url ? checkouts : restrict(REPOSITORY_CLONE_CAPABILITY);
       if (!pool.length) {
         if (hadCompatibleBeforeWorkspace) {
           throw new HttpError('repository_checkout_missing', 400, 'no checkout under enrolled roots; pass --cwd after creating it');

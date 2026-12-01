@@ -65,6 +65,19 @@ test('repo-only launch workspace comes from the canonical registry origin', asyn
   const started = f.projectCalls.find(call => call.path.endsWith('/start'))!;
   assert.equal(started.body.workspace, 'repo-189a31e2ed69f2eda847d62bb76543970dc623261734e6072fc5236932e');
   assert.deepEqual(started.body.required_capabilities, ['repo-identity:v1']);
+  // The registry origin travels as the clone source for hosts without a checkout.
+  assert.equal(started.body.repository_clone_url, 'https://github.com/org/app.git');
+});
+
+test('only repo-only starts with a safe registry origin carry a clone source', async () => {
+  const cwd = fixture();
+  assert.equal((await cwd.start({ repo: 'org/app', cwd: '/home/user/work/task' })).status, 201);
+  assert.equal(cwd.projectCalls.find(call => call.path.endsWith('/start'))!.body.repository_clone_url, undefined);
+  const ssh = fixture({ canonicalUrl: 'git@github.com:org/app.git' });
+  assert.equal((await ssh.start({ repo: 'org/app' })).status, 201);
+  const started = ssh.projectCalls.find(call => call.path.endsWith('/start'))!;
+  assert.match(started.body.workspace, /^repo-[0-9a-f]{59}$/);
+  assert.equal(started.body.repository_clone_url, undefined);
 });
 
 test('registry aliases use the canonical repository identity after resolution', async () => {
