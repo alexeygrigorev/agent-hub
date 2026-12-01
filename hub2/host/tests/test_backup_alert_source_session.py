@@ -15,6 +15,7 @@ import uuid
 import subprocess
 
 from agent_hub_host import alert_broker as b
+from dilated_clock import DilatedClock, DEFAULT_SCALE, POLL_TICK
 
 r = b.ram
 
@@ -48,6 +49,27 @@ class FakeManager:
         self.closed = True
 
 
+# The backup scripts start the alert client (and small helpers) as
+# `python3 [-I -S] -c CODE ...` or via `#!/usr/bin/env python3`. Its fixed
+# 150 ms broker exchange is production policy; on a loaded runner a stall past
+# it dropped frames (CI 46763612102: 1 != 3). This PATH-first python3 runs the
+# same code under a dilated monotonic clock and select timeouts.
+DILATED_PYTHON = '''#!/usr/bin/python3 -IS
+import runpy, select, sys, time
+o, s = time.monotonic(), %r; r = time.monotonic; rs = select.select
+time.monotonic = lambda: o + (r() - o) / s
+time.monotonic_ns = lambda: int(time.monotonic() * 1e9)
+select.select = lambda a, b, c, t=None: rs(a, b, c, t if t is None or t < %r else t * s)
+args = sys.argv[1:]
+while args and args[0] in ('-I', '-S', '-E', '-s'): args.pop(0)
+if args and args[0] == '-c':
+    sys.argv = ['-c', *args[2:]]
+    exec(compile(args[1], '<string>', 'exec'), {'__name__': '__main__'})
+else:
+    sys.argv = args
+    runpy.run_path(args[0], run_name='__main__')
+''' % (DEFAULT_SCALE, POLL_TICK)
+
 MTA_SCRIPT = '''#!/usr/bin/env python3
 import json, os, sys
 with open(os.environ['MAIL_LOG'], 'a') as f:
@@ -75,6 +97,9 @@ class RealBackupBrokerCompatTests(unittest.TestCase):
             p = self.bin / name
             p.write_text(MTA_SCRIPT)
             p.chmod(0o700)
+        dilated = self.bin / 'python3'
+        dilated.write_text(DILATED_PYTHON)
+        dilated.chmod(0o700)
         for name in ('ssh', 'rsync', 'quota'):
             p = self.bin / name
             p.write_text(
@@ -99,6 +124,9 @@ class RealBackupBrokerCompatTests(unittest.TestCase):
         sock_path = sock_dir / 'observer.sock'
         self.assertLessEqual(len(os.fsencode(str(sock_path))), 107)
         pins = {role: r.SourcePin(1, 2, 'a' * 64) for role in r.ROLES}
+        if not getattr(self, '_dilated', False):
+            # The in-process broker owner holds its own 150 ms window per connection.
+            self.enterContext(DilatedClock().installed()); self._dilated = True
         broker = b.Broker(sock_dir, pins, collector_factory=FakeManager)
         self._owned_brokers.append(broker)
         self.addCleanup(self._close_broker, broker)
