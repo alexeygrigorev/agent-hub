@@ -100,7 +100,7 @@ class RegularCliTests(unittest.TestCase):
                 def other():
                     try:r.publish(self.b,self.mb,self.target,self.root)
                     except BaseException as exc:errors.append(exc)
-                thread=threading.Thread(target=other);thread.start();thread.join(2)
+                thread=threading.Thread(target=other);thread.start();thread.join(60)
                 self.assertFalse(thread.is_alive())
                 self.assertEqual(len(errors),1);self.assertIsInstance(errors[0],BlockingIOError)
                 self.assertEqual(self.target.read_bytes(),self.a)
@@ -346,7 +346,7 @@ class RegularCliTests(unittest.TestCase):
         try:
             process=subprocess.Popen(['/bin/sh',str(script)],env=env,stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE,start_new_session=True)
-            stdout,stderr=process.communicate(timeout=10)
+            stdout,stderr=process.communicate(timeout=120)
             self.assertLess(len(stdout),65536);self.assertLess(len(stderr),65536)
             self.assertNotEqual(process.returncode,0)
             self.assertEqual(target.stat().st_ino,inode)
@@ -357,7 +357,7 @@ class RegularCliTests(unittest.TestCase):
                 if process is not None:
                     if process.poll() is None:
                         os.killpg(process.pid,signal.SIGKILL)
-                    process.wait(timeout=2)
+                    process.wait(timeout=30)
                     for pipe in (process.stdout,process.stderr):
                         if pipe is not None:pipe.close()
             finally:blocked.chmod(mode)

@@ -76,7 +76,7 @@ class NaturalTransferTests(unittest.TestCase):
         self.addCleanup(self.join, thread)
 
     def join(self, thread):
-        thread.join(timeout=3)
+        thread.join(timeout=30)
         self.assertFalse(thread.is_alive())
         self.assertFalse(self.errors)
 

@@ -79,7 +79,7 @@ class SourceProposalTests(unittest.TestCase):
    env['HUB2_BACKUP_PULL_ENV_FILE']=str(f)
   name='hub2-backup-pull.sh' if role=='pull' else 'hub-db-backup-staleness.sh'
   start=time.monotonic()
-  try:r=subprocess.run(['bash',str(scripts/name),*args],env=env,capture_output=True,text=True,timeout=8)
+  try:r=subprocess.run(['bash',str(scripts/name),*args],env=env,capture_output=True,text=True,timeout=120)
   finally:os.close(private_fd)
   def read(name):
    p=run/name;return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
@@ -145,12 +145,12 @@ class SourceProposalTests(unittest.TestCase):
   for mode in ('exit_before_ready','bad_ready'):
    r=self.run_source(args=['--backup-failed','fixture'],SESSION_MODE=mode)
    self.assertEqual((r['rc'],len(r['mail'])),(0,1),r)
-   self.assertLess(r['elapsed'],2)
+   self.assertLess(r['elapsed'],30)  # bounded refusal, not a hang to the 120 s run timeout
 
  def test_missing_local_reply_is_bounded_and_keeps_terminal_dirty(self):
   r=self.run_source(args=['--backup-failed','fixture'],SESSION_MODE='drop_decision_reply')
   self.assertEqual((r['rc'],len(r['mail'])),(0,1),r)
-  self.assertLess(r['elapsed'],2)
+  self.assertLess(r['elapsed'],30)  # bounded 0.75 s reply wait, not a hang to the 120 s run timeout
   self.assertEqual(r['events'][-1]['frame']['phase'],'decision')
   self.assertNotIn('terminal',[e['frame']['phase'] for e in r['events'] if e['kind']=='partial_frame'])
 
@@ -242,7 +242,7 @@ wait() { printf '%s\n' "$1" >> "$WAIT_LOG"; }
 '''+function+'\nbackup_alert_close\n'
      env={'PATH':'/usr/bin:/bin','HOME':str(self.root),'SCENARIO':scenario,
           'JOBS_LOG':str(case/'jobs'),'WAIT_LOG':str(case/'wait')}
-     result=subprocess.run(['bash','-c',driver],env=env,capture_output=True,text=True,timeout=1)
+     result=subprocess.run(['bash','-c',driver],env=env,capture_output=True,text=True,timeout=60)
      self.assertEqual(result.returncode,0,result.stderr)
      self.assertEqual((case/'jobs').read_text().splitlines(),['-p'])
      waited=(case/'wait').read_text().splitlines() if (case/'wait').exists() else []

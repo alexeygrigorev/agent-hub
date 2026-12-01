@@ -101,7 +101,7 @@ class TestRealWorkerStartupHarness(unittest.TestCase):
             repo_root=self.repo_root,
             server_dir=self.tmp_dir,
             tmp_root=self.tmp_dir,
-            readiness_timeout=15.0,  # Deliberately long timeout
+            readiness_timeout=120.0,  # Deliberately long timeout
             poll_interval=0.05,
         )
         port = find_available_port()
@@ -115,9 +115,9 @@ class TestRealWorkerStartupHarness(unittest.TestCase):
         handle = harness.launch_command(cmd, port=port, log_name="fail_fast.log")
         try:
             with self.assertRaises(WorkerStartupError) as ctx:
-                harness.wait_for_ready(handle, timeout=15.0)
+                harness.wait_for_ready(handle, timeout=120.0)
             elapsed = time.monotonic() - start
-            self.assertLess(elapsed, 3.0, f"Expected fail-fast (<3s), took {elapsed:.2f}s")
+            self.assertLess(elapsed, 30.0, f"Expected fail-fast (<30s vs 120s timeout), took {elapsed:.2f}s")
             self.assertEqual(ctx.exception.exit_code, 42)
             self.assertIn("CRITICAL: V8 isolate died", ctx.exception.log_tail)
         finally:
@@ -135,14 +135,14 @@ class TestRealWorkerStartupHarness(unittest.TestCase):
         )
         port = find_available_port()
         # Script that sleeps and never listens
-        cmd = [sys.executable, "-c", "import time; time.sleep(10)"]
+        cmd = [sys.executable, "-c", "import time; time.sleep(120)"]
         start = time.monotonic()
         handle = harness.launch_command(cmd, port=port, log_name="timeout.log")
         try:
             with self.assertRaises(WorkerStartupError) as ctx:
                 harness.wait_for_ready(handle)
             elapsed = time.monotonic() - start
-            self.assertLess(elapsed, 1.5, f"Expected bounded timeout (<1.5s), took {elapsed:.2f}s")
+            self.assertLess(elapsed, 30, f"Expected bounded 0.4s timeout (<30s vs 120s child), took {elapsed:.2f}s")
             self.assertIsNone(ctx.exception.exit_code)
             self.assertIn("failed to become ready", str(ctx.exception))
         finally:

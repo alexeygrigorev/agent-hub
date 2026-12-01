@@ -201,7 +201,7 @@ class NaturalExecTests(unittest.TestCase):
                 )
 
         if donor_thread is not None:
-            donor_thread.join(timeout=2)
+            donor_thread.join(timeout=30)
         os.close(manifest_r)
         manifest_r = -1
 

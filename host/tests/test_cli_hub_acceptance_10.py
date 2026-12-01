@@ -236,19 +236,19 @@ runpy.run_path(sys.argv[1])
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(child.stdout, selectors.EVENT_READ)
-                self.assertTrue(selector.select(timeout=5), 'fixture did not reach publication barrier')
+                self.assertTrue(selector.select(timeout=120), 'fixture did not reach publication barrier')
             self.assertEqual(child.stdout.readline().strip(), 'publication-ready')
             self.assertEqual(path.read_bytes(), previous)
             self.assertEqual(self.state()['sessions'], {})
             child.kill()
-            child.wait(timeout=5)
+            child.wait(timeout=60)
             self.assertEqual(path.read_bytes(), previous)
         finally:
             if child.poll() is None:
                 child.kill()
-            child.communicate(timeout=5)
+            child.communicate(timeout=60)
         result = subprocess.run([sys.executable, str(FIX / 'fake_hub.py')],
-                                capture_output=True, text=True, timeout=5)
+                                capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['count'], 40)
         self.assertEqual(len(self.state()['watermarks']), 1)
@@ -481,7 +481,7 @@ class AcceptanceTests(Harness):
         with mock.patch.object(acc, 'RUNNING_BUDGET_S', 1):
             t0 = time.monotonic()
             rc, out = self.go(hang_start_at=0)
-            self.assertLess(time.monotonic() - t0, 25)
+            self.assertLess(time.monotonic() - t0, 120)  # start deadline, not the 300 s hang
         self.assertEqual(rc, 1)
         self.assertIn('timeout', out)
         self.assertAllStopped()

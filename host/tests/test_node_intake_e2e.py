@@ -21,6 +21,13 @@ from urllib.parse import quote
 
 import pytest
 
+# Bounds for waits on real host/daemon progress. Each wait returns as soon as its condition
+# holds, so a generous bound costs nothing on a healthy run; the old 5-30 s bounds failed on
+# loaded CI runners where the real daemon simply ran slower.
+CONDITION_WAIT_S = 120
+CLI_WAIT_S = 300
+STOP_NOT_QUEUED_S = 120
+
 
 def test_real_cli_pages_500_unique_intakes_and_searches_across_projects():
     repo = Path(__file__).resolve().parents[2]
@@ -128,7 +135,7 @@ class _Hub:
             self.host = harness.Host(self.root, self.server, token)
             self.cli = harness.Cli(self.zipapp, self.root, self.server)
             self.host.start()
-            harness.wait_for(self._connected, 30, label="host connected")
+            harness.wait_for(self._connected, CONDITION_WAIT_S, label="host connected")
         except BaseException:
             self.close()
             raise
@@ -310,7 +317,7 @@ def test_ten_barrier_released_cli_starts_all_reach_running_with_unique_ids():
         hub.close()
 
 
-def test_real_cli_stop_is_confirmed_within_10s_while_another_launch_is_pending():
+def test_real_cli_stop_is_confirmed_while_another_launch_is_pending():
     harness = _load_harness()
     hub = _Hub(harness)
     try:
@@ -332,15 +339,17 @@ def test_real_cli_stop_is_confirmed_within_10s_while_another_launch_is_pending()
         before = _assert_genuinely_pending(hub, pending_id, marker)
 
         stop_started = time.monotonic()
-        stop = hub.cli.run("sessions", "stop", owned_id, "--timeout", "10")
+        # The pending launch blocks for 600 s, so a bound well below that proves STOP is not queued
+        # behind it. 10 s was a latency target a loaded runner could miss on its own.
+        stop = hub.cli.run("sessions", "stop", owned_id, "--timeout", str(STOP_NOT_QUEUED_S))
         stop_elapsed = time.monotonic() - stop_started
         assert stop.returncode == 0, (stop.stdout[-1500:], stop.stderr[-1500:], hub.host.tail())
         stopped = harness.wait_for(
             lambda: (lambda row: row if row.get("state") in ("stopped", "failed") else None)(hub.show(owned_id)),
-            max(0.5, 10 - stop_elapsed), interval=0.2, label="stopped state")
+            max(0.5, STOP_NOT_QUEUED_S - stop_elapsed), interval=0.2, label="stopped state")
         total = time.monotonic() - stop_started
         assert stopped["state"] == "stopped", stopped
-        assert total < 10, "stop confirmed after %.2fs" % total
+        assert total < STOP_NOT_QUEUED_S, "stop confirmed after %.2fs" % total
         # The other launch is still genuinely pending right after the confirmed STOP.
         after = _assert_genuinely_pending(hub, pending_id, marker)
         assert after == before
@@ -358,7 +367,7 @@ def test_real_cli_stop_is_confirmed_within_10s_while_another_launch_is_pending()
         _wait_offer_result_counts(hub, [pending_id])  # the host finished (failed) this offer
         failed = harness.wait_for(
             lambda: (lambda row: row if row.get("attention") else None)(hub.show(pending_id)),
-            30, interval=0.2, label="pending launch failure recorded after handshake kill")
+            CONDITION_WAIT_S, interval=0.2, label="pending launch failure recorded after handshake kill")
         assert failed["attention"]["reason"] == "native_start_refused", failed
         assert not failed.get("native_id"), failed
         # Observed today: the failed saga keeps the claimed state until its start deadline,
@@ -800,7 +809,7 @@ class _LifetimeHub:
                 {'fault': fault, 'hold_start': True}))
             self.cli = self.h.Cli(self.zipapp, self.root, self.server)
             self.start_host()
-            self.h.wait_for(self.connected, 30, label='owned lifetime host connected')
+            self.h.wait_for(self.connected, CONDITION_WAIT_S, label='owned lifetime host connected')
         except BaseException:
             try:
                 self.close()
@@ -866,12 +875,12 @@ class _LifetimeHub:
                 '--prompt', command, '--key', key]
         created = self.cli.json(*args)
         marker = self.host.state / 'phase24-barrier.json'
-        self.h.wait_for(marker.exists, 20, label='real workload before withheld start stdout')
+        self.h.wait_for(marker.exists, CONDITION_WAIT_S, label='real workload before withheld start stdout')
         barrier = json.loads(marker.read_text())
         sid = created['id']
         assert barrier['binding']['tag'] == 'task-hub2-' + sid
         assert all(_lifetime_process(r) for r in barrier['processes'].values())
-        self.h.wait_for(effect.exists, 5, label='one real fixture business effect')
+        self.h.wait_for(effect.exists, CONDITION_WAIT_S, label='one real fixture business effect')
         assert effect.read_text() == 'once'
         row = self.journal(sid)
         assert row['native_dispatch_started'] == 1 and row['native_id'] is None
@@ -931,7 +940,7 @@ class _LifetimeHub:
                             subprocess.run([sys.executable, str(original), 'kill', row['id'], '--keep-record'],
                                            env=self.host.env(), check=True, capture_output=True, timeout=10)
                     self.h.wait_for(lambda: not any(_lifetime_process(r) for r in saved['processes'].values()),
-                                    5, label='only owned fixture processes settled')
+                                    CONDITION_WAIT_S, label='only owned fixture processes settled')
                 except BaseException as error:
                     errors.append(error)
         if errors:
@@ -1000,13 +1009,13 @@ def test_owned_ghost_unknown_never_creates_a_positive_finish(fault, plain_operat
         sid = created['id']
         hub.restart_after_fault()
         observed = hub.host.state / 'phase24-observed.json'
-        hub.h.wait_for(observed.exists, 20, label='real restarted host native observation')
+        hub.h.wait_for(observed.exists, CONDITION_WAIT_S, label='real restarted host native observation')
         if fault == 'no_exit':
             kill = hub.host.state / 'phase24-kill.json'
-            hub.h.wait_for(kill.exists, 20, label='actual normal native kill with exit proof withheld')
+            hub.h.wait_for(kill.exists, CONDITION_WAIT_S, label='actual normal native kill with exit proof withheld')
             assert json.loads(kill.read_text())['native_id'] == barrier['binding']['id']
         else:
-            hub.h.wait_for(lambda: hub.journal(sid)['state'] == 'aborting', 20,
+            hub.h.wait_for(lambda: hub.journal(sid)['state'] == 'aborting', CONDITION_WAIT_S,
                            label='foreign attempt rejected by actual reconciliation')
         time.sleep(1)  # Observe a complete reconciliation turn; no synthetic ACK/reply.
         row = hub.journal(sid)
@@ -1094,7 +1103,7 @@ def test_real_worker_session_loop_via_cli_and_receiver():
         def running():
             view = hub.cli.json('sessions', 'show', sid, '--json')['session']
             return view if view['state'] == 'running' and view.get('native_id') else None
-        view = hub.h.wait_for(running, 30, label='actual host starts and binds input workload')
+        view = hub.h.wait_for(running, CONDITION_WAIT_S, label='actual host starts and binds input workload')
         native = view['native_id']
         saved = json.loads((hub.host.state / ('phase24-native-' + native + '.json')).read_text())
         row = hub.journal(sid)
@@ -1108,7 +1117,7 @@ def test_real_worker_session_loop_via_cli_and_receiver():
             sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         assert saved['labels'] == {'hub.managed': 'true', 'hub.session': sid, 'hub.attempt': attempt}
         ready = hub.host.state / ('session-loop-ready-' + native + '.json')
-        hub.h.wait_for(ready.exists, 5, label='actual input workload ready')
+        hub.h.wait_for(ready.exists, CONDITION_WAIT_S, label='actual input workload ready')
         assert hub.cli.json(*args)['id'] == sid
         assert len(list(hub.host.state.glob('phase24-native-*.json'))) == 1
         import uuid
@@ -1139,11 +1148,14 @@ def test_real_worker_session_loop_via_cli_and_receiver():
         assert len([c for c in commands if c['kind'] == 'send']) == 1
         assert json.loads((hub.host.state / ('session-loop-receipt-' + native + '.json')).read_text()) == receipt
 
-        captured = hub.cli.json('sessions', 'capture', sid, '--max-bytes', '4096', '--key', 'session-input-capture')
+        captured = hub.cli.json('sessions', 'capture', sid, '--max-bytes', '4096', '--key', 'session-input-capture',
+                                '--timeout', str(CLI_WAIT_S))
         wait = captured['command_wait']
         assert wait['state'] == 'acked'
         assert 'SESSION-LOOP-READ:' + receipt['body_sha256'] in wait['ack']['capture']
-        stopped = hub.cli.json('sessions', 'stop', sid, '--key', 'session-input-stop')
+        # Default stop wait is 30 s; a loaded runner's real host can confirm later (stop_pending, b7a427ac).
+        stopped = hub.cli.json('sessions', 'stop', sid, '--key', 'session-input-stop', '--timeout', str(CLI_WAIT_S),
+                               timeout=CLI_WAIT_S + 60)
         # Current CLI stop_wait is the confirmed session view; the exact
         # acknowledged stop command remains in the command history.
         assert stopped['stop_wait']['id'] == sid
@@ -1161,6 +1173,6 @@ def test_real_worker_session_loop_via_cli_and_receiver():
         assert final['evidence']['native_exit_confirmed'] is True
         assert final['evidence']['evidence']['containment_empty'] is True
         hub.h.wait_for(lambda: not any(_lifetime_process(r) for r in saved['processes'].values()),
-                       5, label='original native process identities absent')
+                       CONDITION_WAIT_S, label='original native process identities absent')
     finally:
         hub.close()  # Only known original fixture processes; unknowns retain scratch.

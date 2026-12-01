@@ -190,7 +190,7 @@ config=home/'.config/aplexer/config.toml';config.parent.mkdir(parents=True,mode=
 config.write_text('[engines.shell]'+chr(10)+'command=["/bin/sh"]'+chr(10)+'[engines.shell.env]'+chr(10)+'CLAUDE_CONFIG_DIR="/synthetic/alternate-login"'+chr(10));config.chmod(0o600)
 bridge.heartbeat([],include_native_sessions=False)
 `;
-  const child=spawnSync('python3',['-I','-c',script,fileURLToPath(new URL('../host',import.meta.url)),home],{encoding:'utf8',timeout:10000});
+  const child=spawnSync('python3',['-I','-c',script,fileURLToPath(new URL('../host',import.meta.url)),home],{encoding:'utf8',timeout:120_000});
   assert.equal(child.status,0,child.stderr);
   const [machine,projectHelperMachine,outerOverrideMachine]=child.stdout.trim().split('\n').map(row=>JSON.parse(row));
   assert(machine.engines.includes('claude'));
@@ -1153,7 +1153,7 @@ with patch('agent_hub_host.native_launch.shutil.which',return_value='/synthetic/
 print(json.dumps(published))
 `;
   const child=spawnSync('python3',['-I','-S','-B','-c',script,fileURLToPath(new URL('../host',import.meta.url)),home],{
-   encoding:'utf8',timeout:10000,maxBuffer:65536,env:{HOME:home,TMPDIR:home,PATH:process.env.PATH || '/usr/bin:/bin'}});
+   encoding:'utf8',timeout:120_000,maxBuffer:65536,env:{HOME:home,TMPDIR:home,PATH:process.env.PATH || '/usr/bin:/bin'}});
   assert.equal(child.status,0,child.stderr);
   const [machine,fullDeclarations,partialDeclarations,resourceOnly]=JSON.parse(child.stdout);
   for(const [observed,count] of [[fullDeclarations,29],[partialDeclarations,30],[resourceOnly,31]] as const){

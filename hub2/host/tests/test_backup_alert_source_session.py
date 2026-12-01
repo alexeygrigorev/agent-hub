@@ -103,7 +103,7 @@ class RealBackupBrokerCompatTests(unittest.TestCase):
         self._owned_brokers.append(broker)
         self.addCleanup(self._close_broker, broker)
         broker.start()
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 30.0
         while not (sock_path.exists() and broker.collector is not None):
             self.assertFalse(broker.closed, "fake-manager broker closed during startup")
             self.assertLess(time.monotonic(), deadline, 'broker failed to bind observer.sock')
@@ -113,7 +113,7 @@ class RealBackupBrokerCompatTests(unittest.TestCase):
     def _close_broker(self, broker):
         broker.close()
         if broker.thread is not None:
-            broker.thread.join(timeout=1.0)
+            broker.thread.join(timeout=30.0)
             self.assertFalse(broker.thread.is_alive(), 'owned broker thread remains; fixture retained')
 
     def _run_script(self, *, role='notifier', fresh=False, state=None, args=(),
@@ -179,7 +179,7 @@ class RealBackupBrokerCompatTests(unittest.TestCase):
             env=env,
             capture_output=True,
             text=True,
-            timeout=8,
+            timeout=120,
         )
         elapsed = time.monotonic() - t0
         mail_path = run / 'mail.jsonl'
@@ -346,7 +346,7 @@ class RealBackupBrokerCompatTests(unittest.TestCase):
         def close():
             stop.set()
             if thread is not None and thread.ident is not None:
-                thread.join(timeout=1.0)
+                thread.join(timeout=30.0)
                 self.assertFalse(thread.is_alive(), 'owned slow-listener thread remains; fixture retained')
             srv.close()
 
@@ -364,7 +364,9 @@ class RealBackupBrokerCompatTests(unittest.TestCase):
                 except OSError:
                     break
                 with conn:
-                    time.sleep(0.25)
+                    # Hold every connection without replying until teardown: only the
+                    # client's own 150 ms exchange deadline can end its wait.
+                    stop.wait(30)
 
         thread = threading.Thread(target=serve, daemon=True)
         self._owned_threads.append(thread)
@@ -376,7 +378,8 @@ class RealBackupBrokerCompatTests(unittest.TestCase):
         res = self._run_script(role='notifier', args=['--backup-failed', 'slow-broker'],
                                socket_path=sock_path)
         self.assertEqual((res['rc'], len(res['mail'])), (0, 1), res)
-        self.assertLess(res['elapsed'], 2.0)
+        # Three held exchanges would take >= 30 s each without the client deadline.
+        self.assertLess(res['elapsed'], 15.0)
 
     def test_07_broker_start_failure_closes_before_fixture_removal(self):
         case = type(self)('test_01_fixture_is_exact_source_copy_with_safe_fixture_only_modes')

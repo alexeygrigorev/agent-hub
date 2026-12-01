@@ -28,23 +28,23 @@ class TransportTests(unittest.TestCase):
             connection.sendall(header+initial);received.put(connection)
         thread=threading.Thread(target=server,daemon=True);thread.start()
         try:
-            ws=WebSocket(f'ws://127.0.0.1:{listener.getsockname()[1]}/api/connect','synthetic-bearer',timeout=2)
+            ws=WebSocket(f'ws://127.0.0.1:{listener.getsockname()[1]}/api/connect','synthetic-bearer',timeout=30)
         except Exception:
-            received.get(timeout=3).close();thread.join(3);listener.close();raise
-        peer=received.get(timeout=3);thread.join(3);listener.close()
+            received.get(timeout=30).close();thread.join(30);listener.close();raise
+        peer=received.get(timeout=30);thread.join(30);listener.close()
         self.addCleanup(ws.close);self.addCleanup(peer.close)
         return ws,peer
 
     def test_real_authenticated_upgrade_preserves_first_coalesced_message(self):
         ws,_=self.peer(b'\x81\x05hello')
-        self.assertEqual(ws.recv(timeout=1),'hello')
+        self.assertEqual(ws.recv(timeout=30),'hello')
         self.assertIn('Authorization: Bearer synthetic-bearer',self.headers)
         self.assertNotIn('Sec-WebSocket-Extensions',self.headers)
 
     def test_fragmented_text_with_ping_is_reassembled_and_pong_masked(self):
         ws,peer=self.peer()
         peer.sendall(b'\x01\x03hel\x89\x01p\x80\x02lo')
-        self.assertEqual(ws.recv(timeout=1),'hello')
+        self.assertEqual(ws.recv(timeout=30),'hello')
         pong=peer.recv(100)
         self.assertEqual(pong[:2],b'\x8a\x81')
         self.assertEqual(pong[6]^pong[2],ord('p'))
@@ -53,18 +53,18 @@ class TransportTests(unittest.TestCase):
         ws,peer=self.peer();peer.sendall(b'\x81\x05he')
         with self.assertRaises(TimeoutError):ws.recv(timeout=.01)
         peer.sendall(b'llo')
-        self.assertEqual(ws.recv(timeout=1),'hello')
+        self.assertEqual(ws.recv(timeout=30),'hello')
 
     def test_protocol_invalid_and_oversized_frames_fail_closed(self):
         for frame in (b'\x81\x81',b'\xc1\x00',b'\x81\x7f'+struct.pack('!Q',65537),b'\x80\x00',b'\x81\x01\xff'):
             with self.subTest(frame=frame):
                 ws,peer=self.peer();peer.sendall(frame)
-                with self.assertRaises(RuntimeError):ws.recv(timeout=3)
+                with self.assertRaises(RuntimeError):ws.recv(timeout=30)
                 peer.close();ws.close()
 
     def test_binary_application_messages_are_refused(self):
         ws,peer=self.peer();peer.sendall(b'\x82\x01x')
-        with self.assertRaisesRegex(RuntimeError,'text_required'):ws.recv(timeout=1)
+        with self.assertRaisesRegex(RuntimeError,'text_required'):ws.recv(timeout=30)
 
     def test_client_frames_masked_at_64k_and_larger_send_refused_before_effect(self):
         ws,peer=self.peer();data='x'*65536;received=[]
@@ -72,7 +72,7 @@ class TransportTests(unittest.TestCase):
             value=bytearray()
             while len(value)<len(data)+14:value.extend(peer.recv(65550))
             received.append(value)
-        thread=threading.Thread(target=read);thread.start();ws.send(data);thread.join(3)
+        thread=threading.Thread(target=read);thread.start();ws.send(data);thread.join(30)
         self.assertFalse(thread.is_alive())
         frame=received[0];self.assertEqual(frame[:2],b'\x81\xff')
         self.assertEqual(int.from_bytes(frame[2:10],'big'),65536)

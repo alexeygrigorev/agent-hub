@@ -11,6 +11,14 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "hub-start-canary.sh"
 SID, NATIVE = "11111111-2222-4333-8444-555555555555", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 
+# Canary stage windows used by the subprocess tests. Each fake `hub`/`a` call starts a Python
+# process; on a loaded CI runner one such round trip has taken more than 1.5 s, so a window that
+# the test needs to see expire only after a reply must leave room for that reply. Windows a
+# passing stage never reaches are generous: they cost nothing unless the canary hangs.
+OPEN_WINDOW_S = "60"
+EXPIRING_WINDOW_S = "4"
+EXPIRING_POLL_S = "0.25"
+
 FAKE_HUB = r'''
 import json, os, re, signal, sys, pathlib, time
 d = pathlib.Path(os.environ["FAKE_DIR"]); sc = os.environ.get("FAKE_SCENARIO", "ok")
@@ -33,7 +41,7 @@ if args[:2] == ["sessions", "start"]:
     if sc == "typed_start_fail": sys.stderr.write("Session HTTP request failed with status 503 (no_connected_host)\n"); sys.exit(1)
     if sc == "start_garbage": print("not json"); sys.exit(0)
     if sc == "start_noid": print(json.dumps({"state": "queued"})); sys.exit(0)
-    if sc == "replay_timeout_empty_list": time.sleep(2); sys.exit(0)
+    if sc == "replay_timeout_empty_list": time.sleep(60); sys.exit(0)
     first = not (d / "started").exists()
     (d / "started").write_text("1"); (d / "a_running").write_text("1")
     prompt_text = args[args.index("--prompt") + 1]
@@ -457,21 +465,36 @@ class CanaryTest(unittest.TestCase):
         self.shim_inprocess(_mod)
 
     def run_canary(self, scenario="ok", *args, mode_prompt=None, **extra):
+        # Stage windows by what the scenario needs (CANARY_* constants above): a passing stage
+        # gets OPEN_WINDOW_S; a stage that must expire after the fake answered gets
+        # EXPIRING_WINDOW_S; late_* / start_slow keep windows shorter than their fake's sleep.
         running_timeout = (
             "0.3" if scenario == "start_slow"
-            else "0.5" if scenario in ("never_running", "no_workspace", "no_host", "late_running")
-            else "1.5"
+            else "0.5" if scenario == "late_running"
+            else EXPIRING_WINDOW_S if scenario in ("never_running", "no_workspace", "no_host")
+            else OPEN_WINDOW_S
         )
         capture_timeout = (
-            "0.35" if scenario in (
+            "0.35" if scenario == "late_capture"
+            else EXPIRING_WINDOW_S if scenario in (
                 "capture_prompt_only", "wrapped_prompt_only", "capture_empty",
                 "capture_fail", "json_prompt_only", "json_message_output",
-                "json_result_output", "json_arbitrary_marker", "late_capture",
+                "json_result_output", "json_arbitrary_marker",
+                "capture_fail_stop_409_retired", "capture_fail_stop_409_still_running",
             )
-            else "1.5"
+            else OPEN_WINDOW_S
         )
-        stop_timeout = "0.35" if scenario in ("gone_fail", "late_gone") else "1.5"
-        cleanup_budget = "0.2" if scenario in ("gone_fail", "late_gone") else "1.5"
+        stop_timeout = (
+            "0.35" if scenario == "late_gone"
+            else EXPIRING_WINDOW_S if scenario in ("gone_fail", "capture_fail_stop_409_still_running")
+            else OPEN_WINDOW_S
+        )
+        cleanup_budget = (
+            "0.2" if scenario == "late_gone"
+            else EXPIRING_WINDOW_S if scenario in ("gone_fail", "capture_fail_stop_409_still_running")
+            else OPEN_WINDOW_S
+        )
+        expiring = EXPIRING_WINDOW_S in (running_timeout, capture_timeout, stop_timeout)
         env = dict(os.environ)
         env.update(
             PATH=f"{self.tmp / 'bin'}:{env['PATH']}",
@@ -481,10 +504,10 @@ class CanaryTest(unittest.TestCase):
             HUB_CANARY_MAILER=str(self.mailer), MAIL_SINK=str(self.sink),
             HUB_CANARY_STATE_DIR=str(self.state), HUB_CANARY_WORKSPACE=str(self.tmp / "ws"),
             HUB_CANARY_MACHINE="HOST-1", HUB_CANARY_REPO="owner/repo",
-            HUB_CANARY_POLL_S="0.02", HUB_CANARY_CONVERGE_TIMEOUT_S="1.5",
+            HUB_CANARY_POLL_S=EXPIRING_POLL_S if expiring else "0.02", HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
             HUB_CANARY_RUNNING_TIMEOUT_S=running_timeout, HUB_CANARY_CAPTURE_TIMEOUT_S=capture_timeout,
             HUB_CANARY_STOP_TIMEOUT_S=stop_timeout, HUB_CANARY_CLEANUP_BUDGET_S=cleanup_budget,
-            HUB_CANARY_CMD_TIMEOUT_S="10", HUB_CANARY_HEALTH_URL=self.health.url,
+            HUB_CANARY_CMD_TIMEOUT_S=OPEN_WINDOW_S, HUB_CANARY_HEALTH_URL=self.health.url,
             HUB_CANARY_CLI_BASE_URL=self.cli_server.url,
         )
         env["FAKE_PROMPT"] = mode_prompt or ("Reply CANARY-OK and exit" if ("full" in args or "--deploy-gate" in args) else "printf CANARY-OK; sleep 30")
@@ -494,7 +517,7 @@ class CanaryTest(unittest.TestCase):
         (self.tmp / "calls.log").write_text("")
         root_sha, copy_sha = self.helper_sha256(), self.copy_sha256()
         args = tuple(copy_sha if a == root_sha else a for a in args)
-        r = subprocess.run([str(self.helper_dir / "hub-start-canary.sh"), *args], env=env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([str(self.helper_dir / "hub-start-canary.sh"), *args], env=env, capture_output=True, text=True, timeout=600)
         # The shimmed copy stands in for the shipped helper: report the shipped bundle digest.
         r.stdout, r.stderr = r.stdout.replace(copy_sha, root_sha), r.stderr.replace(copy_sha, root_sha)
         verdict = json.loads(r.stdout.strip().splitlines()[-1])
@@ -865,7 +888,7 @@ class CanaryTest(unittest.TestCase):
         r, v = self.run_canary("ok", "--mode", "shell", HUB_CANARY_ACTIVE_BUDGET_S="0.8")
         elapsed = time.monotonic() - started
         self.assertEqual((r.returncode, v["stage"], v["reason"]), (1, "health", "health_timeout"))
-        self.assertLess(elapsed, 4.0)
+        self.assertLess(elapsed, 30.0)  # the drip body alone takes > 50 s
         self.assertNotIn("sessions start", self.calls())
         self.assert_no_health_leak(r)
 
@@ -942,7 +965,7 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(self.health.requests, 1)
         self.assert_child_killed_and_reaped(children)
         # The test process is still alive: only the killed request child can have closed the socket.
-        self.assertTrue(self.health.disconnected.wait(3))
+        self.assertTrue(self.health.disconnected.wait(30))
 
     def test_production_default_health_url_is_public_hub_endpoint(self):
         sys.path.insert(0, str(ROOT))
@@ -1070,7 +1093,7 @@ class CanaryTest(unittest.TestCase):
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_BIN="/nonexistent/global-hub-must-not-be-used",
             HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="1.5",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
             FAKE_HOST_VERSION=sha,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1109,7 +1132,7 @@ class CanaryTest(unittest.TestCase):
             "ok", *self.full_candidate_args(sha, pyz_sha, token, helper_sha),
             HUB_BIN="/nonexistent/global-hub-must-not-be-used",
             HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="1.5",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
             FAKE_HOST_VERSION=sha,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1137,9 +1160,9 @@ class CanaryTest(unittest.TestCase):
                 r, v = self.run_canary(
                     scenario, *self.full_candidate_args(sha, pyz_sha, token, helper_sha),
                     HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root),
-                    HUB_CANARY_CONVERGE_TIMEOUT_S="1.5",
-                    HUB_CANARY_RUNNING_TIMEOUT_S="0.3",
-                    HUB_CANARY_CAPTURE_TIMEOUT_S="0.3",
+                    HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
+                    HUB_CANARY_RUNNING_TIMEOUT_S=EXPIRING_WINDOW_S,
+                    HUB_CANARY_CAPTURE_TIMEOUT_S=EXPIRING_WINDOW_S,
                     FAKE_HOST_VERSION=sha,
                 )
                 self.assertEqual((r.returncode, v["ok"], v["mode"], v["stage"]), (1, False, "full", stage))
@@ -1161,13 +1184,13 @@ class CanaryTest(unittest.TestCase):
         rel_root, pyz_sha = self.prepare_candidate_release(sha)
         r, v = self.run_canary(
             "ok", *self.full_candidate_args(sha, pyz_sha, token, "0" * 64),
-            HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root), HUB_CANARY_CONVERGE_TIMEOUT_S="0.2",
+            HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root), HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
         )
         self.assertEqual((r.returncode, v["stage"], v["reason"]), (1, "helper_version", "helper_sha256_mismatch"))
         self.assertEqual(self.calls(), "")
         r, v = self.run_canary(
             "ok", *self.full_candidate_args(sha, "f" * 64, token, helper_sha),
-            HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root), HUB_CANARY_CONVERGE_TIMEOUT_S="0.1",
+            HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root), HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
         )
         self.assertEqual((r.returncode, v["stage"], v["reason"]), (1, "host_release", "candidate_hub_pyz_cli_sha_mismatch"))
         self.assertEqual(self.calls(), "")
@@ -1182,7 +1205,7 @@ class CanaryTest(unittest.TestCase):
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", "0" * 64,
             HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="0.2",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
         )
         self.assertEqual(r.returncode, 1)
         self.assertEqual((v["ok"], v["stage"], v["reason"]), (False, "helper_version", "helper_sha256_mismatch"))
@@ -1200,7 +1223,7 @@ class CanaryTest(unittest.TestCase):
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="1.0",  # covers manifest fetch + trigger on slow runners; release never converges
+            HUB_CANARY_CONVERGE_TIMEOUT_S=EXPIRING_WINDOW_S,  # covers manifest fetch + trigger; release never converges
         )
         self.assertEqual((r.returncode, v["stage"], v["reason"]), (1, "host_release", "timeout_current_release_not_converged"))
 
@@ -1211,7 +1234,7 @@ class CanaryTest(unittest.TestCase):
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="0.1",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
         )
         self.assertEqual((r.returncode, v["stage"], v["reason"]), (1, "host_release", "candidate_hub_pyz_digest_mismatch"))
 
@@ -1222,7 +1245,7 @@ class CanaryTest(unittest.TestCase):
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="0.1",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
         )
         self.assertEqual((r.returncode, v["stage"], v["reason"]), (1, "host_release", "candidate_hub_pyz_cli_sha_mismatch"))
 
@@ -1233,7 +1256,7 @@ class CanaryTest(unittest.TestCase):
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="0.5",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=EXPIRING_WINDOW_S,
             FAKE_HOST_VERSION="ad0b8a0b2276303c2b13762a614fe49a63514ae7",
         )
         self.assertEqual((r.returncode, v["stage"]), (1, "host_release"))
@@ -1251,7 +1274,7 @@ class CanaryTest(unittest.TestCase):
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_BIN="/nonexistent/global-hub-must-not-be-used",
             HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="1.5",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
             FAKE_HOST_VERSION=sha,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1275,7 +1298,7 @@ class CanaryTest(unittest.TestCase):
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="1.5",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
             FAKE_HOST_VERSION=sha,
         )
         self.assertEqual((r.returncode, v["ok"], v["stage"], v["reason"], v["intake_archived"]),
@@ -1341,7 +1364,7 @@ class CanaryTest(unittest.TestCase):
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_STATE_DIR=str(priv_state),
             HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="1.5",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
             FAKE_HOST_VERSION=sha,
         )
         self.assertEqual((r_preserve.returncode, v_preserve["ok"]), (0, True))
@@ -1358,7 +1381,7 @@ class CanaryTest(unittest.TestCase):
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="1.5",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
             FAKE_HOST_VERSION=sha,
         )
         self.assertEqual(r.returncode, 1)
@@ -1404,7 +1427,7 @@ class CanaryTest(unittest.TestCase):
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="1.5",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
             FAKE_HOST_VERSION=sha,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1450,9 +1473,9 @@ class CanaryTest(unittest.TestCase):
             f'HOST_RELEASE_ROOT="{rel_root}"\nWORKSPACE_DIR="{self.tmp / "ws"}"\nSTATE_DIR="{self.state}"\n'
             f'EXTRA_ENV=(FAKE_DIR="{self.tmp}" FAKE_SCENARIO="ok" FAKE_HOST_VERSION="{sha}" '
             f'HUB_CANARY_MACHINE="HOST-1" HUB_CANARY_REPO="owner/repo" '
-            f'HUB_CANARY_POLL_S="0.02" HUB_CANARY_CONVERGE_TIMEOUT_S="1.5" '
-            f'HUB_CANARY_RUNNING_TIMEOUT_S="1.5" HUB_CANARY_CAPTURE_TIMEOUT_S="1.5" '
-            f'HUB_CANARY_STOP_TIMEOUT_S="1.5" HUB_CANARY_CLEANUP_BUDGET_S="1.5")\n'
+            f'HUB_CANARY_POLL_S="0.02" HUB_CANARY_CONVERGE_TIMEOUT_S="{OPEN_WINDOW_S}" '
+            f'HUB_CANARY_RUNNING_TIMEOUT_S="{OPEN_WINDOW_S}" HUB_CANARY_CAPTURE_TIMEOUT_S="{OPEN_WINDOW_S}" '
+            f'HUB_CANARY_STOP_TIMEOUT_S="{OPEN_WINDOW_S}" HUB_CANARY_CLEANUP_BUDGET_S="{OPEN_WINDOW_S}")\n'
         )
         self.state.mkdir(mode=0o700)
         lock = self.state / "deploy-gate.lock"
@@ -1518,9 +1541,9 @@ class CanaryTest(unittest.TestCase):
             f'DEPLOY_GATE_LOCK_WAIT_S="0"\n'
             f'EXTRA_ENV=(FAKE_DIR="{self.tmp}" FAKE_SCENARIO="ok" FAKE_HOST_VERSION="{sha}" '
             f'HUB_CANARY_MACHINE="HOST-1" HUB_CANARY_REPO="owner/repo" '
-            f'HUB_CANARY_POLL_S="0.02" HUB_CANARY_CONVERGE_TIMEOUT_S="1.5" '
-            f'HUB_CANARY_RUNNING_TIMEOUT_S="1.5" HUB_CANARY_CAPTURE_TIMEOUT_S="1.5" '
-            f'HUB_CANARY_STOP_TIMEOUT_S="1.5" HUB_CANARY_CLEANUP_BUDGET_S="1.5" '
+            f'HUB_CANARY_POLL_S="0.02" HUB_CANARY_CONVERGE_TIMEOUT_S="{OPEN_WINDOW_S}" '
+            f'HUB_CANARY_RUNNING_TIMEOUT_S="{OPEN_WINDOW_S}" HUB_CANARY_CAPTURE_TIMEOUT_S="{OPEN_WINDOW_S}" '
+            f'HUB_CANARY_STOP_TIMEOUT_S="{OPEN_WINDOW_S}" HUB_CANARY_CLEANUP_BUDGET_S="{OPEN_WINDOW_S}" '
             f'HUB_CANARY_HEALTH_URL="{self.health.url}")\n'
         )
         upd_sha = self.cli_server.updater_sha256
@@ -1604,7 +1627,7 @@ class CanaryTest(unittest.TestCase):
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="1.5",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
             FAKE_HOST_VERSION=sha,
         )
         self.assertEqual(r_name.returncode, 1)
@@ -1625,7 +1648,7 @@ class CanaryTest(unittest.TestCase):
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="1.5",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
             FAKE_HOST_VERSION=sha,
         )
         self.assertEqual(r_ck.returncode, 1)
@@ -1644,7 +1667,7 @@ class CanaryTest(unittest.TestCase):
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_HOST_RELEASE_ROOT=str(rel_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="1.5",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
             FAKE_HOST_VERSION=sha,
         )
         self.assertEqual(r_conf.returncode, 1)
@@ -2028,8 +2051,8 @@ class CanaryTest(unittest.TestCase):
             "--mode",
             "shell",
             "--deploy-gate",
-            HUB_CANARY_RUNNING_TIMEOUT_S="0.6",
-            HUB_CANARY_POLL_S="0.01",
+            HUB_CANARY_RUNNING_TIMEOUT_S=EXPIRING_WINDOW_S,
+            HUB_CANARY_POLL_S=EXPIRING_POLL_S,
         )
         self.assertEqual(r_churn.returncode, 1)
         self.assertEqual(
@@ -2090,7 +2113,7 @@ class CanaryTest(unittest.TestCase):
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_BIN="/nonexistent/global-hub-must-not-be-used",
             HUB_CANARY_HOST_RELEASE_ROOT=str(empty_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="1.5",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
             FAKE_HOST_VERSION=sha,
         )
         self.assertEqual(r_conv.returncode, 0, r_conv.stderr)
@@ -2118,7 +2141,7 @@ class CanaryTest(unittest.TestCase):
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_HOST_RELEASE_ROOT=str(empty_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="1.5",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
             FAKE_HOST_VERSION=sha,
         )
         self.assertEqual(r_already.returncode, 0, r_already.stderr)
@@ -2142,8 +2165,8 @@ class CanaryTest(unittest.TestCase):
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_HOST_RELEASE_ROOT=str(unconv_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="0.4",
-            HUB_CANARY_POLL_S="0.01",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=EXPIRING_WINDOW_S,
+            HUB_CANARY_POLL_S=EXPIRING_POLL_S,
         )
         self.assertEqual(r_once.returncode, 1)
         self.assertEqual(v_once["host_updater_trigger"], "triggered")
@@ -2159,7 +2182,7 @@ class CanaryTest(unittest.TestCase):
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_HOST_RELEASE_ROOT=str(unconv_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="0.05",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=EXPIRING_WINDOW_S,
             XDG_RUNTIME_DIR=str(sym_xdg),
         )
         self.assertEqual(r_sym.returncode, 1)
@@ -2177,7 +2200,7 @@ class CanaryTest(unittest.TestCase):
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_HOST_RELEASE_ROOT=str(unconv_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="0.05",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=EXPIRING_WINDOW_S,
             XDG_RUNTIME_DIR=str(open_xdg),
         )
         self.assertEqual(r_open.returncode, 1)
@@ -2195,7 +2218,7 @@ class CanaryTest(unittest.TestCase):
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_HOST_RELEASE_ROOT=str(unconv_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="0.5",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=EXPIRING_WINDOW_S,
         )
         self.assertEqual(r_fail.returncode, 1)
         self.assertEqual(v_fail["host_updater_trigger"], "failed")
@@ -2254,7 +2277,7 @@ class CanaryTest(unittest.TestCase):
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_BIN="/nonexistent/global-hub-must-not-be-used",
             HUB_CANARY_HOST_RELEASE_ROOT=str(host_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="3.0",
+            HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
             FAKE_HOST_VERSION=sha,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -2358,14 +2381,14 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(v_ex["host_updater_trigger"], "failed")
 
         # 6. Candidate updater exceeding single finite converge deadline times out fail-closed.
-        self.cli_server.configure(sha, pyz_sha, len(pyz_bytes), updater_bytes=b"#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n")
+        self.cli_server.configure(sha, pyz_sha, len(pyz_bytes), updater_bytes=b"#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n")
         r_to, v_to = self.run_canary(
             "ok", "--deploy-gate", "--mode", "shell",
             "--candidate-sha", sha, "--candidate-cli-sha256", pyz_sha,
             "--candidate-updater-sha256", self.cli_server.updater_sha256,
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_CANARY_HOST_RELEASE_ROOT=str(unconv_root),
-            HUB_CANARY_CONVERGE_TIMEOUT_S="1.5",  # updater sleeps 5 s; window must still fit manifest + updater fetch
+            HUB_CANARY_CONVERGE_TIMEOUT_S=EXPIRING_WINDOW_S,  # updater sleeps 60 s; window must still fit manifest + updater fetch
         )
         self.assertEqual((r_to.returncode, v_to["stage"], v_to["reason"]), (1, "host_release", "timeout_candidate_updater_bootstrap_timeout"))
         self.assertEqual(v_to["host_updater_trigger"], "timeout")
@@ -2437,8 +2460,8 @@ class CanaryTest(unittest.TestCase):
         (self.tmp / "calls.log").write_text("")
         r_to, v_to = self.run_canary(
             "replay_timeout_empty_list", "--mode", "shell",
-            HUB_CANARY_CMD_TIMEOUT_S="0.5",  # fake replay sleeps 2 s; 0.05 s killed it before it logged the call
-            HUB_CANARY_STOP_TIMEOUT_S="0.8",
+            HUB_CANARY_CMD_TIMEOUT_S=EXPIRING_WINDOW_S,  # fake replay sleeps 60 s; must outlive its start and call log
+            HUB_CANARY_STOP_TIMEOUT_S="8",
         )
         self.assertEqual(r_to.returncode, 1)
         self.assertEqual(
@@ -3076,7 +3099,7 @@ class CanaryTest(unittest.TestCase):
         for idx, cap_text in enumerate(rejected_captures):
             with self.subTest(rejected_capture=idx):
                 (self.tmp / "capture_output.txt").write_text(cap_text + "\n")
-                r_rej, v_rej = self.run_canary("ok", "--mode", "full", FAKE_ENGINE="go", HUB_CANARY_CAPTURE_TIMEOUT_S="0.35")
+                r_rej, v_rej = self.run_canary("ok", "--mode", "full", FAKE_ENGINE="go", HUB_CANARY_CAPTURE_TIMEOUT_S=EXPIRING_WINDOW_S, HUB_CANARY_POLL_S=EXPIRING_POLL_S)
                 self.assertEqual(r_rej.returncode, 1)
                 self.assertEqual(
                     (v_rej["ok"], v_rej["stage"], v_rej["reason"], v_rej["cleanup"]),
@@ -3367,7 +3390,7 @@ class CanaryTest(unittest.TestCase):
             with self.subTest(engine=engine, case="stitched_across_captures_rejected"):
                 (self.tmp / "capture_seq.json").write_text(json.dumps([jsonl(frames[:1]), jsonl(frames[1:])]))
                 r_st, v_st = self.run_canary(
-                    "ok", "--mode", "full", FAKE_ENGINE=engine, HUB_CANARY_CAPTURE_TIMEOUT_S="0.35"
+                    "ok", "--mode", "full", FAKE_ENGINE=engine, HUB_CANARY_CAPTURE_TIMEOUT_S=EXPIRING_WINDOW_S, HUB_CANARY_POLL_S=EXPIRING_POLL_S
                 )
                 self.assertEqual(r_st.returncode, 1)
                 self.assertEqual((v_st["ok"], v_st["stage"], v_st["reason"]), (False, "capture", "no_output_beyond_prompt"))
@@ -4720,9 +4743,9 @@ class AdmissionTests(unittest.TestCase):
             f'USER_HOME="{self.tmp}"\nA_BIN="{sys.executable} -I -S {self.tmp / "fake_a.py"}"\n'
             f'HOST_RELEASE_ROOT="{rel_root}"\nWORKSPACE_DIR="{hostile}"\nSTATE_DIR="{self.state}"\nDEPLOY_GATE_LOCK_WAIT_S="0"\n'
             f'EXTRA_ENV=(FAKE_DIR="{self.tmp}" FAKE_SCENARIO="ok" FAKE_HOST_VERSION="{sha}" HUB_CANARY_MACHINE="HOST-1" '
-            f'HUB_CANARY_REPO="owner/repo" HUB_CANARY_POLL_S="0.02" HUB_CANARY_CONVERGE_TIMEOUT_S="1.5" '
-            f'HUB_CANARY_RUNNING_TIMEOUT_S="1.5" HUB_CANARY_CAPTURE_TIMEOUT_S="1.5" HUB_CANARY_STOP_TIMEOUT_S="1.5" '
-            f'HUB_CANARY_CLEANUP_BUDGET_S="1.5" HUB_CANARY_HEALTH_URL="{self.health.url}")\n'
+            f'HUB_CANARY_REPO="owner/repo" HUB_CANARY_POLL_S="0.02" HUB_CANARY_CONVERGE_TIMEOUT_S="{OPEN_WINDOW_S}" '
+            f'HUB_CANARY_RUNNING_TIMEOUT_S="{OPEN_WINDOW_S}" HUB_CANARY_CAPTURE_TIMEOUT_S="{OPEN_WINDOW_S}" HUB_CANARY_STOP_TIMEOUT_S="{OPEN_WINDOW_S}" '
+            f'HUB_CANARY_CLEANUP_BUDGET_S="{OPEN_WINDOW_S}" HUB_CANARY_HEALTH_URL="{self.health.url}")\n'
         )
         command = (f"hub-deploy-gate --candidate-sha {sha} --candidate-cli-sha256 {pyz_sha} "
                    f"--candidate-updater-sha256 {self.cli_server.updater_sha256} "
@@ -7198,7 +7221,14 @@ class AdmissionTests(unittest.TestCase):
                                                            else [census_row(1, 4550, group, containment_cgroup_identity=dict(now, **{key: now[key] + 1}))])
                 self.assertHold(c, "resident_fallback_changed")
         # The SDK root coordinates describe the cgroup MOUNT ROOT: the workload scope's inode is never the right object.
-        self.assertHold(admit({"boot_id": "boot-1", "cgroup_root_inode": scope.st_ino}), "resident_identity_unknown")
+        # Use THIS world's scope inode: the first world's scope inode is freed by the rebuild and ext4 on
+        # a busy runner may hand it to this world's cgroup root, which would make the case a valid identity.
+        census = [census_row(1, 4550, group, containment_cgroup_identity={"boot_id": "boot-1"})]
+        c = self.provided_world([row], census, mem=self.FLOOR)
+        scope_now = os.stat(self.tmp / "cgroup" / group.lstrip("/")).st_ino
+        self.assertNotEqual(scope_now, self.provided_identity()["cgroup_root_inode"])
+        census[0] = census_row(1, 4550, group, containment_cgroup_identity={"boot_id": "boot-1", "cgroup_root_inode": scope_now})
+        self.assertHold(c, "resident_identity_unknown")
         self.assertHold(admit({"boot_id": "boot-1", "cgroup_root_device": root.st_dev + 1}), "resident_identity_unknown")
         # Unknown keys, wrong boot, empty/null/non-dict forms and the mount id of another mount hold; nothing is rewritten.
         for label, identity in {"unknown key": dict(full, extra=1), "wrong boot": dict(full, boot_id="boot-2"), "boot type": dict(full, boot_id=1),

@@ -195,7 +195,8 @@ test('one stalled delivery raises an age alert without another ingest', async (t
     t.mock.method(Date, 'now', () => realNow() + 16 * 60_000);
     const alerted = () => errors.mock.calls.some(({ arguments: args }) =>
       String(args[0]).includes('ONCALL_BACKLOG') && String(args[1]).includes('"pending":1,'));
-    for (let attempt = 0; attempt < 30 && !alerted(); attempt++) await delay(100);
+    // Polls until the alarm fires; the bound (60 s) only catches a real hang on a loaded runner.
+    for (let attempt = 0; attempt < 600 && !alerted(); attempt++) await delay(100);
     assert.ok(alerted(), 'the alarm should report a single stalled delivery');
   } finally {
     await single.dispose();

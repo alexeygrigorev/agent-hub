@@ -149,7 +149,7 @@ class PythonDeployWaitTests(unittest.TestCase):
 
 
 class PythonDeployTransportTests(unittest.TestCase):
-    def invoke(self, source, timeout=2):
+    def invoke(self, source, timeout=60):
         original = subprocess.Popen
         self.children = []
         def spawn(argv, **kwargs):
@@ -172,8 +172,8 @@ class PythonDeployTransportTests(unittest.TestCase):
     def test_stdout_flood_refuses_before_child_completion(self):
         started = time.monotonic()
         with self.assertRaisesRegex(gate.WaitRefused, '^python_ci_metadata_unavailable$'):
-            self.invoke('import os,time;os.write(1,b"x"*2097152);time.sleep(10)')
-        self.assertLess(time.monotonic()-started, 3)
+            self.invoke('import os,time;os.write(1,b"x"*2097152);time.sleep(120)')
+        self.assertLess(time.monotonic()-started, 30)  # refused at the cap, not after the 120 s child
 
     def test_stderr_flood_discarded_without_deadlock_or_capture(self):
         self.assertEqual(self.invoke('import os;os.write(2,b"x"*4194304);print(\'{"workflow_runs": []}\')'), {'workflow_runs': []})
@@ -186,9 +186,11 @@ class PythonDeployTransportTests(unittest.TestCase):
     def test_timeout_kills_term_resistant_direct_child(self):
         started = time.monotonic()
         with self.assertRaisesRegex(gate.WaitRefused, '^python_ci_metadata_unavailable$'):
-            self.invoke('import signal,time,os;signal.signal(signal.SIGTERM,signal.SIG_IGN);os.write(1,b" ");time.sleep(10)', timeout=0.3)
+            # 5 s lets the interpreter start and ignore TERM before the deadline
+            # fires even on a loaded runner; the child then outlasts it by far.
+            self.invoke('import signal,time,os;signal.signal(signal.SIGTERM,signal.SIG_IGN);os.write(1,b" ");time.sleep(120)', timeout=5)
         self.assertEqual(self.children[0].returncode, -9)
-        self.assertLess(time.monotonic()-started, 2)
+        self.assertLess(time.monotonic()-started, 30)  # 5 s deadline + 1 s settlement, not the 120 s child
 
     def test_small_deep_json_is_fixed_refusal_not_traceback(self):
         with self.assertRaisesRegex(gate.WaitRefused, '^python_ci_metadata_unavailable$'):

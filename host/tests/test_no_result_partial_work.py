@@ -80,12 +80,13 @@ class NoResultRegression(unittest.TestCase):
         # Git's configured alias executes only our short-lived Python fixture.
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(['git', 'init', '-q', tmp], check=True)
-            args = ['-c', 'alias.fixture=!'+sys.executable+' -c "import time; time.sleep(20)"', 'fixture']
+            args = ['-c', 'alias.fixture=!'+sys.executable+' -c "import time; time.sleep(120)"', 'fixture']
             started = time.monotonic()
             self.assertIsNone(ld._git_evidence(tmp, args, started + .15))
-            self.assertLess(time.monotonic() - started, 3)
+            self.assertLess(time.monotonic() - started, 30)  # 0.15 s deadline, not the 120 s child
             args = ['-c', 'alias.fixture=!'+sys.executable+' -c "print(chr(120)*5000)"', 'fixture']
-            self.assertIsNone(ld._git_evidence(tmp, args, time.monotonic() + 3))
+            # Generous deadline: the overflow, not the clock, must withhold this.
+            self.assertIsNone(ld._git_evidence(tmp, args, time.monotonic() + 60))
 
     def test_generic_phrase_gone_and_wall_time_present(self):
         for info in ({}, {'code': 1}, {'signal': 9}, {'code': 0}):

@@ -249,6 +249,10 @@ class MetricsProducerContractTests(unittest.TestCase):
         journal = base / "journal"
         executed = []
         started = threading.Event()
+        # The blocked step stays blocked for the whole run (released only after
+        # run() returns); a loop that waited for it would take >= 120 s.
+        release = threading.Event()
+        self.addCleanup(release.set)
 
         class BlockingProducer:
             def __init__(self, *a, **k):
@@ -256,7 +260,7 @@ class MetricsProducerContractTests(unittest.TestCase):
 
             def step(self, submit=False):
                 started.set()
-                time.sleep(8)
+                release.wait(120)
                 return {"rate_limited": False, "posted": False, "disabled": False,
                         "errors": [], "submit": None}
 
@@ -301,10 +305,11 @@ class MetricsProducerContractTests(unittest.TestCase):
             session_host.run(str(base / "settings.json"), str(journal),
                              interval=1, fleet_interval=20, cycles=2)
             elapsed = time.monotonic() - begin
+        release.set()
         self.assertEqual(len(executed), 2)
-        self.assertLess(elapsed, 7,
+        self.assertLess(elapsed, 60,
                         "command loop waited for the blocked metrics producer")
-        self.assertTrue(started.is_set())
+        self.assertTrue(started.wait(60))
 
 
 if __name__ == "__main__":

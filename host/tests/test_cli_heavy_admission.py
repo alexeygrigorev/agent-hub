@@ -79,21 +79,35 @@ class TestCappedTestRun(unittest.TestCase):
             env = {**os.environ, "AGENT_HUB_HEAVY_TEST_DIR": os.path.join(tmpdir, "heavy")}
             env.pop("AGENT_HUB_HEAVY_TEST_HOLDER_TOKEN", None)
             child_pid = os.path.join(tmpdir, "child")
+            release = os.path.join(tmpdir, "release")
+            # The descendant lives until the test releases it (bounded at 120 s),
+            # so "held" is checked while it is certainly alive, independent of load.
+            descendant = ('(deadline=$((SECONDS + 120)); '
+                          'while [ ! -e "$2" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.05; done) & '
+                          'echo $! > "$1"; exit 0')
             parent = subprocess.Popen(
-                [self.capped, "--slots", "1", "--", "bash", "-c",
-                 'sleep 2 & echo $! > "$1"; exit 0', "bash", child_pid],
+                [self.capped, "--slots", "1", "--", "bash", "-c", descendant, "bash", child_pid, release],
                 env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                self.assertEqual(parent.wait(timeout=15), 0)
+                self.assertEqual(parent.wait(timeout=120), 0)
                 held = self.run_capped("--slots", "1", "--wait", "0", "--", "true", env_extra=env)
                 self.assertEqual(held.returncode, 3)
-                time.sleep(2.1)
-                free = self.run_capped("--slots", "1", "--wait", "0", "--", "true", env_extra=env)
+                with open(release, "w"):
+                    pass
+                # The slot frees once the released descendant exits.
+                deadline = time.monotonic() + 120
+                while True:
+                    free = self.run_capped("--slots", "1", "--wait", "0", "--", "true", env_extra=env)
+                    if free.returncode != 3 or time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.1)
                 self.assertEqual(free.returncode, 0)
             finally:
+                with open(release, "w"):
+                    pass
                 if parent.poll() is None:
                     parent.kill()
-                    parent.wait(timeout=10)
+                    parent.wait(timeout=60)
 
     def test_two_slots_allow_two_holders_and_hold_third(self):
         with tempfile.TemporaryDirectory(dir=self.local_tmp) as tmpdir:
@@ -144,8 +158,8 @@ class TestCappedTestRun(unittest.TestCase):
                 children = subprocess.run(["pgrep", "-P", str(waiter.pid), "-x", "sleep"],
                                           capture_output=True, text=True).stdout.split()
                 self.assertEqual(children, [])
-                holder.communicate("done\n", timeout=10)
-                out, _ = waiter.communicate(timeout=20)
+                holder.communicate("done\n", timeout=60)
+                out, _ = waiter.communicate(timeout=120)
                 self.assertEqual(waiter.returncode, 0)
                 self.assertIn("WAITER-RAN", out)
             finally:
@@ -191,7 +205,7 @@ class TestCappedTestRun(unittest.TestCase):
             child = subprocess.Popen([self.capped, "--slots", "1", "--", sys.executable,
                                       "-c", program, ready, release, termed], env=env)
             try:
-                deadline = time.monotonic() + 10
+                deadline = time.monotonic() + 120
                 while not os.path.exists(ready):
                     self.assertIsNone(child.poll())
                     self.assertLess(time.monotonic(), deadline)
@@ -201,7 +215,7 @@ class TestCappedTestRun(unittest.TestCase):
                 self.assertEqual(held.returncode, 3, held.stderr)
                 self.assertIsNone(child.poll(), "Contender must leave holder running")
                 child.terminate()  # Interrupt only this fixture's wrapper.
-                deadline = time.monotonic() + 10
+                deadline = time.monotonic() + 120
                 while not os.path.exists(termed):  # wrapper forwarded TERM to the group
                     self.assertIsNone(child.poll())
                     self.assertLess(time.monotonic(), deadline)
@@ -212,7 +226,7 @@ class TestCappedTestRun(unittest.TestCase):
             finally:
                 with open(release, "w") as marker:
                     marker.write("release")
-                child.wait(timeout=10)
+                child.wait(timeout=60)
             self.assertEqual(child.returncode, 143)
             self.assertEqual(self.run_capped("--slots", "1", "--wait", "0", "--", "true",
                                             env_extra=env).returncode, 0)

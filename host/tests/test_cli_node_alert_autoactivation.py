@@ -318,7 +318,7 @@ class NodeAutoactivationTests(unittest.TestCase):
         originals={name:(self.repo/name).read_bytes() for name in m.DIAGNOSTIC_ARTIFACTS}
         for name in originals:(self.repo/name).unlink()
         subprocess.run(['/usr/bin/git','-C',str(self.repo),'checkout','--force','HEAD','--',*m.DIAGNOSTIC_ARTIFACTS],
-                       env=self.env,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5,umask=0o002)
+                       env=self.env,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60,umask=0o002)
         self.assertEqual(m.head(self.repo),self.commit)
         for name,data in originals.items():
             self.assertEqual(stat.S_IMODE((self.repo/name).stat().st_mode),0o664)
@@ -449,7 +449,7 @@ class NodeAutoactivationTests(unittest.TestCase):
         original_blob=self.git('rev-parse',self.commit+':'+relative).strip()
         changed=original+b'not committed selected source'
         made=subprocess.run(['/usr/bin/git','-C',str(self.repo),'hash-object','-w','--stdin'],
-            env=self.env,input=changed,capture_output=True,check=True,timeout=5)
+            env=self.env,input=changed,capture_output=True,check=True,timeout=60)
         self.git('replace',original_blob,made.stdout.decode().strip())
         target.write_bytes(changed);target.chmod(0o664)
         self.assertEqual(m.committed_artifact_hash(self.repo,self.commit,relative),hashlib.sha256(original).hexdigest())

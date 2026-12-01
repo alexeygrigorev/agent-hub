@@ -264,12 +264,12 @@ class AdmissionTests(unittest.TestCase):
     def test_run_timeout_terminates_command_and_releases_slot(self):
         self.holder.close()
         marker = self.root / 'started'
-        code = f"from pathlib import Path; import time; Path({str(marker)!r}).touch(); time.sleep(30)"
+        code = f"from pathlib import Path; import time; Path({str(marker)!r}).touch(); time.sleep(300)"
         timed = self.start('timed', code=code, run_timeout=1)
         self.until(marker.exists)
-        self.assertEqual(timed.wait(timeout=5), 124)
+        self.assertEqual(timed.wait(timeout=60), 124)
         next_run = self.start('next')
-        self.assertEqual(next_run.wait(timeout=5), 0)
+        self.assertEqual(next_run.wait(timeout=60), 0)
         self.assertEqual(self.order(), ['next'])
 
     def test_expired_direct_pytest_holder_stops_the_test_process(self):
@@ -281,7 +281,7 @@ class AdmissionTests(unittest.TestCase):
             f'spec=importlib.util.spec_from_file_location("hub_test_conftest",{str(conftest)!r}); '
             'module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module); '
             'from types import SimpleNamespace; module.pytest_configure(SimpleNamespace()); '
-            'time.sleep(30)'
+            'time.sleep(300)'
         )
         env = dict(self.env, AGENT_HUB_HEAVY_TEST_DIR=str(hook_root),
                    AGENT_HUB_HEAVY_TEST_RUN_TIMEOUT_S='1')
@@ -291,7 +291,7 @@ class AdmissionTests(unittest.TestCase):
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  start_new_session=True)
         self.children.append(child)
-        stdout, stderr = child.communicate(timeout=5)
+        stdout, stderr = child.communicate(timeout=120)
         self.assertEqual(child.returncode, -signal.SIGTERM,
                          (stdout.decode(errors='replace'), stderr.decode(errors='replace')))
         self.assertIn(b'stopping this test process', stderr)
@@ -309,10 +309,14 @@ class AdmissionTests(unittest.TestCase):
         term_marker = self.root / 'child-term'
         child_ready = self.root / 'child-ready'
         child_pid = self.root / 'child.pid'
+        handler_release = self.root / 'handler-release'
+        # The child's SIGTERM handler stays in progress until the test releases
+        # it (bounded at 120 s), instead of a 1 s sleep the checks below race.
         child_code = (
             'import signal,sys,time; from pathlib import Path; '
             f"signal.signal(signal.SIGTERM, lambda *_: (Path({str(term_marker)!r}).touch(), "
-            'time.sleep(1),sys.exit(0))); '
+            f"[time.sleep(.02) for _ in range(6000) if not Path({str(handler_release)!r}).exists()], "
+            'sys.exit(0))); '
             f'Path({str(child_ready)!r}).touch(); time.sleep(300)'
         )
         code = f'''import signal,subprocess,sys,time
@@ -324,7 +328,7 @@ def stop(*_):
 signal.signal(signal.SIGTERM, stop)
 Path({str(child_pid)!r}).write_text(str(child.pid))
 Path({str(marker)!r}).touch()
-time.sleep(30)
+time.sleep(300)
 '''
         holder = self.start('holder', code=code)
         self.until(lambda: marker.exists() and child_pid.exists() and child_ready.exists())
@@ -332,14 +336,15 @@ time.sleep(30)
         signal_started = time.monotonic()
         holder.terminate()
         waiter = self.start('next')
-        self.until(lambda: term_marker.exists(), timeout=5)
-        self.assertLess(time.monotonic() - signal_started, 5)
+        self.until(lambda: term_marker.exists(), timeout=60)
+        self.assertLess(time.monotonic() - signal_started, 60)
         self.assertTrue(Path(f'/proc/{descendant}/stat').exists(),
                         'descendant exited before its SIGTERM handler completed')
         # The waiter cannot pass admission while the holder's process group
         # still owns the inherited slot descriptor, including while the child
         # is deliberately delayed in its SIGTERM handler.
         self.assertFalse((self.root / 'order').exists())
+        handler_release.touch()
         self.assertEqual(holder.wait(timeout=40), 143)
         self.assertEqual(waiter.wait(timeout=40), 0)
         self.assertEqual(self.order(), ['next'])
@@ -359,7 +364,7 @@ time.sleep(30)
         helper = WRAPPER.with_name('heavy-test-admission.py')
         nested = (
             f"unset AGENT_HUB_HEAVY_TEST_HELD; exec {sys.executable} {str(helper)!r} "
-            "--slots 1 --wait 30 -- python -c 'pass'"
+            "--slots 1 --wait 300 -- python -c 'pass'"
         )
         started = time.monotonic()
         outer = subprocess.Popen(
@@ -368,14 +373,14 @@ time.sleep(30)
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         self.children.append(outer)
         try:
-            stdout, stderr = outer.communicate(timeout=5)
+            stdout, stderr = outer.communicate(timeout=120)
         except subprocess.TimeoutExpired:
             os.killpg(outer.pid, signal.SIGKILL)
             outer.wait()
             self.fail('nested admission waited for another heavy-test slot')
         self.assertEqual(outer.returncode, 2,
                          (stdout.decode(errors='replace'), stderr.decode(errors='replace')))
-        self.assertLess(time.monotonic() - started, 5)
+        self.assertLess(time.monotonic() - started, 120)  # fails fast, not after the 300 s wait
         self.assertIn(b'nested heavy-test admission detected', stderr)
         self.assertIn(b'already owns a slot', stderr)
 
@@ -394,7 +399,7 @@ time.sleep(30)
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         self.children.append(outer)
         try:
-            stdout, stderr = outer.communicate(timeout=5)
+            stdout, stderr = outer.communicate(timeout=120)
         except subprocess.TimeoutExpired:
             os.killpg(outer.pid, signal.SIGKILL)
             outer.wait()
@@ -760,13 +765,13 @@ class SharedReleaseDelegationTests(unittest.TestCase):
         self.install_module()
         self.holder.close()
         nested = (f"unset AGENT_HUB_HEAVY_TEST_HELD; exec {str(WRAPPER)!r} "
-                  "--slots 1 --wait 30 -- true")
+                  "--slots 1 --wait 300 -- true")
         outer = subprocess.Popen(
             [str(WRAPPER), '--slots', '1', '--wait', '30', '--', 'bash', '-c', nested],
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             start_new_session=True)
         try:
-            stdout, stderr = outer.communicate(timeout=5)
+            stdout, stderr = outer.communicate(timeout=120)
         except subprocess.TimeoutExpired:
             os.killpg(outer.pid, signal.SIGKILL)
             outer.wait()

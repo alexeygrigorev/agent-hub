@@ -257,7 +257,7 @@ test('actual Python Unicode ACK frames fit the existing Machine UTF16 frame and 
   const binding={version:1,requested_workspace:'relay',resolved_workspace:workspace};
   const child=spawnSync('python3',['-I','-c',
    'import sys,json;sys.path.insert(0,sys.argv[1]);from agent_hub_host.agent import offer_ack_frame;print(offer_ack_frame(sys.argv[2],int(sys.argv[3]),json.loads(sys.argv[4])))',
-   fileURLToPath(new URL('../host',import.meta.url)),session,String(epoch),JSON.stringify(binding)],{encoding:'utf8',timeout:10000});
+   fileURLToPath(new URL('../host',import.meta.url)),session,String(epoch),JSON.stringify(binding)],{encoding:'utf8',timeout:120_000});
   assert.equal(child.status,0,child.stderr);
   const frame=child.stdout.trim();assert(frame.length<8192);assert(Buffer.byteLength(frame,'utf8')<8192);
   await f.machine.webSocketMessage(socket as any,frame);
@@ -1325,7 +1325,7 @@ journal.db.close();journal=Journal(root/'private/journal.sqlite');bridge.journal
 assert bridge.command(command)==result
 payload=json.loads(journal.db.execute('SELECT payload FROM outbox').fetchone()[0]);journal.db.close();print(json.dumps(payload))
 `;
-  const child=spawnSync('python3',['-c',script,directory],{input:JSON.stringify(wire),encoding:'utf8',timeout:10000,maxBuffer:16384,
+  const child=spawnSync('python3',['-c',script,directory],{input:JSON.stringify(wire),encoding:'utf8',timeout:120_000,maxBuffer:16384,
    env:{...process.env,PYTHONPATH:resolve(import.meta.dirname,'../host')}});
   assert.equal(child.status,0,child.stderr);const body=JSON.parse(child.stdout);
   assert.equal((await f.call('/api/sessions/'+session+'/commands/'+wire.id+'/ack','POST',body)).status,200);
@@ -2134,7 +2134,7 @@ finally:journal.close_thread()
  for(const [key,value]of Object.entries(process.env))if(key.startsWith('AGENT_HUB_HEAVY_TEST_')&&value!==undefined)env[key]=value;
  const stdio:any[]=['ignore','pipe','pipe'];
  if(env.AGENT_HUB_HEAVY_TEST_HELD){fstatSync(9);while(stdio.length<9)stdio.push('ignore');stdio.push(9);}
- const child=spawnSync('python3',['-I','-S','-B','-c',python,fileURLToPath(new URL('../host',import.meta.url)),root,JSON.stringify(command),native,mode],{env,stdio,encoding:'utf8',timeout:10000,maxBuffer:65536});
+ const child=spawnSync('python3',['-I','-S','-B','-c',python,fileURLToPath(new URL('../host',import.meta.url)),root,JSON.stringify(command),native,mode],{env,stdio,encoding:'utf8',timeout:120_000,maxBuffer:65536});
  assert.equal(child.error,undefined);assert.equal(child.status,0,'isolated actual Host fixture setup must settle');
  return JSON.parse(child.stdout);
 }

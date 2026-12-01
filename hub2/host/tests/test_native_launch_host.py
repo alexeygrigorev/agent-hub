@@ -1524,7 +1524,7 @@ class ManagedClaudeReadinessTests(unittest.TestCase):
                 sentinel=root/'site-executed'
                 (user_site/'sitecustomize.py').write_text('from pathlib import Path;Path('+repr(str(sentinel))+').write_text("unexpected")')
                 harmless=[command[0],*command[1:command.index('-c')],'-c','print("isolated-owned-test")']
-                probe=subprocess.run(harmless,capture_output=True,text=True,timeout=3,
+                probe=subprocess.run(harmless,capture_output=True,text=True,timeout=60,
                                      env={**os.environ,'PYTHONPATH':str(user_site),'HOME':str(root)})
                 self.assertEqual(probe.stdout.strip(),'isolated-owned-test');self.assertEqual(probe.returncode,0)
                 self.assertFalse(sentinel.exists())
@@ -1559,7 +1559,7 @@ class ManagedClaudeReadinessTests(unittest.TestCase):
                           'from agent_hub_host.provisioning import managed_claude_context;'
                           'managed_claude_context(["--hub-managed-claude-context="+sys.argv[2]])')
                     return subprocess.run([str(release/'bin/python'),'-I','-S','-c',code,str(archive),str(intent)],
-                                          cwd=root,capture_output=True,text=True,timeout=3)
+                                          cwd=root,capture_output=True,text=True,timeout=60)
                 self.assertEqual(check_context().returncode,0)
                 context['exec_archive_sha256']='0'*64
                 self.assertNotEqual(check_context().returncode,0)

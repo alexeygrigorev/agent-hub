@@ -135,7 +135,7 @@ assert journal.db.execute('SELECT COUNT(*) FROM launches').fetchone()[0]==0
 print(json.dumps(payload))
 journal.db.close()
 `;
-  const child=spawnSync('python3',['-c',script],{input:JSON.stringify(command),encoding:'utf8',timeout:10000,maxBuffer:16384,
+  const child=spawnSync('python3',['-c',script],{input:JSON.stringify(command),encoding:'utf8',timeout:120_000,maxBuffer:16384,
    env:{...process.env,PYTHONPATH:resolve(import.meta.dirname,'../host')}});
   assert.equal(child.status,0,child.stderr);const payload=JSON.parse(child.stdout);
   assert.equal((await f.call(f.path+'/'+c.id+'/ack','POST',payload,host)).status,200);

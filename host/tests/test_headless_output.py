@@ -115,7 +115,7 @@ class HeadlessOutput(unittest.TestCase):
         wrapper = ('from agent_hub_host.headless_output import run; import os,sys; '
                    'raise SystemExit(run([sys.executable,"-c",sys.argv[1]],dict(os.environ),"opencode"))')
         child = ("import subprocess,sys; "
-                 "subprocess.Popen([sys.executable,'-c','import time; time.sleep(20)']); "
+                 "subprocess.Popen([sys.executable,'-c','import time; time.sleep(120)']); "
                  "print('leader exited with descendants',flush=True); raise SystemExit(4)")
         process = None
         try:
@@ -124,9 +124,9 @@ class HeadlessOutput(unittest.TestCase):
                                        env={**self.env, 'PYTHONPATH': str(ROOT / 'host')},
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        start_new_session=True)
-            process.wait(timeout=8)
+            process.wait(timeout=60)
             self.assertEqual(process.returncode, 4)
-            self.assertLess(time.monotonic() - started, 8)
+            self.assertLess(time.monotonic() - started, 60)  # bounded drain, not the 120 s descendant
             self.assertEqual(capture.retained(self.record)['capture_state'], 'children_open')
             self.assertIn('leader exited', capture.retained(self.record)['log_tail'])
         finally:
@@ -150,7 +150,7 @@ class HeadlessOutput(unittest.TestCase):
                                            env={**self.env, 'PYTHONPATH': str(ROOT / 'host')},
                                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                            start_new_session=True)
-                _, error = process.communicate(timeout=10)
+                _, error = process.communicate(timeout=60)
                 self.assertEqual(process.returncode, expected, error.decode(errors='replace'))
                 self.assertIn('before exit', capture.retained(self.record)['log_tail'])
             finally:

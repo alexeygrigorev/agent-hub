@@ -184,7 +184,7 @@ path=sys.argv[2];fd=int(sys.argv[3]);directory=os.open(os.path.dirname(path),os.
 info=os.fstat(fd);raw=os.pread(fd,info.st_size+1,0)
 held=m.HeldExecutableFD(fd,directory,os.path.basename(path),raw,m._natural_stamp(info),r.SourcePin(info.st_dev,info.st_ino,hashlib.sha256(raw).hexdigest()))
 before=sys.executable;sys.executable=s._child_interpreter(held,path)
-child=subprocess.run([sys.executable,'-I','-c','print("owned-child")'],close_fds=True,capture_output=True,text=True,timeout=5)
+child=subprocess.run([sys.executable,'-I','-c','print("owned-child")'],close_fds=True,capture_output=True,text=True,timeout=60)
 print(json.dumps({'before':before,'canonical':sys.executable,'child_rc':child.returncode,'child':child.stdout.strip()}))
 os.close(directory)
 '''

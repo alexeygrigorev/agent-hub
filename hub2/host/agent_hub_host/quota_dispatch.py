@@ -17,7 +17,13 @@ class DispatchOffer:
         self.source, self.deadline = source, deadline
         self.ready, self.ticket, self.failed = threading.Event(), None, False
     def await_owner(self, now=time.monotonic):
-        self.ready.wait(max(0, self.deadline-now()))
+        # Wait in short slices against ``now`` so the hold is measured on the
+        # caller's clock (the same one that set ``deadline``), not on the
+        # Event's private real-time timeout.
+        while not self.ready.is_set():
+            left = self.deadline-now()
+            if left <= 0: break
+            self.ready.wait(min(left, .01))
         # Caller must start ORIGINAL selected business once even when None.
         return self.ticket if self.ready.is_set() and not self.failed and now()<self.deadline else None
 

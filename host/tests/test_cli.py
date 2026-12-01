@@ -57,7 +57,7 @@ class TestCliIsolated(unittest.TestCase):
             capture_output=True,
             text=True,
             env=env,
-            timeout=10,
+            timeout=60,
         )
         self.assertEqual(res.returncode, 0)
         self.assertIn("Agent Hub CLI", res.stdout)
@@ -81,7 +81,7 @@ class TestCliIsolated(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 env=env,
-                timeout=10,
+                timeout=60,
             )
             self.assertEqual(res.returncode, 0, f"Failed for subcommand {subcmd}")
             self.assertIn("usage:", res.stdout)
@@ -93,7 +93,7 @@ class TestCliIsolated(unittest.TestCase):
             [sys.executable, "-c", code, HOST_DIR],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=60,
         )
         self.assertEqual(res.returncode, 0, f"Import failed: {res.stderr}")
 
@@ -104,7 +104,7 @@ class TestCliIsolated(unittest.TestCase):
             [sys.executable, "-c", code, HOST_DIR],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=60,
         )
         self.assertEqual(res.returncode, 0, f"Import failed: {res.stderr}")
 
@@ -115,7 +115,7 @@ class TestCliIsolated(unittest.TestCase):
             [sys.executable, "-c", code, HOST_DIR],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=60,
         )
         self.assertEqual(res.returncode, 0, f"Import failed: {res.stderr}")
 
@@ -126,7 +126,7 @@ class TestCliIsolated(unittest.TestCase):
             [sys.executable, "-c", code, HOST_DIR],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=60,
         )
         self.assertEqual(res.returncode, 0, f"Import failed: {res.stderr}")
 
@@ -137,7 +137,7 @@ class TestCliIsolated(unittest.TestCase):
             [sys.executable, "-c", code, HOST_DIR],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=60,
         )
         self.assertEqual(res.returncode, 0, f"Import failed: {res.stderr}")
 
@@ -150,7 +150,7 @@ class TestCliIsolated(unittest.TestCase):
             capture_output=True,
             text=True,
             env=env,
-            timeout=10,
+            timeout=60,
         )
         self.assertEqual(res.returncode, 0)
         from agent_hub_host import __version__
@@ -651,7 +651,7 @@ class TestCliStaleCheck(unittest.TestCase):
                 stopped.set()
                 server.shutdown()
                 server.server_close()
-                thread.join(timeout=2)
+                thread.join(timeout=30)
                 self.assertFalse(thread.is_alive(), 'owned loopback server leaked')
 
         return serving()
@@ -661,7 +661,7 @@ class TestCliStaleCheck(unittest.TestCase):
         body = json.dumps({'built_from_commit': 'b' * 40}).encode()
         with self.manifest_server(body) as (base, disconnected, observed):
             self.assertEqual(cli._deployed_cli_commit(base + '/cli/manifest.json'), 'b' * 40)
-            self.assertTrue(disconnected.wait(2))
+            self.assertTrue(disconnected.wait(30))
             self.assertEqual(observed['path'], '/cli/manifest.json')
             self.assertEqual(observed['headers'].get('User-Agent'), 'hub-cli')
             self.assertEqual(observed['headers'].get('Cache-Control'), 'no-cache')
@@ -675,7 +675,7 @@ class TestCliStaleCheck(unittest.TestCase):
         with self.manifest_server(body) as (base, disconnected, observed):
             with self.assertRaises(ValueError):
                 cli._deployed_cli_commit(base + '/cli/manifest.json')
-            self.assertTrue(disconnected.wait(2))
+            self.assertTrue(disconnected.wait(30))
 
     def test_trickling_probe_hits_total_deadline_kills_reaps_and_does_not_gate_api(self):
         from agent_hub_host import cli, bus
@@ -701,14 +701,15 @@ class TestCliStaleCheck(unittest.TestCase):
             started = time.monotonic()
             cli.main()
             elapsed = time.monotonic() - started
-            self.assertLess(elapsed, 6, 'socket trickle exceeded bounded probe deadline')
+            # 3 s probe deadline, versus ~33 min for the full 65537-byte trickle.
+            self.assertLess(elapsed, 30, 'socket trickle exceeded bounded probe deadline')
             self.assertEqual(json.loads(out.getvalue()), expected)
             self.assertEqual(err.getvalue(), '')
             self.assertEqual(len(children), 1)
             self.assertIsNotNone(children[0].poll(), 'probe child not reaped')
             self.assertIsNotNone(children[0].returncode)
             self.assertTrue(children[0].stdout.closed, 'probe pipe leaked')
-            self.assertTrue(disconnected.wait(2), 'probe connection remained open after timeout')
+            self.assertTrue(disconnected.wait(30), 'probe connection remained open after timeout')
         request.assert_called_once_with('GET', '/api/resource-settings')
 
 

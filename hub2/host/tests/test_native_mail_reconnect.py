@@ -69,7 +69,7 @@ class NativeMailReconnectTests(unittest.TestCase):
         holder['process'] = process
         return process
 
-    def wait(self, process, predicate, timeout=5):
+    def wait(self, process, predicate, timeout=60):  # returns on the first matching event
         end = time.monotonic() + timeout
         while True:
             raw = b''
@@ -112,7 +112,7 @@ class NativeMailReconnectTests(unittest.TestCase):
 
     def test_crash_restart_replay_then_reconnect_and_later_supplied_frame_progress(self):
         crash = self.child('crash')
-        self.assertEqual(crash.wait(timeout=5), 73)
+        self.assertEqual(crash.wait(timeout=60), 73)
         rows, outbox = self.rows(); first = rows[FIRST]
         self.assertEqual(first['state'], 'executing'); self.assertIsNone(first['receipt'])
         self.assertEqual(outbox, [])
@@ -136,7 +136,7 @@ class NativeMailReconnectTests(unittest.TestCase):
         self.send(receive, {'type':'mailbox.deliver','message':mail(LATER)})
         posted = self.wait(receive, lambda e:e.get('kind')=='receipt_posted' and e.get('id')==LATER)
         self.send(receive, {'fixture':'stop'})
-        self.assertEqual(receive.wait(timeout=5), 0)
+        self.assertEqual(receive.wait(timeout=60), 0)
         rows, outbox = self.rows()
         self.assertEqual(rows[FIRST], first); self.assertEqual(rows[LATER]['state'], 'receipted')
         later = json.loads(rows[LATER]['receipt'])

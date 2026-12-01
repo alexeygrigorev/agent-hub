@@ -104,7 +104,7 @@ class RecoveryTests(unittest.TestCase):
  def run_helper(self,action,extra=(),receipt=True):
   args=[sys.executable,str(SCRIPT),action,'--url',self.url,'--file',str(self.config)]
   if receipt:args+=['--receipt',str(self.receipt),'--source-sha',SHA]
-  result=subprocess.run(args+list(extra),capture_output=True,text=True,timeout=5,env={**os.environ,'HUB2_TOKEN':'synthetic-secret-token-'+'x'*40})
+  result=subprocess.run(args+list(extra),capture_output=True,text=True,timeout=60,env={**os.environ,'HUB2_TOKEN':'synthetic-secret-token-'+'x'*40})
   self.assertEqual(result.stderr,'',result.stderr);self.assertNotIn('synthetic-secret-token',result.stdout)
   return result.returncode,json.loads(result.stdout)
 
@@ -330,7 +330,7 @@ class RecoveryTests(unittest.TestCase):
   results=[]
   threads=[threading.Thread(target=lambda:results.append(self.run_helper('apply')[0])) for _ in range(2)]
   for thread in threads:thread.start()
-  for thread in threads:thread.join(timeout=5);self.assertFalse(thread.is_alive())
+  for thread in threads:thread.join(timeout=120);self.assertFalse(thread.is_alive())
   self.assertEqual(results,[0,0]);self.assertEqual(self.current['version'],1)
   self.assertEqual(self.mutation_count(),1)
 

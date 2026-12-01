@@ -57,7 +57,7 @@ printf '%s\\n' 'SECRET_MUST_NOT_LEAK' '[hub2-startup-v1] stage=schema_probe_begi
             result = subprocess.run(['/bin/bash', '-c',
                 'set -euo pipefail\nreport_hub2_startup_failure() {' + body +
                 '\n}\nreport_hub2_startup_failure\nexit 37\n'],
-                env=env, text=True, capture_output=True, timeout=5, pass_fds=admission_fds())
+                env=env, text=True, capture_output=True, timeout=60, pass_fds=admission_fds())
             args = (work/'journal-args').read_text() if (work/'journal-args').exists() else None
             return result, args
 
@@ -121,31 +121,43 @@ printf '%s\\n' 'SECRET_MUST_NOT_LEAK' '[hub2-startup-v1] stage=schema_probe_begi
         import time
         source = (ROOT / 'deploy/vm/install-hub2-node.sh').read_text()
         prefix = re.search(r'invocation="\$\((timeout [^\n]+?) systemctl ', source).group(1)
-        argv = shlex.split(prefix) + [sys.executable, '-I', '-S', '-B', '-c',
-            'import signal,time,sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); sys.stdout.write("READY\\n"); sys.stdout.flush(); time.sleep(30)']
-        child = None
-        timed_out = False
-        stdout = b''
-        started = time.monotonic()
-        try:
-            # Cleanup registered before spawn. This Popen is the timeout leader
-            # and new session/group owner; no real service or journal is used.
-            child = subprocess.Popen(argv, start_new_session=True,
-                env={'PATH': os.environ['PATH'], **admission_env()},
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                pass_fds=admission_fds())
+        # The production prefix TERMs after 0.5 s, so the child must become
+        # TERM-resistant before then: a shell that ignores TERM and execs sleep
+        # (SIG_IGN survives exec) starts in milliseconds, unlike an interpreter.
+        # A scheduler stall can still delay it past 0.5 s; such an attempt is
+        # still checked for bounded settlement and then retried, and at least one
+        # attempt must prove the TERM-resistant (READY) case.
+        argv = shlex.split(prefix) + ['sh', '-c', 'trap "" TERM; echo READY; exec sleep 120']
+        resistant = False
+        for _attempt in range(5):
+            child = None
+            timed_out = False
+            stdout = b''
+            started = time.monotonic()
             try:
-                stdout, _ = child.communicate(timeout=2.5)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-        finally:
-            if child is not None and child.poll() is None:
-                os.killpg(child.pid, signal.SIGKILL)
-                stdout, _ = child.communicate(timeout=2)
-        self.assertEqual(stdout, b'READY\n')
-        self.assertFalse(timed_out, 'TERM-resistant actual diagnostic read did not settle; owned group killed/reaped')
-        self.assertLess(time.monotonic() - started, 2.5)
-        self.assertNotEqual(child.returncode, 0)
+                # Cleanup registered before spawn. This Popen is the timeout leader
+                # and new session/group owner; no real service or journal is used.
+                child = subprocess.Popen(argv, start_new_session=True,
+                    env={'PATH': os.environ['PATH'], **admission_env()},
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    pass_fds=admission_fds())
+                try:
+                    stdout, _ = child.communicate(timeout=30)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+            finally:
+                if child is not None and child.poll() is None:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    stdout, _ = child.communicate(timeout=60)
+            self.assertFalse(timed_out, 'TERM-resistant actual diagnostic read did not settle; owned group killed/reaped')
+            # Settles at the 0.5 s + 0.5 s kill-after budget, far below the 120 s child.
+            self.assertLess(time.monotonic() - started, 30)
+            self.assertNotEqual(child.returncode, 0)
+            self.assertIn(stdout, (b'', b'READY\n'))
+            if stdout == b'READY\n':
+                resistant = True
+                break
+        self.assertTrue(resistant, 'child never reached its TERM-resistant state before the 0.5 s TERM')
         self.assertEqual(source.count('timeout --kill-after=0.5s 0.5s '), 4)
 
     def test_stage_order_and_bounded_readiness_budget_remain(self):

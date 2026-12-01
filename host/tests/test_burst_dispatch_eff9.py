@@ -46,12 +46,16 @@ def test_burst_of_ten_dispatches_in_parallel_bounded():
             return {}
         d = fleet.Dispatcher(settings(Path(tmp)), request, _gate_runner, journal_dir=tmp)
         active, peak, done, lock = [0], [0], [], threading.Lock()
+        # Every dispatch waits until all 10 are in flight at once: concurrent
+        # dispatch passes immediately, serial dispatch would break the barrier
+        # (60 s timeout) instead of racing a fixed sleep against thread start-up.
+        everyone = threading.Barrier(10, timeout=60)
 
         def slow(o, results):
             with lock:
                 active[0] += 1
                 peak[0] = max(peak[0], active[0])
-            time.sleep(0.3)
+            everyone.wait()
             with lock:
                 active[0] -= 1
                 done.append(o['id'])
@@ -64,7 +68,7 @@ def test_burst_of_ten_dispatches_in_parallel_bounded():
         assert sorted(done) == sorted(o['id'] for o in items)  # each exactly once
         assert len(done) == 10
         assert peak[0] == 10, peak
-        assert elapsed < 1.5, elapsed  # serial would be >= 3.0 s
+        assert elapsed < 30, elapsed  # serial would break the 60 s barrier
         assert d._inflight == 0 and not d._dispatching
 
 
@@ -267,18 +271,18 @@ def test_census_sampled_before_start_never_suppresses_its_followup(tmp_path):
         calls.append(1)
         if len(calls) == 1:
             first_census.set()
-            assert finish.wait(5)
+            assert finish.wait(60)
         return list(calls)
 
     with patch.object(dispatcher, '_report_catalog_bindings', side_effect=census):
         with ThreadPoolExecutor(2) as pool:
             first = pool.submit(dispatcher.report_catalog_bindings)
-            assert first_census.wait(5)
+            assert first_census.wait(60)
             second = pool.submit(dispatcher.report_catalog_bindings)
             time.sleep(.02)
             finish.set()
-            first.result(timeout=5)
-            second.result(timeout=5)
+            first.result(timeout=60)
+            second.result(timeout=60)
     assert len(calls) == 2
 
 

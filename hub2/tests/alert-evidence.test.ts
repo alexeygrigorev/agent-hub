@@ -1057,7 +1057,7 @@ async function defineTests() {
       assert.equal((await (await f.sample()).json() as any).available,false);
     }
   });
-  test('corruption after the last good sentinel bytes were captured cannot be healed',{timeout:5000},async t=>{
+  test('corruption after the last good sentinel bytes were captured cannot be healed',{timeout:60_000},async t=>{
     const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
     const f=await fixture(directory,{timeoutMs:2000});
     const file=await openFile(join(directory,'prototype'),'w',0o600);
@@ -1081,7 +1081,7 @@ async function defineTests() {
     assert.equal((await f.post()).status,200);
     assert.equal((await f.observer.snapshot(NONCE)).available,false);
   });
-  test('corruption during real temp-file sync cannot heal before the first barrier',{timeout:5000},async t=>{
+  test('corruption during real temp-file sync cannot heal before the first barrier',{timeout:60_000},async t=>{
     const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
     const f=await fixture(directory,{timeoutMs:2000});
     const file=await openFile(join(directory,'prototype'),'w',0o600);
@@ -1102,7 +1102,7 @@ async function defineTests() {
     assert.equal((await f.observer.snapshot(NONCE)).available,false);
     assert.deepEqual(JSON.parse(readFileSync(join(f.state,'journal.json'),'utf8')),{});
   });
-  test('fail-open POST can precede a timed-out physical journal write',{timeout:5000},async t=>{
+  test('fail-open POST can precede a timed-out physical journal write',{timeout:60_000},async t=>{
     const directory=temp();t.after(()=>rmSync(directory,{recursive:true,force:true}));
     let enteredResolve!:()=>void,releaseResolve!:()=>void,doneResolve!:()=>void,writes=0;
     const entered=new Promise<void>(r=>enteredResolve=r),held=new Promise<void>(r=>releaseResolve=r),done=new Promise<void>(r=>doneResolve=r);
@@ -1140,7 +1140,7 @@ async function defineTests() {
     }});t.after(async()=>{release();await (f.observer as any).queue;await f.observer.close();rmSync(directory,{recursive:true,force:true});});
     const first=f.observer.begin();await f.observer.finish(first,'observation');
     // The held writer must be physically running before its wait expires; on a slow runner the 25 ms timeout can otherwise elapse before the writer starts.
-    for(let i=0;i<200&&writes<1;i++)await new Promise(r=>setTimeout(r,10));
+    for(let i=0;i<6000&&writes<1;i++)await new Promise(r=>setTimeout(r,10));
     assert.equal(writes,1,'first writer started and is held');
     const expired=await f.observer.snapshot(NONCE);assert.equal(expired.available,false);
     const second=f.observer.begin();await f.observer.finish(second,'alert');

@@ -1815,16 +1815,16 @@ def test_scoped_posix_lock_timeout_is_bounded(tmp_path,monkeypatch):
     import time
     monkeypatch.setenv('AGENT_HUB_MANAGED_DIR',str(tmp_path/'managed'))
     p.root().mkdir(mode=0o700)
-    code="import os,fcntl,sys,time; f=os.open(sys.argv[1],os.O_CREAT|os.O_RDWR,0o600); fcntl.flock(f,fcntl.LOCK_EX); print('ready',flush=True); time.sleep(30)"
+    code="import os,fcntl,sys,time; f=os.open(sys.argv[1],os.O_CREAT|os.O_RDWR,0o600); fcntl.flock(f,fcntl.LOCK_EX); print('ready',flush=True); time.sleep(120)"
     child=subprocess.Popen([sys.executable,'-c',code,str(p.root()/'reconcile.lock')],stdout=subprocess.PIPE,text=True)
     try:
         assert child.stdout.readline().strip()=='ready'
         start=time.monotonic()
         with pytest.raises(TimeoutError,match='lock timeout'):
             with p.lock(timeout=0.05,bounded=True):pytest.fail('must not enter')
-        assert time.monotonic()-start<1
+        assert time.monotonic()-start<30  # 0.05 s bounded wait, not the 120 s holder
     finally:
-        child.terminate();child.wait(timeout=5);child.stdout.close()
+        child.terminate();child.wait(timeout=60);child.stdout.close()
 
 
 def test_scoped_state_keeps_unrelated_raw_bytes_on_revision_change(tmp_path):

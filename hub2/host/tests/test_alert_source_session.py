@@ -39,7 +39,7 @@ class Tests(unittest.TestCase):
         pins = {r: broker.ram.SourcePin(1, 2, 'a' * 64) for r in broker.ram.ROLES}
         self.broker = broker.Broker(self.directory, pins, collector_factory=Manager)
         self.broker.start(); self.addCleanup(self.broker.close)
-        end = time.monotonic() + 1
+        end = time.monotonic() + 30
         while self.broker.collector is None and time.monotonic() < end: time.sleep(.001)
         self.assertIsNotNone(self.broker.collector)
 
@@ -63,7 +63,7 @@ class Tests(unittest.TestCase):
         for stream in (process.stdin, process.stdout, process.stderr):
             if stream: stream.close()
 
-    def line(self, process, timeout=2):
+    def line(self, process, timeout=60):  # returns on the first full line; bound only for hangs
         raw = b''; end = time.monotonic() + timeout
         while b'\n' not in raw:
             self.assertTrue(select.select([process.stdout], [], [], max(0, end-time.monotonic()))[0])
@@ -87,7 +87,7 @@ class Tests(unittest.TestCase):
             answer = self.event(process, value)
             self.assertEqual(answer, {'kind':'hub_alert_source_session_ack_v1','seq':seq,
                 'local_ok':True,'broker_ok':False,'observer_ok':False,'admitted':False})
-        self.assertEqual(process.wait(timeout=2), 0)
+        self.assertEqual(process.wait(timeout=60), 0)
         rows = self.broker.unqualified_frames
         self.assertEqual([r['peer_process']['pid'] for r in rows], [process.pid]*3)
         self.assertEqual(len({r['peer_process']['birth_ticks'] for r in rows}), 1)
@@ -102,7 +102,7 @@ class Tests(unittest.TestCase):
         self.assertNotEqual(ready['source_claim_id'], parent); self.assertEqual(ready['parent_source_claim'], parent)
         self.event(first, {'phase':'begin'}); self.event(child, {'phase':'begin'})
         self.event(child, {'phase':'terminal'}); self.event(first, {'phase':'terminal'})
-        self.assertEqual(child.wait(timeout=2), 0); self.assertEqual(first.wait(timeout=2), 0)
+        self.assertEqual(child.wait(timeout=60), 0); self.assertEqual(first.wait(timeout=60), 0)
         rows = self.broker.unqualified_frames
         self.assertEqual({r['peer_process']['pid'] for r in rows}, {first.pid, child.pid})
         self.assertEqual(rows[1]['frame']['parent_id'], parent)
@@ -117,27 +117,27 @@ class Tests(unittest.TestCase):
                 process = self.start(); self.line(process)
                 process.stdin.write(raw); process.stdin.flush(); error = self.line(process)
                 self.assertEqual(error, {'kind':'source_session_error_v1','reason':'invalid_event','admitted':False})
-                self.assertEqual(process.wait(timeout=2), 2)
+                self.assertEqual(process.wait(timeout=60), 2)
         self.assertEqual(self.broker.unqualified_frames, [])
 
     def test_eof_does_not_synthesize_terminal(self):
         process = self.start(); self.line(process); self.event(process, {'phase':'begin'})
         process.stdin.close(); error = self.line(process)
-        self.assertEqual(error['reason'], 'eof'); self.assertEqual(process.wait(timeout=2), 2)
+        self.assertEqual(error['reason'], 'eof'); self.assertEqual(process.wait(timeout=60), 2)
         self.assertEqual([r['frame']['phase'] for r in self.broker.unqualified_frames], ['begin'])
 
     def test_byte_and_event_limits_no_implicit_terminal(self):
         process = self.start(); self.line(process)
         process.stdin.write(b'X'*1025); process.stdin.flush()
-        self.assertEqual(self.line(process)['reason'], 'input_limit'); self.assertEqual(process.wait(timeout=2), 2)
+        self.assertEqual(self.line(process)['reason'], 'input_limit'); self.assertEqual(process.wait(timeout=60), 2)
         process = self.start(); self.line(process); self.event(process, {'phase':'begin'})
         for _ in range(7): self.event(process, {'phase':'decision','decision':'observation','condition':'backup_begin'})
-        self.assertEqual(self.line(process)['reason'], 'event_limit'); self.assertEqual(process.wait(timeout=2), 2)
+        self.assertEqual(self.line(process)['reason'], 'event_limit'); self.assertEqual(process.wait(timeout=60), 2)
         self.assertEqual(len(self.broker.unqualified_frames), 8)
 
     def test_lifetime_without_input_is_finite(self):
         process = self.start(extra=['--lifetime-seconds','1']); self.line(process)
-        self.assertEqual(process.wait(timeout=2), 2); self.assertEqual(self.broker.unqualified_frames, [])
+        self.assertEqual(process.wait(timeout=60), 2); self.assertEqual(self.broker.unqualified_frames, [])
 
     def test_unread_output_and_full_pipe_are_bounded_no_broker_call(self):
         read_fd, write_fd = os.pipe()
@@ -147,7 +147,7 @@ class Tests(unittest.TestCase):
         except BlockingIOError: pass
         try:
             process = self.start(output=write_fd)
-            self.assertEqual(process.wait(timeout=2), 2)
+            self.assertEqual(process.wait(timeout=60), 2)
             self.assertEqual(self.broker.unqualified_frames, [])
         finally: os.close(write_fd); os.close(read_fd)
 
@@ -156,7 +156,7 @@ class Tests(unittest.TestCase):
                       ['--lifetime-seconds','NaN'], ['--unknown','TOKEN=secret']]:
             process = self.start(extra=extra); error = self.line(process)
             self.assertEqual(error, {'kind':'source_session_error_v1','reason':'invalid_arguments','admitted':False})
-            self.assertEqual(process.wait(timeout=2), 2); self.assertEqual(process.stderr.read(), b'')
+            self.assertEqual(process.wait(timeout=60), 2); self.assertEqual(process.stderr.read(), b'')
 
     def test_old_quota_factory_abi_and_sticky_client_unchanged(self):
         spec = importlib.util.spec_from_file_location('session_candidate_client', CLIENT)
@@ -171,7 +171,7 @@ class Tests(unittest.TestCase):
         process = self.start(); self.line(process)
         self.event(process, {'phase':'begin'})
         answer = self.event(process, {'phase':'begin'})
-        self.assertEqual(answer['reason'], 'invalid_event'); self.assertEqual(process.wait(timeout=2), 2)
+        self.assertEqual(answer['reason'], 'invalid_event'); self.assertEqual(process.wait(timeout=60), 2)
         self.assertEqual(len(self.broker.unqualified_frames), 1)
         process = self.start(); self.line(process)
         for index in range(5):
@@ -181,20 +181,20 @@ class Tests(unittest.TestCase):
             raw = json.dumps(value).encode().ljust(900, b' ') + b'\n'
             process.stdin.write(raw); process.stdin.flush(); answer = self.line(process)
             if index < 4: self.assertIs(answer['local_ok'], True)
-        self.assertEqual(answer['reason'], 'input_limit'); self.assertEqual(process.wait(timeout=2), 2)
+        self.assertEqual(answer['reason'], 'input_limit'); self.assertEqual(process.wait(timeout=60), 2)
         self.assertEqual(len(self.broker.unqualified_frames), 5)
 
     def test_regular_output_refused_before_any_write_or_broker_call(self):
         with tempfile.TemporaryFile() as output:
             process = self.start(output=output)
-            self.assertEqual(process.wait(timeout=2), 2)
+            self.assertEqual(process.wait(timeout=60), 2)
             output.seek(0); self.assertEqual(output.read(), b'')
         self.assertEqual(self.broker.unqualified_frames, [])
 
     def test_interrupt_exits_without_healing_or_synthetic_terminal(self):
         process = self.start(); self.line(process); self.event(process, {'phase':'begin'})
         process.send_signal(signal.SIGINT)
-        self.assertEqual(process.wait(timeout=2), 130)
+        self.assertEqual(process.wait(timeout=60), 130)
         self.assertEqual(process.stderr.read(), b'')
         self.assertEqual([r['frame']['phase'] for r in self.broker.unqualified_frames], ['begin'])
 
@@ -202,7 +202,7 @@ class Tests(unittest.TestCase):
         process = self.start(inherited={'HUB_ALERT_INVOCATION_ID':'a'*32})
         self.assertEqual(self.line(process), {'kind':'source_session_error_v1',
             'reason':'inherited_context','admitted':False})
-        self.assertEqual(process.wait(timeout=2), 2)
+        self.assertEqual(process.wait(timeout=60), 2)
         self.assertEqual(self.broker.unqualified_frames, [])
 
     def test_oversized_packet_input_refused_before_ready_or_processing(self):
@@ -216,7 +216,7 @@ class Tests(unittest.TestCase):
                     process = self.start(input=right)
                     self.assertEqual(self.line(process), {'kind':'source_session_error_v1',
                         'reason':'transport_unavailable','admitted':False})
-                    self.assertEqual(process.wait(timeout=2), 2)
+                    self.assertEqual(process.wait(timeout=60), 2)
                     self.assertEqual(self.broker.unqualified_frames, [])
                 finally: left.close(); right.close()
 
@@ -226,7 +226,7 @@ class Tests(unittest.TestCase):
                 left, right = socket.socketpair(socket.AF_UNIX, kind)
                 try:
                     process = self.start(output=right)
-                    self.assertEqual(process.wait(timeout=2), 2)
+                    self.assertEqual(process.wait(timeout=60), 2)
                     left.setblocking(False)
                     with self.assertRaises(BlockingIOError): left.recv(1024)
                     self.assertEqual(self.broker.unqualified_frames, [])
@@ -238,7 +238,7 @@ class Tests(unittest.TestCase):
         try:
             process = self.start(input=input_end, output=output_end)
             def line():
-                raw = b''; end = time.monotonic() + 2
+                raw = b''; end = time.monotonic() + 60
                 while b'\n' not in raw:
                     self.assertTrue(select.select([writer], [], [], max(0,end-time.monotonic()))[0])
                     chunk = writer.recv(1); self.assertTrue(chunk); raw += chunk
@@ -249,7 +249,7 @@ class Tests(unittest.TestCase):
                 reader.sendall(json.dumps({'phase':phase}).encode()+b'\n')
                 answer = line(); self.assertEqual(answer['seq'],seq)
                 self.assertIs(answer['local_ok'],True); self.assertIs(answer['broker_ok'],False)
-            self.assertEqual(process.wait(timeout=2),0)
+            self.assertEqual(process.wait(timeout=60),0)
             self.assertEqual([r['frame']['phase'] for r in self.broker.unqualified_frames],['begin','terminal'])
         finally:
             for endpoint in (reader,input_end,writer,output_end): endpoint.close()

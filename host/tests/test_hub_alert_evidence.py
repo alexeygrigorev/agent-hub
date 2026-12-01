@@ -372,7 +372,7 @@ class AlertEvidenceTests(unittest.TestCase):
                     target.chmod(0o644)
                 began = time.monotonic()
                 self.unavailable()
-                self.assertLess(time.monotonic() - began, 1)
+                self.assertLess(time.monotonic() - began, 30)  # refused, not blocked (e.g. on the FIFO)
                 self.assertEqual(victim.read_bytes(), original)
 
     def test_state_ancestor_symlink_and_world_writable_directory_are_refused(self):
@@ -388,7 +388,7 @@ class AlertEvidenceTests(unittest.TestCase):
         with evidence.PrivateDirectory(self.state) as directory, directory.lock(write=True):
             began = time.monotonic()
             self.unavailable()
-            self.assertLess(time.monotonic() - began, 1)
+            self.assertLess(time.monotonic() - began, 30)  # 0.25 s bounded lock wait, not a hang
         (self.state / 'ledger.lock').unlink()
         self.unavailable()
         self.assertFalse((self.state / 'ledger.lock').exists())

@@ -62,7 +62,7 @@ before=hashlib.sha256(canonical(bridge.validate_launch(offer)).encode()).hexdige
 offer['launch']['_hub_picker']={'pool':[{'policy_id':'synthetic'}]}
 after=hashlib.sha256(canonical(bridge.validate_launch(offer)).encode()).hexdigest()
 assert before==after
-`],{input:JSON.stringify(offers[0]),encoding:'utf8',timeout:10_000,
+`],{input:JSON.stringify(offers[0]),encoding:'utf8',timeout:120_000, // bounded, not a speed budget: a loaded runner can take >10 s to import the host
     env:{...process.env,PYTHONPATH:fileURLToPath(new URL('../host/',import.meta.url))}});
   assert.equal(hostProof.status,0,hostProof.stderr);
   f.reopen();const restored=(await (await f.call('/api/sessions/session-evidence')).json() as any).session;

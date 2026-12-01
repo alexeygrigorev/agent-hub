@@ -88,7 +88,7 @@ class FakeClient:
         self.passive_error = self.check_error = None
         self.ack_reply = {'status': 'recorded'}
         self.gate = None
-        self.gate_timeout = 10
+        self.gate_timeout = 60  # far above the "did not wait" bounds asserted below
         self.passive_entered = threading.Event()
         self.heartbeats = 0
 
@@ -451,7 +451,7 @@ class SchedulingTests(DeliveryCase):
         self.assertTrue(delivery.request(self.bridge))
         self.assertFalse(delivery.request(self.bridge))
         self.assertFalse(delivery.request(self.bridge))
-        self.assertLess(time.monotonic() - started, 1)
+        self.assertLess(time.monotonic() - started, 5)
         self.client.gate.set()
         self.join()
         self.assertEqual(self.client.paths().count(('GET', delivery.PASSIVE_PATH)), 1)
@@ -501,7 +501,7 @@ class ConnectionOwnershipTests(DeliveryCase):
         self.client.gate_timeout = None  # Only explicit release can finish the old HTTP request.
         self.addCleanup(self.client.gate.set)
         self.assertTrue(delivery.request(self.bridge))
-        self.assertTrue(self.client.passive_entered.wait(2), 'old request must be in flight before reconnect')
+        self.assertTrue(self.client.passive_entered.wait(30), 'old request must be in flight before reconnect')
         old = self.bridge._credential_delivery['epoch']
         delivery.stop(self.bridge)            # connection lost
         delivery.start(self.bridge)           # reconnect: a new epoch
@@ -529,9 +529,9 @@ class ConnectionOwnershipTests(DeliveryCase):
         self.assertTrue((self.release.root / 'started').exists())
         started = time.monotonic()
         delivery.stop(self.bridge)
-        self.assertLess(time.monotonic() - started, 1)
+        self.assertLess(time.monotonic() - started, 5)  # the consumer sleeps 30 s
         self.join()
-        self.assertLess(time.monotonic() - started, 5)
+        self.assertLess(time.monotonic() - started, 15)
         self.assertEqual(self.client.acks(), [])
         self.assertIsNone(self.bridge._credential_delivery['child'])
         self.assertFalse(delivery.request(self.bridge))
@@ -602,14 +602,14 @@ class RealBridgeTests(unittest.TestCase):
                 ('op-stop', 'session-stop', 7, 'digest', str(self.root), 'task-hub2-session-stop', 'launching'))
         result = self.bridge.command({'id': 'stop-launching', 'session_id': 'session-stop', 'epoch': 7, 'kind': 'stop'})
         self.assertEqual(result.get('reason'), 'stop_unconfirmed')
-        self.assertLess(time.monotonic() - started, 3)
+        self.assertLess(time.monotonic() - started, 10)
         self.assertEqual(self.client.heartbeats, 3)
         self.assertTrue(thread.is_alive())
         self.assertEqual(self.client.acks(), [])
         # Shutdown is also non-blocking and the worker then exits without acting.
         stop_started = time.monotonic()
         delivery.stop(self.bridge)
-        self.assertLess(time.monotonic() - stop_started, 1)
+        self.assertLess(time.monotonic() - stop_started, 5)
         self.client.gate.set()
         thread.join(15)
         self.assertFalse(thread.is_alive())

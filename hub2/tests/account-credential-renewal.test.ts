@@ -64,7 +64,8 @@ async function claudeAccount(expiresAt: number, env: any = {}) {
   return { ...s, p, account };
 }
 async function renewal(account: any) { return (await (await account.fetch(request('/api/account/renewal'))).json() as any).renewal; }
-async function settled(check: () => boolean) { for (let i = 0; i < 200 && !check(); i++) await new Promise(r => setTimeout(r, 5)); }
+// Counted (not Date.now) because tests mock the clock; ~60 s of real waiting bounds a hang only.
+async function settled(check: () => boolean) { for (let i = 0; i < 12_000 && !check(); i++) await new Promise(r => setTimeout(r, 5)); }
 const generation = (database: DatabaseSync) => (database.prepare('SELECT generation FROM credentials WHERE id=1').get() as any).generation;
 
 test('credential import arms the alarm at expiry minus lead and the alarm renews through the central CAS', async () => {

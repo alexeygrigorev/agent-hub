@@ -150,7 +150,7 @@ class NativeInventoryTests(unittest.TestCase):
         bridge.live_sessions = lambda: []
         with self.assertLogs('agent_hub_host.agent', level='WARNING') as logs:
             bridge.heartbeat([])
-            bridge._native_inventory_thread.join(timeout=1)
+            bridge._native_inventory_thread.join(timeout=30)
         bridge.client.heartbeat.assert_called_once()
         bridge.client.publish_native_inventory.assert_not_called()
         self.assertNotIn('secret-do-not-log', str(logs.output))
@@ -158,7 +158,7 @@ class NativeInventoryTests(unittest.TestCase):
         bridge.client.publish_native_inventory.side_effect = RuntimeError('upload refused 404/503')
         with self.assertLogs('agent_hub_host.agent', level='WARNING'):
             bridge.heartbeat([])
-            bridge._native_inventory_thread.join(timeout=1)
+            bridge._native_inventory_thread.join(timeout=30)
         self.assertEqual(bridge.client.heartbeat.call_count, 2)
 
     def test_slow_census_never_delays_heartbeats_and_only_one_worker_runs(self):
@@ -170,7 +170,7 @@ class NativeInventoryTests(unittest.TestCase):
         inventory = collect_native_inventory(self.query([]))
         def collect():
             entered.set()
-            release.wait(2)
+            release.wait(30)
             return inventory
         bridge = Bridge.__new__(Bridge)
         bridge.engines, bridge.machine_id = {'codex'}, 'h1'
@@ -179,7 +179,7 @@ class NativeInventoryTests(unittest.TestCase):
         bridge.live_sessions = lambda: []
         try:
             bridge.heartbeat([])
-            self.assertTrue(entered.wait(1))
+            self.assertTrue(entered.wait(30))
             worker = bridge._native_inventory_thread
             bridge.heartbeat([])
             self.assertIs(worker, bridge._native_inventory_thread)
@@ -187,7 +187,7 @@ class NativeInventoryTests(unittest.TestCase):
             self.assertEqual(bridge.launcher.inventory.call_count, 1)
         finally:
             release.set()
-            bridge._native_inventory_thread.join(timeout=1)
+            bridge._native_inventory_thread.join(timeout=30)
         bridge.client.publish_native_inventory.assert_called_once()
 
     def test_blocked_observation_does_not_delay_real_serve_connect_or_stop_dispatch(self):
@@ -205,12 +205,12 @@ class NativeInventoryTests(unittest.TestCase):
                 def collect():
                     if blocked == 'collection':
                         entered.set()
-                        release.wait(2)
+                        release.wait(30)
                     return inventory
                 def publish(*args, **kwargs):
                     if blocked == 'upload':
                         entered.set()
-                        release.wait(2)
+                        release.wait(30)
                 command = {'id': 'stop-once', 'session_id': 'owned', 'kind': 'stop', 'epoch': 1}
                 class Socket:
                     calls = 0
@@ -221,7 +221,7 @@ class NativeInventoryTests(unittest.TestCase):
                     def recv(socket, **kwargs):
                         socket.calls += 1
                         if socket.calls == 1:
-                            self.assertTrue(entered.wait(1))
+                            self.assertTrue(entered.wait(30))
                             return json.dumps({'type': 'session.command', 'command': command})
                         raise Finished()
                 client = SimpleNamespace(heartbeat=Mock(), publish_native_inventory=publish,
@@ -238,7 +238,7 @@ class NativeInventoryTests(unittest.TestCase):
                     self.assertTrue(bridge._native_inventory_stop.is_set())
                 finally:
                     release.set()
-                    bridge._native_inventory_thread.join(timeout=1)
+                    bridge._native_inventory_thread.join(timeout=30)
                     journal.close_thread()
 
     def test_late_collection_after_shutdown_cannot_publish(self):
@@ -250,7 +250,7 @@ class NativeInventoryTests(unittest.TestCase):
         inventory = collect_native_inventory(self.query([]))
         def collect():
             entered.set()
-            release.wait(2)
+            release.wait(30)
             return inventory
         bridge = Bridge.__new__(Bridge)
         bridge.engines, bridge.machine_id = {'codex'}, 'h1'
@@ -259,11 +259,11 @@ class NativeInventoryTests(unittest.TestCase):
         bridge.live_sessions = lambda: []
         try:
             bridge.heartbeat([])
-            self.assertTrue(entered.wait(1))
+            self.assertTrue(entered.wait(30))
             bridge._native_inventory_stop.set()
         finally:
             release.set()
-            bridge._native_inventory_thread.join(timeout=1)
+            bridge._native_inventory_thread.join(timeout=30)
         bridge.heartbeat([])
         bridge.client.publish_native_inventory.assert_not_called()
         self.assertEqual(bridge.client.heartbeat.call_count, 2)

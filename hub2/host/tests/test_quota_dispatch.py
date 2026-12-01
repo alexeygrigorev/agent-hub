@@ -10,6 +10,7 @@ from unittest.mock import patch
 from agent_hub_host import alert_authority as ram, alert_broker as wire
 from agent_hub_host.quota_dispatch import QuotaDispatch
 from agent_hub_host.quota_dispatch_manager import V4QuotaManager
+from dilated_clock import DilatedClock
 
 PIN=ram.SourcePin(1,2,'a'*64)
 KEY=ram.ProcessKey(321,55,'11111111-2222-4333-8444-555555555555')
@@ -722,10 +723,14 @@ class SameProcessLifecycleTests(unittest.TestCase):
         )
         runner = SimpleNamespace(run=lambda argv, t: (0, b'ExecMainCode=1\nExecMainStatus=0\n' if 'ExecMainCode' in argv[-1] else b'ExecStart=/usr/bin/python3\n'))
         plan = {'units': {'healthy': 'u.service'}, 'cgroups': {'healthy': '/u.slice'}}
+        # The broker keeps fixed 150 ms real-time holds; a dilated clock keeps
+        # their meaning while a loaded runner stalls this process.
+        clock = DilatedClock()
+        self.enterContext(clock.installed())
         prepared = prepare_selected_quota(
             source=q_fd, companions=(c_fd, b_fd), gate=gate, group=r_fan,
             plan=plan, exec_argv=lambda ns: ['/usr/bin/python3'],
-            service_deadline=time.monotonic() + 5.0,
+            service_deadline=time.monotonic() + 1.0,
             stable=stable, manager_environment=env, fan=FakeFan(), observation=obs, runner=runner,
             extra_cleanup=lambda: os.close(w_fan),
         )
@@ -771,7 +776,7 @@ class SameProcessLifecycleTests(unittest.TestCase):
 
             t = threading.Thread(target=_child, daemon=True)
             t.start()
-            t.join(timeout=2.0)
+            t.join(timeout=120.0)
             return 0
 
         class InlineBarrierCollector(FakeCollector):
@@ -784,7 +789,7 @@ class SameProcessLifecycleTests(unittest.TestCase):
                 res = run_same_process_quota(
                     prepared, _fake_launch, enabled=True, broker_directory=broker_dir,
                     collector_factory=InlineBarrierCollector,
-                    identity=lambda pid: KEY,
+                    identity=lambda pid: KEY, now=clock,
                 )
         self.assertEqual(child_err, [])
         self.assertEqual(order, [('launch', True)])
@@ -1755,7 +1760,7 @@ class SameProcessLifecycleTests(unittest.TestCase):
             t0 = time.monotonic()
             with self.assertRaises(ram.Unknown):
                 consume_handoff_fd(r_stall, str(gate_dir), deadline=t0 + 0.05)
-            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertLess(time.monotonic() - t0, 10)  # the stalled writer never sends EOF
 
         # 4. Duplicate JSON keys must be refused
         r_dup, w_dup = os.pipe()

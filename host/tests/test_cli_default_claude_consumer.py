@@ -477,7 +477,7 @@ EMULATOR = textwrap.dedent('''
     import json, os, sys, time
     store, mode, ready, go, tag = sys.argv[1:6]
     legacy = store + '.lock'
-    def take(path, limit=20.0):
+    def take(path, limit=120.0):
         end = time.time() + limit
         while True:
             try:
@@ -498,7 +498,7 @@ EMULATOR = textwrap.dedent('''
         lock(os.path.join(store, '.oauth_refresh.lock'))
         lock(legacy)
     open(ready, 'w').write('1')
-    end = time.time() + 20
+    end = time.time() + 120
     while not os.path.exists(go):
         if time.time() > end:
             sys.exit(6)
@@ -530,7 +530,7 @@ def spawn_emulator(world, mode, tag, expect=''):
     return proc, ready, go
 
 
-def wait_for(path, limit=20):
+def wait_for(path, limit=120):
     end = time.time() + limit
     while not path.exists():
         assert time.time() < end, 'timed out'
@@ -589,7 +589,7 @@ def test_consumer_first_holds_all_three_locks_native_contenders_wait_and_cas_los
         from agent_hub_host import native_claude_store as n
         with n.NativeLocks(%r, wait_s=10):
             open(%r, 'w').write('1')
-            end = time.time() + 20
+            end = time.time() + 120
             while not os.path.exists(%r) and time.time() < end:
                 time.sleep(0.02)
     ''') % (str(REPO / 'host'), str(writing.store), str(started), str(hold))
@@ -598,9 +598,9 @@ def test_consumer_first_holds_all_three_locks_native_contenders_wait_and_cas_los
     # Both native lock orders contend while the consumer holds refresh+legacy+storage.
     refresh, ready_r, go_r = spawn_emulator(writing, 'refresh', 'c')
     storage, ready_s, go_s = spawn_emulator(writing, 'storage', 'd')
+    wait_for(ready_s)                # storage-only native only needs the storage lock at mutate time
     time.sleep(0.5)
     assert not ready_r.exists()      # refresh-order native is blocked on the refresh lock
-    assert ready_s.exists()          # storage-only native only needs the storage lock at mutate time
     go_s.write_text('1')
     time.sleep(0.5)
     assert storage.poll() is None    # ... and is blocked there by our storage lock
@@ -664,7 +664,7 @@ def test_release_removes_only_the_incarnation_it_created_and_heartbeat_keeps_the
     monkeypatch.setattr(native, 'LOCK_ORDER', tuple((name, stale, 0.1) for name, stale, _ in native.LOCK_ORDER))
     with native.NativeLocks(world.store, wait_s=2) as locks:
         first = paths['storage'].stat().st_mtime_ns
-        deadline = time.time() + 5
+        deadline = time.time() + 60
         while paths['storage'].stat().st_mtime_ns == first and time.time() < deadline:
             time.sleep(0.05)
         assert paths['storage'].stat().st_mtime_ns != first and not locks.compromised()

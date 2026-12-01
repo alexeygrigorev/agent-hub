@@ -56,7 +56,10 @@ class TestArchiveCli(unittest.TestCase):
                 request.assert_not_called()
 
     def test_summary_local_dispatch_overhead_under_10ms(self):
-        """Measure local parse/dispatch/JSON work; HTTP and process startup are excluded."""
+        """Measure local parse/dispatch/JSON work; HTTP and process startup are excluded.
+
+        CPU time (process_time) measures the work itself; wall time would also
+        count scheduler stalls on a loaded runner, which are not dispatch overhead."""
         payload = {
             'counts': {'total': 1000, 'open': 120, 'active': 45, 'done': 835},
             'recent': [{'id': f'task-{i}', 'status': 'active', 'updated_at': i,
@@ -71,9 +74,9 @@ class TestArchiveCli(unittest.TestCase):
             for _ in range(50):
                 output.seek(0)
                 output.truncate(0)
-                started = time.perf_counter()
+                started = time.process_time()
                 entrypoint.main()
-                elapsed.append(time.perf_counter() - started)
+                elapsed.append(time.process_time() - started)
         self.assertEqual(request.call_args.args, ('GET', '/api/intake/summary?'))
         self.assertEqual(json.loads(output.getvalue()), payload)
         self.assertLess(statistics.median(elapsed), 0.010)

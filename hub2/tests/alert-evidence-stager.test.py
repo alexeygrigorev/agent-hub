@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/stage-credential-monitor.py'
@@ -21,8 +22,13 @@ NODE = r"""
 import {readFile} from 'node:fs/promises';import {pathToFileURL} from 'node:url';
 const state=process.argv[2],entry=JSON.parse(await readFile(state+'/enrollment.json','utf8'));
 const source=entry.artifacts.find(x=>x.path.endsWith('/hub2/node/alert-evidence.ts')).path;
-const {AlertEvidence}=await import(pathToFileURL(source).href);
-const observer=await AlertEvidence.load(state,{producer:entry.producer,
+const {AlertEvidence,canonical}=await import(pathToFileURL(source).href);
+// Same record bytes as the default writer, without its per-record file and
+// ancestor-directory fsyncs: this fixture proves reader interop, not host
+// fsync latency (about 13k fsyncs for 500 records stalled loaded runners).
+// The default-writer tests in alert-evidence.test.ts keep durability covered.
+const writer=async(value,handle)=>{await handle.writeFile(canonical(value)+'\n','utf8');};
+const observer=await AlertEvidence.load(state,{producer:entry.producer,writer,
  loadedArtifacts:Object.fromEntries(entry.artifacts.map(x=>[x.path,x.sha256])),timeoutMs:30000});
 try {const batch=process.argv[3]==='coalesced'?10:1;
  for(let n=0;n<500;n+=batch){const ids=Array.from({length:batch},()=>observer.begin());if(ids.some(x=>x===null))throw Error('unexpected admission loss');
@@ -31,9 +37,20 @@ try {const batch=process.argv[3]==='coalesced'?10:1;
 """
 
 
+def _fsync_checked_only(fd):
+    os.fstat(fd)  # keep the bad-descriptor failure; skip the disk barrier
+
+
 class CheckpointReaderTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # The stager fsyncs every record it reads and every ancestor directory
+        # (about 10k calls across these cases). This suite proves reader
+        # semantics against real Node output, not host fsync latency, which on a
+        # loaded runner turned the fixed budgets into flakes; the stager's own
+        # durability tests (host/tests/test_stage_credential_monitor.py) keep the
+        # real barrier.
+        cls.enterClassContext(mock.patch.object(m.os, 'fsync', _fsync_checked_only))
         scratch = ROOT / '.local/tmp';scratch.mkdir(parents=True,exist_ok=True)
         cls.tmp = tempfile.TemporaryDirectory(prefix='checkpoint-reader-owned-',dir=scratch)
         cls.addClassCleanup(cls.tmp.cleanup)

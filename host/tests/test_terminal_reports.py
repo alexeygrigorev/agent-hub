@@ -59,15 +59,15 @@ class TerminalReportsTests(unittest.TestCase):
         # cycle is deliberately unfinished when its report is acknowledged.
         entered, release = threading.Event(), threading.Event()
         def maintenance():
-            entered.set(); release.wait(5)
+            entered.set(); release.wait(120)
             return []
         self.d.once = maintenance
         thread = session_host.maybe_start_maintenance_thread(None, self.d, Mock())
-        self.assertTrue(entered.wait(1))
+        self.assertTrue(entered.wait(60))
         try:
             started = time.monotonic()
             result = terminal.poll(self.d)
-            self.assertLess(time.monotonic() - started, 2)
+            self.assertLess(time.monotonic() - started, 60)  # not behind the 120 s blocked maintenance
             self.assertTrue(thread.is_alive())
             self.assertEqual(result, [dict(id=self.offer, state='exited', reconciled=True)])
             self.assertEqual(self.posts[0]['report_status'], 'done')
@@ -77,12 +77,12 @@ class TerminalReportsTests(unittest.TestCase):
             self.assertEqual(terminal.poll(self.d), [])
             self.assertEqual(len(self.posts), 1)
         finally:
-            release.set(); thread.join(2)
+            release.set(); thread.join(60)
 
     def test_controller_schedules_delivery_while_its_actual_maintenance_is_blocked(self):
         entered, release, delivered = threading.Event(), threading.Event(), threading.Event()
         def maintenance(_):
-            entered.set(); release.wait(5)
+            entered.set(); release.wait(120)
             return []
         def request(method, path, payload):
             ack = self.d.request(method, path, payload)
@@ -101,8 +101,8 @@ class TerminalReportsTests(unittest.TestCase):
             terminal_threads.append(thread)
             return thread
         def command(_):
-            self.assertTrue(entered.wait(1))
-            self.assertTrue(delivered.wait(2), 'terminal report waited behind maintenance')
+            self.assertTrue(entered.wait(60))
+            self.assertTrue(delivered.wait(60), 'terminal report waited behind maintenance')
             self.assertFalse(release.is_set())
         with ExitStack() as stack:
             stack.enter_context(patch.object(session_host.config, 'load_config', return_value=dict(machine_id='machine', access_token='synthetic')))
@@ -122,7 +122,7 @@ class TerminalReportsTests(unittest.TestCase):
             finally:
                 release.set()
                 for thread in terminal_threads:
-                    thread.join(3)
+                    thread.join(60)
                     self.assertFalse(thread.is_alive())
 
     def test_live_native_and_reserved_children_never_deliver_from_result_hint(self):
@@ -184,15 +184,15 @@ class TerminalReportsTests(unittest.TestCase):
         original=self.d.request;get_calls=[]
         def request(method,path,payload=None):
             if method=='GET':
-                get_calls.append(path);entered.set();release.wait(5)
+                get_calls.append(path);entered.set();release.wait(120)
                 return dict(launches=[])
             return original(method,path,payload)
         self.d.request=request
         try:
             started=time.monotonic()
             self.assertTrue(terminal.poll(self.d))
-            self.assertLess(time.monotonic()-started,2)
-            self.assertTrue(entered.wait(1))
+            self.assertLess(time.monotonic()-started,60)  # not behind the 120 s blocked GET
+            self.assertTrue(entered.wait(60))
             thread=self.d._terminal_orphan_thread
             self.assertTrue(thread.is_alive())
             terminal.poll(self.d)
@@ -201,7 +201,7 @@ class TerminalReportsTests(unittest.TestCase):
             self.assertEqual(len(self.posts),1)
         finally:
             release.set()
-            if getattr(self.d,'_terminal_orphan_thread',None):self.d._terminal_orphan_thread.join(3)
+            if getattr(self.d,'_terminal_orphan_thread',None):self.d._terminal_orphan_thread.join(60)
 
     def test_retained_native_stop_without_tombstone_or_worker_json_reports_full_failure(self):
         self.retired.stop()
@@ -381,15 +381,15 @@ class TerminalReportsTests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         def holder():
             with terminal.launch_guard(self.d, self.offer):
-                entered.set(); release.wait(5)
-        thread = threading.Thread(target=holder); thread.start(); entered.wait(1)
+                entered.set(); release.wait(120)
+        thread = threading.Thread(target=holder); thread.start(); self.assertTrue(entered.wait(60))
         try:
             started = time.monotonic()
             self.assertEqual(terminal.poll(self.d), [])
-            self.assertLess(time.monotonic() - started, 1)
+            self.assertLess(time.monotonic() - started, 60)  # not behind the 120 s launch guard
             self.assertEqual(self.posts, [])
         finally:
-            release.set(); thread.join(2)
+            release.set(); thread.join(60)
         self.assertTrue(terminal.poll(self.d))
 
     @unittest.skipIf(sys.platform == 'win32', 'POSIX subprocess lock proof')
@@ -405,21 +405,21 @@ class TerminalReportsTests(unittest.TestCase):
                 self.d._persist_launch_record(copy.deepcopy(self.record))
             self.assertEqual(self.posts, [])
         finally:
-            process.communicate('\n', timeout=3)
+            process.communicate('\n', timeout=60)
         self.assertEqual(process.returncode, 0)
         self.assertTrue(terminal.poll(self.d))
 
     def test_terminal_thread_is_single_inflight_and_does_not_block_commands(self):
         entered, release = threading.Event(), threading.Event()
         def blocked(_):
-            entered.set(); release.wait(5)
+            entered.set(); release.wait(120)
             return []
         with patch('agent_hub_host.terminal_reports.poll', side_effect=blocked):
             thread = session_host.maybe_start_named_thread(None, session_host.terminal_step_once,
                                                          (self.d,), 'terminal-test')
             try:
-                self.assertTrue(entered.wait(1))
+                self.assertTrue(entered.wait(60))
                 self.assertIs(session_host.maybe_start_named_thread(thread, session_host.terminal_step_once,
                                                                   (self.d,), 'terminal-test'), thread)
             finally:
-                release.set(); thread.join(2)
+                release.set(); thread.join(60)

@@ -367,7 +367,7 @@ class ConcurrentAdmissionTests(unittest.TestCase):
         launching_row(self.journal, 'operation-b', 'session-b')
 
     def admit(self, bridge, operation, session, results, barrier):
-        barrier.wait(5)
+        barrier.wait(60)
         try:
             results[operation] = resource_admission.admit_dispatch(
                 bridge, operation, session, 1,

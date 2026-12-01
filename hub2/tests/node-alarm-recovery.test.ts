@@ -219,7 +219,7 @@ test('process exit inside delivery cannot erase the already persisted retry leas
    await runtime.fetch(new Request('https://test/'));await runtime.containerOf('TEST','crash-during-alarm').pollAlarm(Date.now());
    process.exit(99);
   `);
-  const result=spawnSync(process.execPath,['--experimental-transform-types',child],{encoding:'utf8',timeout:10000});
+  const result=spawnSync(process.execPath,['--experimental-transform-types',child],{encoding:'utf8',timeout:120_000});
   assert.equal(result.error,undefined);assert.equal(result.signal,null);assert.equal(result.status,23,result.stderr);
   assert.equal(readSql(f.dataDir,"SELECT v FROM hub2_kv WHERE k='handler_entered'")?.v,'true');
   const retry=dueAt(f.dataDir);assert.equal(typeof retry,'number');

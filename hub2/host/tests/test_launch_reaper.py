@@ -20,7 +20,7 @@ class LaunchReaperTests(unittest.TestCase):
         def join_census():
             thread = observation_thread(self.bridge)
             if thread is not None:
-                thread.join(5)
+                thread.join(60)
         self.addCleanup(join_census)
 
     def row(self, state, deadline=None, native=None, dispatch=None, payload=None):
@@ -34,7 +34,7 @@ class LaunchReaperTests(unittest.TestCase):
         reap_expired_launches(self.bridge, now)
         thread = observation_thread(self.bridge)
         if thread is not None:
-            thread.join(5)
+            thread.join(60)
             self.assertFalse(thread.is_alive())
         reap_expired_launches(self.bridge, now)
 
@@ -156,7 +156,7 @@ class LaunchReaperTests(unittest.TestCase):
         self.assertEqual(len(calls),1)  # single in-flight, not once per row or sweep
         release.set()
         with self.assertLogs('agent_hub_host.launch_reaper',level='WARNING'):
-            thread.join(5)
+            thread.join(60)
         for _ in range(3):
             reap_expired_launches(self.bridge,2000)  # inside the failure backoff
         self.assertEqual(len(calls),1)
@@ -214,7 +214,7 @@ class LaunchReaperTests(unittest.TestCase):
     def wait_census(self):
         thread = observation_thread(self.bridge)
         if thread is not None:
-            thread.join(5)
+            thread.join(60)
             self.assertFalse(thread.is_alive())
 
     def test_fresh_census_started_before_deadline_is_never_applied_then_replaced(self):
@@ -319,6 +319,6 @@ class BridgeResponsivenessTests(unittest.TestCase):
                 release.set()
                 thread = observation_thread(bridge)
                 if thread is not None:
-                    thread.join(5)
+                    thread.join(60)
                 journal.close_thread()
                 journal.db.close()

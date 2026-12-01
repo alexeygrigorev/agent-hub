@@ -85,7 +85,7 @@ class NonblockingLaunchTests(unittest.TestCase):
                     journal.close_thread()
             thread = threading.Thread(target=worker)
             thread.start()
-            thread.join(3)
+            thread.join(60)
             self.assertFalse(thread.is_alive())
             self.assertFalse(errors)
             self.assertEqual(journal.db.execute('SELECT key FROM outbox').fetchone()[0], 'thread')
@@ -140,7 +140,7 @@ class NonblockingLaunchTests(unittest.TestCase):
             def runner(argv, **options):
                 calls.append(argv)
                 child=argv[argv.index('--')+1:]
-                ran=subprocess.run(child, capture_output=True, text=True, cwd=temp, timeout=3)
+                ran=subprocess.run(child, capture_output=True, text=True, cwd=temp, timeout=60)
                 self.assertEqual(ran.returncode, 7)
                 self.assertEqual(ran.stdout, 'CANARY-OK')
                 return subprocess.CompletedProcess(argv,0,json.dumps({
@@ -179,7 +179,7 @@ class NonblockingLaunchTests(unittest.TestCase):
                 def __exit__(self, *_): pass
                 def recv(self, timeout=None):
                     readers.add(threading.get_ident())
-                    try: value = incoming.get(timeout=2)
+                    try: value = incoming.get(timeout=30)
                     except queue.Empty: raise TimeoutError()
                     if isinstance(value, BaseException): raise value
                     return json.dumps(value)
@@ -196,7 +196,7 @@ class NonblockingLaunchTests(unittest.TestCase):
             def offer(value, acknowledge):
                 acknowledge(value['session_id'], 1)
                 launched.set()
-                if not release.wait(3): raise AssertionError('launch was never released')
+                if not release.wait(30): raise AssertionError('launch was never released')
                 journal.emit('started', '/api/sessions/slow/started', {'native_id': 'native'})
             bridge.offer = offer
             bridge.command = lambda command: stopped.set()
@@ -209,14 +209,15 @@ class NonblockingLaunchTests(unittest.TestCase):
             incoming.put({'type': 'session.offer', 'offer': {'session_id': 'slow'}})
             thread.start()
             try:
-                self.assertTrue(launched.wait(2), 'socket ACK did not reach launch worker')
+                self.assertTrue(launched.wait(30), 'socket ACK did not reach launch worker')
                 incoming.put({'type': 'session.command', 'command': {'session_id': 'other', 'kind': 'stop'}})
-                self.assertTrue(stopped.wait(1), 'stop blocked behind unrelated launch')
+                # The launch holds until release (30 s fallback), so a STOP within 10 s was not queued behind it.
+                self.assertTrue(stopped.wait(10), 'stop blocked behind unrelated launch')
                 self.assertEqual(len(readers), 1, 'launch worker read the shared socket')
             finally:
                 release.set()
                 incoming.put(StopServe())
-                thread.join(4)
+                thread.join(60)
                 bridge._launch_pool.shutdown(wait=True)
                 bridge._command_pool.shutdown(wait=True)
                 self.assertFalse(thread.is_alive())
@@ -260,7 +261,7 @@ class NonblockingLaunchTests(unittest.TestCase):
             def offer(value, acknowledge):
                 acknowledge(value['session_id'], 1)  # raises claim_ack_unverified on timeout
                 with lock: started.append(value['session_id'])
-                release.wait(5)
+                release.wait(60)
             bridge.offer = offer
             def serve():
                 try: bridge.serve('machine', [])
@@ -277,11 +278,11 @@ class NonblockingLaunchTests(unittest.TestCase):
             self.addCleanup(ack_wait.stop)
             thread.start()
             try:
-                deadline = time.monotonic() + 3
+                deadline = time.monotonic() + 60
                 while time.monotonic() < deadline and len(started) < 8: time.sleep(0.01)
                 self.assertEqual(len(started), 8)  # launch pool width; the rest wait, none failed
                 release.set()
-                deadline = time.monotonic() + 8
+                deadline = time.monotonic() + 120
                 while time.monotonic() < deadline and len(started) < total: time.sleep(0.02)
                 self.assertEqual(sorted(started), sorted(f's{n}' for n in range(total)))
                 self.assertEqual(len(entered), 1, 'queue pressure dropped the host connection')
@@ -294,7 +295,7 @@ class NonblockingLaunchTests(unittest.TestCase):
             finally:
                 release.set()
                 incoming.put(StopServe())
-                thread.join(5)
+                thread.join(60)
                 bridge._launch_pool.shutdown(wait=True)
                 self.assertFalse(failures)
                 journal.close_thread()

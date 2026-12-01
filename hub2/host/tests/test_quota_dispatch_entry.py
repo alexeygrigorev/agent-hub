@@ -15,6 +15,7 @@ from unittest.mock import patch
 import zipfile
 
 from agent_hub_host.quota_dispatch_manager import StableRuntime
+from dilated_clock import DilatedClock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -187,11 +188,14 @@ class QuotaDispatchEntryTests(unittest.TestCase):
         unit_name = "agent-hub-quota-monitor.service"
         cgroup = "/user.slice/user-1000.slice/user@1000.service/app.slice/agent-hub-quota-monitor.service"
         primary_args = ["--check", "--health-timeout", "8"]
-        exec_argv = lambda dl_ns: [
-            sys.executable, "-I", f"/proc/self/fd/{pyz_fd}", "primary-prelude",
+        # The prelude child keeps its fixed 150 ms real-time holds; run parent
+        # and child on one dilated clock so a loaded runner cannot expire them.
+        clock = DilatedClock()
+        exec_argv = lambda dl_ns: clock.child_argv(
+            sys.executable, f"/proc/self/fd/{pyz_fd}", "primary-prelude",
             str(dl_ns), quota_fd.pin.sha256, client_fd.pin.sha256,
             str(gate_dir), str(q_file), str(src_dir / "hub_alert_client.py"), "--", *primary_args,
-        ]
+        )
         child_proc = {}
         events_cb = {}
         drain_count = {"n": 0}
@@ -229,10 +233,12 @@ class QuotaDispatchEntryTests(unittest.TestCase):
             )
 
         boot = "a" * 8 + "-" + "a" * 4 + "-" + "a" * 4 + "-" + "a" * 4 + "-" + "a" * 12
+        # select stays real here: the test polls it below via _fast_select.
+        self.enterContext(clock.installed(stretch_select=False))
         prepared = prepare_selected_quota(
             source=quota_fd, companions=(client_fd, prelude_fd), gate=gate, group=r_fan,
             plan={"units": {"healthy": unit_name}, "cgroups": {"healthy": cgroup}},
-            exec_argv=exec_argv, service_deadline=time.monotonic() + 10.0,
+            exec_argv=exec_argv, service_deadline=time.monotonic() + 1.0,
             fan=_FakeFan(), observation=FanotifyObservation(),
             runner=types.SimpleNamespace(run=_fake_runner_run),
             manager_environment=types.SimpleNamespace(
@@ -258,7 +264,6 @@ class QuotaDispatchEntryTests(unittest.TestCase):
 
         import select as _sel
         from agent_hub_host import quota_dispatch as _qd
-        real_mono = time.monotonic
         real_select = _sel.select
         real_reserve = _qd.QuotaDispatch.reserve
         def _fast_select(r, w, x, timeout=None):
@@ -266,7 +271,7 @@ class QuotaDispatchEntryTests(unittest.TestCase):
         def _reserve_with_fork_slack(self_owner, source, deadline):
             ticket = real_reserve(self_owner, source, deadline)
             if ticket is not None:
-                ticket.deadline = real_mono() + 2.0
+                ticket.deadline = clock() + 0.5
             return ticket
         with patch.object(wire.Broker, "_collector", _fake_collector), \
              patch("select.select", _fast_select), \
@@ -276,9 +281,9 @@ class QuotaDispatchEntryTests(unittest.TestCase):
              patch("os.pidfd_open", return_value=os.dup(r_fan)):
             res = run_same_process_quota(
                 prepared, _launch, enabled=True, broker_directory=broker_dir,
-                identity=lambda pid: ram.ProcessKey(pid, 456, boot),
+                identity=lambda pid: ram.ProcessKey(pid, 456, boot), now=clock,
             )
-        rc = child_proc["p"].wait(timeout=5.0)
+        rc = child_proc["p"].wait(timeout=120.0)
         self.assertEqual(rc, 0)
         self.assertTrue(res["dispatched"])
         self.assertTrue(res["reserved"])

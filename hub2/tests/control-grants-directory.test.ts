@@ -294,7 +294,7 @@ test('picker control actual handler and cache produce adapter-compatible committ
 s=importlib.util.spec_from_file_location('sampler',sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
 e={'mode':'external','source_id':'a'*64,'remote':{'kind':'picker_control_watermark_v1','base_url':'https://synthetic.example','credential_path':'/synthetic/UNREAD.json','source_id':'b'*64,'release_sha':'c'*40}}
 v=m.picker_control_observation(json.load(sys.stdin),e,observed_at_ms=int(sys.argv[2]));print(json.dumps(v))`;
-  const result=pickerAdapterSpawn('python3',['-I','-S','-B','-c',python,script,String(Date.now())],{input:JSON.stringify(body),encoding:'utf8',timeout:5000,maxBuffer:16384});
+  const result=pickerAdapterSpawn('python3',['-I','-S','-B','-c',python,script,String(Date.now())],{input:JSON.stringify(body),encoding:'utf8',timeout:120_000,maxBuffer:16384});
   assert.equal(result.status,0,result.stderr);const observed=JSON.parse(result.stdout);
   assert.equal(observed.kind,'picker_control_watermark_observation_v1');assert.equal(observed.occurrence_count,1);
   assert.equal(observed.coverage_epoch,body.coverage.epoch);

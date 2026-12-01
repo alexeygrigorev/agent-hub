@@ -349,7 +349,7 @@ class AdapterN1Tests(unittest.TestCase):
 
 
 class BoundedCollectorTests(unittest.TestCase):
-    def run_py(self, code, timeout=5.0, out_cap=1000, err_cap=1000):
+    def run_py(self, code, timeout=60.0, out_cap=1000, err_cap=1000):
         r = acc.Runner(a=sys.executable)
         start = time.monotonic()
         result = r.run_bounded('a', ['-c', code], deadline=start + timeout, timeout=timeout,
@@ -361,17 +361,19 @@ class BoundedCollectorTests(unittest.TestCase):
         self.assertEqual((rc, out, err), (0, b'ok', b'e'))
         (rc, out, _), took = self.run_py('import sys,time\nwhile True: sys.stdout.write("x"*65536); sys.stdout.flush()')
         self.assertEqual((rc, out), (125, b''))
-        self.assertLess(took, 3)
-        (rc, _, _), _ = self.run_py('import sys,time\nsys.stderr.write("y"*5000); sys.stderr.flush(); time.sleep(10)')
+        self.assertLess(took, 30)  # refused at the cap, not at the 60 s timeout
+        (rc, _, _), _ = self.run_py('import sys,time\nsys.stderr.write("y"*5000); sys.stderr.flush(); time.sleep(120)')
         self.assertEqual(rc, 125)
-        (rc, _, _), took = self.run_py('import time; time.sleep(30)', timeout=0.5)
+        (rc, _, _), took = self.run_py('import time; time.sleep(120)', timeout=0.5)
         self.assertEqual(rc, 124)
-        self.assertLess(took, 2.5)
-        code = ('import subprocess,sys\nsubprocess.Popen([sys.executable,"-c","import time; time.sleep(5)"],'
+        self.assertLess(took, 30)  # 0.5 s timeout, not the 120 s child
+        # The grandchild outlives the leader by far more than the EOF grace;
+        # without pipe detection this would end at the 60 s timeout (rc 124).
+        code = ('import subprocess,sys\nsubprocess.Popen([sys.executable,"-c","import time; time.sleep(60)"],'
                 'stdout=sys.stdout, stderr=sys.stderr)\nprint("parent done", flush=True)')
-        (rc, _, _), took = self.run_py(code, timeout=4)
+        (rc, _, _), took = self.run_py(code)
         self.assertEqual(rc, 126)
-        self.assertLess(took, 3)
+        self.assertLess(took, 30)
         self.assertEqual(acc.Runner().run_bounded('git', ['status'], deadline=1, timeout=1, max_stdout=1, max_stderr=1)[0], 127)
 
 
@@ -385,10 +387,10 @@ class BoundedCollectorTests(unittest.TestCase):
         time.sleep(0.2)
         self.assertFalse(marker.exists(), 'an expired absolute deadline must refuse before any child exists')
         start = time.monotonic()
-        rc, _, _ = r.run_bounded('a', ['-c', 'import time; time.sleep(30)'], deadline=start + 0.4, timeout=30,
+        rc, _, _ = r.run_bounded('a', ['-c', 'import time; time.sleep(120)'], deadline=start + 0.4, timeout=120,
                                  max_stdout=10, max_stderr=10)
         self.assertEqual(rc, 124)
-        self.assertLess(time.monotonic() - start, 2.5)
+        self.assertLess(time.monotonic() - start, 30)  # 0.4 s deadline caps the 120 s timeout
 
     def test_interrupt_during_wait_still_kills_reaps_and_closes_owned_child(self):
         r = acc.Runner(a=sys.executable)

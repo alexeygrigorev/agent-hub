@@ -45,6 +45,9 @@ cfg=json.loads(Path(%r).read_text())
 with Path(%r).open('a') as f:f.write(json.dumps(sys.argv[1:])+'\\n')
 assert sys.argv[1:]==['quota','publish']
 time.sleep(cfg.get('sleep',0))
+if cfg.get('gate'):
+ deadline=time.monotonic()+120
+ while not Path(cfg['gate']).exists() and time.monotonic()<deadline:time.sleep(0.01)
 if cfg.get('failure'):
  print('SECRET provider/token/quse details',file=sys.stderr);sys.exit(1)
 print(cfg.get('raw',json.dumps(cfg['receipt'])))
@@ -70,7 +73,7 @@ sys.exit(1 if cfg.get('sink_failure') else 0)
         args = [sys.executable, str(SCRIPT), '--state', str(self.state), '--hub', str(self.hub),
                 '--alert-command', str(self.sink), '--accounts', 'gemini,zai-central']
         if check: args.append('--check')
-        done = subprocess.run(args, capture_output=True, text=True, timeout=8,
+        done = subprocess.run(args, capture_output=True, text=True, timeout=60,
                               env={**os.environ, 'HOME': str(self.home), **env})
         self.assertNotIn('SECRET', done.stdout + done.stderr)
         self.assertEqual(done.stderr, '', done.stderr)
@@ -180,7 +183,7 @@ sys.exit(1 if cfg.get('sink_failure') else 0)
             binary.chmod(0o700); hubs.append(binary)
         def run(binary):
             return subprocess.run([sys.executable, str(SCRIPT), '--state', str(self.state), '--hub', str(binary)],
-                                  capture_output=True, text=True, timeout=5).returncode
+                                  capture_output=True, text=True, timeout=60).returncode
         with ThreadPoolExecutor(2) as pool:
             self.assertEqual(list(pool.map(run, hubs)), [0, 0])
         self.assertEqual(set(self.read()['accounts']), {'gemini', 'zai-central'})
@@ -191,19 +194,27 @@ sys.exit(1 if cfg.get('sink_failure') else 0)
         slow = self.home / 'slow-hub'
         fast = self.home / 'fast-hub'
         response = json.dumps({'published': ['gemini'], 'skipped': {}})
-        slow.write_text('#!/usr/bin/env python3\nfrom pathlib import Path\nimport time\nPath(%r).write_text("entered")\ntime.sleep(0.3)\nprint(%r)\n' % (str(marker), response))
+        release = self.home / 'slow-release'
+        # The slow publisher stays in flight until the test releases it, so the
+        # fast publication always lands inside its window regardless of load.
+        slow.write_text('#!/usr/bin/env python3\nfrom pathlib import Path\nimport time\nPath(%r).write_text("entered")\n'
+                        'deadline = time.monotonic() + 120\n'
+                        'while not Path(%r).exists() and time.monotonic() < deadline: time.sleep(0.01)\nprint(%r)\n'
+                        % (str(marker), str(release), response))
         fast.write_text('#!/usr/bin/env python3\nprint(%r)\n' % response)
         slow.chmod(0o700); fast.chmod(0o700)
         args = [sys.executable, str(SCRIPT), '--state', str(self.state), '--hub']
         child = subprocess.Popen(args + [str(slow)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + 120
             while not marker.exists() and time.monotonic() < deadline: time.sleep(0.01)
             self.assertTrue(marker.exists())
-            done = subprocess.run(args + [str(fast)], capture_output=True, text=True, timeout=3)
+            done = subprocess.run(args + [str(fast)], capture_output=True, text=True, timeout=60)
             self.assertEqual(done.returncode, 0, done.stderr)
             newer = self.read()['accounts']['gemini']
-            stdout, stderr = child.communicate(timeout=3)
+            self.assertIsNone(child.poll(), 'slow publisher must still be in flight')
+            release.touch()
+            stdout, stderr = child.communicate(timeout=60)
             self.assertEqual(child.returncode, 0, (stdout, stderr))
             self.assertEqual(self.read()['accounts']['gemini'], newer)
         finally:
@@ -266,17 +277,21 @@ sys.exit(1 if cfg.get('sink_failure') else 0)
         self.assertEqual(len(self.alerts()), 2)
 
     def test_monitor_does_not_wait_for_inflight_hub_process(self):
-        self.config(sleep=2)
+        # The fake Hub stays in flight until released; a monitor that waited
+        # for it would hang until the 60 s invoke timeout instead of returning.
+        gate = self.home / 'hub-release'
+        self.config(gate=str(gate))
         process = subprocess.Popen([sys.executable, str(SCRIPT), '--state', str(self.state), '--hub', str(self.hub)],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + 120
             while not self.argvlog.exists() and time.monotonic() < deadline: time.sleep(0.01)
             self.assertTrue(self.argvlog.exists())
             start = time.monotonic(); self.assertEqual(self.invoke(check=True)[0], 2)
-            self.assertLess(time.monotonic() - start, 1)
+            self.assertLess(time.monotonic() - start, 30)
             self.assertIsNone(process.poll())
-            stdout, stderr = process.communicate(timeout=5)
+            gate.touch()
+            stdout, stderr = process.communicate(timeout=60)
             self.assertEqual(process.returncode, 0, (stdout, stderr))
             self.assertEqual(self.invoke(check=True)[0], 0)
         finally:
@@ -285,7 +300,7 @@ sys.exit(1 if cfg.get('sink_failure') else 0)
     def test_safe_slug_and_timeout(self):
         self.config(sleep=2)
         result = subprocess.run([sys.executable, str(SCRIPT), '--state', str(self.state), '--hub', str(self.hub),
-                                 '--publish-timeout', '1'], capture_output=True, text=True, timeout=4)
+                                 '--publish-timeout', '1'], capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 1)
         self.assertNotIn('SECRET', result.stdout + result.stderr)
         self.assertFalse(self.state.exists())
@@ -318,7 +333,7 @@ class HealthTests(unittest.TestCase):
                 self.end_headers()
                 try:
                     if body == b'SLOW':
-                        for _ in range(30):
+                        for _ in range(600):
                             self.wfile.write(b' '); self.wfile.flush(); time.sleep(0.1)
                     else:
                         self.wfile.write(body)
@@ -346,11 +361,11 @@ class HealthTests(unittest.TestCase):
     def invoke_health(self, *extra):
         done = subprocess.run([sys.executable, str(SCRIPT), '--check', '--health-check',
             '--health-config', str(self.host_config), '--health-state', str(self.health_state),
-            '--health-offline-loopback', '--health-timeout', '1', '--alert-timeout', '1',
+            '--health-offline-loopback', '--health-timeout', '8', '--alert-timeout', '8',
             '--state', str(self.state), '--accounts', 'gemini,zai-central', '--alert-command', str(self.sink), *extra],
             env={**os.environ, 'HOME': str(self.home), 'HTTPS_PROXY': 'http://127.0.0.1:1',
                  'HTTP_PROXY': 'http://127.0.0.1:1', 'ALL_PROXY': 'http://127.0.0.1:1', 'NO_PROXY': ''},
-            capture_output=True, text=True, timeout=6)
+            capture_output=True, text=True, timeout=60)
         self.assertEqual(done.stderr, '', done.stderr)
         self.assertNotIn('SECRET', done.stdout + done.stderr + json.dumps(self.alerts()))
         self.assertNotIn(self.origin, done.stdout + json.dumps(self.alerts()))
@@ -414,10 +429,10 @@ class HealthTests(unittest.TestCase):
         self.start_server()
         self.responses['/health'] = 200, b'{"ok":false}'
         self.invoke_health()
-        self.sink.write_text('#!/usr/bin/env python3\nimport time\nprint("SECRET sink output",flush=True)\ntime.sleep(20)\n')
+        self.sink.write_text('#!/usr/bin/env python3\nimport time\nprint("SECRET sink output",flush=True)\ntime.sleep(120)\n')
         start = time.monotonic()
-        rc, result = self.invoke_health()
-        self.assertLess(time.monotonic()-start, 2.5)
+        rc, result = self.invoke_health('--alert-timeout', '1')
+        self.assertLess(time.monotonic()-start, 30)  # 1 s renderer budget, not the 120 s sink
         self.assertEqual(rc, 3, result)
         self.assertTrue(result['health']['sink_failed'])
         self.assertFalse(json.loads(self.health_state.read_text())['alerted'])
@@ -430,7 +445,7 @@ class HealthTests(unittest.TestCase):
             fcntl.flock(fd, fcntl.LOCK_EX)
             start = time.monotonic()
             rc, result = self.invoke_health()
-            self.assertLess(time.monotonic()-start, 2)
+            self.assertLess(time.monotonic()-start, 30)  # bounded 1 s lock wait, not a hang
             self.assertEqual(rc, 2, result)
             self.assertEqual(result['health']['status'], 'health_unknown')
             self.assertFalse(self.health_state.exists())
@@ -447,8 +462,8 @@ class HealthTests(unittest.TestCase):
         self.start_server()
         self.responses['/health'] = 200, b'SLOW'
         start = time.monotonic()
-        rc, result = self.invoke_health()
-        self.assertLess(time.monotonic() - start, 2.5)
+        rc, result = self.invoke_health('--health-timeout', '1')
+        self.assertLess(time.monotonic() - start, 30)  # 1 s wall deadline, not the 60 s drip
         self.assertEqual(rc, 2, result)
         self.assertEqual(result['health']['reason'], 'deadline')
         self.assertEqual(self.requests, [('/health', None)])
@@ -461,11 +476,11 @@ class HealthTests(unittest.TestCase):
         args = mock.Mock(health_config=self.host_config, health_offline_loopback=False, health_timeout=1)
         before = {child.pid for child in multiprocessing.active_children()}
         def hang(*args, **kwargs):
-            time.sleep(20)
+            time.sleep(120)
         with mock.patch.object(socket, 'getaddrinfo', side_effect=hang):
             start = time.monotonic()
             self.assertEqual(helper.sample_health(args)['reason'], 'deadline')
-            self.assertLess(time.monotonic()-start, 2)
+            self.assertLess(time.monotonic()-start, 30)  # 1 s deadline, not the 120 s DNS hang
         self.assertEqual({child.pid for child in multiprocessing.active_children()}, before)
 
     def test_private_config_fences_and_expiration_no_network(self):
@@ -548,7 +563,7 @@ class HealthTests(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX)
             start = time.monotonic()
             result = self.invoke_health()[1]
-            self.assertLess(time.monotonic()-start, 2.5)
+            self.assertLess(time.monotonic()-start, 30)  # bounded 1 s quota-lock wait, not a hang
             self.assertTrue(result['health']['alert_sent'])
             self.assertEqual(self.state.read_bytes(), quota_before_lock)
         finally:
@@ -590,8 +605,8 @@ class HealthTests(unittest.TestCase):
         self.health_state = state_dir / 'health.json'
         args = helper.argparse.Namespace(
             health_config=self.host_config, health_state=self.health_state,
-            health_timeout=1, health_offline_loopback=True,
-            alert_command=self.sink, alert_timeout=1)
+            health_timeout=8, health_offline_loopback=True,
+            alert_command=self.sink, alert_timeout=8)
 
         real_mkdir = os.mkdir
         real_fsync = os.fsync

@@ -437,7 +437,7 @@ def _handle_sessions(argv):
             fail('session_start_failed; session %s reached starting' % sid if CFG.get('leak_with_id', True) else 'Session wait timed out')
         if CFG.get('hang_start_at') == i:
             save()
-            time.sleep(30)
+            time.sleep(300)  # far beyond any start deadline the runner may apply
         if CFG.get('accepted_nonjson') or CFG.get('accepted_nonjson_at') == i:
             save()
             print('upstream sent malformed success')

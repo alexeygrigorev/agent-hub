@@ -250,7 +250,7 @@ class SimulatedRootDonorTests(unittest.TestCase):
                     user_sock.close()
                 except OSError:
                     pass
-                thread.join(timeout=2)
+                thread.join(timeout=30)
                 self.assertFalse(thread.is_alive(), 'fixture peer thread lingered')
 
     def test_inert_default_and_root_required(self):
