@@ -3568,19 +3568,27 @@ class Canary(PhysicalAdmission):
         reason = "never_listed"
         stage = "running"
         while time.monotonic() < deadline:
-            try:
-                items = self.list_items("running", deadline)
-            except StageFailure as failure:
-                if failure.reason == "native_inventory_changed":
-                    stage, reason = "running", "native_inventory_changed"
+            # The exact-session view answers in well under a second, while the
+            # complete listing grows with Hub history (~17s at ~10k sessions).
+            # A fast natural finish (marker + short hold) used to end before a
+            # listing-only poll even saw "running", leaving capture to race a
+            # completed session. Only a running view takes this path; every
+            # other state is still judged from the complete listing.
+            item = self.show_running_item(deadline)
+            if item is None:
+                try:
+                    items = self.list_items("running", deadline)
+                except StageFailure as failure:
+                    if failure.reason == "native_inventory_changed":
+                        stage, reason = "running", "native_inventory_changed"
+                        if time.monotonic() >= deadline:
+                            break
+                        self.pause(deadline)
+                        continue
                     if time.monotonic() >= deadline:
                         break
-                    self.pause(deadline)
-                    continue
-                if time.monotonic() >= deadline:
-                    break
-                raise
-            item = next((i for i in items if isinstance(i, dict) and i.get("id") == self.session), None)
+                    raise
+                item = next((i for i in items if isinstance(i, dict) and i.get("id") == self.session), None)
             if item is not None:
                 state = item.get("state")
                 att = item.get("attention") if isinstance(item.get("attention"), dict) else {}
@@ -3606,6 +3614,22 @@ class Canary(PhysicalAdmission):
                     reason = f"state_{clean(state)}" + (f":{clean(att['reason'])}" if att.get("reason") else "")
             self.pause(deadline)
         raise StageFailure(stage, ("timeout_" if stage == "running" else "") + reason)
+
+    def show_running_item(self, deadline):
+        """Exact-session view when it reports this session running, else None."""
+        if not self.valid_session_id(self.session):
+            return None
+        rc, out, _ = self.run([*self.hub, "sessions", "show", self.session, "--json"], deadline=deadline)
+        if rc != 0:
+            return None
+        try:
+            payload = json.loads(out)
+        except ValueError:
+            return None
+        node = payload.get("session", payload) if isinstance(payload, dict) else None
+        if not isinstance(node, dict) or node.get("id") != self.session or node.get("state") != "running":
+            return None
+        return node
 
     def output_has_marker(self, out, engine=None):
         if not isinstance(out, str):

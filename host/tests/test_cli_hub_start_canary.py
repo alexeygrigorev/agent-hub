@@ -90,6 +90,12 @@ if args[:2] == ["sessions", "show"]:
         if args[2] == SID:
             print(json.dumps({"session": {"id": SID, "intake_id": "intake-canary-1"}})); sys.exit(0)
         sys.stderr.write("Session HTTP request failed with status 503 (no_connected_host)\n"); sys.exit(1)
+    if sc.startswith("show_running") and args[2] == SID and (d / "started").exists() and (d / "a_running").exists():
+        # The exact-session view of the live row (maintained shape: no request keys).
+        row = item("running", intake_id="intake-canary-1")
+        row.pop("key", None); row.pop("name", None)
+        if sc == "show_running_wrong_host": row["machine_id"] = "desktop"
+        print(json.dumps({"session": row})); sys.exit(0)
     if (d / "show_payload.json").exists():
         print((d / "show_payload.json").read_text()); sys.exit(0)
     print(json.dumps({"session": {"id": SID, "intake_id": "intake-canary-1"}})); sys.exit(0)
@@ -107,6 +113,10 @@ if args[:2] == ["sessions", "list"]:
         sys.stderr.write("Session HTTP request failed with status 409 (native_inventory_changed)\n")
         sys.exit(1)
     if sc == "list_auth_401":
+        sys.stderr.write("Session HTTP request failed with status 401 (unauthorized)\n")
+        sys.exit(1)
+    if sc == "show_running_listing_unusable" and (d / "started").exists():
+        # A complete listing that never answers usefully while the session runs.
         sys.stderr.write("Session HTTP request failed with status 401 (unauthorized)\n")
         sys.exit(1)
     items = [item("failed", id="other", name="other-session", key="other-key", native_id=None, attention={"reason": "engine_not_allowed", "observed_at": 1})]
@@ -684,6 +694,27 @@ class CanaryTest(unittest.TestCase):
 
     def test_wrapped_prompt_is_not_model_output(self):
         self.assert_stage("wrapped_prompt_only", "capture", "no_output_beyond_prompt", mode="full")
+
+    def test_running_is_detected_from_exact_session_view_without_full_listing(self):
+        # Regression for deploy 46739651171: the complete listing took ~17s per
+        # poll at ~10k sessions, so a codex canary printed its marker, held 60s
+        # and finished before the running stage noticed it; every capture then
+        # hit a completed session (hub_capture_exit_1). The exact-session view
+        # alone must establish "running" so capture starts while the hold is live.
+        for mode, engine in (("full", "codex"), ("shell", "shell")):
+            with self.subTest(mode=mode, engine=engine):
+                (self.tmp / "calls.log").unlink(missing_ok=True)
+                result, verdict = self.run_canary("show_running_listing_unusable", "--mode", mode, FAKE_ENGINE=engine)
+                self.assertEqual((result.returncode, verdict["ok"], verdict["stage"]), (0, True, None), verdict)
+                calls = self.calls()
+                self.assertIn(f"sessions show {SID} --json", calls)
+                self.assertIn("sessions capture " + SID, calls)
+                before_capture = calls[:calls.index("sessions capture ")]
+                self.assertNotIn("sessions list --all --json", before_capture)
+
+    def test_exact_session_running_view_keeps_host_workspace_binding(self):
+        self.assert_stage("show_running_wrong_host", "list_host_workspace", "host_workspace_mismatch")
+        self.assertNotIn("sessions capture ", self.calls())
 
     def test_aggregated_cli_list_finds_session_beyond_first_page(self):
         result, verdict = self.run_canary("past_first_page", "--mode", "shell")
