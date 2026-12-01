@@ -28,9 +28,15 @@ export class SocketMachine extends CoreMachine {
     const path = new URL(r.url).pathname;
     const ctx = (this as unknown as { ctx: FixtureCtx }).ctx;
     if (path === '/_socket/seed') {
+      // A freshly queued stop. The alarm fails pending stops 60 s after
+      // created_at (stop_unconfirmed); a row dated 1970 was born overdue, so any
+      // alarm run during the test (host presence, reaper) failed it and the
+      // reconnect assertion raced the alarm on loaded runners. The test runs
+      // for seconds, far inside the 60 s confirmation window.
+      const now = Date.now();
       ctx.storage.sql.exec(
         'INSERT INTO session_commands(id,session_id,machine_id,epoch,request_key,request_digest,kind,text,state,result_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-        'synthetic-pending', 'synthetic-session', machine, 1, 'synthetic-key', 'synthetic-digest', 'stop', null, 'pending', null, 1, 1);
+        'synthetic-pending', 'synthetic-session', machine, 1, 'synthetic-key', 'synthetic-digest', 'stop', null, 'pending', null, now, now);
       return Response.json({ seeded: true });
     }
     if (path === '/_socket/queue') return Response.json({ rows: ctx.storage.sql.exec('SELECT * FROM session_commands ORDER BY id').toArray() });
