@@ -20,6 +20,9 @@ from dilated_clock import DilatedClock
 
 ROOT = Path(__file__).resolve().parents[3]
 CLIENT = ROOT / 'scripts/hub_alert_client.py'
+# Hang bounds of the test itself stay on the real clock; only the protocol
+# windows of the broker and its clients are dilated.
+REAL_MONOTONIC, REAL_SELECT = time.monotonic, select.select
 
 
 class Manager:
@@ -37,11 +40,19 @@ class Tests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.directory = self.root / 'b'; self.directory.mkdir(mode=0o700)
+        # The broker owner also holds a fixed 150 ms window per connection
+        # (accept -> recv -> reply) on this process's clock, and any expiry ends
+        # its owner loop. Dilating only the clients left that side exposed: a
+        # loaded runner stalled the broker past 150 ms, the terminal frame was
+        # dropped ([pid, pid] != [pid, pid, pid]) and later exchanges failed.
+        # The clock is read at call time, so installing it before start covers
+        # the owner thread too.
+        self.enterContext(DilatedClock().installed())
         pins = {r: broker.ram.SourcePin(1, 2, 'a' * 64) for r in broker.ram.ROLES}
         self.broker = broker.Broker(self.directory, pins, collector_factory=Manager)
         self.broker.start(); self.addCleanup(self.broker.close)
-        end = time.monotonic() + 30
-        while self.broker.collector is None and time.monotonic() < end: time.sleep(.001)
+        end = REAL_MONOTONIC() + 30
+        while self.broker.collector is None and REAL_MONOTONIC() < end: time.sleep(.001)
         self.assertIsNotNone(self.broker.collector)
 
     def start(self, role='backup_pull', parent=None, extra=(), output=subprocess.PIPE, inherited=None, input=subprocess.PIPE, dilated=True):
@@ -71,9 +82,9 @@ class Tests(unittest.TestCase):
             if stream: stream.close()
 
     def line(self, process, timeout=60):  # returns on the first full line; bound only for hangs
-        raw = b''; end = time.monotonic() + timeout
+        raw = b''; end = REAL_MONOTONIC() + timeout
         while b'\n' not in raw:
-            self.assertTrue(select.select([process.stdout], [], [], max(0, end-time.monotonic()))[0])
+            self.assertTrue(REAL_SELECT([process.stdout], [], [], max(0, end-REAL_MONOTONIC()))[0])
             chunk = os.read(process.stdout.fileno(), 1)
             self.assertTrue(chunk); raw += chunk
             self.assertLessEqual(len(raw), 512)
@@ -168,7 +179,7 @@ class Tests(unittest.TestCase):
     def test_old_quota_factory_abi_and_sticky_client_unchanged(self):
         spec = importlib.util.spec_from_file_location('session_candidate_client', CLIENT)
         module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
-        self.enterContext(DilatedClock().installed())  # in-process client: same 150 ms budget
+        # The in-process client shares the process-wide dilated clock from setUp.
         child = module.positive_only_context('quota_monitor', socket_path=str(self.broker.path), env={})
         self.assertFalse(child.emit('begin')); self.assertTrue(child.dirty)
         self.assertFalse(child.emit('terminal')); self.assertTrue(child.dirty)
@@ -246,9 +257,9 @@ class Tests(unittest.TestCase):
         try:
             process = self.start(input=input_end, output=output_end)
             def line():
-                raw = b''; end = time.monotonic() + 60
+                raw = b''; end = REAL_MONOTONIC() + 60
                 while b'\n' not in raw:
-                    self.assertTrue(select.select([writer], [], [], max(0,end-time.monotonic()))[0])
+                    self.assertTrue(REAL_SELECT([writer], [], [], max(0,end-REAL_MONOTONIC()))[0])
                     chunk = writer.recv(1); self.assertTrue(chunk); raw += chunk
                     self.assertLessEqual(len(raw),512)
                 return json.loads(raw)
