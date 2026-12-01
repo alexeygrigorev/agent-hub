@@ -51,7 +51,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
+          # No `cache: npm` on persistent self-hosted runners: ~/.npm already survives
+          # between jobs, and restoring the ~380 MB remote cache has taken 10 min on a
+          # loaded runner, timing out the job (intake c9730c73).
 
       - uses: actions/setup-python@v5
         with:
@@ -107,7 +109,9 @@ jobs:
         id: setup_node
         with:
           node-version: 24
-          cache: npm
+          # No `cache: npm` on persistent self-hosted runners: ~/.npm already survives
+          # between jobs, and restoring the ~380 MB remote cache has taken 10 min on a
+          # loaded runner, timing out the job (intake c9730c73).
 
       - uses: actions/setup-python@v5
         with:
