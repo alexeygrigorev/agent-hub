@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_hub_host import alert_broker as broker
+from dilated_clock import DilatedClock
 
 ROOT = Path(__file__).resolve().parents[3]
 CLIENT = ROOT / 'scripts/hub_alert_client.py'
@@ -43,11 +44,17 @@ class Tests(unittest.TestCase):
         while self.broker.collector is None and time.monotonic() < end: time.sleep(.001)
         self.assertIsNotNone(self.broker.collector)
 
-    def start(self, role='backup_pull', parent=None, extra=(), output=subprocess.PIPE, inherited=None, input=subprocess.PIPE):
-        args = [sys.executable, '-I', '-S', str(CLIENT), 'source-session',
-                '--socket', str(self.broker.path), '--role', role]
+    def start(self, role='backup_pull', parent=None, extra=(), output=subprocess.PIPE, inherited=None, input=subprocess.PIPE, dilated=True):
+        args = ['source-session', '--socket', str(self.broker.path), '--role', role]
         if parent is not None: args += ['--parent-source-claim', parent]
         args += list(extra)
+        # The client's fixed 150 ms exchange budget is production policy. The broker
+        # records a frame only while the sender is still alive, so on a loaded runner
+        # an expired budget let the client exit first and the frame vanished. A
+        # dilated child clock keeps the budget's meaning; tests that assert the
+        # client's own time limits opt out.
+        if dilated: args = DilatedClock().child_argv(sys.executable, CLIENT, *args)
+        else: args = [sys.executable, '-I', '-S', str(CLIENT), *args]
         env = {k: v for k, v in os.environ.items() if not k.startswith(('HUB_ALERT_', 'APLEXER_'))}
         env.update(inherited or {})
         process = subprocess.Popen(args, stdin=input, stdout=output,
@@ -136,7 +143,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(self.broker.unqualified_frames), 8)
 
     def test_lifetime_without_input_is_finite(self):
-        process = self.start(extra=['--lifetime-seconds','1']); self.line(process)
+        process = self.start(extra=['--lifetime-seconds','1'], dilated=False); self.line(process)
         self.assertEqual(process.wait(timeout=60), 2); self.assertEqual(self.broker.unqualified_frames, [])
 
     def test_unread_output_and_full_pipe_are_bounded_no_broker_call(self):
@@ -146,7 +153,7 @@ class Tests(unittest.TestCase):
             while True: os.write(write_fd, b'X'*4096)
         except BlockingIOError: pass
         try:
-            process = self.start(output=write_fd)
+            process = self.start(output=write_fd, dilated=False)
             self.assertEqual(process.wait(timeout=60), 2)
             self.assertEqual(self.broker.unqualified_frames, [])
         finally: os.close(write_fd); os.close(read_fd)
@@ -161,6 +168,7 @@ class Tests(unittest.TestCase):
     def test_old_quota_factory_abi_and_sticky_client_unchanged(self):
         spec = importlib.util.spec_from_file_location('session_candidate_client', CLIENT)
         module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        self.enterContext(DilatedClock().installed())  # in-process client: same 150 ms budget
         child = module.positive_only_context('quota_monitor', socket_path=str(self.broker.path), env={})
         self.assertFalse(child.emit('begin')); self.assertTrue(child.dirty)
         self.assertFalse(child.emit('terminal')); self.assertTrue(child.dirty)
