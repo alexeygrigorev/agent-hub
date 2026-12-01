@@ -28,9 +28,14 @@ function isCarbonRoute(candidate: Pick<ModelPolicyRoute, 'id' | 'model'>): boole
   return /carbon/i.test(`${candidate.id} ${candidate.model}`);
 }
 
+/** Gemini Argon: gemini-N-argon-* ids, and gemini-pro-orchestrator-argon, the id agy serves
+ *  after gemini-4-argon-* left its catalog (intake 4b6f6d3f). */
+function isArgonModel(model: string): boolean {
+  return /^gemini-\d+(?:\.\d+)*-argon(?:-|$)/i.test(model) || /^gemini-pro-orchestrator-argon$/i.test(model);
+}
+
 function requiresBoundedEffort(model: string): boolean {
-  return /^gpt-\d+(?:\.\d+)*-(?:sol|astra)$/i.test(model)
-    || /^gemini-\d+(?:\.\d+)*-argon(?:-|$)/i.test(model);
+  return /^gpt-\d+(?:\.\d+)*-(?:sol|astra)$/i.test(model) || isArgonModel(model);
 }
 
 /** Return a stable error code for a candidate that violates operator policy. */
@@ -98,7 +103,7 @@ export function isThinkOnlyModel(candidate: Pick<ModelPolicyRoute, 'id' | 'model
 /** Hydrogen replaces Gemini Flash/Argon in ordinary automatic work, without changing other engines. */
 export function isOrdinaryWorkModel(candidate: Pick<ModelPolicyRoute, 'id' | 'model' | 'engine'>): boolean {
   return candidate.engine.toLowerCase() !== 'antigravity'
-    || !/(?:flash|gemini-4-argon)/i.test(`${candidate.id} ${candidate.model}`);
+    || !/(?:flash|argon)/i.test(`${candidate.id} ${candidate.model}`);
 }
 
 /** Models that stay out of the default pick; only an explicit, reasoned request may select them. */
@@ -130,7 +135,7 @@ const NON_LUNA_MODEL_NAMES = new Set([
   "antigravity-neon-medium","antigravity-neon-xhigh","antigravity-orchestrator-neon","argon","argon-gemini",
   "astra","beam-free","claude-fable-5-2","deepseek-flash",
   "deepseek-v4-pro","fable","gemini-4-argon-contributor","gemini-4-argon-medium",
-  "gemini-4-carbon-medium","gemini-4-hydrogen-medium","gemini-4-neon-high","gemini-4-neon-low","gemini-4-neon-medium","gemini-4-neon-xhigh","gemini-pro-orchestrator-neon","glm-5-2","glm-5-3",
+  "gemini-4-carbon-medium","gemini-4-hydrogen-medium","gemini-4-neon-high","gemini-4-neon-low","gemini-4-neon-medium","gemini-4-neon-xhigh","gemini-pro-orchestrator-argon","gemini-pro-orchestrator-neon","glm-5-2","glm-5-3",
   "glm-5-3-flash","glm-5.3-flash","glm-5.4","glm-flash","glm-flash-zcodex",
   "gpt-6-astra","gpt-6.1-sol","gpt-6.2-astra","gpt-6.2-sol","grok","grok-4-7",
   "grok-4.6","hy3","hy4-preview","kimi-k2-7-code",
@@ -168,7 +173,7 @@ export function isDeepWorkModel(candidate: Pick<ModelPolicyRoute, 'engine' | 'mo
 
 /** Strong models a deep/complex/serious tier is restricted to (docs/ROUTING.md deep tier). */
 export function isStrongModel(candidate: Pick<ModelPolicyRoute, 'engine' | 'model'>): boolean {
-  return isDeepWorkModel(candidate) || /^gemini-\d+(?:\.\d+)*-argon(?:-|$)/i.test(candidate.model);
+  return isDeepWorkModel(candidate) || isArgonModel(candidate.model);
 }
 
 export type ParsedModelGeneration = { family: string; version: number[] };

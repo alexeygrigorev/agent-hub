@@ -429,11 +429,13 @@ def _headless_insert_flags(provider, argv, flags):
 
 
 # agy: `--effort` is rejected for the Neon orchestrator (verified agy 1.5.14 on hetzner)
-# and for gemini-4-argon-medium (desktop DESKTOP-FP4OP26, intake 4b6f6d3f). Any
+# and for gemini-4-argon-medium (desktop DESKTOP-FP4OP26, intake 4b6f6d3f; that id is
+# also retired from the agy catalog, Argon now ships as gemini-pro-orchestrator-argon). Any
 # antigravity model whose effort is baked into its name (e.g. *-medium, *-high,
 # *-xhigh) carries its policy effort nominally; passing a redundant --effort
 # risks rejection, so it is omitted and the effort stays in the launch spec.
-ANTIGRAVITY_NO_EFFORT_MODELS = frozenset({'gemini-pro-orchestrator-neon', 'gemini-4-argon-medium'})
+ANTIGRAVITY_NO_EFFORT_MODELS = frozenset({'gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator-argon',
+                                          'gemini-4-argon-medium'})
 _BAKED_EFFORT_RE = re.compile(r'-(low|medium|high|max|xhigh)(?:-|$)', re.IGNORECASE)
 
 

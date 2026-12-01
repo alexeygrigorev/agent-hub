@@ -687,16 +687,16 @@ test('ordinary default/fix/implement in both modes and quick/daily excludes Argo
   assert(models.includes('gemini-4-hydrogen-medium'));
   assert(models.includes('gpt-6.2-sol'));
   assert(!models.includes('glm-5.3-flash'),'No zai-central in the Hub picker');
-  assert(!models.some(model=>/gemini-4-(?:argon|flash)/.test(model)));
-  for(const draw of [0,.25,.5,.75,.999999])assert(!/gemini-4-(?:argon|flash)/.test(weightedChoice(result.options,()=>draw).model));
+  assert(!models.some(model=>/argon|gemini-4-flash/.test(model)));
+  for(const draw of [0,.25,.5,.75,.999999])assert(!/argon|gemini-4-flash/.test(weightedChoice(result.options,()=>draw).model));
  }
 });
 test('review/think/deep and explicit Sol/Fable/Argon preserve existing selection',()=>{
  for(const input of [{purpose:'review' as const},{purpose:'think' as const},{tier:'deep',effort:'medium'}]){
   const models=buildRoutingPool(hydrogenFixture(),{interactive:false,...input}).options.map(row=>row.value.model);
-  assert(models.includes('gemini-4-argon-medium'));
+  assert(models.includes('gemini-pro-orchestrator-argon'));
  }
- for(const model of ['gemini-4-argon-medium','antigravity-argon-medium','gpt-6.2-sol','fable']){
+ for(const model of ['gemini-pro-orchestrator-argon','antigravity-argon-medium','gpt-6.2-sol','fable']){
   const result=buildRoutingPool(hydrogenFixture(),{interactive:false,model});
   assert(result.options.every(row=>row.value.model===model||row.value.policy_id===model));
  }
@@ -708,7 +708,7 @@ test('an Antigravity-only ordinary automatic pool selects Hydrogen, never Argon 
  assert(result.options.every(row=>['gemini-4-hydrogen-medium','gemini-4-neon-medium'].includes(row.value.model))&&result.options.some(row=>row.value.model==='gemini-4-hydrogen-medium'));
  snapshot.policy.candidates=snapshot.policy.candidates.filter(row=>row.model!=='gemini-4-hydrogen-medium'&&row.model!=='gemini-4-neon-medium');
  assert.throws(()=>buildRoutingPool(snapshot,{interactive:false,engine:'antigravity'}),(e:any)=>e.code==='model_policy_unavailable');
- assert.equal(buildRoutingPool(snapshot,{interactive:false,engine:'antigravity',model:'gemini-4-argon-medium'}).options[0].value.model,'gemini-4-argon-medium');
+ assert.equal(buildRoutingPool(snapshot,{interactive:false,engine:'antigravity',model:'gemini-pro-orchestrator-argon'}).options[0].value.model,'gemini-pro-orchestrator-argon');
 });
 
 
@@ -1032,7 +1032,7 @@ test('deep tier falls back to strong medium routes when the high-effort account 
  for(const id of ['claude'])snapshot.accounts.set(id,{...snapshot.accounts.get(id)!,quota:{remaining:1,captured_at:snapshot.observed_at,valid_until:snapshot.observed_at+900000}});
  const result=buildRoutingPool(snapshot,{interactive:false,tier:'deep'});
  const models=new Set(result.options.map(row=>row.value.model));
- assert.deepEqual([...models].sort(),['gemini-4-argon-medium','gpt-6.2-sol']);
+ assert.deepEqual([...models].sort(),['gemini-pro-orchestrator-argon','gpt-6.2-sol']);
  assert(result.diagnostics.advisories!.some(row=>row.reason==='deep_prefers_high_effort'));
 });
 test('high effort never joins ordinary picks or plain --model opus, and stays opt-in by effort, policy id or deep tier',()=>{
@@ -1043,7 +1043,7 @@ test('high effort never joins ordinary picks or plain --model opus, and stays op
  assert.deepEqual([...new Set(buildRoutingPool(hydrogenFixture(),{interactive:false,model:'claude-opus-high'}).options.map(row=>row.value.policy_id))],['claude-opus-high']);
  // Astra stays review/think-only and explicit; Sol/Argon stay at bounded effort, so no high route exists for them.
  assert.throws(()=>buildRoutingPool(hydrogenFixture(),{interactive:false,effort:'high',model:'gpt-6-astra'}),/astra_not_for_implementation/);
- for(const model of ['gpt-6.1-sol','gemini-4-argon-medium'])
+ for(const model of ['gpt-6.1-sol','gemini-pro-orchestrator-argon'])
   assert.throws(()=>buildRoutingPool(hydrogenFixture(),{interactive:false,effort:'high',model}),(e:any)=>e.code==='model_policy_unavailable');
 });
 

@@ -82,7 +82,7 @@
     {
       "id": "antigravity-argon-medium",
       "engine": "antigravity",
-      "model": "gemini-4-argon-medium",
+      "model": "gemini-pro-orchestrator-argon",
       "effort": "medium",
       "account_id": "gemini",
       "weight": 1,

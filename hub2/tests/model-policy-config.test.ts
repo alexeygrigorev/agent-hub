@@ -212,9 +212,15 @@ test('luna is max-only and one option among many, never the default', () => {
 
 test('sol, argon and astra are never routed at high effort', () => {
   for (const candidate of policy.candidates) {
-    if (!/^gpt-\d+(?:\.\d+)*-(sol|astra)$/.test(candidate.model) && candidate.model !== 'gemini-4-argon-medium') continue;
+    if (!/^gpt-\d+(?:\.\d+)*-(sol|astra)$/.test(candidate.model) && !/argon/.test(candidate.model)) continue;
     assert.ok(candidate.effort === 'low' || candidate.effort === 'medium', `${candidate.id} must stay at a bounded effort`);
   }
+});
+
+test('argon routes use the model id agy still serves (gemini-4-argon-* left its catalog, intake 4b6f6d3f)', () => {
+  const argon = policy.candidates.filter(candidate => candidate.engine === 'antigravity' && /argon/i.test(`${candidate.id} ${candidate.model}`));
+  assert.ok(argon.length >= 1, 'an antigravity argon route stays in the pool');
+  for (const candidate of argon) assert.equal(candidate.model, 'gemini-pro-orchestrator-argon', candidate.id);
 });
 
 test('the pool spreads across several engines and quota accounts', () => {

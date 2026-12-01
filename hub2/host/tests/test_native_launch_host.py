@@ -164,6 +164,9 @@ class EffortAndInteractiveTest(unittest.TestCase):
         # Intake 4b6f6d3f AC2: agy rejects --effort for argon-medium and for any
         # model whose effort is baked into its name; the flag is omitted there.
         self.assertFalse(nl.antigravity_effort_supported('gemini-4-argon-medium'))
+        self.assertFalse(nl.antigravity_effort_supported('gemini-pro-orchestrator-argon'))
+        self.assertEqual(nl.headless_effort_argv('antigravity', ['--model', 'gemini-pro-orchestrator-argon', 'prompt'], 'medium'),
+                         ['--model', 'gemini-pro-orchestrator-argon', 'prompt'])
         self.assertFalse(nl.antigravity_effort_supported('gemini-pro-orchestrator-neon'))
         for model in ('gemini-4-neon-medium', 'gemini-4-neon-xhigh', 'gemini-4-hydrogen-medium',
                       'gemini-4-argon-low', 'GEMINI-4-NEON-MEDIUM'):
