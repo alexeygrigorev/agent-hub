@@ -1187,6 +1187,11 @@ def test_real_cli_intake_update_multiline_acceptance_criteria_and_refusals(plain
     try:
         zipapp = harness.build_cli(root / "cli")
         server.start()
+        server.ok("PATCH", "/api/repos/" + harness.PROJECT.replace("/", "%2F"), {
+            "canonical_url": "https://github.com/" + harness.PROJECT,
+            "purpose": "Hub2 e2e acceptance criteria update fixture",
+            "status": "active", "aliases": [], "domains": [],
+        })
         cli = harness.Cli(zipapp, root, server)
         created = cli.json(
             "intake", "create", "--project", harness.PROJECT, "--title", "AC update e2e",
