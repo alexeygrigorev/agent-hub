@@ -202,12 +202,46 @@ function fixedHostDetail(reason:unknown):string {
 // Hosts may append closed facts to the fixed detail, e.g.
 // "Workspace git operation failed. (operation=rev-parse exit_code=128)".
 // Only these shapes pass; paths, argv and stderr never reach session detail.
-const HOST_DETAIL_FACT='(?:operation=(?:rev-parse|fetch|worktree|for-each-ref|symbolic-ref|ls-remote|other)|exit_code=-?[0-9]{1,6}|reason=[a-z][a-z_]{0,39}|status=[a-z][a-z_]{0,39}|error_class=(?:timeout|os_error|runtime_error|value_error|key_error|unclassified)|step=[a-z][a-z_]{0,39}|failure=[a-z][a-z_]{0,39})';
-const HOST_DETAIL_FACTS=new RegExp(`^ \\(${HOST_DETAIL_FACT}(?: ${HOST_DETAIL_FACT}){0,3}\\)$`);
+const HOST_DETAIL_FACT='(?:operation=(?:rev-parse|fetch|worktree|for-each-ref|symbolic-ref|ls-remote|other)|exit_code=-?[0-9]{1,6}|reason=[a-z][a-z_]{0,39}|status=[a-z][a-z_]{0,39}|error_class=(?:timeout|os_error|runtime_error|value_error|key_error|unclassified)|step=[a-z][a-z_]{0,39}|failure=[a-z][a-z_]{0,39}|available_mb=[0-9]{1,7}|floor_mb=[0-9]{1,7}|charged_mb=[0-9]{1,7}|allowance_mb=[0-9]{1,7}|remaining_mb=[0-9]{1,7})';
+const HOST_DETAIL_FACTS=new RegExp(`^ \\(${HOST_DETAIL_FACT}(?: ${HOST_DETAIL_FACT}){0,4}\\)$`);
 function hostDetail(reason:unknown,reported:unknown):string {
   const fixed=fixedHostDetail(reason);
   return typeof reported==='string'&&reported.length<=256&&reported.startsWith(fixed)
     &&HOST_DETAIL_FACTS.test(reported.slice(fixed.length))?reported:fixed;
+}
+
+type QueuedAdmission={available_mb:number;floor_mb:number;charged_mb:number;allowance_mb:number;remaining_mb:number};
+const QUEUED_ADMISSION_KEYS=['available_mb','floor_mb','charged_mb','allowance_mb','remaining_mb'] as const;
+function parseQueuedAdmissionBody(value:unknown):QueuedAdmission|null{
+  if(typeof value!=='object'||value===null||Array.isArray(value))return null;
+  const record=value as Record<string,unknown>;
+  const out:Record<string,number>={};
+  for(const key of QUEUED_ADMISSION_KEYS){
+    const raw=record[key];
+    if(!Number.isSafeInteger(raw)||(raw as number)<0||(raw as number)>9999999)return null;
+    out[key]=raw as number;
+  }
+  return out as QueuedAdmission;
+}
+function formatQueuedAdmissionMessage(admission:QueuedAdmission):string{
+  return QUEUED_ADMISSION_KEYS.map(key=>`${key}=${admission[key as keyof QueuedAdmission]}`).join(' ');
+}
+function parseQueuedAdmission(message:unknown):QueuedAdmission|null{
+  if(typeof message!=='string'||!message||message.length>256)return null;
+  const parts=message.split(' ');
+  if(parts.length!==QUEUED_ADMISSION_KEYS.length)return null;
+  const out:Record<string,number>={};
+  for(let index=0;index<QUEUED_ADMISSION_KEYS.length;index++){
+    const key=QUEUED_ADMISSION_KEYS[index],token=parts[index];
+    if(!token.startsWith(key+'='))return null;
+    const raw=Number(token.slice(key.length+1));
+    if(!Number.isSafeInteger(raw)||raw<0||raw>9999999)return null;
+    out[key]=raw;
+  }
+  return out as QueuedAdmission;
+}
+function formatQueuedAdmissionDetail(admission:QueuedAdmission):string{
+  return `RAM headroom: ${admission.remaining_mb} MiB remaining (available ${admission.available_mb} MiB, floor ${admission.floor_mb} MiB, charged ${admission.charged_mb} MiB, allowance ${admission.allowance_mb} MiB)`;
 }
 
 function isJsonRecord(value: unknown): value is JsonRecord {
@@ -2974,15 +3008,17 @@ export class MachineDO {
     const shellAllowed = row ? await this.shellSessionAllowed(actor, row, 'session:read') : undefined;
     if (!row || (shellAllowed !== undefined ? !shellAllowed : !this.canSessionScope(actor, row, 'session:read'))) return error('session_not_found', 404);
     const events: JsonRecord[] = [];
-    const attention = this.db.one<{reason:string;operation_id:string|null;observed_at:number}>('SELECT reason,operation_id,observed_at FROM attention WHERE session_id=?', row.id);
+    const attention = this.db.one<{reason:string;operation_id:string|null;message_id:string|null;observed_at:number}>('SELECT reason,operation_id,message_id,observed_at FROM attention WHERE session_id=?', row.id);
     const diagnostic = attention ? this.hostStartDiagnostic(row, attention.reason) : null;
     if (attention) {
+      const queuedAdmission=attention.reason===HOST_LAUNCH_QUEUED_REASON?parseQueuedAdmission(attention.message_id):null;
       events.push({
         kind: 'attention',
         reason: closedHostReason(attention.reason),
         operation_id: attention.operation_id,
         observed_at: new Date(attention.observed_at).toISOString(),
         ...(diagnostic ?? {}),
+        ...(queuedAdmission?{admission:queuedAdmission,detail:formatQueuedAdmissionDetail(queuedAdmission)}:{}),
       });
     }
     const outbox = this.db.all<OutboxRow>("SELECT * FROM machine_outbox WHERE operation_id=? ORDER BY created_at ASC, id ASC LIMIT 20", row.operation_id);
@@ -3005,9 +3041,10 @@ export class MachineDO {
   private sessionView(row: SessionRow): JsonRecord {
     const launch=this.parse(row.launch_json) as JsonRecord;
     const picker=normalizeStartPickerEvidence(launch._hub_picker);
-    const attentionRow=this.db.one<{reason:string;operation_id:string|null;observed_at:number}>('SELECT reason,operation_id,observed_at FROM attention WHERE session_id=?',row.id);
+    const attentionRow=this.db.one<{reason:string;operation_id:string|null;message_id:string|null;observed_at:number}>('SELECT reason,operation_id,message_id,observed_at FROM attention WHERE session_id=?',row.id);
     const attention=attentionRow?{reason:attentionRow.reason,observed_at:attentionRow.observed_at}:undefined;
     const diagnostic=attention?this.hostStartDiagnostic(row,attention.reason):null;
+    const queuedAdmission=attentionRow?.reason===HOST_LAUNCH_QUEUED_REASON?parseQueuedAdmission(attentionRow.message_id):null;
     return {id:row.id,state:row.state,intake_id:row.intake_id,project_id:row.project_id,machine_id:row.machine_id,
       epoch:row.epoch,operation_id:row.operation_id,native_id:row.native_id,engine:launch.engine,model:launch.model,
       managed:true,host:row.machine_id,machine:row.machine_id,workspace:boundWorkspace(launch),requested_workspace:launch.workspace,
@@ -3023,18 +3060,20 @@ export class MachineDO {
       ...stopView(launch._hub_stop),
       interactive:launch.interactive,evidence:this.sessionEvidence(row),
       ...this.hostQueueView(row,attentionRow),
-      attention:attention?{...attention,reason:closedHostReason(attention.reason),...(diagnostic??{})}:null};
+      attention:attention?{...attention,reason:closedHostReason(attention.reason),...(diagnostic??{}),...(queuedAdmission?{admission:queuedAdmission,detail:formatQueuedAdmissionDetail(queuedAdmission)}:{})}:null};
   }
 
   /** A start waiting behind the host launch cap reads as queued on the host, not failed. */
-  private hostQueueView(row:SessionRow,attention:{reason:string;operation_id:string|null;observed_at:number}|undefined):JsonRecord{
+  private hostQueueView(row:SessionRow,attention:{reason:string;operation_id:string|null;message_id:string|null;observed_at:number}|undefined):JsonRecord{
     if(!['offered','claimed'].includes(row.state)||row.native_id!==null)return {};
     if(!attention||attention.reason!==HOST_LAUNCH_QUEUED_REASON||attention.operation_id!==row.operation_id)return {};
     const deadline=launchDeadline(row,attention);
     if(deadline<=Date.now())return {};
+    const admission=parseQueuedAdmission(attention.message_id);
     return {start_state:row.state==='offered'?'queued_on_host':'launching_after_host_queue',
       host_queue:{state:row.state==='offered'?'queued':'claimed',machine_id:row.machine_id,
-        last_reported_at:new Date(attention.observed_at).toISOString(),lease_until:new Date(deadline).toISOString()}};
+        last_reported_at:new Date(attention.observed_at).toISOString(),lease_until:new Date(deadline).toISOString(),
+        ...(admission?{admission,detail:formatQueuedAdmissionDetail(admission)}:{})}};
   }
 
   /** Host backpressure: the host holds this offer (or its RAM admission) until a launch slot frees. */
@@ -3049,16 +3088,18 @@ export class MachineDO {
     if(now>=cap)return;  // bounded: the ordinary launch timeout takes over
     const expires=row.state==='offered'?Math.max(row.offer_expires_at??0,Math.min(cap,now+HOST_LAUNCH_QUEUE_LEASE_MS)):null;
     const prior=this.db.one<{reason:string}>('SELECT reason FROM attention WHERE session_id=?',row.id);
+    const admission=parseQueuedAdmissionBody(body.admission);
+    const messageId=admission?formatQueuedAdmissionMessage(admission):null;
     this.db.transaction(this.ctx,()=>{
-      this.db.run('INSERT INTO attention(session_id,reason,operation_id,message_id,observed_at) VALUES(?,?,?,NULL,?) ON CONFLICT(session_id) DO UPDATE SET reason=excluded.reason,operation_id=excluded.operation_id,message_id=NULL,observed_at=excluded.observed_at',
-        row.id,HOST_LAUNCH_QUEUED_REASON,row.operation_id,now);
+      this.db.run('INSERT INTO attention(session_id,reason,operation_id,message_id,observed_at) VALUES(?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET reason=excluded.reason,operation_id=excluded.operation_id,message_id=excluded.message_id,observed_at=excluded.observed_at',
+        row.id,HOST_LAUNCH_QUEUED_REASON,row.operation_id,messageId,now);
       if(expires!==null)this.db.run("UPDATE sessions SET offer_expires_at=? WHERE id=? AND epoch=? AND state='offered'",expires,row.id,row.epoch);
     });
     await this.ensureDeadline(Math.min(cap,now+HOST_LAUNCH_QUEUE_LEASE_MS));
     await this.scheduleNext();
     if(prior?.reason!==HOST_LAUNCH_QUEUED_REASON)console.info('[hub2] HOST_LAUNCH_QUEUED',JSON.stringify({session_id:row.id,machine_id:row.machine_id,
       intake_id:row.intake_id,epoch:row.epoch,state:row.state,cause:typeof body.cause==='string'?body.cause.slice(0,40):null,
-      depth:Number.isSafeInteger(body.depth)?body.depth:null}));
+      depth:Number.isSafeInteger(body.depth)?body.depth:null,...(admission??{})}));
     try{socket.send(JSON.stringify({type:'offer_queued',session_id:row.id,epoch:row.epoch,...(expires!==null?{expires_at:expires}:{})}));}catch{}
   }
 

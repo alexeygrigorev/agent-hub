@@ -810,6 +810,32 @@ test('t4016u: a burst start the host reports as queued waits under its lease, re
  assert.equal((f.database.prepare('SELECT state FROM sessions WHERE id=?').get(capped) as any).state,'failed');
 });
 
+test('t4192u: host ram-headroom queue reports name the real admission headroom',async()=>{
+ const f=fixture(),frames:any[]=[],admin={'x-hub2-actor':JSON.stringify({id:'admin',kind:'operator',scopes:['operator:admin']})};
+ const socket={readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:'socket'}),send:(value:string)=>frames.push(JSON.parse(value))};
+ f.sockets.push(socket);
+ const session='ram-queued',epoch=await startOffered(f,session);
+ const created=Date.now()-150_000;
+ f.database.prepare('UPDATE sessions SET created_at=?,offer_expires_at=? WHERE id=?').run(created,created+120_000,session);f.clearCache();
+ const admission={available_mb:15600,floor_mb:10240,charged_mb:4500,allowance_mb:1500,remaining_mb:4100};
+ await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'offer_queued',session_id:session,epoch,operation_id:'op-'+session,depth:0,cause:'ram_headroom',admission}));
+ const view=(await (await f.call('/api/sessions/'+session,'GET',undefined,admin)).json() as any).session;
+ assert.equal(view.start_state,'queued_on_host');
+ assert.deepEqual(view.host_queue.admission,admission);
+ assert.ok(String(view.host_queue.detail).includes('4100 MiB remaining'));
+ assert.ok(String(view.host_queue.detail).includes('available 15600 MiB'));
+ assert.deepEqual(view.attention.admission,admission);
+ assert.ok(String(view.attention.detail).includes('charged 4500 MiB'));
+ const stored=f.database.prepare('SELECT message_id FROM attention WHERE session_id=?').get(session) as any;
+ assert.equal(stored.message_id,'available_mb=15600 floor_mb=10240 charged_mb=4500 allowance_mb=1500 remaining_mb=4100');
+ const bad='ram-bad',badEpoch=await startOffered(f,bad);
+ f.database.prepare('UPDATE sessions SET created_at=? WHERE id=?').run(created,bad);f.clearCache();
+ await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'offer_queued',session_id:bad,epoch:badEpoch,depth:0,cause:'ram_headroom',admission:{available_mb:-1}}));
+ const badView=(await (await f.call('/api/sessions/'+bad,'GET',undefined,admin)).json() as any).session;
+ assert.equal(badView.start_state,'queued_on_host');
+ assert.equal(badView.host_queue.admission,undefined);
+});
+
 test('claim timestamps cannot extend the original start deadline',async()=>{
  const f=fixture(),session='late-claim';await startClaimed(f,session,null);
  f.database.prepare('UPDATE sessions SET created_at=?,updated_at=? WHERE id=?').run(Date.now()-120_001,Date.now(),session);

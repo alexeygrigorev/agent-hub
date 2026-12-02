@@ -41,9 +41,15 @@ ADMISSION_BACKPRESSURE_SECONDS = 600
 ADMISSION_RETRY_SECONDS = 5
 
 
-def offer_queued_frame(session, epoch, operation, depth, cause):
-    return json.dumps({'type': 'offer_queued', 'session_id': session, 'epoch': epoch, 'operation_id': operation,
-                       'depth': depth, 'cause': cause}, sort_keys=True, separators=(',', ':'))
+def offer_queued_frame(session, epoch, operation, depth, cause, admission=None):
+    frame = {'type': 'offer_queued', 'session_id': session, 'epoch': epoch, 'operation_id': operation,
+             'depth': depth, 'cause': cause}
+    if isinstance(admission, dict):
+        facts = {key: admission[key] for key in _ADMISSION_FACT_KEYS
+                 if type(admission.get(key)) is int and 0 <= admission[key] <= 9999999}
+        if facts:
+            frame['admission'] = facts
+    return json.dumps(frame, sort_keys=True, separators=(',', ':'))
 _NATIVE_INVENTORY_START_LOCK = threading.Lock()
 _NATIVE_OBSERVATION_REPORT_LOCK = threading.Lock()
 _NATIVE_OBSERVATION_REPORT_LIMIT = 128
@@ -369,7 +375,33 @@ HOST_FAILURE_FACTS = {
     'reason': re.compile(r'[a-z][a-z_]{0,39}'),
     'status': re.compile(r'[a-z][a-z_]{0,39}'),
     'error_class': re.compile(r'(?:timeout|os_error|runtime_error|value_error|key_error|unclassified)'),
+    'available_mb': re.compile(r'[0-9]{1,7}'),
+    'floor_mb': re.compile(r'[0-9]{1,7}'),
+    'charged_mb': re.compile(r'[0-9]{1,7}'),
+    'allowance_mb': re.compile(r'[0-9]{1,7}'),
+    'remaining_mb': re.compile(r'[0-9]{1,7}'),
 }
+
+_ADMISSION_FACT_KEYS = ('available_mb', 'floor_mb', 'charged_mb', 'allowance_mb', 'remaining_mb')
+
+
+def parse_admission_facts(message):
+    """Closed admission headroom facts from a host_launch_queue_full message."""
+    facts = {}
+    if not isinstance(message, str):
+        return facts
+    parts = message.split(' ')
+    if not parts or parts[0] != 'host_launch_queue_full':
+        return facts
+    for token in parts[1:]:
+        key, sep, value = token.partition('=')
+        if not sep or key not in _ADMISSION_FACT_KEYS:
+            break
+        pattern = HOST_FAILURE_FACTS.get(key)
+        if pattern is None or not pattern.fullmatch(value):
+            break
+        facts[key] = int(value)
+    return {key: facts[key] for key in _ADMISSION_FACT_KEYS if key in facts}
 
 
 # Fixed JSON lines the managed engine bootstrap prints before it refuses to
@@ -460,7 +492,7 @@ def closed_host_failure(error, fallback="host_operation_failed"):
     reason = code if type(code) is str and code in HOST_FAILURE_DETAILS else fallback
     detail = HOST_FAILURE_DETAILS[reason]
     if reason == code and facts:
-        detail = f"{detail} ({' '.join(facts[:4])})"
+        detail = f"{detail} ({' '.join(facts[:5])})"
     elif reason == fallback == 'host_operation_failed':
         # Exception text is private (5d97ab95); the class from a closed set is not.
         kind = next((name for name, cls in (('timeout', (subprocess.TimeoutExpired, TimeoutError)), ('os_error', OSError),
@@ -1022,12 +1054,12 @@ class Bridge:
     def attempt_label(self, session, operation, epoch):
         return hashlib.sha256(canonical([self.machine_id, session, operation, epoch]).encode()).hexdigest()
 
-    def report_launch_queued(self, socket, offer, depth, cause):
+    def report_launch_queued(self, socket, offer, depth, cause, admission=None):
         """Tell the Hub this start is queued here (backpressure), so it leases it instead of failing it."""
         if socket is None or not isinstance(offer.get('session_id'), str) or type(offer.get('epoch')) is not int:
             return
         try:
-            socket.send(offer_queued_frame(offer['session_id'], offer['epoch'], offer.get('operation_id'), depth, cause))
+            socket.send(offer_queued_frame(offer['session_id'], offer['epoch'], offer.get('operation_id'), depth, cause, admission))
         except Exception:
             logging.getLogger(__name__).warning('Launch queue report not sent session=%s', offer.get('session_id'))
 
@@ -1035,20 +1067,32 @@ class Bridge:
         """RAM-headroom refusal during a burst is backpressure: wait, report queued, retry.
 
         Each retry is a complete fresh admission (a refusal commits nothing),
-        bounded by ADMISSION_BACKPRESSURE_SECONDS; then the refusal stands."""
+        bounded by ADMISSION_BACKPRESSURE_SECONDS; then the refusal stands.
+        Every queued report and the host log name the real headroom
+        (available/floor/charged/allowance/remaining MiB), not only the
+        generic ram_headroom cause."""
         deadline = time.monotonic() + self.admission_backpressure_seconds
         next_report = 0.0
         while True:
             try:
                 return self._admit_native_dispatch(operation, session, epoch, specification)
             except RuntimeError as error:
-                if str(error) != 'host_launch_queue_full' or time.monotonic() >= deadline:
+                message = str(error)
+                if not message.startswith('host_launch_queue_full') or time.monotonic() >= deadline:
                     raise
-            if time.monotonic() >= next_report:
-                logging.getLogger(__name__).info('Launch waiting for RAM headroom session=%s', session)
-                self.report_launch_queued(getattr(self, '_managed_socket', None),
-                                          {'session_id': session, 'epoch': epoch, 'operation_id': operation}, 0, 'ram_headroom')
-                next_report = time.monotonic() + LAUNCH_QUEUE_REPORT_SECONDS
+                facts = parse_admission_facts(message)
+                if time.monotonic() >= next_report:
+                    if facts:
+                        logging.getLogger(__name__).info(
+                            'Launch waiting for RAM headroom session=%s available_mb=%d floor_mb=%d charged_mb=%d allowance_mb=%d remaining_mb=%d',
+                            session, facts.get('available_mb', 0), facts.get('floor_mb', 0),
+                            facts.get('charged_mb', 0), facts.get('allowance_mb', 0), facts.get('remaining_mb', 0))
+                    else:
+                        logging.getLogger(__name__).info('Launch waiting for RAM headroom session=%s', session)
+                    self.report_launch_queued(getattr(self, '_managed_socket', None),
+                                              {'session_id': session, 'epoch': epoch, 'operation_id': operation}, 0, 'ram_headroom',
+                                              facts or None)
+                    next_report = time.monotonic() + LAUNCH_QUEUE_REPORT_SECONDS
             time.sleep(min(ADMISSION_RETRY_SECONDS, max(0.0, deadline - time.monotonic())))
 
     def _admit_native_dispatch(self, operation, session, epoch, specification=None):
