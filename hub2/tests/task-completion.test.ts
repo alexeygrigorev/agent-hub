@@ -59,8 +59,8 @@ function fixture(routes=candidates){
   const open=()=>{sql=new NodeSqlStorage(file);project=new ProjectDO({id:{toString:()=> 'PROJECTS/org/completion'},storage:new NodeDurableStorage(sql),
     blockConcurrencyWhile:(callback:any)=>Promise.resolve().then(callback)} as any,env);};
   open();
-  const call=(path:string,method='GET',body?:unknown,actor:object=admin)=>project.fetch(new Request('https://project.test'+path,{method,
-    headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},...(body===undefined?{}:{body:JSON.stringify(body)})}));
+  const call=(path:string,method='GET',body?:unknown,actor:object=admin,headers:Record<string,string>={})=>project.fetch(new Request('https://project.test'+path,{method,
+    headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor),...headers},...(body===undefined?{}:{body:JSON.stringify(body)})}));
   const db=()=>(project as any).db;
   return {call,reservations,mail,db,get project(){return project;},
     denyCapacity(n:number){capDenials=n;},failMail(n:number){mailFailures=n;},
@@ -131,9 +131,10 @@ test('a full deploy canary can archive its intake after native retirement and th
   const f=fixture();
   try{
     const key='canary-7c748976b23e-b1b9d9f19a01',prompt='Print the canary marker and wait.';
+    // The CLI's header survives forwarding and takes precedence over the create body key.
     const created=await f.call('/api/intakes?project=org/completion','POST',{
       key:key+':intake',title:'hub-canary-full-7c748976b23e-b1b9d9f19a01',text:prompt,acceptance_criteria:AC,
-    });
+    },admin,{'Idempotency-Key':key});
     assert.equal(created.status,201);
     const id=(await json(created)).intake.id;
     assert.equal((await start(f,id,key,{machine_id:'h1',purpose:'review',prompt})).status,201);
