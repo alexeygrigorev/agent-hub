@@ -1170,7 +1170,7 @@ class HostTests(unittest.TestCase):
             path.write_text(json.dumps(blocker), encoding='utf8')
             self.assertEqual(self.bridge._local_task_blocker({'workspace': self.root, 'session_id': session}), blocker)
             path.unlink()
-        (directory / ('blocker-' + session + '.json')).write_text(json.dumps(blocker), encoding='utf8')
+        (directory / ('blocker-' + session + '.json')).write_text(json.dumps(blocker), encoding='utf-16')
         self.native.process.update(phase='exited', exit={'code': 0}, containment_empty=True)
         self.bridge.reconcile()
         row = self.journal.db.execute("SELECT payload FROM outbox WHERE path LIKE '%/finish'").fetchone()

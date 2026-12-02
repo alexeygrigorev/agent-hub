@@ -1482,7 +1482,7 @@ class Bridge:
         for prefix in ('blocked-', 'blocker-'):
             path = directory / (prefix + session + '.json')
             try:
-                record = json.loads(private_fs.read_bytes(path, 8192, private=False).decode('utf-8-sig'))
+                record = json.loads(private_fs.read_bytes(path, 8192, private=False))
             except (OSError, ValueError, RecursionError):
                 continue
             if (not isinstance(record, dict) or record.get('kind') != 'task_blocked'
