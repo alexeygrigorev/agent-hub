@@ -325,3 +325,28 @@ test('ProjectDO integration: non-UI intake does not get Design AC and closes nor
     sql.close();
   }
 });
+
+test('ProjectDO integration: cancelled UI intake archives cleanly without screenshots', async () => {
+  const { sql, call } = makeFixture();
+  try {
+    const created = await call('/api/intakes?project=org/dataops', 'POST', {
+      key: 'cancel-ui-create',
+      title: 'Redesign old widget',
+      text: 'Redesign widget template.',
+      acceptance_criteria: ['Widget updated'],
+      ui: true,
+    });
+    assert.equal(created.status, 201);
+    const id = ((await created.json()) as any).intake.id;
+
+    const cancelled = await call(`/api/intakes/${id}`, 'POST', {
+      key: 'cancel-ui-archive',
+      status: 'cancelled',
+      reason: 'Dropped by requester',
+    });
+    assert.equal(cancelled.status, 200, await cancelled.clone().text());
+    assert.equal(((await cancelled.json()) as any).intake.status, 'archived');
+  } finally {
+    sql.close();
+  }
+});
