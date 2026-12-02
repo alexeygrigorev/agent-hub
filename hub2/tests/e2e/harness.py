@@ -280,9 +280,10 @@ def stale_heartbeat_host_copy(root):
                     ignore=shutil.ignore_patterns("__pycache__"))
     client = target / "agent_hub_host" / "client.py"
     text = client.read_text()
-    mutated = text.replace("capabilities=None, native_sessions=None):", "capabilities=None, resources=None):")
+    mutated = text.replace("capabilities=None, native_sessions=None, engine_health_checks=None):", "capabilities=None, resources=None):")
     mutated = mutated.replace('if native_sessions is not None:\n            body["native_sessions"] = native_sessions',
                               'if resources is not None:\n            body["resources"] = resources')
+    mutated = mutated.replace('if engine_health_checks:\n            body["engine_health_checks"] = engine_health_checks\n', '')
     assert mutated != text and "native_sessions" not in mutated, "heartbeat signature changed; update the mutation"
     client.write_text(mutated)
     return target
