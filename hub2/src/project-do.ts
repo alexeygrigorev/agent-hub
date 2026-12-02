@@ -1248,8 +1248,9 @@ export class ProjectDO {
       ? /^canary-([0-9a-f]{12}(?:-[0-9a-f]{12})?)$/.exec(key)?.[1] : undefined;
     const startCanary = canaryRun !== undefined
       && (intake.title === `hub-canary-full-${canaryRun}` || intake.title === `hub-canary-shell-${canaryRun}`)
-      && !!this.db.one("SELECT 1 FROM idempotency WHERE scope='intake:create' AND request_key=? AND json_extract(response_json,'$.id')=?",
-        key+':intake', intakeId);
+      // The CLI's Idempotency-Key header overrides the generated create body key.
+      && !!this.db.one("SELECT 1 FROM idempotency WHERE scope='intake:create' AND request_key IN (?,?) AND json_extract(response_json,'$.id')=?",
+        key, key+':intake', intakeId);
     const completionControlled = route.engine.toLowerCase() !== 'shell' && !intake.schedule_id && !startCanary;
     const orchestrator = isOrchestratorLaunch({ interactive, with_goal: withGoal, purpose, engine: route.engine })
       && (hasScope(actor, 'operator:admin')
