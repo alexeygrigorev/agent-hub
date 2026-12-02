@@ -10,7 +10,7 @@ permissions:
   contents: read
 jobs:
   validate:
-    runs-on: [self-hosted, contabo]
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_MODE == 'contabo' && '["self-hosted","contabo"]' || '["ubuntu-24.04"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
