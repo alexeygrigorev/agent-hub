@@ -51,10 +51,12 @@ ADMISSION_WINDOW_SECONDS = 30
 # OS evidence: exact bound native UUID from a fresh private raw census, live
 # worker, running phase/state, a workload pid whose kernel birth (Linux
 # /proc starttime versus btime; Windows GetProcessTimes creation time) matches
-# the observed birth within tolerance, and a cwd bound to the exact workspace.
-# Every step revalidates at the final transaction boundary right before the
-# physical sample; any absent/malformed/mismatched proof keeps the full
-# conservative allowance. Historical rows and release timestamps never credit.
+# the observed birth within tolerance, and a cwd bound to the exact workspace
+# (Linux; Windows binds by kernel birth plus liveness because it has no
+# /proc environ anchor). Every step revalidates at the final transaction
+# boundary right before the physical sample; any absent/malformed/mismatched
+# proof keeps the full conservative allowance. Historical rows and release
+# timestamps never credit.
 MATURE_RESIDENT_AGE_MS = 300_000
 MATURE_BIRTH_TOLERANCE_MS = 5_000
 MAX_INFLIGHT_ROWS = 1000
@@ -548,17 +550,18 @@ def _mature_resident(row, residents, credited, now_ms, read=None):
 
     Requires the exact bound native UUID in the fresh private observation,
     matching tag/workspace, and a workload pid whose kernel birth matches the
-    observed birth within the fixed tolerance and whose kernel cwd resolves
-    to the exact bound workspace (Linux; Windows proves kernel birth and
-    conservatively holds when cwd/process proof is unavailable). The first
-    kernel birth read binds the OS process incarnation witness; every later
-    proof step (cwd, exact unique session stamp, liveness) runs only after
-    it, and the kernel birth is re-read at the very end: credit survives
-    only when the final read names the EXACT same incarnation (strict
-    equality, no tolerance), so a pid that exits and is reused after the
-    witness read withdraws the credit. Each census row credits at most one
-    reservation. Any absent, malformed or mismatched step keeps the full
-    conservative allowance; missing proof never becomes zero."""
+    observed birth within the fixed tolerance (Linux additionally requires the
+    kernel cwd to resolve to the exact bound workspace and the workload
+    environment to carry exactly one APLEXER_SESSION_ID entry equal to the
+    bound native UUID; Windows has no /proc environ anchor and binds by birth
+    plus liveness instead). The first kernel birth read binds the OS process
+    incarnation witness; every later proof step runs only after it, and the
+    kernel birth is re-read at the very end: credit survives only when the
+    final read names the EXACT same incarnation (strict equality, no
+    tolerance), so a pid that exits and is reused after the witness read
+    withdraws the credit. Each census row credits at most one reservation.
+    Any absent, malformed or mismatched step keeps the full conservative
+    allowance; missing proof never becomes zero."""
     native_id = row['native_id']
     if not isinstance(native_id, str) or not _UUID_RE.fullmatch(native_id):
         return False
@@ -575,7 +578,17 @@ def _mature_resident(row, residents, credited, now_ms, read=None):
     witness_birth = _process_birth_ms(pid, read=read)
     if not isinstance(witness_birth, int) or abs(witness_birth - birth) > MATURE_BIRTH_TOLERANCE_MS:
         return False
-    if (not _process_cwd_is_bound(pid, row['workspace'])
+    if sys.platform == 'win32':
+        # Windows has no /proc environ anchor for the exact session stamp,
+        # so the incarnation binds by kernel birth plus liveness: the witness
+        # birth already matches the observed birth within tolerance, the cwd
+        # seam re-proves birth presence, liveness revalidates at this final
+        # boundary, and the exact re-read below still withdraws credit on pid
+        # reuse. Linux keeps the stricter cwd plus exact session-stamp proof.
+        if (not _process_cwd_is_bound(pid, row['workspace'])
+                or _process_alive(pid) is not True):
+            return False
+    elif (not _process_cwd_is_bound(pid, row['workspace'])
             or not _process_session_binding(pid, native_id)
             or _process_alive(pid) is not True):
         return False
@@ -627,6 +640,34 @@ def _validated_reservation_allowance(reservation, attempt_label):
     if not _reservation_record_valid(reservation, attempt_label):
         return DEFAULT_ALLOWANCE_BYTES
     return reservation['allowance_bytes']
+
+
+def _to_mb(value):
+    """Whole MiB for closed admission facts; negative remaining clamps to 0."""
+    if not isinstance(value, int):
+        return 0
+    return max(0, value // (1024 * 1024))
+
+
+def admission_facts(available, floor, charged, allowance):
+    """Closed numeric facts for a host_launch_queue_full refusal.
+
+    All values are whole MiB with fixed shapes, so the host log and the Hub
+    session detail can name the real headroom (remaining, floor, charged)
+    without forwarding paths or stderr. Remaining is available minus the new
+    attempt's total need, clamped to zero for the closed fact shape."""
+    remaining = available - (charged + allowance)
+    return {'available_mb': _to_mb(available), 'floor_mb': _to_mb(floor),
+            'charged_mb': _to_mb(charged), 'allowance_mb': _to_mb(allowance),
+            'remaining_mb': _to_mb(remaining)}
+
+
+def admission_refusal(available, floor, charged, allowance):
+    """Typed refusal carrying the closed admission headroom facts."""
+    facts = admission_facts(available, floor, charged, allowance)
+    return RuntimeError('host_launch_queue_full available_mb=%d floor_mb=%d charged_mb=%d allowance_mb=%d remaining_mb=%d'
+                        % (facts['available_mb'], facts['floor_mb'], facts['charged_mb'],
+                           facts['allowance_mb'], facts['remaining_mb']))
 
 
 def _uncovered_charges(db, observation, exclude_operation, now_ms, attempt_label=None):
@@ -822,7 +863,7 @@ def admit_dispatch(bridge, operation, session, epoch, caps, census=None, sample=
             raise _unqualified()
         available = sampler(deadline)  # the physical sample is always taken last
         if available - (charged + allowance) < floor:
-            raise RuntimeError('host_launch_queue_full')
+            raise admission_refusal(available, floor, charged, allowance)
         check_disk_floor(
             getattr(getattr(bridge, 'launcher', None), 'config', None),
             row['workspace'],

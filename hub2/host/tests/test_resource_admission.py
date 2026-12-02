@@ -998,3 +998,55 @@ class ReservedFloorConfigTests(unittest.TestCase):
         for bad in (0, -1, True, '256', 256.0, 10 * 1024 + 1):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 resource_admission.reserved_floor_bytes({'reserved_floor_mb': bad})
+
+
+class AdmissionFactsTests(unittest.TestCase):
+    def test_facts_are_whole_closed_mib(self):
+        facts = resource_admission.admission_facts(15 * 1024**3, 10 * 1024**3, 0, 1500 * 1024 * 1024)
+        self.assertEqual(facts, {'available_mb': 15360, 'floor_mb': 10240, 'charged_mb': 0,
+                                 'allowance_mb': 1500, 'remaining_mb': 13860})
+        # Negative remaining clamps to zero for the closed fact shape.
+        facts = resource_admission.admission_facts(0, 10 * 1024**3, 1500 * 1024 * 1024, 1500 * 1024 * 1024)
+        self.assertEqual(facts['remaining_mb'], 0)
+
+    def test_refusal_carries_the_real_headroom(self):
+        error = resource_admission.admission_refusal(15 * 1024**3, 10 * 1024**3, 0, 1500 * 1024 * 1024)
+        self.assertIsInstance(error, RuntimeError)
+        self.assertTrue(str(error).startswith('host_launch_queue_full available_mb=15360'))
+        self.assertIn('floor_mb=10240', str(error))
+        self.assertIn('charged_mb=0', str(error))
+        self.assertIn('remaining_mb=13860', str(error))
+
+    def test_windows_mature_resident_credits_without_session_stamp(self):
+        # DESKTOP-FP4OP26: Windows has no /proc environ anchor, so the mature
+        # credit binds by kernel birth plus liveness instead of the exact
+        # APLEXER_SESSION_ID stamp. A recycled pid with a different birth
+        # still keeps its full charge.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        journal = Journal(Path(temp.name) / 'journal.sqlite')
+        self.addCleanup(journal.db.close)
+        now = int(time.time() * 1000)
+        native = '1b2f9c3e-4d5a-46b7-8c9d-0e1f2a3b4c5d'
+        with journal.db as db:
+            db.execute('INSERT INTO launches(operation_id,session_id,epoch,digest,workspace,tag,native_id,state,'
+                       'interactive,runtime_deadline,native_dispatch_started,legacy_failure_json) '
+                       'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                       ('operation-1', 'session-1', 1, 'digest', '/owned', 'task-hub2-session-1', native,
+                        'running', 0, None, 1, None))
+            db.execute('INSERT INTO resource_reservations(operation_id,session_id,epoch,digest,attempt,'
+                       'native_id,allowance_bytes,updated_at_ms) VALUES(?,?,?,?,?,?,?,?)',
+                       ('operation-1', 'session-1', 1, 'digest', 'attempt', native, ALLOWANCE, now))
+        birth = now - 400_000
+        rows = (resident(native, pid=5500, birth_ms=birth),)
+        census = (rows, time.monotonic())
+        with patch.object(resource_admission.sys, 'platform', 'win32'):
+            with patch.object(resource_admission, '_process_birth_ms', side_effect=[birth, birth, birth]):
+                with patch.object(resource_admission, '_process_alive', return_value=True):
+                    charges = resource_admission._uncovered_charges(journal.db, census, 'operation-new', now)
+        self.assertEqual(charges, 0)
+        with patch.object(resource_admission.sys, 'platform', 'win32'):
+            with patch.object(resource_admission, '_process_birth_ms', side_effect=[birth, birth, birth + 400_000]):
+                with patch.object(resource_admission, '_process_alive', return_value=True):
+                    charges = resource_admission._uncovered_charges(journal.db, census, 'operation-new', now)
+        self.assertEqual(charges, ALLOWANCE)
