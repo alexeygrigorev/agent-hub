@@ -168,7 +168,7 @@ def main(args):
                      goal_registration=actual_goal, central_sdk_fingerprint_match=True, native_worker_cli_read=True,
                      first_action_verified=True, interactive_verified=True, effort_verified=True)
         proof['stages'].append('public_project_host_central_native_goal_and_worker_read')
-        operator.request('POST', '/api/sessions/' + session + '/commands', {'key': 'stop-' + suffix, 'kind': 'stop'})
+        operator.request('POST', '/api/sessions/' + session + '/commands', {'key': 'stop-' + suffix, 'kind': 'stop', 'reason': 'e2e cleanup'})
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             fleet = operator.request('GET', '/api/fleet')

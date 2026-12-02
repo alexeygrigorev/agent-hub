@@ -26,12 +26,12 @@ try:
  x=call('sessions','capture',session,'--max-bytes','4096','--key',key+'-capture','--wait','--timeout',str(a.timeout),'--interval','1')
  assert x['command_wait']['state']=='acked'
  print(json.dumps({'step':'capture','state':'acked','characters':len(x['command_wait']['ack'].get('capture',''))}),flush=True)
- x=call('sessions','stop',session,'--key',key+'-stop','--wait','--timeout',str(a.timeout),'--interval','1')
+ x=call('sessions','stop',session,'--key',key+'-stop','--reason','smoke test cleanup','--wait','--timeout',str(a.timeout),'--interval','1')
  assert x['stop_wait']['state']=='stopped';stopped=True
  print(json.dumps({'step':'stop','state':'stopped'}),flush=True)
 except Exception as error:
  print('Session smoke failed: '+type(error).__name__,file=sys.stderr)
  if session and not stopped:
-  try:call('sessions','stop',session,'--key',key+'-cleanup','--wait','--timeout',str(a.timeout),'--interval','1')
+  try:call('sessions','stop',session,'--key',key+'-cleanup','--reason','smoke test cleanup','--wait','--timeout',str(a.timeout),'--interval','1')
   except Exception:print('Owned session needs reconciliation: '+session,file=sys.stderr)
  sys.exit(1)

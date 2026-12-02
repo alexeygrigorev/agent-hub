@@ -50,6 +50,6 @@ try:
  final=m.wait_for(show,lambda r:r.get('state')=='stopped',600);proof['final_mcp']=final;proof['final_cli']=cli('show',sid);assert proof['final_cli']['state']=='stopped';proof['passed']=True;print('PASS: both CLI and MCP start/send/capture/confirmed stop of one owned session')
 finally:
  if sid and not proof['passed']:
-  try:proof['cleanup_stop']=client.call('sessions_stop',{'id':sid,'payload':{'key':keys['stop']}},allow_error=True)
+  try:proof['cleanup_stop']=client.call('sessions_stop',{'id':sid,'payload':{'key':keys['stop'],'reason':'live test cleanup'}},allow_error=True)
   except Exception:proof['cleanup_stop']='reconciliation_required'
  proof['finished_at']=time.time();save()

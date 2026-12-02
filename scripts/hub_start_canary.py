@@ -3880,7 +3880,7 @@ class Canary(PhysicalAdmission):
     def stop_session_with_output(self, session_id, key, deadline):
         return self.run(
             [
-                *self.hub, "sessions", "stop", session_id, "--key", key,
+                *self.hub, "sessions", "stop", session_id, "--key", key, "--reason", "canary cleanup",
                 "--wait", "--timeout", str(max(1, int(self.stop_timeout))), "--interval", "1",
             ],
             deadline=deadline,

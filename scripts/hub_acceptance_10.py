@@ -1534,7 +1534,7 @@ def _pending_completion_reason(intake_row):
 def _stop_single_session(r, sid, known_native, stop_key, deadline, clock, sleep):
     """Issue standard Hub STOP with stable key even if native_id is NULL; confirm stop + native absence."""
     wait_s = max(1, min(int(left(clock, deadline, 30)), 30))
-    r.json('hub', ['sessions', 'stop', sid, '--key', stop_key, '--wait', '--timeout', str(wait_s)],
+    r.json('hub', ['sessions', 'stop', sid, '--key', stop_key, '--reason', 'acceptance harness cleanup', '--wait', '--timeout', str(wait_s)],
            left(clock, deadline, 35))
     sess = session_of(r.json('hub', ['sessions', 'show', sid, '--json'], left(clock, deadline, 20)), sid)
     if sess.get('state') != 'stopped':

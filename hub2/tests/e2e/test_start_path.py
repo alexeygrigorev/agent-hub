@@ -171,7 +171,7 @@ def test_model_less_start_list_show_capture_stop(hub):
     assert capture.returncode == 0, (capture.stdout[-2000:], capture.stderr[-2000:])
     assert "STUB-CODEX-OK model=" + MODEL in capture.stdout, capture.stdout[-2000:]
 
-    stop = hub.cli.run("sessions", "stop", session_id, "--timeout", str(STOP_DEADLINE_S))
+    stop = hub.cli.run("sessions", "stop", session_id, "--reason", "e2e cleanup", "--timeout", str(STOP_DEADLINE_S))
     assert stop.returncode == 0, (stop.stdout[-2000:], stop.stderr[-2000:])
     assert stop.elapsed < STOP_DEADLINE_S + 10, stop.elapsed
     stopped = hub.wait_state(session_id, {"stopped", "failed", "completed-awaiting-review", "done", "exited"},
@@ -247,7 +247,7 @@ def test_free_shell_start_runs_literal_command(hub):
     capture = hub.cli.run("sessions", "capture", session_id, "--timeout", "60")
     assert capture.returncode == 0, (capture.stdout[-2000:], capture.stderr[-2000:])
     assert "CANARY-OK" in capture.stdout, capture.stdout[-2000:]
-    stop = hub.cli.run("sessions", "stop", session_id, "--timeout", str(STOP_DEADLINE_S))
+    stop = hub.cli.run("sessions", "stop", session_id, "--reason", "e2e cleanup", "--timeout", str(STOP_DEADLINE_S))
     assert stop.returncode == 0, (stop.stdout[-2000:], stop.stderr[-2000:])
     assert hub.wait_state(session_id, {"stopped", "failed"}, STOP_DEADLINE_S)["state"] == "stopped"
     assert hub.native_row(session_id) is None, hub.host.native_rows()
@@ -340,7 +340,7 @@ def test_server_restart_mid_session_host_reconnects(hub):
     assert row["state"] == "running", row
     listed = hub.cli.json("sessions", "list", "--json")
     assert any(s.get("id") == session_id for s in listed["sessions"]), listed
-    stop = hub.cli.run("sessions", "stop", session_id, "--timeout", str(STOP_DEADLINE_S))
+    stop = hub.cli.run("sessions", "stop", session_id, "--reason", "e2e cleanup", "--timeout", str(STOP_DEADLINE_S))
     assert stop.returncode == 0, (stop.stdout[-2000:], stop.stderr[-2000:])
     assert hub.wait_state(session_id, {"stopped", "failed"}, STOP_DEADLINE_S)["state"] == "stopped"
 
@@ -492,7 +492,7 @@ def test_interactive_shell_e2e_grant_start_send_capture_retain_var_revoke_stop(h
                             "--engine", "shell", "--interactive", "--key", new_key())
     session_id2 = started2["id"]
     assert started2.get("state") == "running", started2
-    stopped2 = hub.cli.json("sessions", "stop", session_id2, "--timeout", str(STOP_DEADLINE_S))
+    stopped2 = hub.cli.json("sessions", "stop", session_id2, "--reason", "e2e cleanup", "--timeout", str(STOP_DEADLINE_S))
     assert stopped2["stop_wait"].get("state") == "stopped" or stopped2["stop_wait"].get("stop_confirmed") is True, stopped2
     assert hub.native_row(session_id2) is None, hub.host.native_rows()
 

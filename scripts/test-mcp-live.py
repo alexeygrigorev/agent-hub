@@ -169,7 +169,7 @@ def main():
         if session_id and not evidence.get('passed'):
             # Only this invocation's newly created id is eligible for cleanup.
             try:
-                evidence['cleanup_stop'] = client.call('sessions_stop', {'id': session_id, 'payload': {'key': evidence['keys']['stop']}}, allow_error=True)
+                evidence['cleanup_stop'] = client.call('sessions_stop', {'id': session_id, 'payload': {'key': evidence['keys']['stop'], 'reason': 'live test cleanup'}}, allow_error=True)
             except Exception:
                 evidence['cleanup_stop'] = {'error': 'reconciliation_required'}
         evidence['finished_at'] = time.time()

@@ -32,7 +32,7 @@ tool('sessions_show', 'GET', '/api/sessions/{id}', 'Session binding and observed
 tool('sessions_commands', 'GET', '/api/sessions/{id}/commands', 'Read command results; recorded/transported is not acknowledged execution.', ['sessions commands']);
 for (const action of ['send', 'capture', 'stop']) tool(`sessions_${action}`, 'POST', `/api/sessions/{id}/${action}`,
   action === 'capture' ? 'Queue a sanitized capture; payload: key, max_bytes, screen. Poll sessions_commands for the result.' :
-  `DESTRUCTIVE: queue ${action}; payload: key${action === 'send' ? ', body' : ''}. Never infer completion from enqueue; poll sessions_commands.`, [`sessions ${action}`]);
+  `DESTRUCTIVE: queue ${action}; payload: key${action === 'send' ? ', body' : action === 'stop' ? ', reason (required when the session shows recent work: the default is to fix the cause, not to stop it)' : ''}. Never infer completion from enqueue; poll sessions_commands.`, [`sessions ${action}`]);
 tool('sessions_cancel', 'POST', '/api/sessions/{id}/cancel', 'Cancel owned held/queued/unclaimed offered intent before start authorization. payload key (reuse). no_native_start means cancelled, not confirmed native stop.', ['sessions cancel']);
 tool('sessions_protect', 'POST', '/api/sessions/{id}/protect', 'Permanently protect owned session from automated cleanup; exact current owner credential family required. payload key. No unprotect/native effect.', ['sessions protect']);
 tool('sessions_wake', 'POST', '/api/sessions/{id}/wake', 'Durable verified-send wake. Payload: key, at (ISO or now), prompt. Future wake suppresses stall recovery; missing ack after 10m opens attention and intake note. Read history via sessions_show.', ['sessions wake']);
