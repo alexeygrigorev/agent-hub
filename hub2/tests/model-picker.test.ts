@@ -1223,7 +1223,33 @@ test('intake 62ccfa1e: an engine that failed its preflight check on a machine is
  assert(pinned.diagnostics.advisories?.some(row=>row.reason==='engine_unhealthy'));
  env.MACHINES=view([{...failed,until:Date.now()-1}]);
  const lapsed=await pickModelRouteDetailed(env,{interactive:false},()=>0);
- assert.equal(lapsed.diagnostics.excluded.some(row=>row.reason==='engine_unhealthy'),false,'an expired hold restores the engine');
+ assert.equal(lapsed.diagnostics.excluded.some(row=>row.reason==='engine_unhealthy'),false,'an expired legacy hold restores the engine');
+ // AC3: a gated entry stays active even hours after failed_at, until cleared by a real check.
+ env.MACHINES=view([{engine:'go',reason:'engine_auth_check_unavailable',detail:'step=model_list failure=invalid_response',session_id:'s',failed_at:Date.now()-6*3600_000,gated:true}]);
+ for(const draw of [0,0.5,0.99]){
+  const picked=await pickModelRouteDetailed(env,{interactive:false,machine_id:'h1'},()=>draw);
+  assert.equal(picked.route.engine,'claude','gated engine stays excluded past 30 minutes');
+  assert.deepEqual(picked.diagnostics.excluded.filter(row=>row.reason==='engine_unhealthy').map(row=>row.policy_id),['go-muse']);
+ }
+});
+
+test('intake f488c75c AC7: go-orin is routable above its 25% assistant reserve and fails closed at or below it',async()=>{
+ const goOrinPolicy=[
+  {id:'go-orin-muse',engine:'go',model:'opencode-go/muse-spark-1.3-contributor',account_id:'go-orin',weight:1,capabilities:[],enabled:true},
+  {id:'claude-sonnet-medium',engine:'claude',model:'sonnet',effort:'medium',account_id:'claude',weight:1,capabilities:['effort'],enabled:true},
+ ];
+ // At 25% remaining (at reserve floor): hard-excluded with assistant_reserve.
+ const atReserve=poolEnv({'go-orin':true,claude:true},{'go-orin':25,claude:80},['claude','go'],goOrinPolicy);
+ const pickedAt=await pickModelRouteDetailed(atReserve,{interactive:false},()=>0);
+ assert.equal(pickedAt.route.engine,'claude');
+ assert.deepEqual(pickedAt.diagnostics.excluded.filter(r=>r.account_id==='go-orin').map(r=>r.reason),['assistant_reserve']);
+ // Explicit engine:'go' also fails closed when go-orin is at or below reserve.
+ await assert.rejects(()=>pickModelRouteDetailed(atReserve,{interactive:false,engine:'go'},()=>0),(err:any)=>err?.code==='model_policy_unavailable');
+ // Above 25% (e.g. 60%): go-orin is eligible and weighted by surplus above reserve (60-25=35).
+ const aboveReserve=poolEnv({'go-orin':true,claude:true},{'go-orin':60,claude:80},['claude','go'],goOrinPolicy);
+ const pickedAbove=await pickModelRouteDetailed(aboveReserve,{interactive:false,engine:'go'},()=>0);
+ assert.equal(pickedAbove.route.account_id,'go-orin');
+ assert.equal(pickedAbove.route.policy_id,'go-orin-muse');
 });
 
 test('intake d3258fcc: claude engine_auth_expired routes around claude and refuses explicit opus/sonnet starts',async()=>{

@@ -1544,6 +1544,15 @@ class NativeLauncher:
             # Central-home sanitization removes CODEX_*; carry only the verified
             # path so the gated profile execution resolves the same wrapper.
             child_env["CODEX_LAUNCH_WRAPPER"] = codex_wrapper
+        if provider == "go" and not specification.get("provider_home"):
+            from . import opencode_accounts
+            go_account = specification.get("account_id") or "shared-go"
+            go_cfg = opencode_accounts.resolve_go_account_auth(self.config, go_account)
+            if go_cfg is not None:
+                child_env["AGENT_HUB_OPENCODE_AUTH"] = json.dumps(go_cfg, sort_keys=True)
+                child_env["AGENT_HUB_GO_ACCOUNT"] = go_account
+            elif go_account != "shared-go":
+                raise RuntimeError("engine_auth_expired")
         if provider == "zai":
             # Fixed per-attempt metadata diagnostics only. Trusted child values
             # and a managed profile's existing explicit env retain precedence.

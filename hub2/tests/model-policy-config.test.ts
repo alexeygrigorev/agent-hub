@@ -85,7 +85,9 @@ test('the Hub policy validator accepts the committed pool and rejects banned can
   assert.deepEqual(zaiRoutes.map(c => [c.id, c.engine, c.model, c.account_id]),
     [['glm-flash-zcodex', 'zcodex', 'glm-5.4', 'zai-central']],
     'the committed policy carries exactly the GLM 5.4 zcodex route');
-  assert.equal(modelPolicyCandidateViolation(route({id: 'opencode-go', engine: 'opencode', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'go-orin'})), 'go_orin_picker_route_forbidden');
+  assert.equal(modelPolicyCandidateViolation(route({id: 'go-orin-muse', engine: 'go', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'go-orin'})), null);
+  assert.equal(modelPolicyCandidateViolation(route({id: 'opencode-go', engine: 'opencode', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'go-orin'})), null);
+  assert.equal(modelPolicyCandidateViolation(route({id: 'go-orin-claude', engine: 'claude', model: 'sonnet', effort: 'medium', account_id: 'go-orin'})), 'go_orin_picker_route_forbidden');
   assert.equal(modelPolicyCandidateViolation(route({id: 'go-orin', engine: 'opencode', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'shared-go'})), 'go_orin_picker_route_forbidden');
   assert.equal(modelPolicyCandidateViolation(route({id: 'opencode-go', engine: 'go-orin', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'shared-go'})), 'go_orin_picker_route_forbidden');
   assert.equal(modelPolicyCandidateViolation(route({engine: 'claude', model: 'haiku', effort: 'medium'})), 'haiku_picker_route_forbidden');

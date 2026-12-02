@@ -1203,7 +1203,7 @@ def load_settings(path=None):
         if path.stat().st_size > 65536:
             raise ValueError("Subscription configuration exceeds 64 KiB")
         data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or set(data) - {"version", "subscriptions", "workspaces", "workspace_roots", "launcher", "aplexer_bin", "capabilities", "max_agents", "cleanup_roots", "native_start_argv", "role_consumer", "role_config", "journal_dir", "git", "git_identity", "opencode_auth", "host_load_factor", "disabled_engines", "disabled_accounts", "repo_worktree_root", "repos"} or data.get("version") != 1:
+    if not isinstance(data, dict) or set(data) - {"version", "subscriptions", "workspaces", "workspace_roots", "launcher", "aplexer_bin", "capabilities", "max_agents", "cleanup_roots", "native_start_argv", "role_consumer", "role_config", "journal_dir", "git", "git_identity", "opencode_auth", "opencode_auth_accounts", "host_load_factor", "disabled_engines", "disabled_accounts", "repo_worktree_root", "repos"} or data.get("version") != 1:
         raise ValueError("Invalid subscription configuration")
     if 'repos' in data:
         repos_config = data['repos']
@@ -1243,6 +1243,28 @@ def load_settings(path=None):
             from .opencode_auth import validate
             default_cfg = json.loads(provisioning.opencode_device_default_path().read_text(encoding='utf-8'))
             data['opencode_auth'] = validate(default_cfg)
+        except (OSError, ValueError, TypeError, ImportError):
+            pass
+    if 'opencode_auth_accounts' in data:
+        from .opencode_auth import validate_accounts
+        data['opencode_auth_accounts'] = validate_accounts(data['opencode_auth_accounts'])
+    if is_default_subscriptions:
+        try:
+            from . import provisioning
+            from .opencode_auth import GO_ACCOUNTS, validate, validate_accounts
+            discovered = dict(data.get('opencode_auth_accounts') or {})
+            for acct in GO_ACCOUNTS:
+                if acct in discovered:
+                    continue
+                acct_path = provisioning.opencode_device_account_path(acct)
+                try:
+                    raw_cfg = json.loads(acct_path.read_text(encoding='utf-8'))
+                    candidate = dict(discovered, **{acct: validate(raw_cfg)})
+                    discovered = validate_accounts(candidate)
+                except (OSError, ValueError, TypeError):
+                    continue
+            if discovered:
+                data['opencode_auth_accounts'] = discovered
         except (OSError, ValueError, TypeError, ImportError):
             pass
     git_conf = data.get("git") if "git" in data else data.get("git_identity")

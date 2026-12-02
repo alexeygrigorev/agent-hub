@@ -170,10 +170,12 @@ class Client:
             self.request('POST', '/api/machines/' + machine_id + '/native-inventory', chunk,
                          timeout=min(5, remaining))
 
-    def heartbeat(self, labels, engines=None, capabilities=None, native_sessions=None):
+    def heartbeat(self, labels, engines=None, capabilities=None, native_sessions=None, engine_health_checks=None):
         body = {"os": platform.system().lower(),
                 "arch": platform.machine().lower(), "labels": labels,
                 "engines": engines or [], "capabilities": capabilities or []}
         if native_sessions is not None:
             body["native_sessions"] = native_sessions
+        if engine_health_checks:
+            body["engine_health_checks"] = engine_health_checks
         return self.request("POST", "/api/heartbeat", body)

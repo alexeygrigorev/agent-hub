@@ -68,15 +68,25 @@ class EnginePreflightRefusalTest(unittest.TestCase):
                          + ' (step=model_list failure=model_unavailable)')
         self.assertEqual(self.bridge._engine_preflight_details['sess-1'], frame['detail'])
 
-    def test_bootstrap_refusal_withdraws_go_from_placement_for_a_bounded_time(self):
-        # Intake 4b6f6d3f AC3: the go engine is marked unavailable for placement
-        # instead of failing every following start on this host.
+    def test_bootstrap_refusal_gates_go_until_a_real_health_check_passes(self):
+        # Intake f488c75c AC3: go stays gated past 30 minutes until a real check passes.
         self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge), set())
         self.refusal(CHECK)
         self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge), {'go'})
         since = self.bridge._engine_preflight_holds['go']
-        self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge, since + agent.ENGINE_PREFLIGHT_HOLD_S - 1), {'go'})
-        self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge, since + agent.ENGINE_PREFLIGHT_HOLD_S), set())
+        self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge, since + agent.ENGINE_PREFLIGHT_HOLD_S * 4), {'go'})
+        # Failing probe keeps it gated.
+        self.bridge.preflight_held_engines = lambda now=None: agent.Bridge.preflight_held_engines(self.bridge, now)
+        self.bridge.probe_engine_health = lambda engine: (False, 'model_unavailable')
+        cleared = agent.Bridge.check_held_engines_once(self.bridge, now=since + agent.ENGINE_PREFLIGHT_PROBE_INTERVAL_S, wall_now_ms=1_800_000_000_000)
+        self.assertEqual(cleared, [])
+        self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge), {'go'})
+        # Passing probe clears the gate and records engine_health_checks for Hub.
+        self.bridge.probe_engine_health = lambda engine: (True, None)
+        cleared = agent.Bridge.check_held_engines_once(self.bridge, now=since + agent.ENGINE_PREFLIGHT_PROBE_INTERVAL_S * 2, wall_now_ms=1_800_000_600_000)
+        self.assertEqual(cleared, ['go'])
+        self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge), set())
+        self.assertEqual(self.bridge._engine_health_passed['go'], {'ok': True, 'checked_at': 1_800_000_600_000})
 
     def test_claude_banner_does_not_hold_the_go_engine(self):
         self.refusal('Not logged in · Please run /login\n')

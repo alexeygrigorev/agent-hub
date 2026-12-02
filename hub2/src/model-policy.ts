@@ -62,7 +62,12 @@ export function modelPolicyCandidateViolation(candidate: ModelPolicyRoute): stri
     || account === 'zai-central' && engine !== 'zai' && engine !== 'zcodex'
     || (engine === 'zai' || engine === 'zcodex') && account !== 'zai-central')
     return 'zai_picker_route_forbidden';
-  if (account === 'go-orin' || engine === 'go-orin' || /\bgo-orin\b/i.test(id))
+  // go-orin is routable on the go/opencode engine with a hard assistant reserve
+  // (routing-pool.ts GO_ORIN_ASSISTANT_RESERVE), never as a fake engine name or
+  // mislabeled onto another account.
+  if (engine === 'go-orin'
+    || (account === 'go-orin' && engine !== 'go' && engine !== 'opencode')
+    || (/\bgo-orin\b/i.test(id) && account !== 'go-orin'))
     return 'go_orin_picker_route_forbidden';
   if (/haiku/i.test(`${id} ${model}`)) return 'haiku_picker_route_forbidden';
   if (engine === 'claude' && !(

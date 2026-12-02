@@ -6,6 +6,7 @@ and reset times only; nothing from quse's private details is forwarded.
 import datetime as dt
 import json
 import math
+from pathlib import Path
 import subprocess
 import time
 
@@ -18,7 +19,10 @@ ACCOUNTS = {
     'go': ('shared-go', 'go'), 'go-orin': ('go-orin', 'go'), 'zai': ('zai-central', 'zai'),
 }
 # Assistant-only accounts are tracked for quota visibility, never enabled for Hub coding-session routing.
-ASSISTANT_ONLY_ACCOUNTS = frozenset(('grok', 'go-orin'))
+# go-orin is routable with a hard assistant reserve (min_remaining >= 25, routing-pool.ts GO_ORIN_ASSISTANT_RESERVE).
+ASSISTANT_ONLY_ACCOUNTS = frozenset(('grok',))
+ACCOUNT_MIN_REMAINING = {'go-orin': 25}
+GO_QUSE_KEYS = {'shared-go': 'go', 'go-orin': 'go-orin'}
 VALID_MS = 15 * 60 * 1000
 # Concurrent sessions per account. Capacity 1 turned every second start into account_saturated,
 # which Hub reports as quota_unavailable even with headroom.
@@ -32,9 +36,57 @@ GROKBOT_SOURCE = 'hub-quota-publish:grok'
 GROKBOT_VALID_MS = 10 * 60 * 1000
 
 
-def read_quse():
+def _configured_go_accounts():
+    """Return validated per-account OpenCode auth stores on this host, if any."""
     try:
-        done = subprocess.run(['quse', '--json'], capture_output=True, text=True, timeout=QUSE_TIMEOUT)
+        from . import fleet, opencode_auth
+        settings = fleet.load_settings()
+    except Exception:
+        return {}
+    result = {}
+    if isinstance(settings.get('opencode_auth'), dict):
+        result['shared-go'] = settings['opencode_auth']
+    accounts = settings.get('opencode_auth_accounts')
+    if isinstance(accounts, dict):
+        for account, cfg in accounts.items():
+            if account in GO_QUSE_KEYS and isinstance(cfg, dict):
+                result[account] = cfg
+    try:
+        return opencode_auth.validate_accounts(result) if result else {}
+    except ValueError:
+        return {}
+
+
+def read_go_account_quse(cfg, runner=subprocess.run):
+    """Run `quse go --json` against one Go account's own OpenCode login store."""
+    from . import opencode_auth
+    cfg = opencode_auth.validate(cfg)
+    runtime_db = Path(cfg['target_data']) / 'opencode' / 'opencode.db'
+    source_db = Path(cfg['source_data']) / 'opencode' / 'opencode.db'
+    use_source = not runtime_db.is_file() and source_db.is_file()
+    if not runtime_db.is_file() and not source_db.is_file():
+        return {'status': 'unavailable'}
+    env = opencode_auth.environment(cfg, source=use_source)
+    try:
+        done = runner(['quse', 'go', '--json'], capture_output=True, text=True, timeout=QUSE_TIMEOUT, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return {'status': 'unavailable'}
+    if done.returncode:
+        return {'status': 'error'}
+    try:
+        parsed = json.loads(done.stdout)
+    except json.JSONDecodeError:
+        return {'status': 'error'}
+    if not isinstance(parsed, dict):
+        return {'status': 'error'}
+    if 'go' in parsed and isinstance(parsed['go'], dict):
+        return parsed['go']
+    return parsed
+
+
+def read_quse(opencode_accounts=None, runner=subprocess.run):
+    try:
+        done = runner(['quse', '--json'], capture_output=True, text=True, timeout=QUSE_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError(f'quse failed: {type(exc).__name__}') from None
     if done.returncode:
@@ -45,6 +97,10 @@ def read_quse():
         raise ValueError('quse returned invalid JSON') from None
     if not isinstance(data, dict):
         raise ValueError('quse returned an unexpected shape')
+    per_account = _configured_go_accounts() if opencode_accounts is None else opencode_accounts
+    for account, key in GO_QUSE_KEYS.items():
+        if account in per_account:
+            data[key] = read_go_account_quse(per_account[account], runner=runner)
     return data
 
 
@@ -120,17 +176,20 @@ def publish(quse=None, request=intake.request, now_ms=None, enable=False):
         current = request('GET', base)
         existing = current.get('account')
         assistant_only = account in ASSISTANT_ONLY_ACCOUNTS
+        reserve_floor = ACCOUNT_MIN_REMAINING.get(account, 0)
+        current_min = (existing or {}).get('min_remaining') or 0
+        need_reserve = bool(existing) and current_min < reserve_floor
         grow = bool(existing) and (existing.get('capacity') or 0) < DEFAULT_CAPACITY
         if assistant_only:
             if not existing or grow or existing.get('enabled'):
                 request('PATCH', base, {'provider': provider, 'enabled': False,
                                         'capacity': max((existing or {}).get('capacity') or 0, DEFAULT_CAPACITY),
-                                        'min_remaining': (existing or {}).get('min_remaining') or 0})
-        elif not existing or grow or (enable and not existing.get('enabled')):
+                                        'min_remaining': max(current_min, reserve_floor)})
+        elif not existing or grow or need_reserve or (enable and not existing.get('enabled')):
             # Routable by default: pools Hub reports must be usable by engine pickers (model-roulette).
             request('PATCH', base, {'provider': provider, 'enabled': bool(existing.get('enabled')) if existing and not enable else True,
                                     'capacity': max((existing or {}).get('capacity') or 0, DEFAULT_CAPACITY),
-                                    'min_remaining': (existing or {}).get('min_remaining') or 0})
+                                    'min_remaining': max(current_min, reserve_floor)})
         request('PUT', base + '/quota', body)
         result['published'].append(account)
         if account == 'grok':

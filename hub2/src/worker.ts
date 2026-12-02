@@ -1314,7 +1314,7 @@ async function quotaProjection(request: Request, env: Hub2Env, actor: Actor): Pr
   else if (response.status !== 404) return response;
   if (candidates.length > 32) return error('quota_projection_bound_exceeded', 503);
   const ids = [...new Set([...candidates.map(c => c.account_id), ...Object.keys(QUOTA_ACCOUNT_ENGINES), ...(env.HUB2_DEFAULT_ACCOUNT_ID ? [env.HUB2_DEFAULT_ACCOUNT_ID] : [])])];
-  const machineViews: Array<{ connected?: boolean; engines?: string[]; capabilities?: string[]; unhealthy_engines?: Array<{ engine?: string; reason?: string; until?: number }> }> = [];
+  const machineViews: Array<{ connected?: boolean; engines?: string[]; capabilities?: string[]; unhealthy_engines?: Array<{ engine?: string; reason?: string; gated?: boolean; until?: number }> }> = [];
   try {
     const dir = await control.fetch(new Request(CONTROL + '/api/directory?kind=machines&limit=50', {
       headers: { 'x-hub2-actor': JSON.stringify(actor) },
@@ -1354,7 +1354,7 @@ async function quotaProjection(request: Request, env: Hub2Env, actor: Actor): Pr
     const connectedHosts = machineViews.filter(m => m.connected === true && Array.isArray(m.engines) && engines.some(e => m.engines!.includes(e)));
     const hostAuthExpired = connectedHosts.length > 0 && connectedHosts.every(m => engines.some(e =>
       m.engines!.includes(e) && (
-        (Array.isArray(m.unhealthy_engines) && m.unhealthy_engines.some(u => u?.engine === e && u?.reason === 'engine_auth_expired' && Number(u.until) > now))
+        (Array.isArray(m.unhealthy_engines) && m.unhealthy_engines.some(u => u?.engine === e && u?.reason === 'engine_auth_expired' && (u?.gated === true || Number(u.until) > now)))
         || (e === 'claude' && Array.isArray(m.capabilities) && m.capabilities.includes('auth:expired:l:claude'))
       )
     ));

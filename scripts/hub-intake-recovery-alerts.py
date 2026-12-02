@@ -283,11 +283,13 @@ def render_engine(machine, entry):
     stamp = datetime.datetime.fromtimestamp(entry['failed_at'] / 1000, datetime.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
     reason = entry.get('reason') if isinstance(entry.get('reason'), str) and re.fullmatch(r'[a-z_]{1,60}', entry['reason']) else 'unknown'
     session = entry.get('session_id') if isinstance(entry.get('session_id'), str) and re.fullmatch(r'[0-9a-f-]{1,40}', entry['session_id']) else 'unknown'
-    return ('Hub2 engine {engine} failed its auth/preflight check on {machine} at {stamp} ({reason}; session {session}). '
-            'Hub marked it unhealthy on that host and repicks another engine for new starts and recoveries. '
-            'Fix the engine login on the host (OpenCode: opencode auth login opencode --method device); the hold lapses after 30 minutes. '
+    detail = entry.get('detail') if isinstance(entry.get('detail'), str) and entry['detail'].strip() else ''
+    detail_part = (' Detail: ' + ' '.join(detail.split())[:240] + '.') if detail else ''
+    return ('Hub2 engine {engine} failed its auth/preflight check on {machine} at {stamp} ({reason}; session {session}).{detail_part} '
+            'Hub gated it out of the picker on that host until a real health check passes, and repicks another engine for new starts and recoveries. '
+            'Fix the engine login on the host (OpenCode: opencode auth login opencode --method device). '
             'Status: hub routing-machines.').format(engine=entry['engine'], machine=machine.get('machine_id'),
-                                                     stamp=stamp, reason=reason, session=session)
+                                                     stamp=stamp, reason=reason, session=session, detail_part=detail_part)
 
 
 def render_host(machine, alert, now=None):

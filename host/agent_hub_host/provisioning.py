@@ -281,6 +281,10 @@ def opencode_device_default_path():
     return root() / 'opencode-device-default.json'
 
 
+def opencode_device_account_path(account_id):
+    return root() / f'opencode-device-{account_id}.json'
+
+
 def sync_opencode_device(bundle, native=None):
     """Install the store's OpenCode device login into a Hub-owned per-account store.
 
@@ -326,7 +330,9 @@ def sync_opencode_device(bundle, native=None):
                                           json.dumps(rows).encode('utf-8'))
         write_json(receipt, {'sha256': digest})
         status = 'imported'
-    write_json(opencode_device_default_path(), cfg)
+    write_json(opencode_device_account_path(bundle['label']), cfg)
+    if bundle['label'] == 'shared-go':
+        write_json(opencode_device_default_path(), cfg)
     _ensure_opencode_quse_auth(bundle, dest / 'home')
     return status
 
@@ -2826,9 +2832,10 @@ def engine_environment(bundle, home, dest=None):
     link_operator_dapier_session(home)
     if bundle.get('provider') == 'go':
         from .fleet import load_settings
-        from .opencode_auth import environment, prepare
+        from .opencode_auth import environment, prepare, resolve_account_config
         inherited = os.environ.get('AGENT_HUB_OPENCODE_AUTH')
-        cfg = json.loads(inherited) if inherited else load_settings().get('opencode_auth')
+        account_id = os.environ.get('AGENT_HUB_GO_ACCOUNT') or bundle.get('label') or 'shared-go'
+        cfg = json.loads(inherited) if inherited else resolve_account_config(load_settings(), account_id)
         if not cfg:
             raise ValueError('engine_auth_expired: OpenCode device login configuration required')
         prepare(cfg)

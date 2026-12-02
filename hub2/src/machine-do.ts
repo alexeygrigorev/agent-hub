@@ -4,7 +4,7 @@ import {MachineNativeCommands,NATIVE_COMMAND_SCHEMA} from './machine-native-comm
 import {boundWorkspace,mergeWorkspaceBinding,WORKSPACE_BINDING_FIELD,WORKSPACE_REPAIR_FIELD,WORKSPACE_RECOVERY_TURN_FIELD} from './workspace-binding';
 import {MachineNativeInventory, NATIVE_INVENTORY_SCHEMA, validNativeAbsenceEvidence, nativeAbsenceObservation, type Meta, type NativeAbsenceEvidence} from './machine-native-inventory';
 import { nativeReturncode } from './native-exit';
-import { ENGINE_PREFLIGHT_FAILURES, ENGINE_UNHEALTHY_MS, isFastStartRefusal } from './task-completion';
+import { ENGINE_PREFLIGHT_FAILURES, isFastStartRefusal } from './task-completion';
 import { normalizeStartPickerEvidence } from './start-picker-evidence';
 import { MeteredDb, initializeSchema, schemaMigrationCeiling } from './db';
 import { SqlReceiptMeter, SQL_PROBE_HEADER, wrapSqlNamespaces } from './sql-receipt';
@@ -649,9 +649,6 @@ export class MachineDO {
         console.error('[hub2] ENGINE_AUTH_FAILED alert=dev@dtcdev.click', JSON.stringify({
           machine_id: machineId, engine: 'claude', reason: 'engine_auth_expired',
         }));
-      } else {
-        health.claude.until = now + ENGINE_UNHEALTHY_MS;
-        if (typeof this.ctx.storage.put === 'function') await this.ctx.storage.put('engine_health', health);
       }
     } else if ((capabilities as string[]).some(cap => (cap.startsWith('credentials:local:') && cap.includes(':claude:')) || cap === MANAGED_CLAUDE_CAPABILITY)) {
       const health = await this.engineHealth(now);
@@ -660,25 +657,71 @@ export class MachineDO {
         if (typeof this.ctx.storage.put === 'function') await this.ctx.storage.put('engine_health', health);
       }
     }
+    const healthChecks = body.engine_health_checks;
+    if (healthChecks !== undefined && isJsonRecord(healthChecks)) {
+      const health = await this.engineHealth(now);
+      let changed = false;
+      for (const [engine, rawCheck] of Object.entries(healthChecks)) {
+        if (!/^[a-z][a-z0-9_-]{0,39}$/.test(engine) || !isJsonRecord(rawCheck)) continue;
+        const checkedAt = Number(rawCheck.checked_at);
+        if (!Number.isSafeInteger(checkedAt) || checkedAt < 0 || checkedAt > now + 60_000) continue;
+        if (rawCheck.ok === true) {
+          const current = health[engine];
+          if (current && checkedAt >= current.failed_at) {
+            delete health[engine];
+            changed = true;
+            console.info('[hub2] ENGINE_HEALTH_RESTORED', JSON.stringify({
+              machine_id: machineId, engine, checked_at: checkedAt, previous_reason: current.reason,
+            }));
+          }
+        } else if (rawCheck.ok === false) {
+          const reason = typeof rawCheck.reason === 'string' && /^[a-z][a-z0-9_]{0,59}$/.test(rawCheck.reason)
+            ? rawCheck.reason : 'engine_auth_check_unavailable';
+          const detail = typeof rawCheck.detail === 'string' && rawCheck.detail.trim()
+            ? rawCheck.detail.trim().slice(0, 300) : undefined;
+          const current = health[engine];
+          if (!current || current.reason !== reason || current.detail !== detail) {
+            health[engine] = { reason, ...(detail ? { detail } : {}), session_id: 'health_check', failed_at: checkedAt, gated: true };
+            changed = true;
+            console.error('[hub2] ENGINE_UNHEALTHY', JSON.stringify({
+              machine_id: machineId, engine, reason, ...(detail ? { detail } : {}), session_id: 'health_check', failed_at: checkedAt, gated: true,
+            }));
+          }
+        }
+      }
+      if (changed && typeof this.ctx.storage.put === 'function') await this.ctx.storage.put('engine_health', health);
+    }
+    const unhealthyNames = Object.keys(await this.engineHealth(now)).sort();
     await this.scheduleNext();
-    return json({ ok: true, machine_id: machineId, last_seen: now });
+    return json({ ok: true, machine_id: machineId, last_seen: now, ...(unhealthyNames.length ? { unhealthy_engines: unhealthyNames } : {}) });
   }
 
-  /** An engine that refused to start on its auth/preflight check is unhealthy
-   * on this machine for a bounded time; the picker routes around it. */
-  private async markEngineUnhealthy(engine:string,reason:string,sessionId:string,now:number):Promise<void>{
+  /** An engine that refused to start on its auth/preflight check is gated out
+   * of the picker on this machine until a real health check passes (AC3). */
+  private async markEngineUnhealthy(engine:string,reason:string,sessionId:string,now:number,detail?:string):Promise<void>{
     const health=await this.engineHealth(now);
-    health[engine]={reason,session_id:sessionId,failed_at:now,until:now+ENGINE_UNHEALTHY_MS};
+    const cleanDetail=typeof detail==='string'&&detail.trim()?detail.trim().slice(0,300):undefined;
+    health[engine]={reason,...(cleanDetail?{detail:cleanDetail}:{}),session_id:sessionId,failed_at:now,gated:true};
     if(typeof this.ctx.storage.put==='function')await this.ctx.storage.put('engine_health',health);
     const machine=this.db.one<MachineRow>('SELECT * FROM machines LIMIT 1');
-    console.error('[hub2] ENGINE_UNHEALTHY',JSON.stringify({machine_id:machine?.machine_id??null,engine,reason,session_id:sessionId,until:now+ENGINE_UNHEALTHY_MS}));
+    console.error('[hub2] ENGINE_UNHEALTHY',JSON.stringify({machine_id:machine?.machine_id??null,engine,reason,...(cleanDetail?{detail:cleanDetail}:{}),session_id:sessionId,failed_at:now,gated:true}));
   }
 
-  private async engineHealth(now:number):Promise<Record<string,{reason:string;session_id:string;failed_at:number;until:number}>>{
+  private async clearEngineUnhealthy(engine:string,now:number,sessionId:string):Promise<void>{
+    const health=await this.engineHealth(now);
+    const current=health[engine];
+    if(!current||now<=current.failed_at)return;
+    delete health[engine];
+    if(typeof this.ctx.storage.put==='function')await this.ctx.storage.put('engine_health',health);
+    const machine=this.db.one<MachineRow>('SELECT * FROM machines LIMIT 1');
+    console.info('[hub2] ENGINE_HEALTH_RESTORED',JSON.stringify({machine_id:machine?.machine_id??null,engine,session_id:sessionId,previous_reason:current.reason,restored_by:'session_complete'}));
+  }
+
+  private async engineHealth(now:number):Promise<Record<string,{reason:string;detail?:string;session_id:string;failed_at:number;gated?:boolean;until?:number}>>{
     // SQL-only storage (no KV) has recorded no engine health.
     if(typeof this.ctx.storage.get!=='function')return {};
-    const stored=await this.ctx.storage.get<Record<string,{reason:string;session_id:string;failed_at:number;until:number}>>('engine_health')??{};
-    return Object.fromEntries(Object.entries(stored).filter(([,entry])=>Number.isSafeInteger(entry?.until)&&entry.until>now));
+    const stored=await this.ctx.storage.get<Record<string,{reason:string;detail?:string;session_id:string;failed_at:number;gated?:boolean;until?:number}>>('engine_health')??{};
+    return Object.fromEntries(Object.entries(stored).filter(([,entry])=>entry?.gated===true||(Number.isSafeInteger(entry?.until)&&entry.until!>now)));
   }
 
   private async routingView(passive=false):Promise<Response>{
@@ -703,7 +746,11 @@ export class MachineDO {
     const currentCapabilities=visibleCapabilities.filter(cap=>cap!==MANAGED_CLAUDE_CAPABILITY
       ||connected&&this.managedClaudeAvailable(machine.machine_id));
     const presence=connected?undefined:await this.hostPresence();
-    const unhealthy=Object.entries(await this.engineHealth(Date.now())).map(([engine,entry])=>({engine,reason:entry.reason,session_id:entry.session_id,failed_at:entry.failed_at,until:entry.until}));
+    const unhealthy=Object.entries(await this.engineHealth(Date.now())).map(([engine,entry])=>({
+      engine,reason:entry.reason,...(entry.detail?{detail:entry.detail}:{}),
+      session_id:entry.session_id,failed_at:entry.failed_at,gated:entry.gated===true,
+      ...(entry.until!==undefined?{until:entry.until}:{}),
+    }));
     const hostAlert=presence?.alerted_at?{kind:'host_disconnected',recipient:HOST_ALERT_RECIPIENT,
       disconnected_since:presence.disconnected_since,alerted_at:presence.alerted_at,evidence:presence.evidence??null}:undefined;
     return json({machine_id:machine.machine_id,connected,...release,version_mismatch:versionMismatch,
@@ -1408,12 +1455,17 @@ export class MachineDO {
       await this.scheduleNext();
       return json({ok:true,state:'lost',native_exit_recorded:true});
     }
+    const failureDetail = typeof body.detail === 'string' && body.detail.trim() ? body.detail.trim().slice(0, 300)
+      : (isJsonRecord(evidence) && typeof evidence.failure_detail === 'string' && evidence.failure_detail.trim()
+        ? evidence.failure_detail.trim().slice(0, 300) : undefined);
     if(typedFailure&&ENGINE_PREFLIGHT_FAILURES.has(typedFailure)&&typeof launch.engine==='string')
-      await this.markEngineUnhealthy(launch.engine,typedFailure,row.id,now);
+      await this.markEngineUnhealthy(launch.engine,typedFailure,row.id,now,failureDetail);
     else if(!typedFailure&&!launchFailed&&!payload.stop_requested&&nativeDeadline?.exceeded!==true&&typeof launch.engine==='string'
       &&launch.engine!=='shell'&&isFastStartRefusal(Number(body.exit_code),row.created_at,now))
       // The launcher refused within seconds (exit 75/127): route around this engine here too.
-      await this.markEngineUnhealthy(launch.engine,'native_exit_'+String(body.exit_code),row.id,now);
+      await this.markEngineUnhealthy(launch.engine,'native_exit_'+String(body.exit_code),row.id,now,failureDetail);
+    else if(state==='complete'&&!payload.stop_requested&&typeof launch.engine==='string')
+      await this.clearEngineUnhealthy(launch.engine,now,row.id);
     this.db.transaction(this.ctx, () => {
       const {[WORKSPACE_REPAIR_FIELD]:_repair,...completedLaunch}=launch;
       this.db.run('UPDATE sessions SET state=?, evidence_json=?, evidence_digest=?, exit_code=?, updated_at=?,native_id=?,launch_json=? WHERE id=? AND state=?',
@@ -2349,7 +2401,7 @@ export class MachineDO {
     // keep re-picking that engine on this machine while it keeps failing.
     const refused=this.parse(session.launch_json) as JsonRecord|null;
     if((failureReason==='host_operation_failed'||ENGINE_PREFLIGHT_FAILURES.has(failureReason))&&typeof refused?.engine==='string'&&refused.engine!=='shell')
-      await this.markEngineUnhealthy(refused.engine,failureReason,session.id,now);
+      await this.markEngineUnhealthy(refused.engine,failureReason,session.id,now,detail);
   }
 
   private machineView(): Response {

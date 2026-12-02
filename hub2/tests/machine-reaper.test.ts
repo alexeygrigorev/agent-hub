@@ -2256,7 +2256,7 @@ test('a launcher exit 75 within seconds marks the engine unhealthy on the machin
    if(expected){
     const reason='native_exit_'+exit;
     assert.deepEqual(view.unhealthy_engines?.map((row:any)=>[row.engine,row.reason,row.session_id]),[['codex',reason,session]]);
-    assert.ok(view.unhealthy_engines[0].until>Date.now()+29*60_000);
+    assert.equal(view.unhealthy_engines[0].gated,true);
     assert.ok(errors.some(line=>line.includes('ENGINE_UNHEALTHY')&&line.includes(reason)),errors.join('\n'));
    }else assert.equal(view.unhealthy_engines,undefined,JSON.stringify(view.unhealthy_engines));
   }
@@ -2282,4 +2282,36 @@ test('engine_binary_unavailable launch failure marks engine unhealthy and preser
   assert.equal(forwarded?.body?.failure_reason,'engine_binary_unavailable');
   assert.ok(errors.some(line=>line.includes('ENGINE_UNHEALTHY')&&line.includes('engine_binary_unavailable')),errors.join('\n'));
  }finally{console.error=original;}
+});
+
+test('intake f488c75c AC3: per-machine health gate persists until a real check passes after failed_at',async()=>{
+ const f=fixture(),session='preflight-go-gate',epoch=await startOffered(f,session);
+ const socket={readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:'c-go'}),send:()=>{}};
+ f.sockets.push(socket);
+ const binding={version:1,requested_workspace:'relay',resolved_workspace:'/owned/enrolled/relay'};
+ await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'offer_ack',session_id:session,epoch,workspace_binding:binding}));
+ const finish={operation_id:'op-'+session,epoch,native_id:null,launch_failed:true,no_dispatch:true,
+  failure_reason:'engine_auth_check_unavailable',detail:'Engine authentication check failed (step=model_list failure=invalid_response)'};
+ assert.equal((await f.call('/api/sessions/'+session+'/finish','POST',finish)).status,200);
+ const view1=await (await f.call('/_internal/routing')).json() as any;
+ assert.equal(view1.unhealthy_engines?.length,1);
+ assert.equal(view1.unhealthy_engines[0].engine,'codex');
+ assert.equal(view1.unhealthy_engines[0].reason,'engine_auth_check_unavailable');
+ assert.equal(view1.unhealthy_engines[0].gated,true);
+ assert.equal(view1.unhealthy_engines[0].detail,'Engine authentication check failed before the session started.');
+ const failedAt=view1.unhealthy_engines[0].failed_at;
+
+ // Heartbeat returns unhealthy_engines and a stale check (checked_at < failed_at) cannot clear the gate.
+ const hbStale=await (await f.call('/api/heartbeat','POST',{os:'windows',arch:'x64',labels:[],engines:['claude'],capabilities:['headless'],
+  engine_health_checks:{codex:{ok:true,checked_at:failedAt-1000}}})).json() as any;
+ assert.deepEqual(hbStale.unhealthy_engines,['codex']);
+ const view2=await (await f.call('/_internal/routing')).json() as any;
+ assert.equal(view2.unhealthy_engines?.length,1,'stale health check does not clear the gate');
+
+ // A real health check passing at or after failed_at clears the gate.
+ const hbOk=await (await f.call('/api/heartbeat','POST',{os:'windows',arch:'x64',labels:[],engines:['claude','codex'],capabilities:['headless'],
+  engine_health_checks:{codex:{ok:true,checked_at:Date.now()}}})).json() as any;
+ assert.equal(hbOk.unhealthy_engines,undefined);
+ const view3=await (await f.call('/_internal/routing')).json() as any;
+ assert.equal(view3.unhealthy_engines,undefined,'passing health check restores engine');
 });

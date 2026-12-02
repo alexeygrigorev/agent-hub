@@ -385,13 +385,12 @@ _CLAUDE_AUTH_FAILURE_PATTERNS = (
 )
 
 
-# Intake 4b6f6d3f AC3: an engine whose bootstrap refused to start (e.g. the go
-# engine's OpenCode auth preflight on DESKTOP-FP4OP26) is withdrawn from this
-# host's advertised engines for a bounded time, so Hub stops placing sessions on
-# it instead of failing the next start the same way. Bootstrap events come only
-# from the managed OpenCode (go) engine; Claude login banners keep their own
-# auth:expired:l:claude path.
+# Intake f488c75c AC3: an engine whose bootstrap refused to start (e.g. the go
+# engine's OpenCode auth preflight on DESKTOP-FP4OP26) is gated out of this
+# host's advertised engines until a real health check passes (no wall-clock
+# auto-expiry). Re-probe held engines periodically in the background.
 ENGINE_PREFLIGHT_HOLD_S = 30 * 60
+ENGINE_PREFLIGHT_PROBE_INTERVAL_S = 5 * 60
 ENGINE_PREFLIGHT_EVENT_ENGINE = 'go'
 _PREFLIGHT_FACT = re.compile(r'[a-z][a-z_]{0,39}')
 
@@ -1482,7 +1481,12 @@ class Bridge:
             holds = getattr(self, '_engine_preflight_holds', None)
             if not isinstance(holds, dict):
                 holds = self._engine_preflight_holds = {}
-            holds[ENGINE_PREFLIGHT_EVENT_ENGINE] = time.monotonic()
+            now_mono = time.monotonic()
+            holds[ENGINE_PREFLIGHT_EVENT_ENGINE] = now_mono
+            last_probes = getattr(self, '_engine_preflight_last_probe', None)
+            if not isinstance(last_probes, dict):
+                last_probes = self._engine_preflight_last_probe = {}
+            last_probes[ENGINE_PREFLIGHT_EVENT_ENGINE] = now_mono
             details = getattr(self, '_engine_preflight_details', None)
             if not isinstance(details, dict):
                 details = self._engine_preflight_details = {}
@@ -2291,17 +2295,81 @@ class Bridge:
         return cached[0] if cached is not None else 'unknown'
 
     def preflight_held_engines(self, now=None):
-        """Engines withdrawn from placement after a bootstrap preflight refusal."""
+        """Engines gated out of placement until a real health check passes (AC3)."""
         holds = getattr(self, '_engine_preflight_holds', None)
-        if not isinstance(holds, dict):
-            return set()
+        held = set(holds) if isinstance(holds, dict) else set()
+        hub_unhealthy = getattr(self, '_hub_unhealthy_engines', None)
+        if isinstance(hub_unhealthy, set):
+            held |= hub_unhealthy
+        return held
+
+    def probe_engine_health(self, engine):
+        """Run a real health check for one gated engine. Returns (ok, reason)."""
+        if engine == 'go':
+            from . import opencode_accounts
+            return opencode_accounts.probe_go_engine_health(getattr(self.launcher, 'config', None))
+        if engine == 'claude':
+            status = probe_local_claude_auth_status(spawn_environment(False))
+            return (status != EXPIRED, None if status != EXPIRED else 'engine_auth_expired')
+        available = self.launcher.capabilities()
+        return (bool(available.get(engine)), None if available.get(engine) else 'engine_unavailable')
+
+    def check_held_engines_once(self, now=None, wall_now_ms=None):
+        """Probe any held engine whose probe interval has elapsed; clear only on pass."""
+        held = self.preflight_held_engines()
+        if not held:
+            return []
         now = time.monotonic() if now is None else now
-        for engine, since in list(holds.items()):
-            if now - since >= ENGINE_PREFLIGHT_HOLD_S:
-                holds.pop(engine, None)
-        return set(holds)
+        wall_now_ms = int(time.time() * 1000) if wall_now_ms is None else wall_now_ms
+        last_probes = getattr(self, '_engine_preflight_last_probe', None)
+        if not isinstance(last_probes, dict):
+            last_probes = self._engine_preflight_last_probe = {}
+        cleared = []
+        for engine in sorted(held):
+            last = last_probes.get(engine)
+            if last is not None and now - last < ENGINE_PREFLIGHT_PROBE_INTERVAL_S:
+                continue
+            last_probes[engine] = now
+            try:
+                res = self.probe_engine_health(engine)
+                ok = res[0] if isinstance(res, tuple) else bool(res)
+            except Exception:
+                ok = False
+            if ok:
+                holds = getattr(self, '_engine_preflight_holds', None)
+                if isinstance(holds, dict):
+                    holds.pop(engine, None)
+                hub_unhealthy = getattr(self, '_hub_unhealthy_engines', None)
+                if isinstance(hub_unhealthy, set):
+                    hub_unhealthy.discard(engine)
+                passed = getattr(self, '_engine_health_passed', None)
+                if not isinstance(passed, dict):
+                    passed = self._engine_health_passed = {}
+                passed[engine] = {'ok': True, 'checked_at': wall_now_ms}
+                cleared.append(engine)
+                logging.getLogger(__name__).info('ENGINE HEALTH RESTORED engine=%s', engine)
+        return cleared
+
+    def _schedule_held_engine_probes(self):
+        held = self.preflight_held_engines()
+        if not held or getattr(self, '_engine_health_probing', False):
+            return
+        now = time.monotonic()
+        last_probes = getattr(self, '_engine_preflight_last_probe', None) or {}
+        if not any(last_probes.get(e) is None or now - last_probes[e] >= ENGINE_PREFLIGHT_PROBE_INTERVAL_S for e in held):
+            return
+        self._engine_health_probing = True
+
+        def _run():
+            try:
+                self.check_held_engines_once()
+            finally:
+                self._engine_health_probing = False
+
+        threading.Thread(target=_run, name='hub2-engine-health-probe', daemon=True).start()
 
     def heartbeat(self,labels,include_native_sessions=True):
+        self._schedule_held_engine_probes()
         available=self.launcher.capabilities()
         held=self.preflight_held_engines()
         engines=sorted(engine for engine in self.engines.intersection(available) if available[engine] and engine not in held)
@@ -2343,14 +2411,23 @@ class Bridge:
             # Custom routes cannot inherit a canonical account association.
             accounts = {'codex': 'codex', 'claude': 'claude', 'go': 'shared-go',
                         'zai': 'zai-central', 'antigravity': 'gemini'}
+            go_accounts_configured = set()
+            if 'go' in engines and configuration.get('routes', {}).get('go') == LOCAL_ROUTES['go']:
+                try:
+                    from . import opencode_accounts
+                    go_accounts_configured = set(opencode_accounts.load_go_account_auths(configuration))
+                except Exception:
+                    go_accounts_configured = set()
             for engine in engines:
                 if engine not in accounts or configuration.get('routes', {}).get(engine) != LOCAL_ROUTES[engine]:
                     continue
                 if engine == 'claude' and claude_local_expired:
                     continue
-                for mode in ('headless', 'interactive'):
-                    if mode in available[engine]:
-                        capabilities.append('credentials:local:' + mode + ':' + engine + ':' + accounts[engine])
+                engine_accounts = ['shared-go'] + ([a for a in ('go-orin',) if a in go_accounts_configured]) if engine == 'go' else [accounts[engine]]
+                for acct in engine_accounts:
+                    for mode in ('headless', 'interactive'):
+                        if mode in available[engine]:
+                            capabilities.append('credentials:local:' + mode + ':' + engine + ':' + acct)
         capabilities = capabilities[:32]
         if (len(capabilities) < 32 and 'claude' in engines and not central_claude
                 and not configuration.get('private_provider_homes', False)
@@ -2405,8 +2482,11 @@ class Bridge:
         # Workspace inventory has its own protocol allowance; repository count
         # must never evict engine/credential hints or silently lose clone labels.
         capabilities.extend(workspace_tags)
+        passed_checks = dict(getattr(self, '_engine_health_passed', None) or {})
+        hb_kwargs = {'engine_health_checks': passed_checks} if passed_checks else {}
         if include_native_sessions:
-            self.client.heartbeat(labels,engines,capabilities,native_sessions=self.live_sessions())
+            hb_response = self.client.heartbeat(labels,engines,capabilities,native_sessions=self.live_sessions(),**hb_kwargs)
+            self._apply_heartbeat_health_response(hb_response, passed_checks)
             self.publish_managed_readiness()
             try:
                 credential_delivery.request(self)  # Bounded single-inflight daemon worker; never waits.
@@ -2438,8 +2518,23 @@ class Bridge:
                         self._native_inventory_thread = threading.Thread(target=publish_observation, name='hub2-native-inventory', daemon=True)
                         self._native_inventory_thread.start()
         else:
-            self.client.heartbeat(labels,engines,capabilities)
+            hb_response = self.client.heartbeat(labels,engines,capabilities,**hb_kwargs)
+            self._apply_heartbeat_health_response(hb_response, passed_checks)
             self.publish_managed_readiness()
+
+    def _apply_heartbeat_health_response(self, response, sent_checks):
+        if sent_checks:
+            passed = getattr(self, '_engine_health_passed', None)
+            if isinstance(passed, dict):
+                for engine, item in sent_checks.items():
+                    if passed.get(engine) == item:
+                        passed.pop(engine, None)
+        if isinstance(response, dict):
+            unhealthy = response.get('unhealthy_engines')
+            if isinstance(unhealthy, list):
+                self._hub_unhealthy_engines = {e for e in unhealthy if isinstance(e, str)}
+            elif 'ok' in response:
+                self._hub_unhealthy_engines = set()
 
     def safety_pause(self,machine_id):
         self.reconcile()

@@ -118,6 +118,10 @@ def _lock(path):
         lock.__exit__(None, None, None)
 
 
+GO_ACCOUNTS = ('shared-go', 'go-orin')
+_ACCOUNT_LABEL_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,63}$')
+
+
 def validate(cfg):
     if not isinstance(cfg, dict) or set(cfg) != {'binary', 'source_data', 'source_config', 'target_data'}:
         raise ValueError('Invalid OpenCode device auth configuration')
@@ -126,6 +130,42 @@ def validate(cfg):
     if Path(cfg['source_data']).resolve() == Path(cfg['target_data']).resolve():
         raise ValueError('OpenCode device runtime must have a separate data store')
     return cfg
+
+
+def validate_accounts(mapping):
+    """Validate per-account OpenCode auth stores and enforce store isolation."""
+    if not isinstance(mapping, dict):
+        raise ValueError('Invalid OpenCode per-account auth configuration')
+    result = {}
+    seen_sources = {}
+    seen_targets = {}
+    for account, raw in mapping.items():
+        if not isinstance(account, str) or not _ACCOUNT_LABEL_RE.fullmatch(account):
+            raise ValueError('Invalid OpenCode account label')
+        cfg = validate(raw)
+        src = Path(cfg['source_data']).resolve()
+        tgt = Path(cfg['target_data']).resolve()
+        if src in seen_sources:
+            raise ValueError(f'OpenCode accounts {seen_sources[src]} and {account} share source_data')
+        if tgt in seen_targets:
+            raise ValueError(f'OpenCode accounts {seen_targets[tgt]} and {account} share target_data')
+        seen_sources[src] = account
+        seen_targets[tgt] = account
+        result[account] = cfg
+    return result
+
+
+def resolve_account_config(settings, account_id=None):
+    """Resolve one Go account's OpenCode auth store without cross-account fallback."""
+    if not isinstance(settings, dict):
+        return None
+    target = account_id or 'shared-go'
+    accounts = settings.get('opencode_auth_accounts')
+    if isinstance(accounts, dict) and target in accounts:
+        return accounts[target]
+    if target == 'shared-go':
+        return settings.get('opencode_auth')
+    return None
 
 
 def environment(cfg, *, source=False, base=None):

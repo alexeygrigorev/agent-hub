@@ -9,8 +9,9 @@ import {modelConstraintsAllow,normalizeModelConstraint,type ModelConstraint} fro
 
 export type Candidate = { id: string; engine: string; model: string; effort?: string; account_id: string; weight: number; capabilities: string[]; enabled: boolean };
 export type AccountView = { credential_status?: string; account?: { min_remaining?: number; enabled?: boolean | number } | null; quota?: { remaining?: number; captured_at?: number; valid_until?: number } | null; fresh?: boolean; hosts?: string[]; credential_usable?: boolean };
+export type UnhealthyEngineEntry = { engine: string; reason: string; detail?: string; session_id?: string; failed_at?: number; gated?: boolean; until?: number };
 export type MachineView = { machine_id?: string; engines?: string[]; capabilities?: string[]; connected?: boolean; last_seen?: number; os?: string;
-  unhealthy_engines?: Array<{ engine: string; reason: string; until: number }> };
+  unhealthy_engines?: UnhealthyEngineEntry[] };
 export type PickedRoute = {
   machine_id: string; engine: string; model: string; effort?: string; account_id: string;
   policy_id: string; policy_version: unknown; override_reason: string | null;
@@ -27,6 +28,9 @@ export type PickDiagnostics = {
 // Base headroom knobs follow model-roulette; Hub adds exploration after Luna clipping.
 // OpenAI Codex only: fresh known quota must be strictly above this reserve (AGENTS.md quota gate, fail closed).
 const CODEX_RESERVE = 15;
+// Orin's Go account (go-orin) keeps a hard assistant reserve: Hub coding sessions
+// fail closed at or below this floor (or a higher configured account.min_remaining).
+export const GO_ORIN_ASSISTANT_RESERVE = 25;
 const MIN_HEADROOM = 5;      // % quota left below which a pool has no headroom
 const DEEP_BIAS = 3;         // opus/sol multiplier for tier deep/complex/serious
 const NEUTRAL_QUOTA = 50;    // unknown observations get a neutral weight, never fabricated quota
@@ -202,13 +206,26 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     return { account_id: id, reason: 'quota_stale', captured_at: Number.isSafeInteger(captured) && captured! >= 0 ? captured! : null };
   });
   const headroom = (candidate: Candidate): number | null => observations.get(candidate.account_id) ?? null;
-  // Hard Codex reserve, before any advisory narrowing: missing/stale/invalid/<=15 quota never
+  // Hard reserves before any advisory narrowing: missing/stale/invalid/<=reserve quota never
   // survives, and no override, explicit route or exhausted pool restores it. Other engines
   // (including ZAI/zcodex runtimes) keep the advisory MIN_HEADROOM semantics.
-  const reserveOk = (candidate: Candidate): boolean => candidate.engine !== 'codex' || (headroom(candidate) ?? -1) > CODEX_RESERVE;
-  const reserveDropped: PickDiagnostics['excluded'] = candidates.filter(candidate => !reserveOk(candidate))
-    .map(candidate => ({ policy_id: candidate.id, account_id: candidate.account_id, reason: 'codex_reserve' }));
-  const live = candidates.filter(reserveOk);
+  const goOrinMin = accounts.get('go-orin')?.account?.min_remaining;
+  const goOrinReserve = Math.max(
+    GO_ORIN_ASSISTANT_RESERVE,
+    typeof goOrinMin === 'number' && Number.isFinite(goOrinMin) ? goOrinMin : 0,
+  );
+  const reserveReason = (candidate: Candidate): string | null => {
+    if (candidate.engine === 'codex') return (headroom(candidate) ?? -1) > CODEX_RESERVE ? null : 'codex_reserve';
+    if (candidate.account_id === 'go-orin') return (headroom(candidate) ?? -1) > goOrinReserve ? null : 'assistant_reserve';
+    return null;
+  };
+  const reserveDropped: PickDiagnostics['excluded'] = [];
+  const live: Candidate[] = [];
+  for (const candidate of candidates) {
+    const blocked = reserveReason(candidate);
+    if (blocked) reserveDropped.push({ policy_id: candidate.id, account_id: candidate.account_id, reason: blocked });
+    else live.push(candidate);
+  }
   if (!live.length) throw new HttpError('model_policy_unavailable', 503);
   const managedCentral=input.managed_credential_label==='hub-claude';
   const dropped: PickDiagnostics['excluded'] = [], advisories: NonNullable<PickDiagnostics['advisories']> = [];
@@ -241,7 +258,10 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   dropped.push(...reserveDropped);
   const scored = live.map(candidate => {
     const left = headroom(candidate);
-    const base = Math.max(0.0001, candidate.weight) * (left === null ? NEUTRAL_QUOTA : Math.max(0.01, left)) * (deep && isDeepWorkModel(candidate) ? DEEP_BIAS : 1);
+    const effectiveLeft = left === null ? NEUTRAL_QUOTA
+      : candidate.account_id === 'go-orin' ? Math.max(0.01, left - goOrinReserve)
+      : Math.max(0.01, left);
+    const base = Math.max(0.0001, candidate.weight) * effectiveLeft * (deep && isDeepWorkModel(candidate) ? DEEP_BIAS : 1);
     const originalHosts = hostsFor(candidate), observedHosts = originalHosts.filter(id=>!localMissing(candidate,id));
     const hosts = observedHosts.length ? observedHosts : originalHosts;
     const localHosts = observedHosts.filter(id => local(candidate,id));
@@ -274,12 +294,14 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   if (!pool.length) throw new HttpError('model_policy_unavailable', 503);
   // An engine that failed its auth/preflight check on a machine is unhealthy
   // there (intake 62ccfa1e): route around it, but never refuse when it is all that is left.
+  const isUnhealthyEntryActive = (entry: UnhealthyEngineEntry | undefined): boolean =>
+    !!entry && (entry.gated === true || (Number.isFinite(Number(entry.until)) && Number(entry.until) > snapshot.observed_at));
   const unhealthyOn = (id: string, engine: string) => (machines.get(id)?.unhealthy_engines || [])
-    .some(entry => entry?.engine === engine && Number(entry.until) > snapshot.observed_at
+    .some(entry => entry?.engine === engine && isUnhealthyEntryActive(entry)
       && !(managedCentral && entry?.reason === 'engine_auth_expired'));
   const authExpiredOn = (id: string, engine: string): boolean => !managedCentral && (
     (machines.get(id)?.unhealthy_engines || []).some(entry =>
-      entry?.engine === engine && entry?.reason === 'engine_auth_expired' && Number(entry.until) > snapshot.observed_at)
+      entry?.engine === engine && entry?.reason === 'engine_auth_expired' && isUnhealthyEntryActive(entry))
     || (engine === 'claude' && (machines.get(id)?.capabilities || []).includes('auth:expired:l:claude'))
   );
   const healthy = pool.map(row => ({...row, hosts: row.hosts.filter(id => !unhealthyOn(id, row.candidate.engine) && !authExpiredOn(id, row.candidate.engine))}));
