@@ -493,7 +493,7 @@ test('unconfirmed custody composes real Machine and Project until qualified STOP
  const native='11111111-2222-4333-8444-555555555555';
  assert.equal((await call('/api/sessions/'+saga.session_id+'/started',{operation_id:saga.attempt_operation_id,epoch:saga.epoch,native_id:native})).status,201);
  const stopPath='/api/sessions/'+saga.session_id+'/commands';
- const first=await body(await call(stopPath,{key:'first-stop',kind:'stop'},admin));
+ const first=await body(await call(stopPath,{key:'first-stop',kind:'stop',reason:'custody test'},admin));
  assert(first.command);
  assert.equal((await call('/api/heartbeat',{labels:[],engines:['shell'],capabilities:['headless'],native_sessions:[{session_id:saga.session_id,native_id:native,phase:'missing',last_activity_at:null,exit_code:null,containment_empty:false}]})).status,200);
  assert.equal((await call(stopPath+'/'+first.command.id+'/ack',{epoch:saga.epoch,result:{stopped:false,error:'stop_unconfirmed',reason:'stop_unconfirmed',stage:'host_stop'}})).status,200);
@@ -502,7 +502,7 @@ test('unconfirmed custody composes real Machine and Project until qualified STOP
  assert.equal(f.capReleases.length,0);
  const rejected=await f.call('/_internal/reaped','POST',{operation_id:saga.operation_id,attempt_operation_id:saga.attempt_operation_id,session_id:saga.session_id,machine_id:saga.machine_id,epoch:saga.epoch,native_id:native,reason:'native_process_absent',stopped:false,unconfirmed:true,reaped:true,observed_at:Date.now()});
  assert.equal(rejected.status,400);assert.equal(f.capReleases.length,0);
- const later=await body(await call(stopPath,{key:'later-qualified-stop',kind:'stop'},admin));assert(later.command);
+ const later=await body(await call(stopPath,{key:'later-qualified-stop',kind:'stop',reason:'custody test'},admin));assert(later.command);
  const proof={epoch:saga.epoch,result:{stopped:true,evidence:'native_exit',native_id:native}};
  assert.equal((await call(stopPath+'/'+later.command.id+'/ack',proof)).status,200);
  assert.equal((await call(stopPath+'/'+later.command.id+'/ack',proof)).status,200);
@@ -1520,4 +1520,86 @@ test('interactive shell revocation runs bounded stop-only cleanup and queued com
   assert.equal(pushed.length,1);
   assert.equal(pushed[0].command.kind,'stop');
  }finally{machineSql.close();controlSql.close();}
+});
+
+const guardModels=[
+ {id:'opus-medium',engine:'claude',model:'opus',effort:'medium',account_id:'claude',weight:1,capabilities:[],enabled:true},
+ {id:'opus-high',engine:'claude',model:'opus',effort:'high',account_id:'claude',weight:1,capabilities:[],enabled:true},
+];
+
+test('deep tier and high or max effort starts need a reason; a default medium start is not',async()=>{
+ const f=fixture({modelCandidates:guardModels});
+ const own=await intake(f,'start-guard');
+ const start=(key:string,extra:any)=>f.call('/api/intakes/'+own.id+'/start','POST',{key,workspace:'relay',machine_id:'h1',...extra});
+ for(const [key,extra] of [['deep',{tier:'deep'}],['high',{effort:'high'}]] as const){
+  const refused=await start('no-reason-'+key,extra);
+  const refusal=await body(refused);
+  assert.equal(refused.status,409,key+JSON.stringify(refusal));
+  assert.equal(refusal.error,'start_reason_required');
+  assert.match(JSON.stringify(refusal),/default is to fix the cause/);
+ }
+ assert.equal((f.sql.prepare('SELECT COUNT(*) AS n FROM dispatch_sagas WHERE intake_id=?').get(own.id) as any).n,0);
+ const haiku=await start('medium-default',{model:'opus',effort:'medium'});
+ assert.equal(haiku.status,201,JSON.stringify(await haiku.clone().json()));
+ const saga=f.sql.prepare('SELECT * FROM dispatch_sagas WHERE intake_id=?').get(own.id) as any;
+ assert.equal(JSON.parse(saga.launch_spec_json).start_reason,undefined);
+});
+
+test('deep tier start with a reason stores it on the launch spec',async()=>{
+ const f=fixture({modelCandidates:guardModels});
+ const own=await intake(f,'start-guard-reason');
+ const started=await f.call('/api/intakes/'+own.id+'/start','POST',{key:'deep-reason',workspace:'relay',machine_id:'h1',tier:'deep',override_reason:'needs cross-repo design'});
+ assert.equal(started.status,201,JSON.stringify(await started.clone().json()));
+ const saga=f.sql.prepare('SELECT * FROM dispatch_sagas WHERE intake_id=?').get(own.id) as any;
+ assert.equal(JSON.parse(saga.launch_spec_json).start_reason,'needs cross-repo design');
+});
+
+async function runningShell(key:string,native:string){
+ const database=new DatabaseSync(':memory:'),sockets:any[]=[];
+ const context:any={storage:{sql:{exec(query:string,...args:any[]){const s=database.prepare(query);return{toArray:()=>s.columns().length?s.all(...args):(s.run(...args),[])};}},
+  transactionSync(fn:()=>unknown){database.exec('BEGIN');try{const r=fn();database.exec('COMMIT');return r;}catch(e){database.exec('ROLLBACK');throw e;}},
+  async getAlarm(){return null;},async setAlarm(){},async deleteAlarm(){}},blockConcurrencyWhile:(fn:()=>unknown)=>Promise.resolve(fn()),getWebSockets:()=>sockets};
+ let machine:MachineDO;
+ const f=fixture({machineFetch:r=>machine.fetch(r)});
+ machine=new MachineDO(context,{CONTROL:{idFromName:(id:string)=>id,get:()=>({fetch:async()=>Response.json({authorized:true,revoked:true})})},
+  PROJECTS:{idFromName:(id:string)=>id,get:()=>({fetch:(r:Request)=>f.project.fetch(r)})}} as any);
+ const own=await intake(f,key);
+ assert.equal((await f.call('/api/intakes/'+own.id+'/start','POST',{key:key+'-start',workspace:'relay',engine:'shell',machine_id:'h1'})).status,201);
+ const saga=f.sql.prepare('SELECT * FROM dispatch_sagas WHERE intake_id=?').get(own.id) as any;
+ const socket={readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:key}),send:(_v:string)=>{}};
+ sockets.push(socket);
+ await machine.webSocketMessage(socket as any,JSON.stringify({type:'offer_ack',session_id:saga.session_id,epoch:saga.epoch}));
+ const machineActor={id:'machine:h1',kind:'machine',resource_id:'h1',scopes:['session:report','machine:heartbeat']};
+ assert.equal((await machine.fetch(new Request('https://machine.test/api/sessions/'+saga.session_id+'/started',{method:'POST',headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(machineActor)},
+  body:JSON.stringify({operation_id:saga.attempt_operation_id,epoch:saga.epoch,native_id:native})}))).status,201);
+ const call=(path:string,method='GET',value?:unknown)=>machine.fetch(new Request('https://machine.test'+path,{method,headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(admin)},...(value===undefined?{}:{body:JSON.stringify(value)})}));
+ return{database,saga,call,stopPath:'/api/sessions/'+saga.session_id+'/commands'};
+}
+
+test('stopping a session with recent work needs a reason, stores it, and lists it in the 24h human-stop report',async()=>{
+ const {database,saga,call,stopPath}=await runningShell('stop-guard','11111111-2222-4333-8444-666666666666');
+ database.prepare('UPDATE native_sessions SET last_activity_at=? WHERE session_id=?').run(Date.now()-60_000,saga.session_id);
+ const refused=await call(stopPath,'POST',{kind:'stop',key:'stop-no-reason'});
+ const refusal=await body(refused);
+ assert.equal(refused.status,409,JSON.stringify(refusal));
+ assert.equal(refusal.error,'stop_reason_required');
+ assert.match(JSON.stringify(refusal),/default is to fix the cause/);
+ assert.equal((await call(stopPath,'POST',{kind:'stop',key:'stop-blank',reason:'   '})).status,409);
+ assert.equal((await call(stopPath,'POST',{kind:'stop',key:'stop-long',reason:'x'.repeat(501)})).status,400);
+ const stopped=await call(stopPath,'POST',{kind:'stop',key:'stop-reasoned',reason:'host is being drained'});
+ assert.equal(stopped.status,201,JSON.stringify(await stopped.clone().json()));
+ const shown=await body(await call('/api/sessions/'+saga.session_id));
+ const view=shown.session??shown;
+ assert.equal(view.stop_reason,'host is being drained');
+ assert.equal(view.stop_of_healthy_session,true);
+ const report=await body(await call('/api/sessions/human-stops'));
+ assert.equal(report.items.length,1);
+ assert.equal(report.items[0].stop_reason,'host is being drained');
+});
+
+test('stopping a stalled session needs no reason',async()=>{
+ const {database,saga,call,stopPath}=await runningShell('stop-stalled','11111111-2222-4333-8444-777777777777');
+ database.prepare('UPDATE native_sessions SET last_activity_at=? WHERE session_id=?').run(Date.now()-11*60_000,saga.session_id);
+ const stopped=await call(stopPath,'POST',{kind:'stop',key:'stalled-stop'});
+ assert.equal(stopped.status,201,JSON.stringify(await stopped.clone().json()));
 });

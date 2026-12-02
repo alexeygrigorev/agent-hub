@@ -167,6 +167,8 @@ const router = {
         return request.method === 'POST' ? await dryRunPick(request, env, actor) : error('method_not_allowed', 405);
       if (path === '/api/fleet/routing/simulate')
         return request.method === 'GET' ? await routingSimulation(request, env, actor) : error('method_not_allowed', 405);
+      if (path === '/api/sessions/human-stops')
+        return request.method === 'GET' ? await humanStops(env, actor) : error('method_not_allowed', 405);
       if (path === '/api/sessions/reap')
         return request.method === 'POST' ? await reapSessions(request, env, actor) : error('method_not_allowed', 405);
       if (path === '/api/fleet' || path === '/api/fleet/machines' || path === '/api/sessions')
@@ -1105,6 +1107,30 @@ async function routingMachines(env: Hub2Env, actor: Actor): Promise<Response> {
     return await reply.json() as Record<string, unknown>;
   }));
   return json({ machines, observed_at: now });
+}
+
+/** Operator-requested stops of the last 24 hours across every machine, newest first. */
+async function humanStops(env: Hub2Env, actor: Actor): Promise<Response> {
+  if (!admin(actor) && !hasScope(actor, 'session:list')) return error('forbidden', 403);
+  const control = env.CONTROL.get(env.CONTROL.idFromName('global')), headers = { 'x-hub2-actor': JSON.stringify(actor) };
+  const machines: string[] = [];
+  let after = '';
+  do {
+    const response = await control.fetch(new Request(CONTROL + '/api/directory?kind=machines&limit=50' + (after ? '&after=' + encodeURIComponent(after) : ''), { headers }));
+    if (!response.ok) return error('machine_directory_unavailable', 503);
+    const page = await response.json() as { items?: Array<{ id: string }>; next?: string | null };
+    machines.push(...(page.items || []).map(row => row.id));
+    const next = page.next || '';
+    if (next && next <= after) return error('machine_directory_invalid_cursor', 503);
+    after = next;
+  } while (after);
+  const pages = await Promise.all(machines.map(async id => {
+    const response = await env.MACHINES.get(env.MACHINES.idFromName(id)).fetch('https://machine.internal/api/sessions/human-stops', { headers });
+    return response.ok ? await response.json() as { items?: JsonRecord[] } : null;
+  }));
+  const items = pages.flatMap(page => page?.items || [])
+    .sort((a, b) => String(b.stop_requested_at).localeCompare(String(a.stop_requested_at)));
+  return json({ items, sessions: items, complete: pages.every(page => page !== null), next: null });
 }
 
 async function reapSessions(request:Request,env:Hub2Env,actor:Actor):Promise<Response>{

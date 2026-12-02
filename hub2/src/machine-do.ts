@@ -289,6 +289,19 @@ const READ_PATH_INDEXES = [
   'CREATE INDEX IF NOT EXISTS command_session_stop ON session_commands(session_id, epoch, kind, state, created_at)',
 ];
 // These identifiers are fixed source names; preserve every row and index on upgrade.
+const STOP_RECENT_WORK_MS = 10 * 60_000;
+export const STOP_REASON_REFUSAL = 'This session shows recent real work (activity within 10 minutes). The default is to fix the cause, not to stop or restart it. If stopping is truly needed, repeat with --reason "<why>"; the reason is stored on the session and shown in hub sessions show.';
+
+/** Public projection of the stored stop request; reasons are operator-written, bounded to 500 characters. */
+function stopView(value: unknown): JsonRecord {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const note = value as JsonRecord;
+  return { stop_reason: typeof note.reason === 'string' ? note.reason : null,
+    stop_requested_at: typeof note.requested_at === 'number' ? new Date(note.requested_at).toISOString() : null,
+    stop_requested_by: typeof note.actor === 'string' ? note.actor : null,
+    stop_of_healthy_session: note.healthy === true };
+}
+
 const COMPACT_KEYS=['machine_outbox','machine_session_operations','sessions'].flatMap(table=>{
   const create=SCHEMA.find(sql=>sql.startsWith(`CREATE TABLE ${table} (`))!;
   return [create.replace(`TABLE ${table}`,`TABLE ${table}_compact`)+' WITHOUT ROWID',
@@ -453,6 +466,7 @@ export class MachineDO {
       }
       if (url.pathname === '/api/offers' && request.method === 'GET') return this.offers(request);
       if (url.pathname === '/api/sessions' && request.method === 'GET') return this.sessionList(request);
+      if (url.pathname === '/api/sessions/human-stops' && request.method === 'GET') return this.humanStops(request);
       const sessionView = url.pathname.match(/^\/api\/sessions\/([^/]+)$/);
       if (sessionView && request.method === 'GET') return await this.sessionDetail(request, decodeURIComponent(sessionView[1]));
       const wake=url.pathname.match(/^\/api\/sessions\/([^/]+)\/(wake|wakes)$/);
@@ -1124,7 +1138,7 @@ export class MachineDO {
   }
 
   private offerView(row: SessionRow): JsonRecord {
-    const { _hub_picker: _picker, [WORKSPACE_BINDING_FIELD]: _binding, [WORKSPACE_REPAIR_FIELD]: _repair,
+    const { _hub_picker: _picker, _hub_stop: _stop, [WORKSPACE_BINDING_FIELD]: _binding, [WORKSPACE_REPAIR_FIELD]: _repair,
       [WORKSPACE_RECOVERY_TURN_FIELD]:_turn,...launch } = this.parse(row.launch_json) as JsonRecord;
     return {
       session_id: row.id, operation_id: row.operation_id, intake_id: row.intake_id,
@@ -1792,6 +1806,20 @@ export class MachineDO {
     });
   }
 
+  /** Operator-requested stops of the last 24 hours with their reasons, so repeated stops of healthy sessions show up. */
+  private humanStops(request: Request): Response {
+    const actor = actorFrom(request);
+    if (!hasScope(actor, 'operator:admin') && !hasScope(actor, 'session:list')) return error('forbidden', 403);
+    const since = Date.now() - 24 * 60 * 60_000;
+    const rows = this.db.all<SessionRow>(
+      `SELECT * FROM sessions WHERE json_valid(launch_json) AND json_extract(launch_json,'$._hub_stop.requested_at')>=? ORDER BY json_extract(launch_json,'$._hub_stop.requested_at') DESC LIMIT 200`, since);
+    return json({ items: rows.map(row => {
+      const launch = this.parse(row.launch_json) as JsonRecord;
+      return { id: row.id, state: row.state, intake_id: row.intake_id, machine_id: row.machine_id,
+        engine: launch.engine, model: launch.model, effort: launch.effort ?? null, ...stopView(launch._hub_stop) };
+    }), since: new Date(since).toISOString() });
+  }
+
   private async createCommand(request: Request, sessionId: string): Promise<Response> {
     const actor = actorFrom(request);
     if (!actor || actor.kind === 'machine') return error('forbidden', 403);
@@ -1835,6 +1863,14 @@ export class MachineDO {
     if (kind === 'stop' ? !immediateStop && !this.canDispatchStop(session)
       : (session.state !== 'running' || !session.native_id)&&!(retained&&this.retainedCaptureReady(session))) return error('session_not_running', 409);
     const now = Date.now(), id = crypto.randomUUID();
+    let stopNote: JsonRecord | undefined;
+    if (kind === 'stop') {
+      if (body.reason !== undefined && (typeof body.reason !== 'string' || body.reason.length > 500)) return error('invalid_stop_reason', 400);
+      const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+      const healthy = this.stopsRecentWork(session, now);
+      if (healthy && !reason) return error('stop_reason_required', 409, STOP_REASON_REFUSAL);
+      stopNote = { reason: reason || null, requested_at: now, actor: actor.id, healthy };
+    }
     if (immediateStop) {
       const applied = await this.recordStopped(session, 'stop_confirmed', now, prior ? undefined : {
         id, request_key: key, request_digest: digest,
@@ -1844,6 +1880,7 @@ export class MachineDO {
         if (raced?.request_digest === digest) return json({ command: this.commandView(raced), replayed: true });
         return error('session_not_running', 409);
       }
+      this.noteStop(sessionId, stopNote);
       await this.scheduleNext();
       const command = this.db.one<CommandRow>('SELECT * FROM session_commands WHERE session_id=? AND request_key=?', sessionId, key);
       return command ? json({ command: this.commandView(command), ...(prior ? { replayed: true } : {}) }, prior ? 200 : 201)
@@ -1868,6 +1905,7 @@ export class MachineDO {
             VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?)`, id, sessionId, session.machine_id, session.epoch, key, digest, kind,
             commandText ?? null,pendingResult,now,now);
         }
+        this.noteStop(sessionId, stopNote);
       });
     } catch (caught) {
       if (caught instanceof HttpError) return error(caught.code, caught.status);
@@ -2470,6 +2508,18 @@ export class MachineDO {
     return session.native_id === null && ['offered', 'expired'].includes(session.state) && !this.hasLaunchAdmission(session);
   }
 
+  /** A running session whose native process showed activity inside STOP_RECENT_WORK_MS is healthy: stopping it needs a reason. */
+  private stopsRecentWork(session: SessionRow, now: number): boolean {
+    if (session.state !== 'running') return false;
+    const activity = this.db.one<{ last_activity_at: number | null }>('SELECT last_activity_at FROM native_sessions WHERE session_id=?', session.id)?.last_activity_at;
+    return typeof activity === 'number' && Number.isSafeInteger(activity) && now - activity <= STOP_RECENT_WORK_MS;
+  }
+
+  /** Keep the latest operator stop request (reason, time, actor) on the session so `sessions show` and the 24h report can read it. */
+  private noteStop(sessionId: string, note: JsonRecord | undefined): void {
+    if (note) this.db.run("UPDATE sessions SET launch_json=json_set(launch_json,'$._hub_stop',json(?)) WHERE id=? AND json_valid(launch_json)", JSON.stringify(note), sessionId);
+  }
+
   private canDispatchStop(session: SessionRow): boolean {
     return ['claimed', 'running'].includes(session.state) || (session.state === 'expired' && this.hasLaunchAdmission(session))
       || (session.state==='lost' && !!session.native_id && session.evidence_digest===null)
@@ -2714,6 +2764,7 @@ export class MachineDO {
     const mapped: JsonRecord = { kind, key: body.key };
     if (kind === 'send') mapped.text = body.body;
     if (kind === 'capture' && body.mode !== undefined) mapped.mode = body.mode;
+    if (kind === 'stop' && body.reason !== undefined) mapped.reason = body.reason;
     const response = await this.createCommand(new Request(request.url, { method: 'POST', headers: request.headers, body: JSON.stringify(mapped) }), sessionId);
     if (!response.ok) return response;
     const data = await response.json() as { command: { id: string } };
@@ -2914,6 +2965,8 @@ export class MachineDO {
       ...(['running','claimed','offered'].includes(row.state)?this.wakes.waiting(row.id):{}),
       created_at:new Date(row.created_at).toISOString(),updated_at:new Date(row.updated_at).toISOString(),
       last_activity_at:this.db.one<{last_activity_at:number|null}>('SELECT last_activity_at FROM native_sessions WHERE session_id=?',row.id)?.last_activity_at??null,
+      start_reason:launch.start_reason??null,
+      ...stopView(launch._hub_stop),
       interactive:launch.interactive,evidence:this.sessionEvidence(row),
       ...this.hostQueueView(row,attentionRow),
       attention:attention?{...attention,reason:closedHostReason(attention.reason),...(diagnostic??{})}:null};

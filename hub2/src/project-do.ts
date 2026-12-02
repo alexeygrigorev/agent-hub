@@ -13,6 +13,7 @@ import { qualifiedRepositoryWorkspace, repositoryCloneUrl } from './repository-i
 import { actorFrom, bodyObject, boundedString, error, forbiddenScope, hasScope, HttpError, json } from './http';
 import { advanceDispatch } from './dispatch';
 import { pickCommittedModelRoute, type PickedRoute, type PickDiagnostics } from './model-picker';
+const START_REASON_REFUSAL='Deep tier and high or max effort need a reason. The default is to fix the cause, not to restart on a heavier route. Repeat with --reason "<why>"; the reason is stored on the session and shown in hub sessions show.';
 import {buildStartPickerEvidence, normalizeStartPickerEvidence} from './start-picker-evidence';
 import { isOrchestratorLaunch, sessionPurpose } from './session-purpose';
 import {inheritedModelConstraints,normalizeModelConstraint,type InheritedModelConstraint} from './intake-model-constraints';
@@ -1071,6 +1072,11 @@ export class ProjectDO {
         if(sameModel||/(?:astra|haiku)/i.test(`${route.policy_id} ${route.model}`))return error('independent_verification_route_unavailable',503);
       }
     }
+    // Deep tier and high/max effort burn quota and need an explicit reason; Haiku and Luna run at max by default and are exempt.
+    const effortRoute=route.effort==='high'||route.effort==='max'&&!/haiku|luna/i.test(route.model);
+    const deepTier=typeof body.tier==='string'&&['deep','complex','serious'].includes(body.tier.toLowerCase());
+    if(route.engine.toLowerCase()!=='shell'&&!fallbackStart&&verificationOf===undefined&&!overrideReason&&(deepTier||effortRoute))
+      return error('start_reason_required',409,START_REASON_REFUSAL);
     if(managedLabel!==undefined){
       if(route.engine!=='claude'||route.model!=='opus'||route.effort!=='medium'||route.account_id!=='claude')
         return error('invalid_managed_credential_route',400);
@@ -1118,6 +1124,7 @@ export class ProjectDO {
       ...(exactCwd ? { exact_cwd: true } : {}),
       ...(typeof cloneUrl === 'string' ? { repository_clone_url: cloneUrl } : {}),
       ...(route.engine.toLowerCase() === 'shell' ? { shell_reason: overrideReason, ...(interactive && actor ? { shell_actor_id: actor.id } : {}) } : {}),
+      ...(overrideReason&&route.engine.toLowerCase()!=='shell'?{start_reason:overrideReason}:{}),
       ...(managedLabel!==undefined?{managed_credential_label:managedLabel}:{}),
     };
     let contractOmitted = false;

@@ -161,6 +161,19 @@ class CliTests(unittest.TestCase):
         self.assertEqual(body, {"kind": "capture", "key": "capture-1"})
         self.assertEqual(parse_qs(urlsplit(path).query)["machine_id"], ["test-host"])
 
+    def test_stop_forwards_reason_and_tier_reaches_the_start_body(self):
+        self.assertEqual(self.invoke("sessions","stop","session-1","--key","stop-1")[0],0)
+        self.assertEqual(Handler.calls[-1][2],{"kind":"stop","key":"stop-1"})
+        self.assertEqual(self.invoke("sessions","stop","session-1","--key","stop-2","--reason","host drain")[0],0)
+        self.assertEqual(Handler.calls[-1][2],{"kind":"stop","key":"stop-2","reason":"host drain"})
+        common=("sessions","start","--project","org/repo","--intake-task-id","task-1","--key","start-tier")
+        self.assertEqual(self.invoke(*common,"--tier","deep")[0],0)
+        self.assertEqual(Handler.calls[-1][2]["tier"],"deep")
+
+    def test_list_stopped_by_human_reads_the_24h_report(self):
+        self.assertEqual(self.invoke("sessions","list","--stopped-by-human")[0],0)
+        self.assertEqual(urlsplit(Handler.calls[-1][1]).path,"/api/sessions/human-stops")
+
     def test_auto_start_omits_overrides_and_explicit_model_preserves_reason(self):
         common=("sessions","start","--project","org/repo","--intake-task-id","task-1","--key","start-1")
         self.assertEqual(self.invoke(*common)[0],0)

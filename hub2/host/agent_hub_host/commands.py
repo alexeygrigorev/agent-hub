@@ -34,7 +34,7 @@ def add_commands(subparsers):
         parser.add_argument("--required-capability", action="append", default=[])
         parser.add_argument("--limit", type=int, default=25)
         parser.add_argument("--epoch", type=int)
-        for flag in ("json", "all", "interactive", "with-goal", "no-browser", "non-code-task"):
+        for flag in ("json", "all", "stopped-by-human", "interactive", "with-goal", "no-browser", "non-code-task"):
             parser.add_argument("--" + flag, action="store_true")
     subparsers.add_parser("status")
     subparsers.add_parser("model-policy")
@@ -134,6 +134,8 @@ def execute(client, args, config):
                 body['effort']=args.effort
             if args.reason:
                 body["override_reason"]=args.reason
+            if args.tier:
+                body["tier"]=args.tier
             if args.workspace or args.engine or prompt:
                 body.update(workspace=args.workspace, engine=args.engine, interactive=args.interactive or args.with_goal,
                             with_goal=args.with_goal, tier=args.tier)
@@ -142,6 +144,8 @@ def execute(client, args, config):
             method = "POST"
         else:
             path = "/api/sessions" + ("/" + identity if identity else "")
+            if action == "list" and args.stopped_by_human:
+                path = "/api/sessions/human-stops"
             if args.machine_id or args.machine:
                 query["machine_id"] = args.machine_id or args.machine
             if action == "finish":
@@ -159,6 +163,8 @@ def execute(client, args, config):
                 path += "/commands"
                 method = "POST"
                 body = {"kind": {"send": "send", "capture": "capture", "stop": "stop"}[action], "key": key}
+                if action == "stop" and args.reason:
+                    body["reason"] = args.reason
                 if prompt is not None:
                     body["text"] = prompt
             elif action not in {"list", "show"}:
