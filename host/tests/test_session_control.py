@@ -235,6 +235,16 @@ class TestSessionControlCli(unittest.TestCase):
             session_control.execute(self.parse('stop', 'sid', '--no-wait', '--key', 'k'))
         self.assertEqual(transport.call_args.args[:2], ('POST', '/api/sessions/sid/stop'))
 
+    def test_stop_forwards_reason_and_list_reads_the_human_stop_report(self):
+        with patch.object(session_control, 'request', return_value={}) as transport:
+            session_control.execute(self.parse('stop', 'sid', '--no-wait', '--key', 'k', '--reason', ' host drain '))
+        self.assertEqual(transport.call_args.args[2], {'key': 'k', 'reason': 'host drain'})
+        with patch.object(session_control, 'request', return_value={'items': []}) as transport:
+            result = session_control.execute(self.parse('list', '--stopped-by-human'))
+        self.assertEqual(transport.call_args.args[:2], ('GET', '/api/sessions/human-stops'))
+        args = self.parse('list', '--stopped-by-human')
+        self.assertIn('No human-requested stops', session_control.render_output(args, result))
+
     def test_capture_waits_for_correlated_output_by_default(self):
         with patch.object(session_control, 'request', return_value={'command_id': 'c1'}) as transport, \
                 patch.object(session_control, 'wait_for_command', return_value={'state': 'acked', 'ack': {'capture': 'screen'}}) as wait:

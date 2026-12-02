@@ -686,6 +686,7 @@ def add_commands(sub):
     listing.add_argument('--all', action='store_true', help='Include historical finished sessions')
     listing.add_argument('--json', action='store_true', help='Output machine-readable JSON')
     listing.add_argument('--tree', action='store_true', help='Display session lineage tree')
+    listing.add_argument('--stopped-by-human', action='store_true', help='List human-requested stops of the last 24 hours with their reasons')
     count = commands.add_parser('count', help='Count live sessions (running/queued/stalled) grouped by host, engine and/or account')
     count.add_argument('--by', default='host,engine,account',
                        help='Comma-separated grouping: any of host,engine,account (default host,engine,account)')
@@ -713,7 +714,7 @@ def add_commands(sub):
     start.add_argument('--purpose', choices=PURPOSES, default='implement',
                        help='Start purpose for model policy and token role: fix|implement|review|think|orchestrate (default implement; orchestrate issues an orchestrator-scoped token; astra is drawn only for review/think)')
     start.add_argument('--reason', default=None,
-                       help='Optional explanation for an explicit deep-tier, model or engine choice')
+                       help='Why: required for --tier deep and --effort high|max (except Haiku/Luna); also for an explicit model or engine choice. Stored on the session and shown in sessions show')
     start.add_argument('--machine')
     start.add_argument('--needs', action='append', default=None,
                        help='Capability hints passed with the launch request (repeatable)')
@@ -794,6 +795,8 @@ def add_commands(sub):
     stop.add_argument('--key', help='Stable idempotency key; printed back for safe retry after lost responses')
     add_wait(stop, timeout=30.0, interval=1.0)
     stop.set_defaults(wait=True)
+    stop.add_argument('--reason', default=None,
+                      help='Why: required when the session shows recent real work (activity within 10 minutes); the default is to fix the cause, not to stop. Stored on the session and shown in sessions show')
     stop.add_argument('--no-wait', dest='wait', action='store_false', help='Record the stop intent without waiting for verified exit')
     cancel = commands.add_parser('cancel', help='Cancel an owned queued or unclaimed offered intent before native start')
     cancel.add_argument('id')
@@ -1170,6 +1173,8 @@ def _execute(args):
         return report_for_day(sessions, day, examples)
     if cmd == 'tree' or (cmd == 'list' and getattr(args, 'tree', False)):
         return request('GET', '/api/sessions/tree')
+    if cmd == 'list' and getattr(args, 'stopped_by_human', False):
+        return request('GET', '/api/sessions/human-stops')
     if cmd == 'list':
         wanted = getattr(args, 'state', None)
         total_limit = getattr(args, 'limit', None)
@@ -1544,6 +1549,8 @@ def _execute(args):
                 payload['mode'] = 'screen'
         else:
             payload = {'key': key}
+            if cmd == 'stop' and (getattr(args, 'reason', None) or '').strip():
+                payload['reason'] = args.reason.strip()
         try:
             def enqueue():
                 try:
@@ -1870,6 +1877,11 @@ def render_output(args, result):
         return (f"Reaper {mode}: {result.get('reaped', 0)} sessions stopped; "
                 f"live active count {result.get('active_count_before', '?')} -> {result.get('active_count_after', '?')}; "
                 f"stop requests pending {result.get('stop_requested', 0)}.")
+    if cmd == 'list' and getattr(args, 'stopped_by_human', False):
+        rows = result.get('items', []) if isinstance(result, dict) else []
+        lines = [f"{row.get('stop_requested_at')}  {row.get('id')}  {row.get('state')}  by={row.get('stop_requested_by') or '-'}  "
+                 f"{'healthy' if row.get('stop_of_healthy_session') else 'idle'}  reason={row.get('stop_reason') or '-'}" for row in rows]
+        return '\n'.join(lines) or 'No human-requested stops in the last 24 hours.'
     if cmd == 'list':
         sessions = result.get('sessions', []) if isinstance(result, dict) else (result if isinstance(result, list) else [])
         text = render_table(sessions)
