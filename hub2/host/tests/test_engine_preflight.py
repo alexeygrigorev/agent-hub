@@ -71,7 +71,8 @@ class EnginePreflightRefusalTest(unittest.TestCase):
     def test_bootstrap_refusal_gates_go_until_a_real_health_check_passes(self):
         # Intake f488c75c AC3: go stays gated past 30 minutes until a real check passes.
         self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge), set())
-        self.refusal(CHECK)
+        with mock.patch.object(agent.time, 'monotonic', return_value=1000.0):
+            self.refusal(CHECK)
         self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge), {'go'})
         since = self.bridge._engine_preflight_holds['go']
         self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge, since + agent.ENGINE_PREFLIGHT_HOLD_S * 4), {'go'})
