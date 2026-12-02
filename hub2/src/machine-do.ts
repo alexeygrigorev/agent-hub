@@ -1464,7 +1464,7 @@ export class MachineDO {
       &&launch.engine!=='shell'&&isFastStartRefusal(Number(body.exit_code),row.created_at,now))
       // The launcher refused within seconds (exit 75/127): route around this engine here too.
       await this.markEngineUnhealthy(launch.engine,'native_exit_'+String(body.exit_code),row.id,now,failureDetail);
-    else if(state==='complete'&&!payload.stop_requested&&typeof launch.engine==='string')
+    else if(state==='completed-awaiting-review'&&!payload.stop_requested&&typeof launch.engine==='string')
       await this.clearEngineUnhealthy(launch.engine,now,row.id);
     this.db.transaction(this.ctx, () => {
       const {[WORKSPACE_REPAIR_FIELD]:_repair,...completedLaunch}=launch;
