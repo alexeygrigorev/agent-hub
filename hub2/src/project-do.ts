@@ -1821,6 +1821,12 @@ export class ProjectDO {
           status=completion.outcome==='claimed'?'accepted':'failed';
         }else{
           const claim=launchFailed?undefined:this.findCompletionClaim(current,saga);
+          const localBlocker=!claim&&!launchFailed&&!stopRequested&&retirementOrStatus
+            ?taskBlocker(evidence.local_task_blocker,saga.session_id):undefined;
+          if(localBlocker){
+            this.appendEvent(intake.id,'native-blocker:'+saga.operation_id,'session:'+saga.session_id,'worker_append',
+              {evidence:{kind:'task_blocked',session_id:saga.session_id,...localBlocker},source:'native_exit_file',machine_id:saga.machine_id},now);
+          }
           status=claim?'completed-awaiting-review':'failed';
           completion=this.completionOutcome(current,saga,claim,typedExit??(launchFailed?'launch_failed':stopRequested?'stop_requested'
             :preflight??(body.exit_code===0?'exit_without_completion_claim':'native_exit_'+String(body.exit_code))),(!launchFailed||typedExit!==undefined)&&!stopRequested,true,now);
@@ -2010,7 +2016,7 @@ export class ProjectDO {
     // stop, a lost host or a failed launch keeps its own reason and alert policy.
     const blocker=unfinished?.blocker,hard=continuable&&!!blocker&&HARD_BLOCKERS.includes(blocker.cause);
     const record:CompletionRecord={controlled:true,session_id:saga.session_id,outcome:claim?'claimed':'unfinished',
-      reason:claim?'completion_claimed':contractOmitted?'completion_contract_omitted_launch_budget':hard?'blocked_'+blocker!.cause:reason,depth,
+      reason:claim?'completion_claimed':hard?'blocked_'+blocker!.cause:contractOmitted?'completion_contract_omitted_launch_budget':reason,depth,
       ...(claim?.summary?{summary:claim.summary}:{}),...(claim?{verification:{state:'pending',key:'verify:'+saga.operation_id,attempts:0,tries:0,
         next_action_at:now,original_session_id:saga.session_id,summary:claim.summary,excluded_policy_ids:[]}}:{}),
       ...(unfinished?{cause:unfinished.cause}:{}),...(blocker?{blocker}:{})};
@@ -2019,6 +2025,11 @@ export class ProjectDO {
     if(!claim&&continuable&&!contractOmitted&&!hard&&depth<continuationLimit(reason))
       record.continuation={state:'pending',key:'continue:'+saga.operation_id,tries:0,next_action_at:blocker?.cause==='waiting'?now+BLOCKED_WAIT_MS:now};
     else if(deliver)record.delivery={state:'pending',key:'terminal:'+saga.operation_id,tries:0,next_action_at:now};
+    if(blocker&&record.continuation){
+      this.appendEvent(intake.id,'blocker-context:'+saga.operation_id,COMPLETION_ACTOR,'intake_context_updated',
+        {...this.intakeContext(intake.id),current_state:'Hub could not finish this intake automatically. Cause: '+unfinished!.cause,
+          ...(blocker.next_step?{next_step:blocker.next_step}:{})},now);
+    }
     // Fail loudly (intake 42b42c9b): a session that ended on its own with no completion
     // claim and nothing appended (no note, evidence or blocker) produced no visible work.
     // Typed alert to the developer even when a continuation follows; owner is not changed.
@@ -2247,7 +2258,7 @@ export class ProjectDO {
     this.appendEvent(intakeId,'developer-owner:'+kind+':'+(receiptKey??sessionId),COMPLETION_ACTOR,'intake_context_updated',{...this.intakeContext(intakeId),
       owner:DEVELOPER_ALERT_RECIPIENT,
       current_state:`Hub could not finish this intake automatically (${kind}: ${reason}; session ${sessionId}; ${depth} of ${continuationLimit(reason)} recovery sessions used).${why?` Cause: ${why.cause}`:''}${blockerRef}`,
-      next_step:'Developer: inspect the intake notes, fix the blocker and restart the intake (hub intake start).'},now);
+      next_step:why?.blocker?.next_step??'Developer: inspect the intake notes, fix the blocker and restart the intake (hub intake start).'},now);
     console.error('[hub2] INTAKE_RECOVERY_ALERT alert='+DEVELOPER_ALERT_RECIPIENT,JSON.stringify({intake_id:intakeId,...alert}));
   }
 

@@ -23,6 +23,7 @@ export type PickDiagnostics = {
   warnings?: Array<{ account_id: string; reason: 'quota_stale'; captured_at: number | null }>;
   advisories?: Array<{policy_id: string; account_id: string; reason: string}>;
   pool_degraded?: boolean;
+  placement_reason?: 'website_github_and_asl_credentials';
   share_floor?: { minimum_share: number; applied: boolean; reason: 'pool_too_large' | null };
 };
 // Base headroom knobs follow model-roulette; Hub adds exploration after Luna clipping.
@@ -38,6 +39,8 @@ const MIN_SHARE = 0.03;     // per eligible candidate; the remaining mass follow
 const QUOTA_MAX_AGE_MS = 30 * 60 * 1000;
 const DEEP_TIERS = new Set(['deep', 'complex', 'serious']);
 export type PickInput = {
+  /** Server-side project placement for the website's GitHub and ASL access. */
+  website_credentials_host?: 'hetzner-aplexer';
   /** ProjectDO-derived intake ancestry; never a start-body preference. */
   model_constraints?: ModelConstraint[];
   purpose?: SessionPurpose;
@@ -183,6 +186,15 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   const override = !!(input.machine_id || input.engine || input.model || input.effort);
   const required = requiredCapabilitiesFor(input);
   for (const id of ids) if (machines.get(id)?.connected !== true) ids.delete(id);
+  if(input.website_credentials_host){
+    const host=input.website_credentials_host;
+    const windowsWorkspace=/^[A-Za-z]:[\\/]|^\\\\/.test(input.workspace??'');
+    const detail='AI-Shipping-Labs/website requires GitHub and ASL access on '+host;
+    if((input.machine_id&&input.machine_id!==host)||windowsWorkspace)
+      throw new HttpError('website_credentials_host_required',409,detail);
+    if(!ids.has(host))throw new HttpError('no_connected_host',503,detail);
+    for(const id of ids)if(id!==host)ids.delete(id);
+  }
   if (input.machine_id && !ids.has(input.machine_id) || !ids.size)
     throw new HttpError('no_connected_host', 503, JSON.stringify({machines:[...machines].map(([id,machine])=>({machine_id:id,connected:machine.connected===true,last_seen:machine.last_seen??null,age_ms:typeof machine.last_seen==='number'?Math.max(0,snapshot.observed_at-machine.last_seen):null}))}));
 
@@ -443,6 +455,7 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     row.weight += weight; row.share = row.weight / total; byPolicy.set(value.policy_id, row);
   }
   return { options, diagnostics: { pool: [...byPolicy.values()], excluded: dropped, warnings, advisories,
+    ...(input.website_credentials_host?{placement_reason:'website_github_and_asl_credentials' as const}:{}),
     share_floor: { minimum_share: MIN_SHARE, applied: shareFloorApplied, reason: shareFloorApplied ? null : 'pool_too_large' as const },
     pool_degraded:new Set([...byPolicy.values()].map(row=>row.model)).size < 3 } };
 }

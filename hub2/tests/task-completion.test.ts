@@ -1114,6 +1114,32 @@ test('a permission blocker is not continued: Hub alerts the developer at once an
   }finally{f.close();}
 });
 
+test('a session-bound native exit blocker is visible and a credential blocker spends no recovery',async()=>{
+  const f=fixture();
+  try{
+    const id=await createIntake(f,'native-credential-blocker');
+    assert.equal((await start(f,id,'first')).status,201);
+    const first=await run(f,id);
+    const detail='ASL authentication missing',next_step='Provision ASL access';
+    const body={...first,exit_code:0,native_exit_confirmed:true,evidence:{source:'aplexer_status',
+      local_task_blocker:{kind:'task_blocked',session_id:first.session_id,cause:'credential',detail,next_step}}};
+    for(let n=0;n<2;n++)assert.equal((await f.call('/_internal/finish','POST',body)).status,200);
+    const record=completion(f,id);
+    assert.equal(record.reason,'blocked_credential');
+    assert.equal(record.continuation,undefined);
+    assert.equal(record.depth,0);
+    const task=(await json(await f.call('/api/intakes/'+id))).task;
+    assert.match(task.current_state,/blocked \(credential\): ASL authentication missing Next: Provision ASL access/);
+    assert.equal(task.next_step,next_step);
+    const alerts=events(f,id).filter(e=>e.kind==='developer_alert_raised');
+    assert.deepEqual(alerts.map(e=>e.body.kind),['blocked']);
+    assert.deepEqual(alerts[0].body.blocker,{cause:'credential',detail,next_step});
+    await f.project.alarm();
+    assert.equal(sagas(f,id).length,1);
+    assert.equal(f.mail.length,1);
+  }finally{f.close();}
+});
+
 test('42b42c9b regression: a crash after progress supersedes an earlier permission blocker recovers automatically',async()=>{
   const f=fixture();
   try{

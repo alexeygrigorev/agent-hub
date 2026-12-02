@@ -334,6 +334,16 @@ def spawn_environment(central_home):
     return env
 
 
+def windows_worker_cli_dir(env):
+    local = env.get('LOCALAPPDATA')
+    if sys.platform != 'win32' or not local or not Path(local).is_absolute():
+        return None
+    directory = Path(local) / 'agent-hub2' / 'cli'
+    if all((directory / name).is_file() for name in ('hub.cmd', 'hub', 'hub.pyz')):
+        return directory
+    return None
+
+
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
@@ -1559,6 +1569,11 @@ class NativeLauncher:
             child_env.setdefault("RUST_LOG", "error,opentelemetry_sdk=off,opentelemetry_otlp=off,codex_tool_lifecycle=info")
         if specification.get("child_config_file"):
             child_env["HUB2_CONFIG"] = specification["child_config_file"]
+            # The resident launcher may predate the installer's user PATH
+            # update. Give every engine the managed CLI explicitly.
+            cli_dir = windows_worker_cli_dir(os.environ)
+            if cli_dir is not None:
+                child_env['PATH'] = str(cli_dir) + os.pathsep + child_env.get('PATH', os.environ.get('PATH', ''))
         claude_config_dir = child_env.get('CLAUDE_CONFIG_DIR')
         if objective is not None and provider == 'claude':
             # An explicit default directory changes Claude's global onboarding

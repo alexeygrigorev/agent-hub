@@ -1157,6 +1157,25 @@ class HostTests(unittest.TestCase):
         self.assertIs(finished["native_exit_confirmed"], True)
         self.assertEqual(self.journal.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0)
 
+    def test_native_exit_journals_task_blocker_from_either_filename(self):
+        session = '9d9d7183-96cb-4c58-9f0e-b69e70f39b69'
+        self.bridge.offer(self.offer(session_id=session))
+        directory = self.root / '.local'
+        blocker = {'kind': 'task_blocked', 'session_id': session, 'cause': 'credential',
+                   'detail': 'ASL authentication missing', 'next_step': 'Provision ASL access'}
+        for prefix in ('blocked-', 'blocker-'):
+            path = directory / (prefix + session + '.json')
+            path.write_text(json.dumps({**blocker, 'session_id': 'another-session'}), encoding='utf8')
+            self.assertIsNone(self.bridge._local_task_blocker({'workspace': self.root, 'session_id': session}))
+            path.write_text(json.dumps(blocker), encoding='utf8')
+            self.assertEqual(self.bridge._local_task_blocker({'workspace': self.root, 'session_id': session}), blocker)
+            path.unlink()
+        (directory / ('blocker-' + session + '.json')).write_text(json.dumps(blocker), encoding='utf-16')
+        self.native.process.update(phase='exited', exit={'code': 0}, containment_empty=True)
+        self.bridge.reconcile()
+        row = self.journal.db.execute("SELECT payload FROM outbox WHERE path LIKE '%/finish'").fetchone()
+        self.assertEqual(json.loads(row[0])['evidence']['local_task_blocker'], blocker)
+
     def test_deadline_evidence_keeps_actual_zero_exit_through_durable_replay(self):
         self.bridge.offer(self.offer())
         self.journal.db.execute("UPDATE launches SET runtime_deadline=123456")

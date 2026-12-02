@@ -66,6 +66,15 @@ test('wake actors, malformed payloads and service-command keys remain closed',as
 });
 function workerGrant(epoch:number,over:Record<string,unknown>={}):any{return{id:'session:s1',kind:'agent',resource_id:'i1',scopes:['intake:read','intake:append','intake:create','session:start','routing:read','claim:read','claim:write','message:read','message:send','mailbox:session:s1','worker_project:p1'],generation:'worker:'+epoch+':op1:0',family_id:'worker:s1:'+epoch,client_id:'native-worker',...over};}
 const workerWake=(f:ReturnType<typeof fixture>,actor:any,body?:any,method='POST')=>f.call('/api/sessions/s1/'+(method==='GET'?'wakes':'wake'),method,method==='GET'?undefined:body??{key:'worker-own',at:'now',prompt:'Worker self wake'},actor);
+test('a native worker can show only its current session without a session read grant',async()=>{
+ const f=fixture();const epoch=await f.boot();
+ const show=(actor:any)=>f.call('/api/sessions/s1','GET',undefined,actor);
+ const response=await show(workerGrant(epoch));
+ assert.equal(response.status,200);
+ assert.equal((await response.json() as any).session.id,'s1');
+ for(const actor of [workerGrant(epoch+1),workerGrant(epoch,{id:'session:other'}),workerGrant(epoch,{resource_id:'other'})])
+  assert.equal((await show(actor)).status,404);
+});
 test('maintained worker grant schedules and reads only its own current-attempt wake',async()=>{
  const f=fixture();const epoch=await f.boot();const g=workerGrant(epoch);
  const first=await workerWake(f,g);assert.equal(first.status,201,await first.text());

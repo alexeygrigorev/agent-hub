@@ -263,7 +263,9 @@ export class ControlDO {
           collect=false;
         }
       }
-      const picked=await pickModelRouteDetailed(this.env,body.input as PickInput);
+      const input=body.input as PickInput;
+      const picked=await pickModelRouteDetailed(this.env,(body.project_id as string).toLowerCase()==='ai-shipping-labs/website'
+        ?{...input,website_credentials_host:'hetzner-aplexer'}:input);
       const picker=buildStartPickerEvidence(picked.route,picked.diagnostics,body.attempt,body.previous_picker);
       const response={...picked,picker,coverage:{available:false} as Record<string,unknown>};
       if(collect){
