@@ -468,7 +468,15 @@ export class ProjectDO {
     const supported = ['key', 'expected_version', 'title', 'priority', 'acceptance_criteria', 'status', 'reason', 'note', 'outcome', 'superseded_by', 'force', 'verification', 'project', 'code_task', 'ui', 'paths', 'changed_files', 'parent_intake_id', ...INTAKE_CONTEXT_FIELDS];
     if (Object.keys(body).some(field => !supported.includes(field))) return error('unknown_intake_field', 400);
     const mapped: JsonRecord = { key: body.key };
-    if (typeof body.expected_version === 'number') mapped.expected_updated_at = body.expected_version;
+    if (body.expected_version !== undefined) {
+      if (typeof body.expected_version !== 'number' || !Number.isSafeInteger(body.expected_version) || body.expected_version < 0) {
+        return error('invalid_expected_version', 400);
+      }
+      mapped.expected_updated_at = body.expected_version;
+    }
+    if (body.note !== undefined && (typeof body.note !== 'string' || !body.note.trim() || body.note.length > 4000)) {
+      return error('invalid_intake_edit', 400);
+    }
     for (const field of ['title', 'priority', 'acceptance_criteria', 'project', 'code_task', 'ui', 'paths', 'changed_files', 'parent_intake_id', ...INTAKE_CONTEXT_FIELDS]) if (body[field] !== undefined) mapped[field] = body[field];
     if (body.force === true) mapped.force = true;
     if (body.status !== undefined) {

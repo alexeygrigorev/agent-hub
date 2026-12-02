@@ -487,6 +487,7 @@ def add_commands(sub):
     update.add_argument('--clear', action='append', choices=['current_state', 'next_step', 'owner', 'uncertainty', 'acceptance_criteria'], default=[], help='Explicitly clear a context field to unknown (repeatable)')
     for field in ('project', 'status', 'title', 'current-state', 'next-step', 'owner', 'uncertainty', 'acceptance-criteria'):
         update.add_argument('--' + field)
+    update.add_argument('--acceptance-criteria-file', default=None, help='UTF-8 acceptance criteria file (or - for stdin; max 8192 bytes)')
     update.add_argument('--verification', choices=['required', 'skip', 'auto'], help='Post-DONE verifier policy')
     update.add_argument('--priority', choices=['high', 'normal', 'low'], help='Queue priority (high is taken before normal before low)')
     update.add_argument('--reason', help='Reason for close, cancellation or reopen')
@@ -1023,10 +1024,22 @@ def execute(args):
             payload['code_task'] = args.code_task == 'true'
         if getattr(args, 'parent', None) is not None:
             payload['parent_intake_id'] = None if args.parent.lower() in {'', 'none', 'null'} else args.parent
-        for field in ('project', 'status', 'title', 'current_state', 'next_step', 'owner', 'uncertainty', 'acceptance_criteria', 'priority', 'verification', 'reason', 'superseded_by'):
+        criteria = getattr(args, 'acceptance_criteria', None)
+        criteria_file = getattr(args, 'acceptance_criteria_file', None)
+        if criteria is not None and criteria_file is not None:
+            raise IntakeInputError('Cannot specify both --acceptance-criteria and --acceptance-criteria-file')
+        if criteria_file is not None:
+            criteria = read_file(criteria_file, 8192, '--acceptance-criteria-file')
+        if criteria is not None:
+            if 'acceptance_criteria' in args.clear:
+                raise IntakeInputError('Cannot set and clear one field together')
+            if not criteria.strip():
+                raise IntakeInputError('Acceptance criteria cannot be empty; use --clear acceptance_criteria to clear')
+            if len(criteria.encode('utf-8')) > 8192:
+                raise IntakeInputError('Acceptance criteria exceed 8192 UTF-8 bytes')
+            payload['acceptance_criteria'] = criteria
+        for field in ('project', 'status', 'title', 'current_state', 'next_step', 'owner', 'uncertainty', 'priority', 'verification', 'reason', 'superseded_by'):
             if getattr(args, field, None) is not None:
-                if field == 'acceptance_criteria' and len(args.acceptance_criteria.encode('utf-8')) > 8192:
-                    raise IntakeInputError('Acceptance criteria exceed 8192 UTF-8 bytes')
                 payload[field] = getattr(args, field)
         for field in args.clear:
             if getattr(args, field) is not None:
@@ -1036,7 +1049,7 @@ def execute(args):
     raise IntakeInputError('Unknown intake operation')
 
 
-UPDATE_FIELDS = ('project', 'status', 'title', 'current_state', 'next_step', 'owner', 'uncertainty', 'acceptance_criteria', 'priority', 'verification', 'reason', 'superseded_by', 'code_task', 'parent')
+UPDATE_FIELDS = ('project', 'status', 'title', 'current_state', 'next_step', 'owner', 'uncertainty', 'acceptance_criteria', 'acceptance_criteria_file', 'priority', 'verification', 'reason', 'superseded_by', 'code_task', 'parent')
 
 
 def _usage_error(message):
@@ -1069,7 +1082,7 @@ def cas_update(path, payload, automatic, key, read_path=None):
         try:
             return request('POST', path, dict(payload))
         except IntakeHTTPError as exc:
-            if not automatic or exc.status != 409 or exc.code != 'version_conflict' or attempt == 2:
+            if not automatic or exc.status != 409 or exc.code not in ('version_conflict', 'intake_version_conflict') or attempt == 2:
                 raise
         except (IntakeTransportError, OSError, TimeoutError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError, RuntimeError) as exc:
             attempted = payload.get('expected_version')

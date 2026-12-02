@@ -95,6 +95,12 @@ def execute(client, args, config):
             method = "PATCH"
             body.setdefault("key", key)
             body.update({k: v for k, v in {"status": args.status, "title": args.title, "text": text, "note": args.note}.items() if v is not None})
+            criteria = list(args.acceptance_criteria)
+            if args.acceptance_criteria_file:
+                raw = file_text(args.acceptance_criteria_file)
+                criteria += json.loads(raw) if raw.lstrip().startswith("[") else raw.splitlines()
+            if criteria or args.acceptance_criteria_file:
+                body["acceptance_criteria"] = criteria
             if args.parent is not None:
                 body["parent_intake_id"] = None if args.parent.lower() in {"", "none", "null"} else args.parent
             if args.code_task is not None:

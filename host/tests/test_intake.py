@@ -1046,3 +1046,42 @@ class TestIntakeNoteAndSupersedeCli(unittest.TestCase):
         transport.assert_called_once_with('POST', '/api/intake/tasks/task-1',
                                           {'key': 'c1', 'expected_version': 3, 'status': 'done',
                                            'note': 'start failed; work moved', 'superseded_by': 'abf8e6d2'})
+
+    def test_update_acceptance_criteria_multiline_file_validation_and_cas_retry(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ac_file = Path(tmpdir) / 'ac.txt'
+            ac_file.write_text('AC1 first line\nAC2 second line t11u\n', encoding='utf-8')
+            with patch.object(intake, 'request', return_value={'intake': {'id': 'task-1'}}) as transport:
+                code, _, error = self.run_cli('intake', 'update', 'task-1', '--version', '4', '--key', 'u-file',
+                                              '--acceptance-criteria-file', str(ac_file), '--note', 'from file')
+            self.assertEqual(code, 0, error)
+            transport.assert_called_once_with('POST', '/api/intake/tasks/task-1',
+                                              {'key': 'u-file', 'expected_version': 4, 'note': 'from file',
+                                               'acceptance_criteria': 'AC1 first line\nAC2 second line t11u\n'})
+
+            blank_file = Path(tmpdir) / 'blank.txt'
+            blank_file.write_text('   \n\t\n', encoding='utf-8')
+            with patch.object(intake, 'request') as transport:
+                for bad_args in (
+                    ('task-1', '--version', '4', '--key', 'b1', '--acceptance-criteria', ''),
+                    ('task-1', '--version', '4', '--key', 'b2', '--acceptance-criteria', '  \n  '),
+                    ('task-1', '--version', '4', '--key', 'b3', '--acceptance-criteria-file', str(blank_file)),
+                    ('task-1', '--version', '4', '--key', 'b4', '--acceptance-criteria', 'AC1', '--acceptance-criteria-file', str(ac_file)),
+                    ('task-1', '--version', '4', '--key', 'b5', '--acceptance-criteria-file', str(ac_file), '--clear', 'acceptance_criteria'),
+                ):
+                    code, _, _ = self.run_cli('intake', 'update', *bad_args)
+                    self.assertNotEqual(code, 0, bad_args)
+                transport.assert_not_called()
+
+        # Automatic CAS retries on Hub2's intake_version_conflict as well as legacy version_conflict.
+        calls = [
+            {'task': {'control': {'version': 10}}},
+            intake.IntakeHTTPError(409, 'intake_version_conflict', 'cas-hub2'),
+            {'task': {'control': {'version': 11}}},
+            {'intake': {'id': 'task-1', 'acceptance_criteria': ['AC1', 'AC2 t1u']}},
+        ]
+        with patch.object(intake, 'request', side_effect=calls) as transport:
+            code, _, error = self.run_cli('intake', 'update', 'task-1', '--key', 'cas-hub2',
+                                          '--acceptance-criteria', 'AC1\nAC2 t1u')
+        self.assertEqual(code, 0, error)
+        self.assertEqual(transport.call_count, 4)

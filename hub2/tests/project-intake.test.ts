@@ -1603,3 +1603,49 @@ test('stopping a stalled session needs no reason',async()=>{
  const stopped=await call(stopPath,'POST',{kind:'stop',key:'stalled-stop'});
  assert.equal(stopped.status,201,JSON.stringify(await stopped.clone().json()));
 });
+
+test('compat POST and PATCH intake updates persist multiline acceptance criteria, enforce CAS and reject invalid/clear payloads',async()=>{
+ const f=fixture(),initial=await intake(f,'ac-compat'),path='/api/intakes/'+initial.id;
+ // Multiline string via compat POST persists ordered lines + note + CAS.
+ const multi=await f.call(path,'POST',{key:'compat-multi',expected_version:initial.updated_at,acceptance_criteria:'AC1 first line\n- AC2 second line t11u\n3. AC3 third line t22u\n',note:'Multiline update'});
+ assert.equal(multi.status,200,JSON.stringify(await multi.clone().json()));
+ const multiBody=await body(multi);
+ assert.deepEqual(multiBody.intake.acceptance_criteria,['AC1 first line','AC2 second line t11u','AC3 third line t22u']);
+ const shownAfterMulti=await body(await f.call(path));
+ assert.deepEqual(shownAfterMulti.intake.acceptance_criteria,['AC1 first line','AC2 second line t11u','AC3 third line t22u']);
+ const histAfterMulti=await body(await f.call(path+'/history'));
+ assert(histAfterMulti.events.some((e:any)=>e.kind==='intake_updated'&&e.body.note==='Multiline update'));
+
+ // Array via compat POST and string via canonical PATCH both persist ordered lines.
+ const arrResp=await f.call(path,'POST',{key:'compat-arr',expected_version:shownAfterMulti.intake.updated_at,acceptance_criteria:['Arr one','Arr two t33u']});
+ assert.equal(arrResp.status,200);
+ const shownAfterArr=await body(await f.call(path));
+ assert.deepEqual(shownAfterArr.intake.acceptance_criteria,['Arr one','Arr two t33u']);
+ const patchStr=await f.call(path,'PATCH',{key:'patch-str',expected_updated_at:shownAfterArr.intake.updated_at,acceptance_criteria:'Patch one\nPatch two t44u'});
+ assert.equal(patchStr.status,200);
+ const shownAfterPatch=await body(await f.call(path));
+ assert.deepEqual(shownAfterPatch.intake.acceptance_criteria,['Patch one','Patch two t44u']);
+
+ // Clearing, empty/whitespace, non-string/non-array, and invalid expected_version cannot return false-success.
+ for (const [k,payload,expectedStatus] of [
+  ['clear-null',{acceptance_criteria:null},400],
+  ['empty-str',{acceptance_criteria:''},400],
+  ['ws-str',{acceptance_criteria:'  \n  '},400],
+  ['marker-only',{acceptance_criteria:'- \n2. '},400],
+  ['empty-arr',{acceptance_criteria:[]},400],
+  ['arr-empty-item',{acceptance_criteria:['ok','   ']},400],
+  ['arr-non-str',{acceptance_criteria:['ok',123]},400],
+  ['num-type',{acceptance_criteria:123},400],
+  ['obj-type',{acceptance_criteria:{a:1}},400],
+  ['bool-type',{acceptance_criteria:true},400],
+  ['bad-version-str',{expected_version:'bad',acceptance_criteria:'Should fail'},400],
+  ['bad-version-null',{expected_version:null,acceptance_criteria:'Should fail'},400],
+  ['bad-note',{note:123,acceptance_criteria:'Should fail'},400],
+  ['stale-version',{expected_version:shownAfterPatch.intake.updated_at-1,acceptance_criteria:'Stale'},409],
+ ] as Array<[string,Record<string,unknown>,number]>) {
+  const resp=await f.call(path,'POST',{key:'reject-'+k,...payload});
+  assert.equal(resp.status,expectedStatus,'expected '+expectedStatus+' for '+k+', got '+resp.status);
+ }
+ const finalShown=await body(await f.call(path));
+ assert.deepEqual(finalShown.intake.acceptance_criteria,['Patch one','Patch two t44u']);
+});

@@ -295,6 +295,29 @@ class CliTests(unittest.TestCase):
         hook.assert_not_called()
         bridge.return_value.serve.assert_called_once()
 
+    def test_intake_update_forwards_acceptance_criteria(self):
+        code, _ = self.invoke(
+            "intake", "update", "task-1", "--project", "canonical-project",
+            "--acceptance-criteria", "First criterion",
+            "--acceptance-criteria", "Second criterion t11u",
+            "--note", "updated criteria", "--key", "upd-1",
+        )
+        self.assertEqual(code, 0)
+        method, url, body, _ = Handler.calls[-1]
+        self.assertEqual(method, "PATCH")
+        self.assertEqual(urlsplit(url).path, "/api/intakes/task-1")
+        self.assertEqual(body["acceptance_criteria"], ["First criterion", "Second criterion t11u"])
+        self.assertEqual(body["note"], "updated criteria")
+
+        ac_file = Path(self.temp.name) / "ac.txt"
+        ac_file.write_text("File AC1\nFile AC2 t22u\n", encoding="utf-8")
+        code, _ = self.invoke(
+            "intake", "update", "task-1", "--project", "canonical-project",
+            "--acceptance-criteria-file", str(ac_file), "--key", "upd-2",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(Handler.calls[-1][2]["acceptance_criteria"], ["File AC1", "File AC2 t22u"])
+
 
 if __name__ == "__main__":
     unittest.main()

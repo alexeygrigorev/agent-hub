@@ -1178,3 +1178,52 @@ def test_real_worker_session_loop_via_cli_and_receiver():
                        CONDITION_WAIT_S, label='original native process identities absent')
     finally:
         hub.close()  # Only known original fixture processes; unknowns retain scratch.
+
+
+def test_real_cli_intake_update_multiline_acceptance_criteria_and_refusals(plain_operator_env):
+    harness = _load_harness()
+    root = harness.scratch_root()
+    server = harness.Server(root)
+    try:
+        zipapp = harness.build_cli(root / "cli")
+        server.start()
+        cli = harness.Cli(zipapp, root, server)
+        created = cli.json(
+            "intake", "create", "--project", harness.PROJECT, "--title", "AC update e2e",
+            "--text", "Verify CLI multiline AC update against real Node Hub2.",
+            "--acceptance-criteria", "Initial criterion", "--key", "ac-e2e-create",
+        )["intake"]
+        intake_id = created["id"]
+        assert created["acceptance_criteria"] == ["Initial criterion"]
+
+        # Multiline update via --acceptance-criteria with --note persists ordered lines and independent show confirms them.
+        updated = cli.json(
+            "intake", "update", intake_id, "--key", "ac-e2e-multi",
+            "--acceptance-criteria", "AC1 first line\n- AC2 second line t11u\n3. AC3 third line t22u\n",
+            "--note", "Updated via CLI",
+        )["intake"]
+        assert updated["acceptance_criteria"] == ["AC1 first line", "AC2 second line t11u", "AC3 third line t22u"]
+        shown = cli.json("intake", "show", intake_id)["intake"]
+        assert shown["acceptance_criteria"] == ["AC1 first line", "AC2 second line t11u", "AC3 third line t22u"]
+        history = cli.json("intake", "history", intake_id)["events"]
+        assert any(e.get("kind") == "intake_updated" and e.get("body", {}).get("note") == "Updated via CLI" for e in history)
+
+        # Multiline update via --acceptance-criteria-file also persists ordered lines.
+        ac_file = root / "ac-update.txt"
+        ac_file.write_text("File line 1\nFile line 2 t33u\n", encoding="utf-8")
+        cli.json("intake", "update", intake_id, "--key", "ac-e2e-file", "--acceptance-criteria-file", str(ac_file))
+        assert cli.json("intake", "show", intake_id)["intake"]["acceptance_criteria"] == ["File line 1", "File line 2 t33u"]
+
+        # Clearing, empty, missing t-id, and stale CAS cannot return false-success.
+        for bad_args in (
+            ("intake", "update", intake_id, "--key", "ac-e2e-clear", "--clear", "acceptance_criteria"),
+            ("intake", "update", intake_id, "--key", "ac-e2e-empty", "--acceptance-criteria", "  \n  "),
+            ("intake", "update", intake_id, "--key", "ac-e2e-notid", "--acceptance-criteria", "AC1\nAC2 without id"),
+            ("intake", "update", intake_id, "--key", "ac-e2e-stale", "--version", "1", "--acceptance-criteria", "Stale"),
+        ):
+            res = cli.run(*bad_args)
+            assert res.returncode != 0, (bad_args, res.stdout, res.stderr)
+        assert cli.json("intake", "show", intake_id)["intake"]["acceptance_criteria"] == ["File line 1", "File line 2 t33u"]
+    finally:
+        server.stop()
+        shutil.rmtree(root, ignore_errors=True)
