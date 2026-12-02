@@ -909,6 +909,8 @@ async function startSession(request: Request, env: Hub2Env, actor: Actor): Promi
     text: brief ?? 'Interactive session started with `hub sessions start`; await operator input.',
     acceptance_criteria: ['The session started on a host, did the requested work and ended cleanly.'],
     ...(isScratch ? { code_task: false } : {}),
+    ...(typeof body.ui === 'boolean' ? { ui: body.ui } : {}),
+    ...(Array.isArray(body.paths) ? { paths: body.paths } : {}),
   });
   const intakeId = (intake.data.intake as { id?: string } | undefined)?.id ?? (intake.data.id as string | undefined);
   if (!intake.response.ok || !intakeId) return json({ ...intake.data, error: intake.data.error ?? 'intake_create_failed', stage: 'intake' }, intake.response.ok ? 502 : intake.response.status);

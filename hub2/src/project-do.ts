@@ -18,6 +18,7 @@ import {buildStartPickerEvidence, normalizeStartPickerEvidence} from './start-pi
 import { isOrchestratorLaunch, sessionPurpose } from './session-purpose';
 import {inheritedModelConstraints,normalizeModelConstraint,type InheritedModelConstraint} from './intake-model-constraints';
 import { codeTask, directMainAllowed, mergeEvidenceShapeError, mergeGateAll, mergeGaps, readOnlyBrief } from './merge-gate';
+import { designReviewEvidenceShapeError, detectUiTask, ensureDesignAc, evaluateDesignGate, extractChangedFilesFromEvents, normalizePathList, type DesignGateEvent } from './design-gate';
 import { nativeReturncode } from './native-exit';
 import { HOST_INVENTORY_LOST_MS } from './session-liveness';
 import { PROJECT_WORK_SCHEMA, ProjectWork, type ProjectWorkHooks } from './project-work';
@@ -269,6 +270,11 @@ export class ProjectDO {
       body.model_constraints=normalizeModelConstraint(body.model_constraints);
     }
     if (body.code_task !== undefined && typeof body.code_task !== 'boolean') return error('invalid_code_task',400);
+    if (body.ui !== undefined && typeof body.ui !== 'boolean') return error('invalid_ui_flag', 400);
+    const pathsNorm = normalizePathList(body.paths, 'paths');
+    if (pathsNorm.error) return error('invalid_paths', 400, pathsNorm.error);
+    const changedNorm = normalizePathList(body.changed_files, 'changed_files');
+    if (changedNorm.error) return error('invalid_changed_files', 400, changedNorm.error);
     if (body.parent_intake_id !== undefined && body.parent_intake_id !== null && (typeof body.parent_intake_id !== 'string' || !body.parent_intake_id.trim())) return error('invalid_parent_intake_id', 400);
     if (typeof body.parent_intake_id === 'string' && body.parent_intake_id.trim().length < 6) return error('prefix_too_short', 400, 'parent_intake_id prefix must be at least 6 characters');
     if (typeof body.title !== 'string' || body.title.trim().length < 1 || body.title.length > 240) return error('invalid_title', 400);
@@ -277,7 +283,24 @@ export class ProjectDO {
     if (criteriaProblem) return criteriaProblem;
     const key = this.idempotencyKey(request, body);
     if (!key) return error('idempotency_key_required', 400);
-    const normalized = { title: body.title.trim(), text: body.text, acceptance_criteria: (body.acceptance_criteria as string[]).map(value => value.trim()), code_task:typeof body.code_task==='boolean'?body.code_task:!readOnlyBrief(body.title,body.text,body.acceptance_criteria as string[]), ...(body.parent_intake_id !== undefined ? { parent_intake_id: body.parent_intake_id } : {}),...(body.model_constraints!==undefined?{model_constraints:body.model_constraints}:{}) };
+    const rawCriteria = (body.acceptance_criteria as string[]).map(value => value.trim());
+    const resolvedCodeTask = typeof body.code_task === 'boolean' ? body.code_task : !readOnlyBrief(body.title, body.text, rawCriteria);
+    const uiCheck = detectUiTask({
+      project, title: body.title.trim(), text: body.text, acceptance_criteria: rawCriteria,
+      ui: typeof body.ui === 'boolean' ? body.ui : undefined, code_task: resolvedCodeTask,
+      paths: pathsNorm.paths, changed_files: changedNorm.paths,
+    });
+    const ensuredDesign = ensureDesignAc(rawCriteria, uiCheck.ui, ACCEPTANCE_CRITERIA_MAX_COUNT);
+    const normalized = {
+      title: body.title.trim(), text: body.text, acceptance_criteria: ensuredDesign.criteria,
+      code_task: resolvedCodeTask,
+      ...(uiCheck.ui || body.ui !== undefined ? { ui_task: uiCheck.ui } : {}),
+      ...(body.ui !== undefined ? { ui: body.ui } : {}),
+      ...(pathsNorm.paths?.length ? { paths: pathsNorm.paths } : {}),
+      ...(changedNorm.paths?.length ? { changed_files: changedNorm.paths } : {}),
+      ...(body.parent_intake_id !== undefined ? { parent_intake_id: body.parent_intake_id } : {}),
+      ...(body.model_constraints !== undefined ? { model_constraints: body.model_constraints } : {}),
+    };
     const digest = await sha256Hex(JSON.stringify(normalized));
     const prior = this.idempotent('intake:create', key, digest);
     if (prior instanceof Response) return prior;
@@ -303,8 +326,8 @@ export class ProjectDO {
         && !this.canProject(actor, project, 'intake:write') ? actor.resource_id : null);
     this.transaction(() => {
       this.db.run(`INSERT INTO intakes(id, project, title, text, acceptance_criteria_json, status, assigned_machine_id, assigned_actor_id, session_id, final_evidence_json, created_at, updated_at, owner_actor_id, route_registered, route_next_action_at,original_title,original_text,source_json,priority,parent_intake_id)
-        VALUES (?, ?, ?, ?, ?, 'open', NULL, ?, NULL, NULL, ?, ?, ?, 0, ?,?,?,?,?,?)`, id, project, normalized.title, normalized.text, JSON.stringify(normalized.acceptance_criteria), actor?.id || 'operator', now, now, actor?.id || 'operator', now,normalized.title,normalized.text,JSON.stringify({type:'user',code_task:normalized.code_task,...(normalized.model_constraints?{model_constraints:normalized.model_constraints}:{})}),2,parentIntakeId);
-      this.appendEvent(id, `intake:${id}:created`, actor?.id || 'operator', 'created', { title: normalized.title, acceptance_criteria: normalized.acceptance_criteria }, now);
+        VALUES (?, ?, ?, ?, ?, 'open', NULL, ?, NULL, NULL, ?, ?, ?, 0, ?,?,?,?,?,?)`, id, project, normalized.title, normalized.text, JSON.stringify(normalized.acceptance_criteria), actor?.id || 'operator', now, now, actor?.id || 'operator', now,normalized.title,normalized.text,JSON.stringify({type:'user',code_task:normalized.code_task,...(uiCheck.ui||body.ui!==undefined?{ui_task:uiCheck.ui}:{}),...(body.ui!==undefined?{ui_explicit:body.ui}:{}),...(uiCheck.reasons.length?{ui_reasons:uiCheck.reasons}:{}),...(normalized.model_constraints?{model_constraints:normalized.model_constraints}:{})}),2,parentIntakeId);
+      this.appendEvent(id, `intake:${id}:created`, actor?.id || 'operator', 'created', { title: normalized.title, acceptance_criteria: normalized.acceptance_criteria, ...(ensuredDesign.added ? { design_ac_added: true, ui_reasons: uiCheck.reasons } : {}) }, now);
       this.db.run('INSERT INTO idempotency(scope, request_key, request_digest, response_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
         'intake:create', key, digest, JSON.stringify({ id }), now, now + 180 * 24 * 60 * 60_000);
     });
@@ -442,14 +465,19 @@ export class ProjectDO {
     const body = await bodyObject(request.clone(), 16384);
     const row = this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id = ?', intakeId);
     if (!row) return error('intake_not_found', 404);
-    const supported = ['key', 'expected_version', 'title', 'priority', 'acceptance_criteria', 'status', 'reason', 'note', 'outcome', 'superseded_by', 'force', 'verification', 'project', 'code_task', 'parent_intake_id', ...INTAKE_CONTEXT_FIELDS];
+    const supported = ['key', 'expected_version', 'title', 'priority', 'acceptance_criteria', 'status', 'reason', 'note', 'outcome', 'superseded_by', 'force', 'verification', 'project', 'code_task', 'ui', 'paths', 'changed_files', 'parent_intake_id', ...INTAKE_CONTEXT_FIELDS];
     if (Object.keys(body).some(field => !supported.includes(field))) return error('unknown_intake_field', 400);
     const mapped: JsonRecord = { key: body.key };
     if (typeof body.expected_version === 'number') mapped.expected_updated_at = body.expected_version;
-    for (const field of ['title', 'priority', 'acceptance_criteria', 'project', 'code_task', 'parent_intake_id', ...INTAKE_CONTEXT_FIELDS]) if (body[field] !== undefined) mapped[field] = body[field];
+    for (const field of ['title', 'priority', 'acceptance_criteria', 'project', 'code_task', 'ui', 'paths', 'changed_files', 'parent_intake_id', ...INTAKE_CONTEXT_FIELDS]) if (body[field] !== undefined) mapped[field] = body[field];
+    if (body.force === true) mapped.force = true;
     if (body.status !== undefined) {
       const forceClose = body.force === true || body.outcome === 'closed_unverified';
       const unverifiedSession = row.session_id !== null && row.status !== 'completed-awaiting-review' && !forceClose;
+      const isCancelled = ['cancelled', 'canceled'].includes(String(body.status));
+      const isSuperseded = String(body.status) === 'superseded' || typeof body.superseded_by === 'string';
+      if (isCancelled) mapped.archive_reason = 'cancelled';
+      else if (isSuperseded) mapped.archive_reason = 'superseded';
       // A cancelled or superseded intake is archived (never deleted); the replacement id stays in the note.
       mapped.status = body.status === 'done' || body.status === 'closed'
         ? (row.status === 'completed-awaiting-review' || unverifiedSession ? 'accepted' : 'archived')
@@ -545,6 +573,10 @@ export class ProjectDO {
         const problem=mergeEvidenceShapeError(body.evidence);
         if(problem)return error('invalid_merge_evidence',400,problem);
       }
+      if(claimKind==='design_review'){
+        const problem=designReviewEvidenceShapeError(body.evidence);
+        if(problem)return error('invalid_design_review_evidence',400,problem);
+      }
       const previous=this.db.one<{body_json:string}>('SELECT body_json FROM intake_events WHERE event_key=?',eventKey);
       if(previous)return (JSON.parse(previous.body_json) as JsonRecord).request_digest===digest?json({appended:true,duplicate:true,intake_id:intakeId}):error('idempotency_conflict',409);
       this.appendEvent(intake.id,eventKey,actor.id,'worker_append',{...(body.note?{note:body.note}:{}),...(body.evidence?{evidence:body.evidence}:{}),request_digest:digest},Date.now());
@@ -556,13 +588,39 @@ export class ProjectDO {
    * the same full-criteria proof requirements as the legacy task_complete. */
   private async sessionFinished(request:Request,intakeId:string):Promise<Response>{
     const body=await bodyObject(request,16384),key=this.idempotencyKey(request,body);
-    if(!key||Object.keys(body).some(k=>!['key','kind','session_id','summary','acceptance'].includes(k)))return error('invalid_session_finished',400);
+    if(!key||Object.keys(body).some(k=>!['key','kind','session_id','summary','acceptance','changed_files'].includes(k)))return error('invalid_session_finished',400);
+    const changedNorm=normalizePathList(body.changed_files,'changed_files');
+    if(changedNorm.error)return error('invalid_changed_files',400,changedNorm.error);
     const intake=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',intakeId);
     if(!intake)return error('intake_not_found',404);
     if(!['queued','running'].includes(intake.status)||intake.session_id!==body.session_id)return error('session_finish_stale',409);
-    const criteria=this.parse(intake.acceptance_criteria_json);
+    const designEvents=this.designGateEvents(intake.id);
+    const parsedCriteria=this.parse(intake.acceptance_criteria_json);
+    const currentCriteria=Array.isArray(parsedCriteria)?parsedCriteria.filter((c:unknown):c is string=>typeof c==='string'):[];
+    const source=(this.parse(intake.source_json) as JsonRecord|null)??{};
+    const uiCheck=detectUiTask({
+      project:intake.project,title:intake.title,text:intake.text,acceptance_criteria:currentCriteria,
+      ui:typeof source.ui_explicit==='boolean'?source.ui_explicit:source.ui_task===true?true:undefined,
+      code_task:codeTask(source),
+      changed_files:[...(changedNorm.paths??[]),...extractChangedFilesFromEvents(designEvents)],
+    });
+    const ensured=ensureDesignAc(currentCriteria,uiCheck.ui,ACCEPTANCE_CRITERIA_MAX_COUNT);
+    if(ensured.added){
+      const at=Date.now(),nextSource={...source,ui_task:true,ui_reasons:uiCheck.reasons};
+      this.db.run('UPDATE intakes SET acceptance_criteria_json=?,source_json=?,updated_at=? WHERE id=?',JSON.stringify(ensured.criteria),JSON.stringify(nextSource),at,intake.id);
+      this.appendEvent(intake.id,'design-ac-auto:'+intake.id+':'+key,COMPLETION_ACTOR,'design_ac_auto_added',{reasons:uiCheck.reasons,acceptance_criteria:ensured.criteria},at);
+    }
+    const criteria=ensured.criteria;
     if(body.kind!=='session_finished'||typeof body.session_id!=='string'
-      ||!completionClaim(body,body.session_id,Array.isArray(criteria)?criteria.length:0))return error('invalid_session_finished',400);
+      ||!completionClaim(body,body.session_id,criteria.length))return error('invalid_session_finished',400);
+    if(uiCheck.ui){
+      const gate=evaluateDesignGate({
+        ui:true,
+        artifacts:this.relations.artifacts(intake.id) as Array<{name?:string;media_type?:string}>,
+        events:[{evidence:body},...designEvents],
+      });
+      if(!gate.ok)return error('design_review_required',409,JSON.stringify({problems:gate.problems,reasons:uiCheck.reasons,design_ac_added:ensured.added}));
+    }
     const actor=actorFrom(request);
     const mapped={key,evidence:body};
     return await this.appendIntake(new Request(request.url,{method:'POST',headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify(mapped)}),intakeId);
@@ -649,6 +707,19 @@ export class ProjectDO {
     return result;
   }
 
+  private designGateEvents(intakeId:string):DesignGateEvent[]{
+    const found:DesignGateEvent[]=[];
+    for(const row of this.db.all<{body_json:string}>("SELECT body_json FROM intake_events WHERE task_id=? AND kind='worker_append' ORDER BY seq DESC LIMIT 200",intakeId)){
+      const append=this.parse(row.body_json) as JsonRecord|null;
+      if(!append)continue;
+      found.push({
+        ...(typeof append.note==='string'?{note:append.note}:{}),
+        ...(append.evidence&&typeof append.evidence==='object'&&!Array.isArray(append.evidence)?{evidence:append.evidence as JsonRecord}:{}),
+      });
+    }
+    return found;
+  }
+
   /** Every merge observation of the intake, newest first: work may be merged
    * in several repositories, so the gate reads the newest one of each. */
   private mergeEvidenceRecords(intakeId:string):unknown[]{
@@ -705,9 +776,16 @@ export class ProjectDO {
   private async editIntake(request:Request,intakeId:string):Promise<Response>{
     const actor=actorFrom(request),body=await bodyObject(request,16384),key=this.idempotencyKey(request,body);normalizeCriteria(body);
     if(!key)return error('idempotency_key_required',400);
-    const editable=['title','text','acceptance_criteria','status','priority','note','project','code_task','parent_intake_id','model_constraints',...INTAKE_CONTEXT_FIELDS],allowed=['key','expected_updated_at',...editable];
+    const editable=['title','text','acceptance_criteria','status','priority','note','project','code_task','ui','paths','changed_files','parent_intake_id','model_constraints',...INTAKE_CONTEXT_FIELDS],allowed=['key','expected_updated_at','force','archive_reason',...editable];
     if(!editable.some(k=>body[k]!==undefined)||Object.keys(body).some(k=>!allowed.includes(k)))return error('unknown_intake_field',400);
     if(body.code_task!==undefined&&typeof body.code_task!=='boolean')return error('invalid_code_task',400);
+    if(body.ui!==undefined&&typeof body.ui!=='boolean')return error('invalid_ui_flag',400);
+    if(body.force!==undefined&&typeof body.force!=='boolean')return error('invalid_intake_edit',400);
+    if(body.archive_reason!==undefined&&!['cancelled','superseded'].includes(String(body.archive_reason)))return error('invalid_intake_edit',400);
+    const pathsNorm=normalizePathList(body.paths,'paths');
+    if(pathsNorm.error)return error('invalid_paths',400,pathsNorm.error);
+    const changedNorm=normalizePathList(body.changed_files,'changed_files');
+    if(changedNorm.error)return error('invalid_changed_files',400,changedNorm.error);
     if(body.model_constraints!==undefined){
       if(!hasScope(actor,'operator:admin'))return error('forbidden',403,'only an operator can set model constraints');
       body.model_constraints=normalizeModelConstraint(body.model_constraints);
@@ -758,16 +836,58 @@ export class ProjectDO {
       if(changesCore&&(['queued','running'].includes(row.status)||(row.session_id&&this.db.one<SagaRow>("SELECT * FROM dispatch_sagas WHERE session_id=? AND state<>'complete'",row.session_id))))return error('intake_active',409);
       if(body.status==='accepted'&&(!['completed-awaiting-review','accepted'].includes(row.status)&&!mergeReleased||!hasScope(actor,'operator:admin')))return error('review_required',409);
       if(body.status==='archived'&&row.session_id!==null&&row.status!=='completed-awaiting-review'&&typeof body.note!=='string')return error('review_required',409);
-      const at=Date.now(),next={project:typeof body.project==='string'?body.project:row.project,title:typeof body.title==='string'?body.title.trim():row.title,text:body.text??row.text,acceptance_criteria_json:body.acceptance_criteria?JSON.stringify(body.acceptance_criteria):row.acceptance_criteria_json,status:body.status??row.status,priority:body.priority??row.priority??2,parent_intake_id:nextParentId};
+      const sourceObj={...((this.parse(row.source_json) as JsonRecord|null)??{})};
+      const existingCriteria=this.parse(row.acceptance_criteria_json);
+      const baseCriteria:string[]=Array.isArray(body.acceptance_criteria)
+        ?(body.acceptance_criteria as string[]).map(v=>v.trim())
+        :(Array.isArray(existingCriteria)?existingCriteria.filter((c:unknown):c is string=>typeof c==='string'):[]);
+      const designEvents=this.designGateEvents(row.id);
+      const uiExplicit=typeof body.ui==='boolean'?body.ui:(typeof sourceObj.ui_explicit==='boolean'?sourceObj.ui_explicit:(sourceObj.ui_task===true?true:undefined));
+      const uiCheck=detectUiTask({
+        project:typeof body.project==='string'?body.project:row.project,
+        title:typeof body.title==='string'?body.title.trim():row.title,
+        text:typeof body.text==='string'?body.text:row.text,
+        acceptance_criteria:baseCriteria,
+        ui:uiExplicit,
+        code_task:typeof body.code_task==='boolean'?body.code_task:codeTask(sourceObj),
+        paths:pathsNorm.paths,
+        changed_files:[...(changedNorm.paths??[]),...extractChangedFilesFromEvents(designEvents)],
+      });
+      const ensuredDesign=ensureDesignAc(baseCriteria,uiCheck.ui,ACCEPTANCE_CRITERIA_MAX_COUNT);
+      const isClosing=body.status==='accepted'||(body.status==='archived'&&body.archive_reason!=='cancelled'&&body.archive_reason!=='superseded');
+      if(isClosing&&uiCheck.ui){
+        if(ensuredDesign.added){
+          const autoAt=Date.now();
+          sourceObj.ui_task=true;
+          if(uiCheck.reasons.length)sourceObj.ui_reasons=uiCheck.reasons;
+          this.db.run('UPDATE intakes SET acceptance_criteria_json=?,source_json=?,updated_at=? WHERE id=?',JSON.stringify(ensuredDesign.criteria),JSON.stringify(sourceObj),autoAt,row.id);
+          this.appendEvent(row.id,'design-ac-auto:'+row.id+':'+key,COMPLETION_ACTOR,'design_ac_auto_added',{reasons:uiCheck.reasons,acceptance_criteria:ensuredDesign.criteria},autoAt);
+        }
+        const designGate=evaluateDesignGate({
+          ui:true,
+          artifacts:this.relations.artifacts(row.id) as Array<{name?:string;media_type?:string}>,
+          events:designEvents,
+          closeNote:typeof body.note==='string'?body.note:undefined,
+        });
+        const forceOverride=body.force===true&&hasScope(actor,'operator:admin')&&typeof body.note==='string'&&body.note.trim().length>0;
+        if(!designGate.ok&&!forceOverride){
+          return error('design_review_required',409,JSON.stringify({problems:designGate.problems,reasons:uiCheck.reasons,design_ac_added:ensuredDesign.added}));
+        }
+      }
+      const nextCriteriaJson=body.acceptance_criteria||ensuredDesign.added?JSON.stringify(ensuredDesign.criteria):row.acceptance_criteria_json;
+      const at=Date.now(),next={project:typeof body.project==='string'?body.project:row.project,title:typeof body.title==='string'?body.title.trim():row.title,text:body.text??row.text,acceptance_criteria_json:nextCriteriaJson,status:body.status??row.status,priority:body.priority??row.priority??2,parent_intake_id:nextParentId};
       this.db.run('UPDATE intakes SET original_title=COALESCE(original_title,title),original_text=COALESCE(original_text,text),project=?,title=?,text=?,acceptance_criteria_json=?,status=?,priority=?,parent_intake_id=?,updated_at=? WHERE id=?',next.project,next.title,next.text,next.acceptance_criteria_json,next.status,next.priority,next.parent_intake_id,at,row.id);
       if(INTAKE_CONTEXT_FIELDS.some(field=>body[field]!==undefined)){
         const context={...this.intakeContext(row.id)};
         for(const field of INTAKE_CONTEXT_FIELDS)if(body[field]!==undefined)context[field]=body[field];
         this.appendEvent(row.id,'context:'+row.id+':'+key,actor!.id,'intake_context_updated',context,at);
       }
-      if(typeof body.code_task==='boolean'||body.model_constraints!==undefined){
-        const source={...((this.parse(row.source_json) as JsonRecord|null)??{})},was=codeTask(source);
+      if(typeof body.code_task==='boolean'||typeof body.ui==='boolean'||uiCheck.ui!==Boolean(sourceObj.ui_task)||body.model_constraints!==undefined){
+        const source={...sourceObj},was=codeTask(source);
         if(typeof body.code_task==='boolean')source.code_task=body.code_task;
+        if(typeof body.ui==='boolean')source.ui_explicit=body.ui;
+        if(uiCheck.ui||typeof body.ui==='boolean')source.ui_task=uiCheck.ui;
+        if(uiCheck.reasons.length)source.ui_reasons=uiCheck.reasons;
         if(body.model_constraints!==undefined){
           if(body.model_constraints===null)delete source.model_constraints;
           else source.model_constraints=body.model_constraints;

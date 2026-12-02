@@ -14,3 +14,4 @@ await import('./worker-evidence-read.test.ts');
 await import('./orchestrator-token.test.ts');
 await import('./intake-stats-promote.test.ts');
 await import('./disk-backpressure.test.ts');
+await import('./design-gate.test.ts');
