@@ -130,11 +130,23 @@ test('host.error typed git refusal surfaces the real host error with closed fact
  assert.notEqual(session.attention.detail,'Host operation failed.');
 });
 
+test('t4192u: host ram-headroom refusal detail carries the five closed admission facts',async()=>{
+ const f=fixture(),sessionId='host-diagnostic-ram-headroom',epoch=await startOffered(f,sessionId),socket=hostSocket(f);
+ const detail='Launch preparation was refused. (available_mb=15600 floor_mb=10240 charged_mb=4500 allowance_mb=1500 remaining_mb=4100)';
+ await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'host.error',session_id:sessionId,
+  operation_id:'op-'+sessionId,epoch,stage:'host_launch',reason:'host_launch_queue_full',detail}));
+ const session=await view(f,sessionId);
+ assert.equal(session.state,'failed');
+ assert.equal(session.attention.reason,'host_launch_queue_full');
+ assert.equal(session.attention.stage,'host_launch');
+ assert.equal(session.attention.detail,detail);
+});
+
 for(const detail of [
  'Workspace git operation failed. (worktree=C:/Users/PRIVATE)',
  'Workspace git operation failed. (operation=rev-parse exit_code=128) PRIVATE',
  'Workspace git operation failed. (operation=PRIVATE)',
- 'Workspace git operation failed. (reason=a reason=b reason=c reason=d reason=e)',
+ 'Workspace git operation failed. (reason=a reason=b reason=c reason=d reason=e reason=f)',
  'Workspace git operation failed. (exit_code=128\nPRIVATE)',
  'Launch preparation was refused. (operation=rev-parse)',
 ]){
