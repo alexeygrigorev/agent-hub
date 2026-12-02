@@ -204,6 +204,8 @@ def http_error(exc, method, payload):
         detail += '; worktrees block close: hub worktree refresh <intake> | hub worktree remove <intake> | --force --reason TEXT'
     if code == 'merge_gate':
         detail += '; commits must be in origin/main with a green Deploy: merge, wait for CI, then hub intake merge-check <intake> (operator override: --force --reason TEXT)'
+    if code == 'design_review_required':
+        detail += '; UI task requires design-review evidence before close: attach desktop + mobile screenshots (hub task-artifact) or append a design-review note / structured design_review record with verdict approved'
     if code == 'invalid_event_kind':
         detail += '; valid kinds: ' + ', '.join(EVENT_KINDS)
     if code == 'worker_event_forbidden':
@@ -441,6 +443,9 @@ def add_commands(sub):
     create.add_argument('--priority', choices=['high', 'normal', 'low'], default=None,
                         help='Queue priority (default normal; autonomous queue takes high before normal before low)')
     create.add_argument('--parent', default=None, help='Operator only: parent intake id (short or full)')
+    ui_group = create.add_mutually_exclusive_group()
+    ui_group.add_argument('--ui', dest='ui', action='store_true', default=None, help='Mark this intake as UI-touching (auto-adds Design AC and enforces design-review evidence on close)')
+    ui_group.add_argument('--no-ui', dest='ui', action='store_false', help='Mark this intake as non-UI (disables brief/repo UI heuristics unless UI changed files are reported)')
     create.add_argument('--key', required=True)
     listing = commands.add_parser('list', help='List one page, or all matching tasks with --all')
     listing.add_argument('--status', default=None)
@@ -498,6 +503,7 @@ def add_commands(sub):
     close.add_argument('--reason', help='Close reason; required with --force or --outcome')
     close.add_argument('--note', help='Note recorded with the close (max 4000 characters)')
     close.add_argument('--superseded-by', help='Replacement intake id; recorded in the close note of a superseded intake')
+    close.add_argument('--changed-file', action='append', dest='changed_files', default=None, help='Changed file path (repeatable); triggers UI design-review gate if any path is UI-touching')
     close.add_argument('--outcome', choices=['closed_unverified'],
                        help='Operator only: close without DONE evidence, recorded as closed_unverified with --reason (never counted as verified)')
     merge_check = commands.add_parser('merge-check', help='Collect git ancestry + Deploy evidence for this intake and record it in Hub (merge gate)')
@@ -798,6 +804,8 @@ def execute(args):
             body['priority'] = args.priority
         if getattr(args, 'parent', None) is not None:
             body['parent_intake_id'] = None if args.parent.lower() in {'', 'none', 'null'} else args.parent
+        if getattr(args, 'ui', None) is not None:
+            body['ui'] = args.ui
         return request('POST', BASE + '/tasks', body)
     if command == 'summary':
         params = {'project': args.project} if args.project is not None else {}
@@ -1003,6 +1011,8 @@ def execute(args):
             payload['note'] = _note_text(args.note)
         if getattr(args, 'superseded_by', None) is not None:
             payload['superseded_by'] = safe_id(args.superseded_by)
+        if getattr(args, 'changed_files', None):
+            payload['changed_files'] = list(args.changed_files)
         return cas_update(path, payload, args.version is None, key)
     if command == 'update':
         if args.status == 'closed':
