@@ -185,6 +185,20 @@ class ImplementWorkspaceTests(unittest.TestCase):
         self.assertEqual(wt, self.shared.resolve())
         self.assertFalse((self.shared / '.local' / 'hub-worktrees').exists())
 
+    def test_hub_scratch_plain_directory_ignores_detached_worktree(self):
+        scratch_dir = self.root / 'plain-scratch'
+        scratch_dir.mkdir()
+        wt = prepare_workspace(scratch_dir, 'implement', '0a032b32', 'hub/scratch',
+                               intake_worktree='detached', launch_key='050770d3')
+        self.assertEqual(wt, scratch_dir.resolve())
+
+    def test_non_scratch_plain_directory_refuses_detached_worktree(self):
+        plain_dir = self.root / 'plain-non-git'
+        plain_dir.mkdir()
+        with self.assertRaisesRegex(ValueError, '^detached_worktree_requires_git_repository$'):
+            prepare_workspace(plain_dir, 'implement', 'intake-plain', 'org/repo',
+                              intake_worktree='detached', launch_key='session-plain')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -695,6 +695,9 @@ def prepare_workspace(workspace, purpose, intake_id, project_id, *, session_is_d
     if exact_cwd or purpose in {'review', 'think'}:
         # An explicit --cwd is the directory the operator chose: run exactly there.
         return root
+    if project_id == 'hub/scratch' and _is_plain_directory(root):
+        # hub/scratch has no repository: run in place even if a caller asked for detached.
+        return root
     if intake_worktree == 'detached':
         if not launch_key:
             raise ValueError('detached_worktree_requires_launch_key')

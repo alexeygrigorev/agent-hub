@@ -459,6 +459,16 @@ test('host launch refusal terminally fails an unclaimed offer with a visible rea
  assert.equal((f.database.prepare('SELECT reason FROM attention WHERE session_id=?').get(other) as any).reason,'host_operation_failed');
  const unhealthy=(await (await f.call('/_internal/routing')).json() as any).unhealthy_engines;
  assert.deepEqual(unhealthy?.map((row:any)=>[row.engine,row.reason,row.session_id]),[['codex','host_operation_failed',other]]);
+ const detached='detached-plain-dir',detachedEpoch=await startOffered(f,detached);
+ await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'host.error',session_id:detached,
+  operation_id:'op-'+detached,epoch:detachedEpoch,stage:'host_launch',reason:'detached_worktree_requires_git_repository',
+  detail:'Detached git worktree requires a git repository.'}));
+ assert.equal((f.database.prepare('SELECT reason FROM attention WHERE session_id=?').get(detached) as any).reason,'detached_worktree_requires_git_repository');
+ assert.equal(f.events.at(-1)?.body.failure_reason,'detached_worktree_requires_git_repository');
+ assert.equal(f.events.at(-1)?.body.detail,'Detached git worktree requires a git repository.');
+ const shown=await (await f.call('/api/sessions/'+detached,'GET',undefined,{'x-hub2-actor':JSON.stringify({id:'operator',kind:'operator',scopes:['operator:admin']})})).json() as any;
+ assert.equal(shown.session.attention.reason,'detached_worktree_requires_git_repository');
+ assert.equal(shown.session.attention.detail,'Detached git worktree requires a git repository.');
 });
 
 test('running antigravity first-run block raises named attention and fails finish loudly',async()=>{

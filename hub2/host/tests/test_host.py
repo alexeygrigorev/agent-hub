@@ -1871,6 +1871,10 @@ class HostTests(unittest.TestCase):
                          ('provider_auth_failed','Provider credential preparation was refused.'))
         for code in ['headless_effort_unsupported','implement_worktree_path_untrusted']:
             self.assertEqual(closed_host_failure(ValueError(code)), (code,'Launch preparation was refused.'))
+        self.assertEqual(closed_host_failure(ValueError('detached_worktree_requires_git_repository')),
+                         ('detached_worktree_requires_git_repository', 'Detached git worktree requires a git repository.'))
+        self.assertEqual(closed_host_failure(ValueError('detached_worktree_requires_launch_key')),
+                         ('detached_worktree_requires_launch_key', 'Detached git worktree requires a launch key.'))
         self.assertEqual(self.bridge._undispatched_failure_fields(None), {})
         # Typed refusals with parameters keep their code and only closed facts
         # (fail loudly, intake 2699b8d7); paths and free text are dropped.

@@ -218,3 +218,19 @@ test('--cwd is forwarded as exact_cwd so the host never nests a worktree under i
   assert.equal(body.exact_cwd, undefined);
   assert.equal(body.intake_worktree, 'detached');
 });
+
+test('hub/scratch launches omit intake_worktree detached even when requested', async () => {
+  const f = fixture();
+  assert.equal((await f.start({ scratch: true, mode: 'interactive', engine: 'antigravity', intake_worktree: 'detached' })).status, 201);
+  const startCall = f.projectCalls.find(c => c.path.endsWith('/start'))!;
+  assert.equal(startCall.project, 'hub/scratch');
+  assert.equal(startCall.body.workspace, 'scratch');
+  assert.equal(startCall.body.intake_worktree, undefined);
+
+  const g = fixture();
+  assert.equal((await g.start({ project: 'hub/scratch', workspace: 'home', mode: 'interactive', engine: 'antigravity', intake_worktree: 'detached' })).status, 201);
+  const gStart = g.projectCalls.find(c => c.path.endsWith('/start'))!;
+  assert.equal(gStart.project, 'hub/scratch');
+  assert.equal(gStart.body.workspace, 'home');
+  assert.equal(gStart.body.intake_worktree, undefined);
+});

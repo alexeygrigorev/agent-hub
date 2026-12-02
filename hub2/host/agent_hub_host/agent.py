@@ -220,6 +220,8 @@ HOST_FAILURE_DETAILS = {'access_lifetime_insufficient': 'Provider credential pre
  'credential_key_unavailable': 'Provider credential preparation was refused.',
  'credential_missing': 'Provider credential preparation was refused.',
  'credentials_unavailable': 'Provider credential preparation was refused.',
+ 'detached_worktree_requires_git_repository': 'Detached git worktree requires a git repository.',
+ 'detached_worktree_requires_launch_key': 'Detached git worktree requires a launch key.',
  'duplicate_receipt_field': 'Launch preparation was refused.',
  'duplicate_terminal_field': 'Launch preparation was refused.',
  'engine_auth_check_unavailable': 'Engine authentication check failed before the session started.',

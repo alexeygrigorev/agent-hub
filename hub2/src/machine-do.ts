@@ -180,6 +180,8 @@ const HOST_FAILURE_DETAILS:Readonly<Record<string,string>> = {
   "implement_worktree_git_failed": "Workspace git operation failed.",
   "implement_worktree_locked": "Workspace intake worktree is locked.",
   "implement_worktree_branch_in_use": "Workspace intake branch is in use by another worktree.",
+  "detached_worktree_requires_git_repository": "Detached git worktree requires a git repository.",
+  "detached_worktree_requires_launch_key": "Detached git worktree requires a launch key.",
   "provider_engine_bundle_unavailable": "Launch preparation was refused.",
   "provider_engine_bundle_invalid": "Launch preparation was refused.",
   "provider_engine_version_report_unverified": "Launch preparation was refused.",
@@ -2302,7 +2304,7 @@ export class MachineDO {
       await this.flushOne(`auth-fallback:${row.operation_id}:${row.epoch}`);
       await this.scheduleNext();
     } else if(['offered','claimed'].includes(row.state)&&!row.native_id&&operation===row.operation_id){
-      await this.recordLaunchRefusal(row,closedHostReason(body.reason));
+      await this.recordLaunchRefusal(row,closedHostReason(body.reason),false,typeof body.detail==='string'?body.detail:undefined);
     }
   }
 

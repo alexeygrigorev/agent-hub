@@ -886,8 +886,8 @@ export class ProjectDO {
     const modelInput = body.model;
     const effortInput = body.effort;
     const purpose = sessionPurpose(body.purpose);
-    const intakeWorktree = body.intake_worktree === undefined ? undefined : body.intake_worktree;
-    if (intakeWorktree !== undefined && intakeWorktree !== 'detached' && intakeWorktree !== 'successor')
+    const intakeWorktreeInput = body.intake_worktree === undefined ? undefined : body.intake_worktree;
+    if (intakeWorktreeInput !== undefined && intakeWorktreeInput !== 'detached' && intakeWorktreeInput !== 'successor')
       return error('invalid_intake_worktree', 400);
     if (body.exact_cwd !== undefined && typeof body.exact_cwd !== 'boolean') return error('invalid_exact_cwd', 400);
     const exactCwd = body.exact_cwd === true;
@@ -905,6 +905,8 @@ export class ProjectDO {
     const workspaceLabel = typeof workspace === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(workspace);
     if (typeof workspace !== 'string' || workspace.length > 1024
       || (!absoluteWorkspace && !workspaceLabel) || workspace.includes('\0')) return error('invalid_workspace', 400);
+    const intakeWorktree = intake.project === 'hub/scratch' || workspace.toLowerCase() === 'scratch'
+      ? undefined : intakeWorktreeInput;
     // Clone source for a repo-only start: only the exact registry origin of the
     // qualified workspace token, so a host never clones anything else for it.
     const cloneUrl = body.repository_clone_url;
@@ -1488,8 +1490,11 @@ export class ProjectDO {
       if(this.completionControlled(current)){
         const claim=launchFailed?undefined:this.findCompletionClaim(intake,saga);
         if(claim)status='completed-awaiting-review';
+        const launchFailureDetail=launchRefused&&typeof body.failure_reason==='string'
+          ?`${body.failure_reason}${typeof body.detail==='string'&&body.detail.trim()?`: ${body.detail.trim()}`:''}`:undefined;
         completion=this.completionOutcome(intake,saga,claim,launchFailed?'launch_failed':'session_'+String(body.reason),
-          !launchFailed&&!lost&&['dead','idle'].includes(String(body.reason)),true,now);
+          !launchFailed&&!lost&&['dead','idle'].includes(String(body.reason)),true,now,
+          launchRefused&&typeof body.failure_reason==='string'?{failureReason:body.failure_reason,detail:launchFailureDetail}:undefined);
       }
       this.db.run("UPDATE intakes SET status=?,final_evidence_json=?,updated_at=? WHERE id=?",status,
         JSON.stringify({...(launchFailed?{launch_failed:true,native_id_absent:true}:lost?{lost:true,inventory_observed_at:body.inventory_observed_at,...(nativeAbsent?{native_outcome:'unconfirmed',native_inventory_absence:body.native_inventory_absence}:{})}:{stopped:true}),...(launchRefused?{failure_reason:body.failure_reason}:{}),reaped:nativeAbsent?false:reaped,
@@ -1994,10 +1999,13 @@ export class ProjectDO {
 
   /** Records the task outcome of a terminal attempt (inside its transaction) and
    * schedules at most one follow-up action: a continuation or a delivery. */
-  private completionOutcome(intake:IntakeRow,saga:SagaRow,claim:CompletionClaim|undefined,reason:string,continuable:boolean,deliver:boolean,now:number):CompletionRecord{
+  private completionOutcome(intake:IntakeRow,saga:SagaRow,claim:CompletionClaim|undefined,reason:string,continuable:boolean,deliver:boolean,now:number,launchFailure?:{failureReason:string;detail?:string}):CompletionRecord{
     const depth=this.continuationDepth(intake.id);
     const contractOmitted=(this.parse(saga.routing_json) as JsonRecord|null)?.completion_contract_omitted==='launch_budget';
-    const unfinished=claim?undefined:this.unfinishedCause(intake,saga,reason);
+    const baseUnfinished=claim?undefined:this.unfinishedCause(intake,saga,reason);
+    const unfinished=baseUnfinished&&launchFailure
+      ?{...baseUnfinished,cause:launchFailure.detail?`${baseUnfinished.cause} (${launchFailure.detail})`:`${baseUnfinished.cause} (${launchFailure.failureReason})`,failureReason:launchFailure.failureReason}
+      :baseUnfinished;
     // Only a session that ended on its own is judged by its blocker; an operator
     // stop, a lost host or a failed launch keeps its own reason and alert policy.
     const blocker=unfinished?.blocker,hard=continuable&&!!blocker&&HARD_BLOCKERS.includes(blocker.cause);
@@ -2229,9 +2237,10 @@ export class ProjectDO {
     return remMins?`${hours}h${remMins}m`:`${hours}h`;
   }
 
-  private raiseDeveloperAlert(intakeId:string,sessionId:string,kind:string,reason:string,depth:number,now:number,why?:{cause:string;blocker?:TaskBlocker;blockerEvent?:{seq:number;at:number}},receiptKey?:string):void{
+  private raiseDeveloperAlert(intakeId:string,sessionId:string,kind:string,reason:string,depth:number,now:number,why?:{cause:string;blocker?:TaskBlocker;blockerEvent?:{seq:number;at:number};failureReason?:string},receiptKey?:string):void{
     const blockerEvent=why?.blocker&&why?.blockerEvent?{seq:why.blockerEvent.seq,at:why.blockerEvent.at,age_ms:Math.max(0,now-why.blockerEvent.at)}:undefined;
     const alert={recipient:DEVELOPER_ALERT_RECIPIENT,kind,reason,session_id:sessionId,depth,max_continuations:continuationLimit(reason),
+      ...(why?.failureReason?{failure_reason:why.failureReason}:{}),
       ...(why?{cause:why.cause}:{}),...(why?.blocker?{blocker:why.blocker}:{}),...(blockerEvent?{blocker_event:blockerEvent}:{})};
     this.appendEvent(intakeId,'developer-alert:'+kind+':'+(receiptKey??sessionId),COMPLETION_ACTOR,'developer_alert_raised',alert,now);
     const blockerRef=blockerEvent?` Blocker event: seq ${blockerEvent.seq}, age ${this.formatBlockerAge(blockerEvent.age_ms)}.`:'';

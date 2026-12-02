@@ -380,6 +380,19 @@ test('an operator stop and a launch failure are reported, not continued; a dead 
     const launchAlert=events(f,refused).find(e=>e.kind==='developer_alert_raised');
     assert(launchAlert);assert.equal(launchAlert.body.kind,'not_recoverable');assert.equal(launchAlert.body.recipient,'dev@dtcdev.click');
     assert.equal((await json(await f.call('/api/intakes/'+refused))).task.owner,'dev@dtcdev.click');
+
+    const detached=await createIntake(f,'refused-detached');
+    assert.equal((await start(f,detached,'first')).status,201);
+    const detachedSaga=sagas(f,detached)[0];
+    f.db().run("UPDATE dispatch_sagas SET state='offered' WHERE operation_id=?",detachedSaga.operation_id);
+    assert.equal((await f.call('/_internal/reaped','POST',{operation_id:detachedSaga.operation_id,attempt_operation_id:detachedSaga.attempt_operation_id,session_id:detachedSaga.session_id,machine_id:detachedSaga.machine_id,
+      epoch:detachedSaga.epoch,native_id:null,launch_failed:true,failure_reason:'detached_worktree_requires_git_repository',
+      detail:'Detached git worktree requires a git repository.',observed_at:Date.now(),reason:'host_launch_refused'})).status,200);
+    const detachedAlert=events(f,detached).find(e=>e.kind==='developer_alert_raised');
+    assert(detachedAlert);
+    assert.equal(detachedAlert.body.failure_reason,'detached_worktree_requires_git_repository');
+    assert.match(String(detachedAlert.body.cause ?? ''),/detached_worktree_requires_git_repository/);
+    assert.match(String((await json(await f.call('/api/intakes/'+detached))).task.current_state ?? ''),/detached_worktree_requires_git_repository/);
   }finally{f.close();}
 });
 
