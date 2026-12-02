@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { pickModelRoute, pickModelRouteDetailed, weightedChoice, buildRoutingPool } from '../src/model-picker.ts';
 import type { RoutingSnapshot } from '../src/routing-pool.ts';
 import {eligibleCandidates} from '../src/routing-pool.ts';
+import {buildStartPickerEvidence} from '../src/start-picker-evidence.ts';
 import {inheritedModelConstraints,normalizeModelConstraint,modelConstraintsAllow} from '../src/intake-model-constraints.ts';
 
 test('semantic intake restrictions precede every advisory fallback and explicit hint',()=>{
@@ -53,6 +54,22 @@ const candidates=[
  {id:'claude-sonnet-high',engine:'claude',model:'sonnet',effort:'max',account_id:'claude',weight:100,capabilities:[],enabled:true},
  {id:'claude-fable-5-2',engine:'claude',model:'fable',effort:'medium',account_id:'claude',weight:100,capabilities:[],enabled:true},
 ];
+
+test('website credential placement stays on Hetzner and exposes its reason in the picker',()=>{
+ const host='hetzner-aplexer';
+ const snapshot:RoutingSnapshot={policy:{version:1,candidates},accounts:new Map(),
+   machines:new Map([[host,{connected:true,engines:['claude'],os:'linux'}],
+     ['DESKTOP-FP4OP26',{connected:true,engines:['claude'],os:'windows'}]]),observed_at:Date.now()};
+ const input={interactive:false,website_credentials_host:host} as const;
+ const {options,diagnostics}=buildRoutingPool(snapshot,input);
+ assert(options.length>0);
+ assert(options.every(row=>row.value.machine_id===host));
+ assert.equal(options[0].value.override_reason,null);
+ assert.equal(buildStartPickerEvidence(options[0].value,diagnostics).placement_reason,'website_github_and_asl_credentials');
+ assert.throws(()=>buildRoutingPool(snapshot,{...input,machine_id:'DESKTOP-FP4OP26'}),/website_credentials_host_required/);
+ snapshot.machines.delete(host);
+ assert.throws(()=>buildRoutingPool(snapshot,input),/no_connected_host/);
+});
 
 function envFor(quota:Record<string,number>,credentialUsable=false){
  const requests:string[]=[];

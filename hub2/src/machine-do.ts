@@ -2969,7 +2969,7 @@ export class MachineDO {
   // A maintained worker grant binds its intake, not the SID, and may never hold
   // session:send/read scopes: self wake/history therefore re-prove the exact
   // current attempt at native-worker issuance shape instead of resource scope.
-  private workerSelfWake(actor:Actor,session:WakeSession,read:boolean):boolean{
+  private workerSelfAccess(actor:Actor,session:Pick<WakeSession,'id'|'intake_id'|'project_id'|'epoch'|'operation_id'>,read:boolean):boolean{
     return actor.kind==='agent'
       &&actor.id==='session:'+session.id
       &&actor.resource_id===session.intake_id
@@ -2985,7 +2985,7 @@ export class MachineDO {
     const shellAllowed=session&&actor?await this.shellSessionAllowed(actor,this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=?',id)!,read?'session:read':'session:send'):undefined;
     if(!session||!actor||(shellAllowed!==undefined
       ? !shellAllowed
-      : (!this.canSessionScope(actor,session,read?'session:read':'session:send')&&!this.workerSelfWake(actor,session,read))))return error('session_not_found',404);
+      : (!this.canSessionScope(actor,session,read?'session:read':'session:send')&&!this.workerSelfAccess(actor,session,read))))return error('session_not_found',404);
     if(action==='wakes'&&read){await this.wakes.refresh();return json({session_id:id,wakes:await this.wakes.history(id),...this.wakes.waiting(id)});}
     if(action!=='wake'||request.method!=='POST')return error('method_not_allowed',405);
     const b=await bodyObject(request,12288);if(Object.keys(b).some(k=>!['key','at','prompt','body'].includes(k)))return error('invalid_wake',400);
@@ -2999,7 +2999,8 @@ export class MachineDO {
   private async sessionDetail(request: Request, id: string): Promise<Response> {
     const actor=actorFrom(request),row=this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=?',id);
     const shellAllowed = row ? await this.shellSessionAllowed(actor, row, 'session:read') : undefined;
-    if (!row || (shellAllowed !== undefined ? !shellAllowed : !this.canSessionScope(actor, row, 'session:read'))) return error('session_not_found', 404);
+    if (!row || (shellAllowed !== undefined ? !shellAllowed
+      : !this.canSessionScope(actor,row,'session:read')&&!(actor&&this.workerSelfAccess(actor,row,true))))return error('session_not_found',404);
     return json({session:{...this.sessionView(row), ...(this.stopConfirmed(row) ? { stop_confirmed: true } : {})}});
   }
 

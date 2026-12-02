@@ -128,6 +128,7 @@ export function completionContract(intakeId: string, sessionId: string, criteria
     + `If you cannot finish, do not write that record. Append a note with the current state and the next step (hub intake append ${intakeId} --note "..."). If something outside this session blocks you, also write a blocker record before you exit:\n`
     + `  hub intake append ${intakeId} --key blocked-${sessionId} --version 1 --event-file <file>\n`
     + `with <file> containing {"kind":"task_blocked","session_id":"${sessionId}","cause":"<permission|credential|external|waiting|other>","detail":"<exact error or missing dependency>","next_step":"<who must do what>"}. `
+    + `If the append fails, save the same JSON in this workspace at .local/blocked-${sessionId}.json for the host to report at exit. `
     + `permission = Hub/API access denied (403/404) to this worker; credential = expired or revoked login or token; external = another owner must act first (deploy, review, decision); waiting = a running job (CI, deploy) needs more time; other = anything else. `
     + `Hub does not restart a session into a permission, credential or external blocker; it alerts the developer with your cause. Otherwise Hub continues unfinished tasks itself (bounded) and delivers the outcome to the requester.`;
   const header = `Acceptance criteria (${criteria.length}; full text: hub intake show ${intakeId}):\n`;

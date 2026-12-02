@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from .client import ApiError, private_file, save_config
-from . import native_launch, launch_reaper, credential_delivery, resource_admission, exiting_reaper
+from . import native_launch, launch_reaper, credential_delivery, resource_admission, exiting_reaper, private_fs
 from .implement_workspace import prepare_workspace, _identity_and_ref
 from .advertisement import Advertisement, INVENTORY_OVERFLOW_TAG
 from .repository_identity import QUALIFIED_WORKSPACE, REPOSITORY_IDENTITY_CAPABILITY
@@ -1431,6 +1431,14 @@ class Bridge:
             salvage = salvage_branch(row['workspace']) if workspace_available else None
             if salvage is not None:
                 payload['evidence']['git_salvage'] = salvage
+            if workspace_available and row['state'] != 'aborting':
+                blocker = self._local_task_blocker(row)
+                if blocker:
+                    payload['evidence']['local_task_blocker'] = blocker
+                    if len(canonical(payload['evidence']).encode('utf8')) > 8192:
+                        payload['evidence'].pop('host_diagnostic', None)
+                    if len(canonical(payload['evidence']).encode('utf8')) > 8192:
+                        payload['evidence'].pop('local_task_blocker')
             if native.get('retirement') == 'verified_origin' and len(canonical(payload['evidence']).encode('utf8')) > 8192:
                 logging.getLogger(__name__).warning('Origin retirement evidence too large session=%s', row['session_id'])
                 continue
@@ -1463,6 +1471,36 @@ class Bridge:
         text = ''.join(ch if ch.isprintable() or ch in '\n\t' else '?' for ch in text)
         encoded = text.encode('utf8')
         return text if len(encoded) <= limit else '...' + encoded[-limit:].decode('utf8', 'ignore')
+
+    @classmethod
+    def _local_task_blocker(cls, row):
+        session = row['session_id']
+        if not UUID_RE.fullmatch(session):
+            return None
+        directory = Path(row['workspace']) / '.local'
+        fallback = None
+        for prefix in ('blocked-', 'blocker-'):
+            path = directory / (prefix + session + '.json')
+            try:
+                record = json.loads(private_fs.read_bytes(path, 8192, private=False).decode('utf-8-sig'))
+            except (OSError, ValueError, RecursionError):
+                continue
+            if (not isinstance(record, dict) or record.get('kind') != 'task_blocked'
+                    or record.get('session_id') != session
+                    or not all(isinstance(record.get(key), str) and record[key].strip()
+                               for key in ('cause', 'detail', 'next_step'))):
+                continue
+            cause = record['cause'].strip().lower()
+            if cause not in ('permission', 'credential', 'external', 'waiting', 'other'):
+                continue
+            blocker = {'kind': 'task_blocked', 'session_id': session, 'cause': cause,
+                       'detail': cls._bounded_text(record['detail'], 600),
+                       'next_step': cls._bounded_text(record['next_step'], 400)}
+            if cause == 'credential':
+                return blocker
+            if fallback is None:
+                fallback = blocker
+        return fallback
 
     def _exit_diagnostic(self, row, native, code):
         """Real host/aplexer error for a non-zero native exit (fail loudly).

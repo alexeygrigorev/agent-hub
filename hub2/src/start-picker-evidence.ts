@@ -9,7 +9,7 @@ export type PickerAttempt = {
   policy_id: string; policy_version: number | string | null; machine_id: string;
   attempt: 0 | 1; model: string; engine: string; effort: string | null;
 };
-export type StartPickerEvidence = PickerAttempt & {pool: PickerPoolRow[]; history: PickerAttempt[]; pool_degraded?: boolean};
+export type StartPickerEvidence = PickerAttempt & {pool: PickerPoolRow[]; history: PickerAttempt[]; pool_degraded?: boolean; placement_reason?: 'website_github_and_asl_credentials'};
 
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -61,7 +61,8 @@ export function normalizeStartPickerEvidence(value: unknown): StartPickerEvidenc
   if(JSON.stringify(history[history.length-1])!==JSON.stringify(selected))return null;
   const degraded=new Set(pool.map(row=>row.model)).size<3;
   if(v.pool_degraded!==undefined&&(typeof v.pool_degraded!=='boolean'||v.pool_degraded!==degraded))return null;
-  const result={...selected,pool,history,...(v.pool_degraded===undefined?{}:{pool_degraded:degraded})};
+  const result:StartPickerEvidence={...selected,pool,history,...(v.pool_degraded===undefined?{}:{pool_degraded:degraded}),
+    ...(v.placement_reason==='website_github_and_asl_credentials'?{placement_reason:v.placement_reason}:{})};
   return new TextEncoder().encode(JSON.stringify(result)).length<=MAX_PICKER_BYTES?result:null;
 }
 
@@ -73,7 +74,8 @@ export function buildStartPickerEvidence(route: PickedRoute, diagnostics: PickDi
   const prior=normalizeStartPickerEvidence(previous);
   const history=prior?prior.history.filter(row=>row.attempt<attempt):[];
   const evidence=normalizeStartPickerEvidence({...selected,pool:diagnostics.pool,
-    pool_degraded:new Set(diagnostics.pool.map(row=>row.model)).size<3,history:[...history,selected].slice(-2)});
+    pool_degraded:new Set(diagnostics.pool.map(row=>row.model)).size<3,history:[...history,selected].slice(-2),
+    placement_reason:diagnostics.placement_reason});
   if(!evidence)throw new Error('invalid_start_picker_evidence');
   return evidence;
 }
