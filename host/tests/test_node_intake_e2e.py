@@ -341,7 +341,8 @@ def test_real_cli_stop_is_confirmed_while_another_launch_is_pending():
         stop_started = time.monotonic()
         # The pending launch blocks for 600 s, so a bound well below that proves STOP is not queued
         # behind it. 10 s was a latency target a loaded runner could miss on its own.
-        stop = hub.cli.run("sessions", "stop", owned_id, "--timeout", str(STOP_NOT_QUEUED_S))
+        stop = hub.cli.run("sessions", "stop", owned_id, "--timeout", str(STOP_NOT_QUEUED_S),
+                           "--reason", "e2e test verifying stop is not queued behind pending launch")
         stop_elapsed = time.monotonic() - stop_started
         assert stop.returncode == 0, (stop.stdout[-1500:], stop.stderr[-1500:], hub.host.tail())
         stopped = harness.wait_for(
@@ -554,7 +555,7 @@ def test_real_cli_purpose_gates_review_only_model_and_tier_weights_the_pick(plai
         assert re.search(r"pool\s+e2e-sol\s+100\.\d%", human), human
         # The same tier on a start is recorded in the accepted route's pool weight (3x for the deep model).
         flat = json.loads(_model_start(hub, "--model", SOL, "--no-wait").stdout)["picker"]["pool"][0]
-        deeper = json.loads(_model_start(hub, "--model", SOL, "--tier", "deep", "--no-wait").stdout)["picker"]["pool"][0]
+        deeper = json.loads(_model_start(hub, "--model", SOL, "--tier", "deep", "--reason", "e2e deep tier weight check", "--no-wait").stdout)["picker"]["pool"][0]
         assert flat["policy_id"] == deeper["policy_id"] == "e2e-sol"
         assert deeper["weight"] == pytest.approx(3 * flat["weight"]), (flat, deeper)
         invalid = hub.cli.run("sessions", "start", "--workspace", str(hub.host.workspace), "--prompt", "x",
@@ -1155,6 +1156,7 @@ def test_real_worker_session_loop_via_cli_and_receiver():
         assert 'SESSION-LOOP-READ:' + receipt['body_sha256'] in wait['ack']['capture']
         # Default stop wait is 30 s; a loaded runner's real host can confirm later (stop_pending, b7a427ac).
         stopped = hub.cli.json('sessions', 'stop', sid, '--key', 'session-input-stop', '--timeout', str(CLI_WAIT_S),
+                               '--reason', 'e2e test verifying worker session stop',
                                timeout=CLI_WAIT_S + 60)
         # Current CLI stop_wait is the confirmed session view; the exact
         # acknowledged stop command remains in the command history.
