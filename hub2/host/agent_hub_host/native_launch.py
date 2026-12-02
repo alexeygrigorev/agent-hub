@@ -1551,7 +1551,7 @@ class NativeLauncher:
             if go_cfg is not None:
                 child_env["AGENT_HUB_OPENCODE_AUTH"] = json.dumps(go_cfg, sort_keys=True)
                 child_env["AGENT_HUB_GO_ACCOUNT"] = go_account
-            elif go_account != "shared-go":
+            elif go_account == "go-orin":
                 raise RuntimeError("engine_auth_expired")
         if provider == "zai":
             # Fixed per-attempt metadata diagnostics only. Trusted child values
