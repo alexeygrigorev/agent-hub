@@ -283,8 +283,9 @@ def stale_heartbeat_host_copy(root):
     mutated = text.replace("capabilities=None, native_sessions=None, engine_health_checks=None):", "capabilities=None, resources=None):")
     mutated = mutated.replace('if native_sessions is not None:\n            body["native_sessions"] = native_sessions',
                               'if resources is not None:\n            body["resources"] = resources')
-    mutated = mutated.replace('if engine_health_checks:\n            body["engine_health_checks"] = engine_health_checks\n', '')
+    mutated = mutated.replace('        if engine_health_checks:\n            body["engine_health_checks"] = engine_health_checks\n', '')
     assert mutated != text and "native_sessions" not in mutated, "heartbeat signature changed; update the mutation"
+    compile(mutated, str(client), "exec")
     client.write_text(mutated)
     return target
 
