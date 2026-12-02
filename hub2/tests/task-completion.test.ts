@@ -127,6 +127,59 @@ const sessionActor=(id:string,sessionId:string)=>({id:'session:'+sessionId,kind:
 const workerAppend=(f:F,id:string,body:object,sessionId=intakeRow(f,id).session_id)=>f.call('/api/intakes/'+id+'/events','POST',body,sessionActor(id,sessionId));
 const start=(f:F,id:string,key:string,extra:object={})=>f.call('/api/intakes/'+id+'/start','POST',{key,workspace:'/srv/work/feature',prompt:'Implement the requested feature end to end.',timeout_seconds:1800,...extra});
 
+test('a full deploy canary can archive its intake after native retirement and the project alarm',async()=>{
+  const f=fixture();
+  try{
+    const key='canary-7c748976b23e-b1b9d9f19a01',prompt='Print the canary marker and wait.';
+    const created=await f.call('/api/intakes?project=org/completion','POST',{
+      key:key+':intake',title:'hub-canary-full-7c748976b23e-b1b9d9f19a01',text:prompt,acceptance_criteria:AC,
+    });
+    assert.equal(created.status,201);
+    const id=(await json(created)).intake.id;
+    assert.equal((await start(f,id,key,{machine_id:'h1',purpose:'review',prompt})).status,201);
+    const binding=await run(f,id);
+    const append=await workerAppend(f,id,{key:'canary-claim',event:{
+      kind:'task_complete',session_id:binding.session_id,summary:'Canary marker captured.',
+      acceptance:AC.map(()=>({status:'met',proof:'Marker observed.'})),
+    }},binding.session_id);
+    assert.equal(append.status,201);
+    const finished=await f.call('/_internal/finish','POST',{
+      ...binding,exit_code:0,native_exit_confirmed:true,evidence:{source:'aplexer_retirement'},
+    });
+    assert.equal(finished.status,200,await finished.clone().text());
+    await f.project.alarm();
+    const before=await json(await f.call('/api/intakes/'+id));
+    const archived=await f.call('/api/intakes/'+id,'POST',{
+      key:'archive-canary',status:'archived',expected_version:before.task.control.version,
+      reason:'deploy_gate_full_canary',note:'deploy_gate_full_canary',
+    });
+    assert.equal(archived.status,200,await archived.clone().text());
+    assert.equal((await json(archived)).intake.status,'archived');
+    assert.equal(f.reservations[0].launch.prompt,prompt);
+    assert.equal(sagas(f,id).length,1);
+    f.reopen();
+    assert.equal((await json(await f.call('/api/intakes/'+id))).intake.status,'archived');
+  }finally{f.close();}
+});
+
+test('a scoped review session cannot opt out of completion by matching the canary naming convention',async()=>{
+  const f=fixture();
+  try{
+    const actor={id:'human:reviewer',kind:'operator',scopes:['project:org/completion','intake:read','intake:write','session:start']};
+    const key='canary-7c748976b23e-b1b9d9f19a01',prompt='Review the launch test.';
+    const created=await f.call('/api/intakes?project=org/completion','POST',{
+      key:key+':intake',title:'hub-canary-full-7c748976b23e-b1b9d9f19a01',text:prompt,acceptance_criteria:AC,
+    },actor);
+    assert.equal(created.status,201,await created.clone().text());
+    const id=(await json(created)).intake.id;
+    const started=await f.call('/api/intakes/'+id+'/start','POST',{
+      key,workspace:'/srv/work/feature',machine_id:'h1',purpose:'review',prompt,
+    },actor);
+    assert.equal(started.status,201,await started.clone().text());
+    assert(f.reservations[0].launch.prompt.includes(CONTRACT_MARKER));
+  }finally{f.close();}
+});
+
 test('task sessions receive the completion contract with intake, session and criteria within the launch limit',async()=>{
   const f=fixture();
   try{

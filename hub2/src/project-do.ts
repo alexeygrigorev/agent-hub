@@ -62,6 +62,7 @@ const FAILED_RETRY_CANDIDATES = `SELECT i.id, i.project, i.status, i.session_id,
     COALESCE(json_extract(i.final_evidence_json,'$.auto_retry.next_action_at'), s.updated_at + ${FIRST_RETRY_DELAY_MS}) AS retry_due
   FROM intakes i JOIN dispatch_sagas s ON s.session_id=i.session_id AND s.intake_id=i.id AND s.state='complete'
   WHERE i.status='failed' AND i.schedule_id IS NULL AND i.route_registered=1
+    AND json_extract(s.launch_spec_json,'$.start_canary') IS NOT 1
     AND json_extract(i.final_evidence_json,'$.completion.controlled') IS NOT 1
     AND json_extract(i.final_evidence_json,'$.stop_requested') IS NOT 1
     AND COALESCE(json_extract(i.final_evidence_json,'$.reason'),'')<>'stop_confirmed'
@@ -687,6 +688,7 @@ export class ProjectDO {
       if(!Array.isArray(criteria)||!criteria.length)return error('acceptance_criteria_required',409);
       const launch=(this.parse(saga.launch_spec_json) as JsonRecord|null)??{};
       if(String(launch.engine??'').toLowerCase()==='shell')return error('reevaluation_not_applicable',409,'shell sessions carry no completion contract');
+      if(launch.start_canary===true)return error('reevaluation_not_applicable',409,'start canaries carry no completion contract');
       // The work under review is the implementation session: when the intake
       // last ran a verifier, re-evaluate that verifier's origin, never the verifier.
       const lastRoute=(this.parse(saga.routing_json) as JsonRecord|null)??{};
@@ -1240,9 +1242,15 @@ export class ProjectDO {
       return saga ? this.startResponse(saga,200) : error('dispatch_state_unavailable', 503);
     }
     const accountId = route.engine.toLowerCase() === 'shell' ? null : route.account_id;
-    // Task sessions (not operator shells or scheduled runs) carry Hub's
-    // completion contract; their outcome is decided by a completion claim.
-    const completionControlled = route.engine.toLowerCase() !== 'shell' && !intake.schedule_id;
+    // The operator's start canary owns its cleanup. Bind the exemption to the
+    // helper's matching title and key and its auto-created intake.
+    const canaryRun = hasScope(actor, 'operator:admin') && purpose === 'review' && !interactive && absoluteWorkspace && machineInput
+      ? /^canary-([0-9a-f]{12}(?:-[0-9a-f]{12})?)$/.exec(key)?.[1] : undefined;
+    const startCanary = canaryRun !== undefined
+      && (intake.title === `hub-canary-full-${canaryRun}` || intake.title === `hub-canary-shell-${canaryRun}`)
+      && !!this.db.one("SELECT 1 FROM idempotency WHERE scope='intake:create' AND request_key=? AND json_extract(response_json,'$.id')=?",
+        key+':intake', intakeId);
+    const completionControlled = route.engine.toLowerCase() !== 'shell' && !intake.schedule_id && !startCanary;
     const orchestrator = isOrchestratorLaunch({ interactive, with_goal: withGoal, purpose, engine: route.engine })
       && (hasScope(actor, 'operator:admin')
         || ((actor?.id === COMPLETION_ACTOR || actor?.id === RETRY_ACTOR) && body.orchestrator === true));
@@ -1250,6 +1258,7 @@ export class ProjectDO {
       workspace, engine: route.engine, model: route.model, ...(route.effort ? { effort: route.effort } : {}),
       prompt, interactive, purpose, with_goal:withGoal, timeout_seconds: Number(timeoutSeconds), start_deadline_at: Date.now()+120_000,
       ...(orchestrator ? { orchestrator: true } : {}),
+      ...(startCanary ? { start_canary: true } : {}),
       ...(intakeWorktree !== undefined ? { intake_worktree: intakeWorktree } : {}),
       ...(exactCwd ? { exact_cwd: true } : {}),
       ...(typeof cloneUrl === 'string' ? { repository_clone_url: cloneUrl } : {}),
@@ -1930,8 +1939,9 @@ export class ProjectDO {
       if(!current||(!reconcileLost&&((launchFailed?currentSaga?.state!=='admitted':currentSaga?.state!=='running')||current.session_id!==saga.session_id||current.assigned_machine_id!==saga.machine_id)))throw new HttpError('completion_binding_changed',409);
       // Process exit is not task completion: a controlled session finishes the
       // task only with its own completion claim, whatever the exit code.
+      const currentLaunch=currentSaga?this.parse(currentSaga.launch_spec_json) as JsonRecord|null:null;
       const retirementOrStatus=!!currentSaga&&['aplexer_status','aplexer_retirement'].includes(String(evidence.source))
-        &&(this.parse(currentSaga.launch_spec_json) as JsonRecord|null)?.engine!=='shell'&&!current.schedule_id;
+        &&currentLaunch?.engine!=='shell'&&currentLaunch?.start_canary!==true&&!current.schedule_id;
       if(retirementOrStatus&&currentSaga&&!this.completionControlled(currentSaga)){
         const route=(this.parse(currentSaga.routing_json) as JsonRecord|null)??{};
         currentSaga.routing_json=JSON.stringify({...route,completion_contract:true});
@@ -1956,7 +1966,7 @@ export class ProjectDO {
       }
       // An uncontrolled failed exit is Hub's own retry candidate: schedule its
       // first (or next, after a Hub retry) bounded attempt with backoff.
-      const retryable=status==='failed'&&!completion;
+      const retryable=status==='failed'&&!completion&&currentLaunch?.start_canary!==true;
       this.db.run('UPDATE intakes SET status=?, final_evidence_json=?, updated_at=? WHERE id=?', status, JSON.stringify({ ...stripCompletion(evidence), native_id: body.native_id, exit_code: body.exit_code,native_exit_confirmed:true,
         stop_requested:stopRequested,...(launchFailed?{launch_failed:true}:{}),...(preflight?{failure_reason:preflight}:{}),...(completion?{completion}:{...(retryable?{auto_retry:this.failedRetryMarker(intake.id,now)}:{})}) }), now, intake.id);
       if(preflight)this.engineUnhealthyAlert(intake.id,saga,preflight,now);
@@ -2586,7 +2596,8 @@ export class ProjectDO {
       for(const intake of rows){
         if(!intake.session_id)continue;
         const saga=this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE session_id=? AND intake_id=?',intake.session_id,intake.id);
-        if(!saga||(this.parse(saga.launch_spec_json) as JsonRecord|null)?.engine==='shell')continue;
+        const launch=saga?this.parse(saga.launch_spec_json) as JsonRecord|null:null;
+        if(!saga||launch?.engine==='shell'||launch?.start_canary===true)continue;
         if(this.findCompletionClaim(intake,saga))continue;
         const explicitClose=this.db.one<{body_json:string}>(
           "SELECT body_json FROM intake_events WHERE task_id=? AND kind='intake_updated' ORDER BY seq DESC LIMIT 1",intake.id);
