@@ -110,7 +110,7 @@ const HOST_FAILURE_DETAILS:Readonly<Record<string,string>> = {
   "invalid_command_text": "Launch preparation was refused.",
   "command_id_conflict": "Launch preparation was refused.",
   "duplicate_terminal_field": "Launch preparation was refused.",
-  "host_launch_queue_full": "Launch preparation was refused.",
+  "host_launch_queue_full": "Physical RAM headroom is below the launch admission floor.",
   "disk_below_floor": "Disk free space is below the configured admission floor.",
   "host_command_queue_full": "Launch preparation was refused.",
   "antigravity_first_run_blocked": "Antigravity is blocked on first-run onboarding or Terms of Service.",
@@ -202,37 +202,53 @@ function fixedHostDetail(reason:unknown):string {
 // Hosts may append closed facts to the fixed detail, e.g.
 // "Workspace git operation failed. (operation=rev-parse exit_code=128)".
 // Only these shapes pass; paths, argv and stderr never reach session detail.
-const HOST_DETAIL_FACT='(?:operation=(?:rev-parse|fetch|worktree|for-each-ref|symbolic-ref|ls-remote|other)|exit_code=-?[0-9]{1,6}|reason=[a-z][a-z_]{0,39}|status=[a-z][a-z_]{0,39}|error_class=(?:timeout|os_error|runtime_error|value_error|key_error|unclassified)|step=[a-z][a-z_]{0,39}|failure=[a-z][a-z_]{0,39}|available_mb=[0-9]{1,7}|floor_mb=[0-9]{1,7}|charged_mb=[0-9]{1,7}|allowance_mb=[0-9]{1,7}|remaining_mb=[0-9]{1,7})';
-const HOST_DETAIL_FACTS=new RegExp(`^ \\(${HOST_DETAIL_FACT}(?: ${HOST_DETAIL_FACT}){0,4}\\)$`);
+const HOST_DETAIL_FACT='(?:operation=(?:rev-parse|fetch|worktree|for-each-ref|symbolic-ref|ls-remote|other)|exit_code=-?[0-9]{1,6}|reason=[a-z][a-z_]{0,39}|status=[a-z][a-z_]{0,39}|error_class=(?:timeout|os_error|runtime_error|value_error|key_error|unclassified)|step=[a-z][a-z_]{0,39}|failure=[a-z][a-z_]{0,39}|available_mb=[0-9]{1,7}|floor_mb=[0-9]{1,7}|charged_mb=[0-9]{1,7}|allowance_mb=[0-9]{1,7}|remaining_mb=[0-9]{1,7}|total_mb=[0-9]{1,7}|shortfall_mb=[0-9]{1,7})';
+// At most seven facts (agent.py MAX_HOST_FAILURE_FACTS): RAM admission names
+// available/floor/charged/allowance/remaining plus total and shortfall.
+const HOST_DETAIL_FACTS=new RegExp(`^ \\(${HOST_DETAIL_FACT}(?: ${HOST_DETAIL_FACT}){0,6}\\)$`);
 function hostDetail(reason:unknown,reported:unknown):string {
   const fixed=fixedHostDetail(reason);
   return typeof reported==='string'&&reported.length<=256&&reported.startsWith(fixed)
     &&HOST_DETAIL_FACTS.test(reported.slice(fixed.length))?reported:fixed;
 }
 
-type QueuedAdmission={available_mb:number;floor_mb:number;charged_mb:number;allowance_mb:number;remaining_mb:number};
+// Older hosts report the first five keys; current hosts (intake 8286f261)
+// add the physical total and the shortfall below the floor. Both shapes pass.
+type QueuedAdmission={available_mb:number;floor_mb:number;charged_mb:number;allowance_mb:number;remaining_mb:number;total_mb?:number;shortfall_mb?:number};
 const QUEUED_ADMISSION_KEYS=['available_mb','floor_mb','charged_mb','allowance_mb','remaining_mb'] as const;
+const QUEUED_ADMISSION_EXTRA_KEYS=['total_mb','shortfall_mb'] as const;
+function admissionFactValue(raw:unknown):number|null{
+  return Number.isSafeInteger(raw)&&(raw as number)>=0&&(raw as number)<=9999999?raw as number:null;
+}
 function parseQueuedAdmissionBody(value:unknown):QueuedAdmission|null{
   if(typeof value!=='object'||value===null||Array.isArray(value))return null;
   const record=value as Record<string,unknown>;
   const out:Record<string,number>={};
   for(const key of QUEUED_ADMISSION_KEYS){
-    const raw=record[key];
-    if(!Number.isSafeInteger(raw)||(raw as number)<0||(raw as number)>9999999)return null;
-    out[key]=raw as number;
+    const raw=admissionFactValue(record[key]);
+    if(raw===null)return null;
+    out[key]=raw;
   }
+  const extras=QUEUED_ADMISSION_EXTRA_KEYS.map(key=>admissionFactValue(record[key]));
+  if(extras.every(raw=>raw!==null))QUEUED_ADMISSION_EXTRA_KEYS.forEach((key,index)=>{out[key]=extras[index] as number;});
   return out as QueuedAdmission;
 }
+function queuedAdmissionKeys(admission:QueuedAdmission):readonly string[]{
+  return admission.total_mb!==undefined&&admission.shortfall_mb!==undefined
+    ?[...QUEUED_ADMISSION_KEYS,...QUEUED_ADMISSION_EXTRA_KEYS]:QUEUED_ADMISSION_KEYS;
+}
 function formatQueuedAdmissionMessage(admission:QueuedAdmission):string{
-  return QUEUED_ADMISSION_KEYS.map(key=>`${key}=${admission[key as keyof QueuedAdmission]}`).join(' ');
+  return queuedAdmissionKeys(admission).map(key=>`${key}=${admission[key as keyof QueuedAdmission]}`).join(' ');
 }
 function parseQueuedAdmission(message:unknown):QueuedAdmission|null{
   if(typeof message!=='string'||!message||message.length>256)return null;
   const parts=message.split(' ');
-  if(parts.length!==QUEUED_ADMISSION_KEYS.length)return null;
+  const keys:readonly string[]=parts.length===QUEUED_ADMISSION_KEYS.length?QUEUED_ADMISSION_KEYS
+    :parts.length===QUEUED_ADMISSION_KEYS.length+QUEUED_ADMISSION_EXTRA_KEYS.length?[...QUEUED_ADMISSION_KEYS,...QUEUED_ADMISSION_EXTRA_KEYS]:[];
+  if(!keys.length)return null;
   const out:Record<string,number>={};
-  for(let index=0;index<QUEUED_ADMISSION_KEYS.length;index++){
-    const key=QUEUED_ADMISSION_KEYS[index],token=parts[index];
+  for(let index=0;index<keys.length;index++){
+    const key=keys[index],token=parts[index];
     if(!token.startsWith(key+'='))return null;
     const raw=Number(token.slice(key.length+1));
     if(!Number.isSafeInteger(raw)||raw<0||raw>9999999)return null;
@@ -241,7 +257,19 @@ function parseQueuedAdmission(message:unknown):QueuedAdmission|null{
   return out as QueuedAdmission;
 }
 function formatQueuedAdmissionDetail(admission:QueuedAdmission):string{
-  return `RAM headroom: ${admission.remaining_mb} MiB remaining (available ${admission.available_mb} MiB, floor ${admission.floor_mb} MiB, charged ${admission.charged_mb} MiB, allowance ${admission.allowance_mb} MiB)`;
+  const shortfall=admission.shortfall_mb!==undefined&&admission.shortfall_mb>0?`short ${admission.shortfall_mb} MiB below floor; `:'';
+  const total=admission.total_mb!==undefined&&admission.total_mb>0?` of ${admission.total_mb} MiB total`:'';
+  return `RAM headroom: ${shortfall}${admission.remaining_mb} MiB remaining (available ${admission.available_mb} MiB${total}, floor ${admission.floor_mb} MiB, charged ${admission.charged_mb} MiB, allowance ${admission.allowance_mb} MiB)`;
+}
+
+// A final host_launch_queue_full refusal carries the same closed facts in its
+// host detail; expose them structurally with the human headroom line.
+function refusedAdmissionView(reason:string,diagnostic:JsonRecord|null):JsonRecord{
+  const detail=diagnostic?.detail;
+  if(reason!=='host_launch_queue_full'||typeof detail!=='string')return {};
+  const match=/ \(([^()]*)\)$/.exec(detail);
+  const admission=match?parseQueuedAdmission(match[1]):null;
+  return admission?{admission,admission_detail:formatQueuedAdmissionDetail(admission)}:{};
 }
 
 function isJsonRecord(value: unknown): value is JsonRecord {
@@ -3018,6 +3046,7 @@ export class MachineDO {
         operation_id: attention.operation_id,
         observed_at: new Date(attention.observed_at).toISOString(),
         ...(diagnostic ?? {}),
+        ...refusedAdmissionView(attention.reason, diagnostic),
         ...(queuedAdmission?{admission:queuedAdmission,detail:formatQueuedAdmissionDetail(queuedAdmission)}:{}),
       });
     }
@@ -3060,7 +3089,7 @@ export class MachineDO {
       ...stopView(launch._hub_stop),
       interactive:launch.interactive,evidence:this.sessionEvidence(row),
       ...this.hostQueueView(row,attentionRow),
-      attention:attention?{...attention,reason:closedHostReason(attention.reason),...(diagnostic??{}),...(queuedAdmission?{admission:queuedAdmission,detail:formatQueuedAdmissionDetail(queuedAdmission)}:{})}:null};
+      attention:attention?{...attention,reason:closedHostReason(attention.reason),...(diagnostic??{}),...refusedAdmissionView(attention.reason,diagnostic),...(queuedAdmission?{admission:queuedAdmission,detail:formatQueuedAdmissionDetail(queuedAdmission)}:{})}:null};
   }
 
   /** A start waiting behind the host launch cap reads as queued on the host, not failed. */

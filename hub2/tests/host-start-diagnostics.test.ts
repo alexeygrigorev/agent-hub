@@ -132,7 +132,7 @@ test('host.error typed git refusal surfaces the real host error with closed fact
 
 test('t4192u: host ram-headroom refusal detail carries the five closed admission facts',async()=>{
  const f=fixture(),sessionId='host-diagnostic-ram-headroom',epoch=await startOffered(f,sessionId),socket=hostSocket(f);
- const detail='Launch preparation was refused. (available_mb=15600 floor_mb=10240 charged_mb=4500 allowance_mb=1500 remaining_mb=4100)';
+ const detail='Physical RAM headroom is below the launch admission floor. (available_mb=15600 floor_mb=10240 charged_mb=4500 allowance_mb=1500 remaining_mb=4100)';
  await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'host.error',session_id:sessionId,
   operation_id:'op-'+sessionId,epoch,stage:'host_launch',reason:'host_launch_queue_full',detail}));
  const session=await view(f,sessionId);
@@ -140,13 +140,38 @@ test('t4192u: host ram-headroom refusal detail carries the five closed admission
  assert.equal(session.attention.reason,'host_launch_queue_full');
  assert.equal(session.attention.stage,'host_launch');
  assert.equal(session.attention.detail,detail);
+ assert.deepEqual(session.attention.admission,{available_mb:15600,floor_mb:10240,charged_mb:4500,allowance_mb:1500,remaining_mb:4100});
+});
+
+test('8286f261: final ram-headroom refusal names total and shortfall, not only "Launch preparation was refused"',async()=>{
+ const f=fixture(),sessionId='host-diagnostic-ram-shortfall',epoch=await startOffered(f,sessionId),socket=hostSocket(f);
+ const detail='Physical RAM headroom is below the launch admission floor. (available_mb=9179 floor_mb=10240 charged_mb=1500 allowance_mb=1500 remaining_mb=6179 total_mb=32655 shortfall_mb=4061)';
+ await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'host.error',session_id:sessionId,
+  operation_id:'op-'+sessionId,epoch,stage:'host_launch',reason:'host_launch_queue_full',detail}));
+ const session=await view(f,sessionId);
+ assert.equal(session.attention.reason,'host_launch_queue_full');
+ assert.equal(session.attention.detail,detail);
+ assert.doesNotMatch(session.attention.detail,/Launch preparation was refused/);
+ assert.deepEqual(session.attention.admission,{available_mb:9179,floor_mb:10240,charged_mb:1500,allowance_mb:1500,
+  remaining_mb:6179,total_mb:32655,shortfall_mb:4061});
+ assert.match(session.attention.admission_detail,/short 4061 MiB below floor/);
+ assert.match(session.attention.admission_detail,/available 9179 MiB of 32655 MiB total, floor 10240 MiB, charged 1500 MiB/);
+});
+
+test('8286f261: an old host reporting the previous fixed queue-full text falls back to the RAM detail',async()=>{
+ const f=fixture(),sessionId='host-diagnostic-ram-old-host',epoch=await startOffered(f,sessionId),socket=hostSocket(f);
+ await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'host.error',session_id:sessionId,
+  operation_id:'op-'+sessionId,epoch,stage:'host_launch',reason:'host_launch_queue_full',detail:'Launch preparation was refused.'}));
+ const session=await view(f,sessionId);
+ assert.equal(session.attention.detail,'Physical RAM headroom is below the launch admission floor.');
+ assert.equal(session.attention.admission,undefined);
 });
 
 for(const detail of [
  'Workspace git operation failed. (worktree=C:/Users/PRIVATE)',
  'Workspace git operation failed. (operation=rev-parse exit_code=128) PRIVATE',
  'Workspace git operation failed. (operation=PRIVATE)',
- 'Workspace git operation failed. (reason=a reason=b reason=c reason=d reason=e reason=f)',
+ 'Workspace git operation failed. (reason=a reason=b reason=c reason=d reason=e reason=f reason=g reason=h)',
  'Workspace git operation failed. (exit_code=128\nPRIVATE)',
  'Launch preparation was refused. (operation=rev-parse)',
 ]){

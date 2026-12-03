@@ -16,6 +16,25 @@ This read reports the configured placement floor. It does not measure free space
 native daemon admission, or bring back the Hub1 watchdog. The rest of this document
 describes the retained Hub1 implementation.
 
+## Hub2 native-dispatch RAM floor (intake 8286f261)
+
+Before each native dispatch the Hub2 host admits the launch only if
+`available - (charged reservations + new allowance) >= floor`
+(`hub2/host/agent_hub_host/resource_admission.py`). The floor scales with the
+physical RAM from the same OS sample (`GlobalMemoryStatusEx` on Windows,
+`/proc/meminfo` on Linux): `min(10 GiB, max(2 GiB, total / 6))`. Hosts with
+60 GiB or more, including hetzner-aplexer (62.7 GiB), keep exactly 10 GiB. A
+31.9 GiB desktop keeps about 5.3 GiB free. Before this change the fixed 10 GiB
+floor refused every launch on DESKTOP-FP4OP26 once ordinary desktop use left
+about 9 GiB available. An explicit `reserved_floor_mb` launcher setting still
+wins. If the total is missing or impossible, the floor stays at 10 GiB.
+
+A refusal names its numbers in the host log, the queued report and
+`hub sessions show`: `available_mb`, `floor_mb`, `charged_mb`, `allowance_mb`,
+`remaining_mb`, `total_mb` and `shortfall_mb` (how far the launch falls short
+of the floor). The fixed detail reads "Physical RAM headroom is below the
+launch admission floor." It no longer says "Launch preparation was refused."
+
 ## Goal
 
 Use Hetzner to the max (Alexey t1475u, 2026-10-26: «34 это очень много памяти,

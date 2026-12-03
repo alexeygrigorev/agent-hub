@@ -244,7 +244,7 @@ HOST_FAILURE_DETAILS = {'access_lifetime_insufficient': 'Provider credential pre
  'headless_send_refused': 'Launch preparation was refused.',
  'host_command_queue_full': 'Launch preparation was refused.',
  'host_identity_required': 'Host identity is required.',
- 'host_launch_queue_full': 'Launch preparation was refused.',
+ 'host_launch_queue_full': 'Physical RAM headroom is below the launch admission floor.',
  'disk_below_floor': 'Disk free space is below the configured admission floor.',
  'host_not_approved': 'Provider credential preparation was refused.',
  'host_operation_failed': 'Host operation failed.',
@@ -380,9 +380,14 @@ HOST_FAILURE_FACTS = {
     'charged_mb': re.compile(r'[0-9]{1,7}'),
     'allowance_mb': re.compile(r'[0-9]{1,7}'),
     'remaining_mb': re.compile(r'[0-9]{1,7}'),
+    'total_mb': re.compile(r'[0-9]{1,7}'),
+    'shortfall_mb': re.compile(r'[0-9]{1,7}'),
 }
+# At most this many closed facts follow a typed refusal code; the Hub accepts
+# the same bound (machine-do.ts HOST_DETAIL_FACTS).
+MAX_HOST_FAILURE_FACTS = 7
 
-_ADMISSION_FACT_KEYS = ('available_mb', 'floor_mb', 'charged_mb', 'allowance_mb', 'remaining_mb')
+_ADMISSION_FACT_KEYS = resource_admission.ADMISSION_FACT_KEYS
 
 
 def parse_admission_facts(message):
@@ -402,6 +407,11 @@ def parse_admission_facts(message):
             break
         facts[key] = int(value)
     return {key: facts[key] for key in _ADMISSION_FACT_KEYS if key in facts}
+
+
+def _admission_log_facts(facts):
+    """Fixed-order closed facts for the host log (missing keys print 0)."""
+    return ' '.join('%s=%d' % (key, facts.get(key, 0)) for key in _ADMISSION_FACT_KEYS)
 
 
 # Fixed JSON lines the managed engine bootstrap prints before it refuses to
@@ -492,7 +502,7 @@ def closed_host_failure(error, fallback="host_operation_failed"):
     reason = code if type(code) is str and code in HOST_FAILURE_DETAILS else fallback
     detail = HOST_FAILURE_DETAILS[reason]
     if reason == code and facts:
-        detail = f"{detail} ({' '.join(facts[:5])})"
+        detail = f"{detail} ({' '.join(facts[:MAX_HOST_FAILURE_FACTS])})"
     elif reason == fallback == 'host_operation_failed':
         # Exception text is private (5d97ab95); the class from a closed set is not.
         kind = next((name for name, cls in (('timeout', (subprocess.TimeoutExpired, TimeoutError)), ('os_error', OSError),
@@ -1078,15 +1088,18 @@ class Bridge:
                 return self._admit_native_dispatch(operation, session, epoch, specification)
             except RuntimeError as error:
                 message = str(error)
-                if not message.startswith('host_launch_queue_full') or time.monotonic() >= deadline:
+                if not message.startswith('host_launch_queue_full'):
                     raise
                 facts = parse_admission_facts(message)
+                if time.monotonic() >= deadline:
+                    logging.getLogger(__name__).warning(
+                        'Launch refused: RAM headroom below admission floor after %ds session=%s %s',
+                        self.admission_backpressure_seconds, session, _admission_log_facts(facts))
+                    raise
                 if time.monotonic() >= next_report:
                     if facts:
                         logging.getLogger(__name__).info(
-                            'Launch waiting for RAM headroom session=%s available_mb=%d floor_mb=%d charged_mb=%d allowance_mb=%d remaining_mb=%d',
-                            session, facts.get('available_mb', 0), facts.get('floor_mb', 0),
-                            facts.get('charged_mb', 0), facts.get('allowance_mb', 0), facts.get('remaining_mb', 0))
+                            'Launch waiting for RAM headroom session=%s %s', session, _admission_log_facts(facts))
                     else:
                         logging.getLogger(__name__).info('Launch waiting for RAM headroom session=%s', session)
                     self.report_launch_queued(getattr(self, '_managed_socket', None),

@@ -836,6 +836,22 @@ test('t4192u: host ram-headroom queue reports name the real admission headroom',
  assert.equal(badView.host_queue.admission,undefined);
 });
 
+test('8286f261: queued RAM admission keeps physical total and shortfall from current hosts',async()=>{
+ const f=fixture(),admin={'x-hub2-actor':JSON.stringify({id:'admin',kind:'operator',scopes:['operator:admin']})};
+ const socket={readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:'socket'}),send:()=>{}};
+ f.sockets.push(socket);
+ const session='ram-queued-shortfall',epoch=await startOffered(f,session);
+ const created=Date.now()-150_000;
+ f.database.prepare('UPDATE sessions SET created_at=?,offer_expires_at=? WHERE id=?').run(created,created+120_000,session);f.clearCache();
+ const admission={available_mb:9179,floor_mb:5442,charged_mb:1500,allowance_mb:1500,remaining_mb:6179,total_mb:32655,shortfall_mb:0};
+ await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'offer_queued',session_id:session,epoch,operation_id:'op-'+session,depth:0,cause:'ram_headroom',admission}));
+ const view=(await (await f.call('/api/sessions/'+session,'GET',undefined,admin)).json() as any).session;
+ assert.deepEqual(view.host_queue.admission,admission);
+ assert.ok(String(view.host_queue.detail).includes('available 9179 MiB of 32655 MiB total'));
+ const stored=f.database.prepare('SELECT message_id FROM attention WHERE session_id=?').get(session) as any;
+ assert.equal(stored.message_id,'available_mb=9179 floor_mb=5442 charged_mb=1500 allowance_mb=1500 remaining_mb=6179 total_mb=32655 shortfall_mb=0');
+});
+
 test('claim timestamps cannot extend the original start deadline',async()=>{
  const f=fixture(),session='late-claim';await startClaimed(f,session,null);
  f.database.prepare('UPDATE sessions SET created_at=?,updated_at=? WHERE id=?').run(Date.now()-120_001,Date.now(),session);

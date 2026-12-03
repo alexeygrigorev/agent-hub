@@ -317,15 +317,20 @@ class PlatformSampleDispatchTests(unittest.TestCase):
         expired = time.monotonic() - 1
         with self.assertRaises(RuntimeError):
             resource_admission.sample_available_bytes(deadline=expired, platform='sunos')
-        slow = lambda: (time.sleep(0.05), 5 * 1024**3)[1]
-        with patch.object(resource_admission, 'sample_linux', side_effect=slow):
+        slow = lambda: (time.sleep(0.05), (5 * 1024**3, 8 * 1024**3))[1]
+        with patch.object(resource_admission, 'sample_linux_physical', side_effect=slow):
             with self.assertRaises(RuntimeError):
                 resource_admission.sample_available_bytes(deadline=time.monotonic() + 0.01,
                                                           platform='linux')
+            with self.assertRaises(RuntimeError):
+                resource_admission.sample_physical_bytes(deadline=time.monotonic() + 0.01,
+                                                         platform='linux')
 
     @unittest.skipUnless(sys.platform == 'linux', 'real Linux sample dispatch')
     def test_linux_dispatch_samples(self):
         self.assertGreater(resource_admission.sample_available_bytes(), 0)
+        available, total = resource_admission.sample_physical_bytes()
+        self.assertTrue(0 <= available <= total)
 
     def test_forced_windows_branch_off_windows_refuses(self):
         if sys.platform == 'win32':
@@ -1000,14 +1005,106 @@ class ReservedFloorConfigTests(unittest.TestCase):
                 resource_admission.reserved_floor_bytes({'reserved_floor_mb': bad})
 
 
+class ScaledFloorTests(unittest.TestCase):
+    """Intake 8286f261: the floor scales with physical RAM from the same sample."""
+    GIB = 1024**3
+
+    def test_floor_scales_with_total_and_keeps_the_ceiling_on_large_hosts(self):
+        scaled = resource_admission.scaled_floor_bytes
+        # hetzner-aplexer (62.7 GiB) and larger keep exactly the 10 GiB ceiling.
+        self.assertEqual(scaled(65765232 * 1024), FLOOR)
+        self.assertEqual(scaled(128 * self.GIB), FLOOR)
+        # The busy 31.89 GiB desktop keeps one sixth (~5.3 GiB) free.
+        self.assertEqual(scaled(int(31.89 * self.GIB)), int(31.89 * self.GIB) // 6)
+        # Small hosts never drop below 2 GiB.
+        self.assertEqual(scaled(8 * self.GIB), 2 * self.GIB)
+        # Unknown or malformed totals keep the conservative ceiling.
+        for unknown in (None, 0, -1, True, 1.5 * self.GIB, '32'):
+            with self.subTest(total=unknown):
+                self.assertEqual(scaled(unknown), FLOOR)
+
+    def test_explicit_floor_setting_wins_over_the_scaled_floor(self):
+        self.assertEqual(resource_admission.reserved_floor_bytes({'reserved_floor_mb': 256}, 32 * self.GIB),
+                         256 * 1024 * 1024)
+        self.assertEqual(resource_admission.reserved_floor_bytes({}, 32 * self.GIB), 32 * self.GIB // 6)
+
+    def test_windows_and_linux_samplers_read_total_in_the_same_call(self):
+        windows = WindowsMemoryStatusTests('test_exact_struct_layout')
+        call = windows.status_call(total=32 * self.GIB, available=9 * self.GIB)
+        self.assertEqual(resource_admission.sample_windows_physical(call), (9 * self.GIB, 32 * self.GIB))
+        raw = b'MemTotal:       33554432 kB\nMemAvailable:    9437184 kB\n'
+        self.assertEqual(resource_admission.sample_linux_physical(lambda: raw), (9 * self.GIB, 32 * self.GIB))
+
+    def _admit(self, sample, reservations=()):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        journal = Journal(Path(temp.name) / 'journal.sqlite')
+        self.addCleanup(journal.db.close)
+        for index, allowance in enumerate(reservations):
+            launching_row(journal, 'resident-%d' % index, 'resident-session-%d' % index,
+                          state='running', marker=1, native='native-%d' % index)
+            reserve(journal, 'resident-%d' % index, 'resident-session-%d' % index,
+                    native='native-%d' % index, allowance=allowance)
+        launching_row(journal, 'operation-new', 'session-new')
+        bridge = admit_bridge(journal)
+        permit = resource_admission.admit_dispatch(bridge, 'operation-new', 'session-new', 1,
+                                                   {'memory_mb': 1500, 'pids': 256},
+                                                   census=((), time.monotonic()), sample=sample)
+        return permit, journal
+
+    def test_desktop_recurrence_admits_with_a_charged_sticky_shell(self):
+        # 3 Dec 2026: ullAvailPhys 8.964 of 31.89 GiB, one charged 1.465 GiB
+        # sticky shell (no mature credit), new 1.5 GiB allowance. The fixed
+        # 10 GiB floor refused; the scaled ~5.3 GiB floor admits.
+        available, total = int(8.964 * self.GIB), int(31.89 * self.GIB)
+        permit, journal = self._admit(lambda deadline: (available, total),
+                                      reservations=(int(1.465 * self.GIB),))
+        self.assertIsInstance(permit, resource_admission.DispatchPermit)
+        self.assertEqual(journal.db.execute('SELECT COUNT(*) FROM resource_reservations').fetchone()[0], 2)
+
+    def test_scaled_floor_still_refuses_with_named_shortfall(self):
+        total = 32 * self.GIB
+        floor = total // 6
+        available = floor + ALLOWANCE - 1
+        with self.assertRaises(RuntimeError) as caught:
+            self._admit(lambda deadline: (available, total))
+        message = str(caught.exception)
+        self.assertTrue(message.startswith('host_launch_queue_full '))
+        self.assertIn('floor_mb=%d' % (floor // (1024 * 1024)), message)
+        self.assertIn('total_mb=32768', message)
+        self.assertTrue(message.endswith('shortfall_mb=1'))
+
+    def test_int_only_sampler_keeps_the_fixed_ceiling(self):
+        # A sampler without a total (legacy seam) never gets a smaller floor.
+        with self.assertRaisesRegex(RuntimeError, 'floor_mb=10240'):
+            self._admit(lambda deadline: int(8.964 * self.GIB))
+        # An impossible total (available > total) is ignored, not trusted.
+        with self.assertRaisesRegex(RuntimeError, 'floor_mb=10240 .*total_mb=0'):
+            self._admit(lambda deadline: (int(8.964 * self.GIB), 4 * self.GIB))
+
+
 class AdmissionFactsTests(unittest.TestCase):
     def test_facts_are_whole_closed_mib(self):
         facts = resource_admission.admission_facts(15 * 1024**3, 10 * 1024**3, 0, 1500 * 1024 * 1024)
         self.assertEqual(facts, {'available_mb': 15360, 'floor_mb': 10240, 'charged_mb': 0,
-                                 'allowance_mb': 1500, 'remaining_mb': 13860})
-        # Negative remaining clamps to zero for the closed fact shape.
+                                 'allowance_mb': 1500, 'remaining_mb': 13860, 'total_mb': 0,
+                                 'shortfall_mb': 0})
+        # Negative remaining clamps to zero for the closed fact shape; the
+        # shortfall names the whole gap below the floor.
         facts = resource_admission.admission_facts(0, 10 * 1024**3, 1500 * 1024 * 1024, 1500 * 1024 * 1024)
         self.assertEqual(facts['remaining_mb'], 0)
+        self.assertEqual(facts['shortfall_mb'], 10240 + 3000)
+
+    def test_desktop_recurrence_facts_name_the_shortfall(self):
+        # Intake 8286f261 recurrence: 8.964 GiB available of 31.89 GiB under
+        # the old fixed 10 GiB floor, one 1.465 GiB charged sticky shell.
+        gib = 1024**3
+        available, total = int(8.964 * gib), int(31.89 * gib)
+        charged, allowance = int(1.465 * gib), 1500 * 1024 * 1024
+        facts = resource_admission.admission_facts(available, 10 * gib, charged, allowance, total)
+        self.assertEqual(facts['total_mb'], 32655)
+        self.assertEqual(facts['shortfall_mb'], 10240 - facts['remaining_mb'])
+        self.assertGreater(facts['shortfall_mb'], 4000)
 
     def test_refusal_carries_the_real_headroom(self):
         error = resource_admission.admission_refusal(15 * 1024**3, 10 * 1024**3, 0, 1500 * 1024 * 1024)
@@ -1016,6 +1113,7 @@ class AdmissionFactsTests(unittest.TestCase):
         self.assertIn('floor_mb=10240', str(error))
         self.assertIn('charged_mb=0', str(error))
         self.assertIn('remaining_mb=13860', str(error))
+        self.assertTrue(str(error).endswith('total_mb=0 shortfall_mb=0'))
 
     def test_windows_mature_resident_credits_without_session_stamp(self):
         # DESKTOP-FP4OP26: Windows has no /proc environ anchor, so the mature
