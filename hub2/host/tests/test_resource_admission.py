@@ -1005,28 +1005,16 @@ class ReservedFloorConfigTests(unittest.TestCase):
                 resource_admission.reserved_floor_bytes({'reserved_floor_mb': bad})
 
 
-class ScaledFloorTests(unittest.TestCase):
-    """Intake 8286f261: the floor scales with physical RAM from the same sample."""
+class TwoGibFloorTests(unittest.TestCase):
+    """Intake 8286f261 / Alexey t4247u: the production floor is exactly 2 GiB."""
     GIB = 1024**3
 
-    def test_floor_scales_with_total_and_keeps_the_ceiling_on_large_hosts(self):
-        scaled = resource_admission.scaled_floor_bytes
-        # hetzner-aplexer (62.7 GiB) and larger keep exactly the 10 GiB ceiling.
-        self.assertEqual(scaled(65765232 * 1024), FLOOR)
-        self.assertEqual(scaled(128 * self.GIB), FLOOR)
-        # The busy 31.89 GiB desktop keeps one sixth (~5.3 GiB) free.
-        self.assertEqual(scaled(int(31.89 * self.GIB)), int(31.89 * self.GIB) // 6)
-        # Small hosts never drop below 2 GiB.
-        self.assertEqual(scaled(8 * self.GIB), 2 * self.GIB)
-        # Unknown or malformed totals keep the conservative ceiling.
-        for unknown in (None, 0, -1, True, 1.5 * self.GIB, '32'):
-            with self.subTest(total=unknown):
-                self.assertEqual(scaled(unknown), FLOOR)
-
-    def test_explicit_floor_setting_wins_over_the_scaled_floor(self):
-        self.assertEqual(resource_admission.reserved_floor_bytes({'reserved_floor_mb': 256}, 32 * self.GIB),
-                         256 * 1024 * 1024)
-        self.assertEqual(resource_admission.reserved_floor_bytes({}, 32 * self.GIB), 32 * self.GIB // 6)
+    def test_default_floor_is_exactly_two_gib(self):
+        self.assertEqual(FLOOR, 2 * self.GIB)
+        self.assertEqual(resource_admission.reserved_floor_bytes(None), 2 * self.GIB)
+        self.assertEqual(resource_admission.reserved_floor_bytes({}), 2 * self.GIB)
+        # Explicit settings still win, up to the old 10 GiB policy value.
+        self.assertEqual(resource_admission.reserved_floor_bytes({'reserved_floor_mb': 10240}), 10 * self.GIB)
 
     def test_windows_and_linux_samplers_read_total_in_the_same_call(self):
         windows = WindowsMemoryStatusTests('test_exact_struct_layout')
@@ -1054,33 +1042,30 @@ class ScaledFloorTests(unittest.TestCase):
 
     def test_desktop_recurrence_admits_with_a_charged_sticky_shell(self):
         # 3 Dec 2026: ullAvailPhys 8.964 of 31.89 GiB, one charged 1.465 GiB
-        # sticky shell (no mature credit), new 1.5 GiB allowance. The fixed
-        # 10 GiB floor refused; the scaled ~5.3 GiB floor admits.
+        # sticky shell (no mature credit), new 1.5 GiB allowance. The old
+        # 10 GiB floor refused; 2 GiB admits with ~4 GiB to spare.
         available, total = int(8.964 * self.GIB), int(31.89 * self.GIB)
         permit, journal = self._admit(lambda deadline: (available, total),
                                       reservations=(int(1.465 * self.GIB),))
         self.assertIsInstance(permit, resource_admission.DispatchPermit)
         self.assertEqual(journal.db.execute('SELECT COUNT(*) FROM resource_reservations').fetchone()[0], 2)
 
-    def test_scaled_floor_still_refuses_with_named_shortfall(self):
-        total = 32 * self.GIB
-        floor = total // 6
-        available = floor + ALLOWANCE - 1
+    def test_exactly_two_gib_left_is_admitted(self):
+        permit, _ = self._admit(lambda deadline: (2 * self.GIB + ALLOWANCE, 32 * self.GIB))
+        self.assertIsInstance(permit, resource_admission.DispatchPermit)
+
+    def test_below_two_gib_left_refuses_with_named_shortfall(self):
         with self.assertRaises(RuntimeError) as caught:
-            self._admit(lambda deadline: (available, total))
+            self._admit(lambda deadline: (2 * self.GIB + ALLOWANCE - 1, 32 * self.GIB))
         message = str(caught.exception)
         self.assertTrue(message.startswith('host_launch_queue_full '))
-        self.assertIn('floor_mb=%d' % (floor // (1024 * 1024)), message)
+        self.assertIn('floor_mb=2048', message)
         self.assertIn('total_mb=32768', message)
         self.assertTrue(message.endswith('shortfall_mb=1'))
 
-    def test_int_only_sampler_keeps_the_fixed_ceiling(self):
-        # A sampler without a total (legacy seam) never gets a smaller floor.
-        with self.assertRaisesRegex(RuntimeError, 'floor_mb=10240'):
-            self._admit(lambda deadline: int(8.964 * self.GIB))
-        # An impossible total (available > total) is ignored, not trusted.
-        with self.assertRaisesRegex(RuntimeError, 'floor_mb=10240 .*total_mb=0'):
-            self._admit(lambda deadline: (int(8.964 * self.GIB), 4 * self.GIB))
+    def test_int_only_sampler_reports_unknown_total(self):
+        with self.assertRaisesRegex(RuntimeError, 'floor_mb=2048 .*total_mb=0'):
+            self._admit(lambda deadline: 2 * self.GIB)
 
 
 class AdmissionFactsTests(unittest.TestCase):

@@ -32,16 +32,13 @@ HYGIENE_TRIGGER_COOLDOWN_SECONDS = 600.0
 _HYGIENE_LOCK = threading.Lock()
 _LAST_HYGIENE_TRIGGER_MONO = 0.0
 
-# User policy ceiling for the native-dispatch floor, deliberately not the
-# weaker configurable resource-management default and not operator-tunable
-# here. Intake 8286f261: a fixed 10 GiB floor refuses every launch on a busy
-# 32 GiB desktop (ullAvailPhys ~9 GiB, below the floor before any charge), so
-# the floor scales with the physical RAM read in the same sample:
-# min(10 GiB, max(2 GiB, total / 6)). Hosts with >= 60 GiB keep exactly 10 GiB
-# (hetzner-aplexer, 62.7 GiB); a 31.9 GiB desktop keeps ~5.3 GiB free.
-RESERVED_FLOOR_BYTES = 10 * 1024**3
-MIN_RESERVED_FLOOR_BYTES = 2 * 1024**3
-RESERVED_FLOOR_TOTAL_DIVISOR = 6
+# User policy floor for native dispatch (Alexey t4247u, intake 8286f261): a
+# launch is admitted while at least 2 GiB of physical RAM stays available
+# after its reservation, and refused below 2 GiB. The old fixed 10 GiB floor
+# refused every launch on a busy 32 GiB desktop with ~9 GiB available.
+# `reserved_floor_mb` may override it per host, up to MAX_RESERVED_FLOOR_BYTES.
+RESERVED_FLOOR_BYTES = 2 * 1024**3
+MAX_RESERVED_FLOOR_BYTES = 10 * 1024**3
 DEFAULT_ALLOWANCE_BYTES = 1500 * 1024 * 1024
 DEFAULT_MEMORY_MB = 1500
 MAX_MEMORY_MB = 1500
@@ -111,29 +108,17 @@ def _validated_cap(raw, default, limit):
     return raw
 
 
-def scaled_floor_bytes(total):
-    """Policy floor for a host with `total` physical bytes.
-
-    min(10 GiB, max(2 GiB, total / 6)); an unknown or malformed total keeps
-    the full 10 GiB ceiling (fail-closed, never a smaller guess)."""
-    if type(total) is not int or total <= 0:
-        return RESERVED_FLOOR_BYTES
-    return min(RESERVED_FLOOR_BYTES,
-               max(MIN_RESERVED_FLOOR_BYTES, total // RESERVED_FLOOR_TOTAL_DIVISOR))
-
-
-def reserved_floor_bytes(launcher_config, total=None):
+def reserved_floor_bytes(launcher_config):
     """Physical-RAM floor kept free after a launch reservation.
 
-    Without an explicit setting the floor scales with the host's physical RAM
-    from the same admission sample (see scaled_floor_bytes); production hosts
-    with >= 60 GiB keep the 10 GiB ceiling. A small CI host (the 4 GB shared
-    runner that drives the stub-workload e2e suites) sets `reserved_floor_mb` in
-    its launcher config; the value is a strict positive int and never clamped."""
+    The production default is exactly 2 GiB on every host. A host may set
+    `reserved_floor_mb` in its launcher config (e.g. the 4 GB CI runner that
+    drives the stub-workload e2e suites); the value is a strict positive int
+    up to 10 GiB and never clamped."""
     raw = (launcher_config or {}).get('reserved_floor_mb')
     if raw is None:
-        return scaled_floor_bytes(total)
-    if type(raw) is not int or not 0 < raw <= RESERVED_FLOOR_BYTES // (1024 * 1024):
+        return RESERVED_FLOOR_BYTES
+    if type(raw) is not int or not 0 < raw <= MAX_RESERVED_FLOOR_BYTES // (1024 * 1024):
         raise ValueError('launcher_capability_unavailable')
     return raw * 1024 * 1024
 
@@ -234,8 +219,8 @@ def sample_available_bytes(deadline=None, platform=None):
 def sample_physical_bytes(deadline=None, platform=None):
     """One strict (available, total) physical sample inside the fixed window.
 
-    Both values come from the same OS read, so the scaled floor and the
-    headroom check describe one consistent instant."""
+    Both values come from the same OS read, so the refusal facts describe
+    one consistent instant."""
     if deadline is not None and time.monotonic() > deadline:
         raise _unqualified()
     platform = sys.platform if platform is None else platform
@@ -255,7 +240,7 @@ def _split_sample(sample):
 
     The default sampler returns (available, total) from one OS read. A
     sampler that returns only an int (injected seams, older bridges) has no
-    total, which keeps the fixed 10 GiB ceiling floor."""
+    total, reported as total_mb=0."""
     if type(sample) is tuple and len(sample) == 2:
         available, total = sample
         if type(available) is not int or available < 0:
@@ -890,7 +875,7 @@ def admit_dispatch(bridge, operation, session, epoch, caps, census=None, sample=
                                     (launcher_config or {}).get('pids', None))
     allowance = validate_worker_caps(caps.get('memory_mb'), caps.get('pids'))['memory_mb'] * 1024 * 1024
     launcher_config = getattr(getattr(bridge, 'launcher', None), 'config', None)
-    reserved_floor_bytes(launcher_config)  # malformed explicit settings refuse before any work
+    floor = reserved_floor_bytes(launcher_config)
     observation = _raw_census_rows(bridge) if census is None else census
     if time.monotonic() > deadline:
         raise _unqualified()
@@ -924,10 +909,9 @@ def admit_dispatch(bridge, operation, session, epoch, caps, census=None, sample=
                                      attempt_label=bridge.attempt_label)
         if time.monotonic() > deadline:
             raise _unqualified()
-        # The physical sample is always taken last; the floor scales with the
-        # total from that same read (fixed 10 GiB ceiling when absent).
+        # The physical sample is always taken last; its total only names the
+        # host size in refusal facts.
         available, total = _split_sample(sampler(deadline))
-        floor = reserved_floor_bytes(launcher_config, total)
         if available - (charged + allowance) < floor:
             raise admission_refusal(available, floor, charged, allowance, total)
         check_disk_floor(

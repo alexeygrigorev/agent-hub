@@ -1981,8 +1981,8 @@ class HostTests(unittest.TestCase):
         self.assertTrue(receipt['no_dispatch'])
         self.assertEqual(receipt['failure_reason'], 'host_launch_queue_full')
         self.assertEqual(receipt['detail'], 'Physical RAM headroom is below the launch admission floor. '
-                                            '(available_mb=11739 floor_mb=10240 charged_mb=0 allowance_mb=1500 '
-                                            'remaining_mb=10239 total_mb=0 shortfall_mb=1)')
+                                            '(available_mb=3547 floor_mb=2048 charged_mb=0 allowance_mb=1500 '
+                                            'remaining_mb=2047 total_mb=0 shortfall_mb=1)')
 
     def test_ram_headroom_refusal_waits_reports_queued_and_launches_when_headroom_frees(self):
         # t4016u: a burst exhausts RAM headroom; the start waits (reported as
@@ -2006,9 +2006,9 @@ class HostTests(unittest.TestCase):
         queued = [frame for frame in frames if frame['type'] == 'offer_queued']
         self.assertEqual(queued[0]['session_id'], 'session-1')
         self.assertEqual(queued[0]['cause'], 'ram_headroom')
-        self.assertEqual(queued[0]['admission'], {'available_mb': 11739, 'floor_mb': 10240,
+        self.assertEqual(queued[0]['admission'], {'available_mb': 3547, 'floor_mb': 2048,
                                                  'charged_mb': 0, 'allowance_mb': 1500,
-                                                 'remaining_mb': 10239, 'total_mb': 0,
+                                                 'remaining_mb': 2047, 'total_mb': 0,
                                                  'shortfall_mb': 1})
         self.assertFalse(any('host_launch_queue_full' in row[0] for row in
                              self.journal.db.execute('SELECT payload FROM outbox').fetchall()))
