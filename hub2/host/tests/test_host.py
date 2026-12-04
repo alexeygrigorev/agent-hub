@@ -262,7 +262,7 @@ class HostTests(unittest.TestCase):
         flags = captured[-1][2]
         legacy = [flag for flag in flags if not flag.startswith('workspace:')]
         self.assertLessEqual(len(legacy), 32)
-        for marker in ('repo-identity:v1', 'workspace-preflight:v1', 'managed:hub-claude:opus:medium:v1',
+        for marker in ('repo-identity:v1', 'workspace-preflight:v1', 'purpose:orchestrate:v1', 'managed:hub-claude:opus:medium:v1',
                        'credentials:local:interactive:claude:claude', 'goal:zcodex', 'effort:zai'):
             self.assertIn(marker, flags)
         self.assertIn(qualified, flags)
@@ -280,7 +280,9 @@ class HostTests(unittest.TestCase):
         self.bridge.engines = {'shell'}
         self.bridge.launcher.capabilities = lambda: {'shell': {'headless'}}
         workspace = 'workspace:ordinary-existing-root'
-        for count in (27, 28):
+        # Intake 6b3b340c: purpose:orchestrate:v1 is a required placement marker
+        # and takes its free slot before the optional wake negotiation.
+        for count in (26, 27):
             with self.subTest(resource_tags=count):
                 tags = ['resource-fixture:' + str(i) for i in range(count)]
                 class Advertisement:
@@ -289,10 +291,10 @@ class HostTests(unittest.TestCase):
                 self.bridge.advertisement = Advertisement()
                 before = len(probes)
                 self.bridge.heartbeat([], include_native_sessions=False)
-                self.assertEqual(len(probes)-before, 1 if count == 27 else 0)
+                self.assertEqual(len(probes)-before, 1 if count == 26 else 0)
                 flags = captured[-1][2]
-                legacy = tags + ['headless', 'modes:v1:shell:h', 'repo-identity:v1', 'workspace-preflight:v1']
-                self.assertEqual(flags, legacy + (['session-wakes:strict-inbox:v1'] if count == 27 else []) + [workspace])
+                legacy = tags + ['headless', 'modes:v1:shell:h', 'repo-identity:v1', 'workspace-preflight:v1', 'purpose:orchestrate:v1']
+                self.assertEqual(flags, legacy + (['session-wakes:strict-inbox:v1'] if count == 26 else []) + [workspace])
                 self.assertEqual(len([flag for flag in flags if not flag.startswith('workspace:')]), 32)
                 self.assertEqual(captured[-1][1], ['shell'])
                 self.auth_observer.assert_not_called()

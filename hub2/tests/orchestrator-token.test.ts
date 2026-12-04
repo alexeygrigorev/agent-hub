@@ -173,7 +173,7 @@ async function setupFleet(f: ReturnType<typeof fixture>, worker: { fetch: (r: Re
     os: 'linux',
     arch: 'x64',
     engines: ['codex'],
-    capabilities: ['headless', 'interactive', 'goal', 'goal:codex', 'modes:v1:codex:hi'],
+    capabilities: ['headless', 'interactive', 'goal', 'goal:codex', 'modes:v1:codex:hi', 'purpose:orchestrate:v1'],
   }, hostToken);
   assert.equal(hb.status, 200, 'heartbeat');
 

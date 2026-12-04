@@ -2517,6 +2517,13 @@ class Bridge:
             capabilities.append(REPOSITORY_IDENTITY_CAPABILITY)
             if len(capabilities) < 32:
                 capabilities.append('workspace-preflight:v1')
+            if len(capabilities) < 32:
+                # Intake 6b3b340c (operation 35e2b548:0): hosts with the
+                # orchestrate workspace fix advertise it. Routing selects only
+                # capable hosts for purpose=orchestrate and otherwise fails
+                # closed with orchestrate_capability_unavailable instead of
+                # dispatching to an old host that refuses invalid_session_purpose.
+                capabilities.append('purpose:orchestrate:v1')
         else:
             # Preserve the 32 non-workspace capability bound and every legacy
             # label. Without a marker slot, repo-only placement is unavailable.

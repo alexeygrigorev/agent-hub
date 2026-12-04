@@ -692,8 +692,11 @@ def prepare_workspace(workspace, purpose, intake_id, project_id, *, session_is_d
                       intake_worktree=None, exact_cwd=False, launch_key=None):
     """A bound continuation preserves all commits and dirty files, even offline."""
     root = Path(workspace).resolve(strict=True)
-    if exact_cwd or purpose in {'review', 'think'}:
+    if exact_cwd or purpose in {'review', 'think', 'orchestrate'}:
         # An explicit --cwd is the directory the operator chose: run exactly there.
+        # Review/think run in place (no intake worktree). Orchestrate also runs
+        # in place: an orchestrator fans out child workers and must not occupy
+        # the intake branch worktree (intake 6b3b340c, operation 35e2b548:0).
         return root
     if project_id == 'hub/scratch' and _is_plain_directory(root):
         # hub/scratch has no repository: run in place even if a caller asked for detached.
