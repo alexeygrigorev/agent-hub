@@ -77,6 +77,18 @@ class ImplementWorkspaceTests(unittest.TestCase):
         offer['launch']['purpose'] = 'implement'
         fixture.bridge.offer(offer)
 
+    def test_orchestrate_runs_in_place_without_intake_worktree(self):
+        # Intake 6b3b340c (operation 35e2b548:0): a parent-authorized
+        # --purpose orchestrate launch was rejected on Windows as
+        # invalid_session_purpose although the CLI offers orchestrate.
+        # Orchestrators fan out child workers and must not occupy the intake
+        # branch worktree: they run in place like review/think.
+        wt = prepare_workspace(self.shared, 'orchestrate', 'intake-orch', 'org/repo')
+        self.assertEqual(wt, self.shared.resolve())
+        self.assertFalse((self.shared / '.local' / 'hub-worktrees').exists())
+        with self.assertRaisesRegex(ValueError, '^invalid_session_purpose$'):
+            prepare_workspace(self.shared, 'bogus-purpose', 'intake-orch', 'org/repo')
+
     def test_concurrent_same_intake_reuses_and_different_intakes_isolate(self):
         with ThreadPoolExecutor(max_workers=3) as pool:
             paths = list(pool.map(lambda intake: prepare_workspace(self.shared, 'implement', intake, 'org/repo'), ['one', 'two', 'one']))
@@ -86,7 +98,7 @@ class ImplementWorkspaceTests(unittest.TestCase):
     def test_read_purposes_need_no_git_and_failed_fetch_does_not_launch_shared(self):
         directory = self.root / 'non-git'
         directory.mkdir()
-        for purpose in ('review', 'think'):
+        for purpose in ('review', 'think', 'orchestrate'):
             self.assertEqual(prepare_workspace(directory, purpose, None, None), directory)
         self.git(self.shared, 'remote', 'set-url', 'origin', str(self.root / 'missing'))
         with self.assertRaisesRegex(ValueError, 'git_failed'):

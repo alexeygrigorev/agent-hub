@@ -53,15 +53,23 @@ export type PickInput = {
 
 const REPOSITORY_IDENTITY_CAPABILITY = 'repo-identity:v1';
 const REPOSITORY_CLONE_CAPABILITY = 'repo-clone:v1';
+// Intake 6b3b340c (operation 35e2b548:0): hosts with the orchestrate
+// workspace fix advertise purpose:orchestrate:v1. Orchestrate runs in place
+// (no intake worktree); old hosts refuse it as invalid_session_purpose.
+export const ORCHESTRATE_PURPOSE_CAPABILITY = 'purpose:orchestrate:v1';
 const QUALIFIED_REPOSITORY_WORKSPACE = /^repo-[0-9a-f]{59}$/i;
 function isQualifiedRepositoryWorkspace(value: string | undefined): boolean {
   return !!value && QUALIFIED_REPOSITORY_WORKSPACE.test(value);
+}
+export function isOrchestratePurpose(purpose: unknown): boolean {
+  return purpose === 'orchestrate';
 }
 function requiredCapabilitiesFor(input: PickInput): string[] {
   return [...new Set([
     input.interactive ? 'interactive' : 'headless',
     ...(input.with_goal ? ['goal'] : []),
     ...(isQualifiedRepositoryWorkspace(input.workspace) ? [REPOSITORY_IDENTITY_CAPABILITY] : []),
+    ...(isOrchestratePurpose(input.purpose) ? [ORCHESTRATE_PURPOSE_CAPABILITY] : []),
     ...(input.required_capabilities || []),
   ])];
 }
@@ -337,6 +345,26 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     const kept = new Set(capable.map(row => row.candidate.id));
     for (const row of pool) if (!kept.has(row.candidate.id))
       dropped.push({ policy_id: row.candidate.id, account_id: row.candidate.account_id, reason: 'goal_not_advertised' });
+    pool = capable;
+  }
+  // Intake 6b3b340c (operation 35e2b548:0): purpose=orchestrate is a launch
+  // requirement, not a preference. An orchestrate start must land where the
+  // host advertises purpose:orchestrate:v1; old hosts refuse it as
+  // invalid_session_purpose. Filter before advisory narrows so quota picks
+  // only among capable routes, and fail closed with a precise code.
+  if (isOrchestratePurpose(input.purpose)) {
+    const capableHosts = (row: typeof scored[number]) => row.hosts.filter(id => {
+      const machine = machines.get(id);
+      return machine?.engines?.includes(row.candidate.engine) === true
+        && (machine.capabilities || []).includes(ORCHESTRATE_PURPOSE_CAPABILITY);
+    });
+    const capable = pool.map(row => ({ ...row, hosts: capableHosts(row) })).filter(row => row.hosts.length > 0);
+    if (!capable.length) throw new HttpError('orchestrate_capability_unavailable', 503, JSON.stringify({
+      candidates: pool.map(row => ({ policy_id: row.candidate.id, engine: row.candidate.engine, hosts: row.hosts })),
+    }));
+    const kept = new Set(capable.map(row => row.candidate.id));
+    for (const row of pool) if (!kept.has(row.candidate.id))
+      dropped.push({ policy_id: row.candidate.id, account_id: row.candidate.account_id, reason: 'orchestrate_not_advertised' });
     pool = capable;
   }
   pool = narrow(pool, row => row.credentialObserved, row => managedCentral

@@ -589,6 +589,25 @@ test('explicit unsupported engine/model stays explicit with advisory capability 
  }
 });
 
+test('purpose orchestrate requires purpose:orchestrate:v1 or fails closed (intake 6b3b340c)',()=>{
+ for(const capabilities of [undefined,[],['headless'],['headless','interactive:codex']]){
+  assert.throws(()=>buildRoutingPool(capabilitySnapshot(capabilities),{interactive:false,purpose:'orchestrate'}),
+   (caught:any)=>caught.code==='orchestrate_capability_unavailable'&&caught.status===503);
+ }
+ const capable = capabilitySnapshot(['headless','purpose:orchestrate:v1']);
+ const result = buildRoutingPool(capable,{interactive:false,purpose:'orchestrate'});
+ assert.equal(result.options.length,2);
+ assert.ok(result.options[0].value.required_capabilities.includes('purpose:orchestrate:v1'));
+ assert.ok(!result.diagnostics.excluded.some(row=>row.reason==='orchestrate_not_advertised'));
+ const mixed = capabilitySnapshot(['headless']);
+ mixed.accounts.get('codex')!.hosts.push('h2');
+ mixed.machines.set('h2',{connected:true,engines:['codex','claude'],capabilities:['headless','purpose:orchestrate:v1']});
+ const routed = buildRoutingPool(mixed,{interactive:false,purpose:'orchestrate'});
+ assert.ok(routed.options.every(row=>row.value.machine_id==='h2'));
+ assert.ok(routed.diagnostics.excluded.some(row=>row.reason==='orchestrate_not_advertised'));
+ assert.equal(buildRoutingPool(capabilitySnapshot(['headless']),{interactive:false}).options.length,2);
+});
+
 test('capability preference removes unsupported hosts within a surviving candidate before weighting',()=>{
  const snapshot=capabilitySnapshot(['interactive:codex','goal:codex','effort:codex']);
  snapshot.accounts.get('codex')!.hosts.push('h2');
