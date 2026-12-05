@@ -2422,6 +2422,29 @@ def physical_admission_check(admission=None):
 
 
 QUOTA_QUERY_PROVIDERS = ("claude", "codex", "zai", "go", "gemini")
+# The managed (uv tool) quse install, relative to the canary user's HOME. It is preferred over
+# PATH: the PATH entry ~/.local/bin/quse used to be a symlink into a developer checkout's
+# .venv, and when that venv was deleted (2026-12-04) every deploy gate refused with
+# quota_acquisition_failed (#812). A managed install does not depend on any checkout.
+QUOTA_CLI_MANAGED_RELPATH = (".local", "share", "uv", "tools", "quse", "bin", "quse")
+
+
+def resolve_quota_cli(home=None, path=None):
+    """Absolute path of an executable quse: the managed install first, then PATH; None when absent.
+
+    A dangling symlink (the deleted-venv case) or a non-executable file never resolves, so the
+    canary reports quota_cli_missing instead of spawning a command that cannot run.
+    """
+    home = os.environ.get("HOME", "") if home is None else home
+    path = os.environ.get("PATH", "") if path is None else path
+    candidates = []
+    if home and os.path.isabs(home):
+        candidates.append(os.path.join(home, *QUOTA_CLI_MANAGED_RELPATH))
+    candidates.extend(os.path.join(entry, "quse") for entry in path.split(os.pathsep) if entry and os.path.isabs(entry))
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 class Canary(PhysicalAdmission):
@@ -2581,7 +2604,10 @@ class Canary(PhysicalAdmission):
     # ---- admission collectors (each is a narrow, replaceable seam) ----------
 
     def acquire_quota(self, deadline):
-        rc, out, _ = self.run(["quse", *QUOTA_QUERY_PROVIDERS, "--json"], deadline=deadline)
+        quse = resolve_quota_cli()
+        if quse is None:
+            raise StageFailure("admission", "quota_cli_missing")
+        rc, out, _ = self.run([quse, *QUOTA_QUERY_PROVIDERS, "--json"], deadline=deadline)
         if rc != 0:
             raise StageFailure("admission", "quota_timeout" if rc == 124 else "quota_acquisition_failed")
         try:

@@ -4739,11 +4739,51 @@ class AdmissionTests(unittest.TestCase):
             return 0, json.dumps({"claude": {"status": "ok", "windows": {"5h": {"percent_remaining": 80}, "7d": {"percent_remaining": 80}}}}), ""
 
         c.run = fake_run
-        c.acquire_quota(time.monotonic() + 10)
-        self.assertEqual(seen, [["quse", *mod.QUOTA_QUERY_PROVIDERS, "--json"]])
+        with tempfile.TemporaryDirectory() as home:
+            managed = pathlib.Path(home, *mod.QUOTA_CLI_MANAGED_RELPATH)
+            managed.parent.mkdir(parents=True)
+            managed.write_text("#!/bin/sh\n")
+            managed.chmod(0o755)
+            with mock.patch.dict(os.environ, {"HOME": home, "PATH": "/nonexistent-bin"}):
+                c.acquire_quota(time.monotonic() + 10)
+        self.assertEqual(seen, [[str(managed), *mod.QUOTA_QUERY_PROVIDERS, "--json"]])
         self.assertNotIn("grok", seen[0])
         self.assertNotIn("copilot", seen[0])
         self.assertNotIn("go-orin", seen[0])
+
+    def test_acquire_quota_survives_deleted_dev_venv_quse_symlink(self):
+        """#812: ~/.local/bin/quse dangling into a deleted .venv must not fail the gate when a managed install exists."""
+        mod = self.mod()
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            seen.append(argv)
+            if not (os.path.isfile(argv[0]) and os.access(argv[0], os.X_OK)):
+                return 127, "", "FileNotFoundError"  # what Canary.run returns for a dangling symlink
+            return 0, json.dumps({"claude": {"status": "ok", "windows": {"5h": {"percent_remaining": 80}, "7d": {"percent_remaining": 80}}}}), ""
+
+        with tempfile.TemporaryDirectory() as home:
+            local_bin = pathlib.Path(home, ".local", "bin")
+            local_bin.mkdir(parents=True)
+            (local_bin / "quse").symlink_to(pathlib.Path(home, "git", "quse", ".venv", "bin", "quse"))  # dangling
+            env = {"HOME": home, "PATH": f"{local_bin}:/nonexistent-bin"}
+            with mock.patch.dict(os.environ, env):
+                # Before the fix the bare "quse" spawn hit the dangling symlink: rc 127 -> quota_acquisition_failed.
+                self.assertIsNone(mod.resolve_quota_cli())
+                c = mod.Canary("full", "quota-missing")
+                c.run = fake_run
+                with self.assertRaises(mod.StageFailure) as caught:
+                    c.acquire_quota(time.monotonic() + 10)
+                self.assertEqual((caught.exception.stage, caught.exception.reason), ("admission", "quota_cli_missing"))
+                self.assertEqual(seen, [])
+                managed = pathlib.Path(home, *mod.QUOTA_CLI_MANAGED_RELPATH)
+                managed.parent.mkdir(parents=True)
+                managed.write_text("#!/bin/sh\n")
+                managed.chmod(0o755)
+                c = mod.Canary("full", "quota-managed")
+                c.run = fake_run
+                c.acquire_quota(time.monotonic() + 10)  # admission passes the quota stage
+        self.assertEqual(seen, [[str(managed), *mod.QUOTA_QUERY_PROVIDERS, "--json"]])
 
     # ---- root workspace config -------------------------------------------------
 
