@@ -799,6 +799,110 @@ def read_tombstone(native_id, state_dir=None):
         return None
 
 
+TOMBSTONE_OUTPUT_TAIL_BYTES = 16384
+_REPARSE_POINT = 0x400
+
+
+class TombstoneOutputError(RuntimeError):
+    """Closed reason code only; never carries tombstone content."""
+
+
+def _unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate tombstone field')
+        result[key] = value
+    return result
+
+
+def _private_tombstone_bytes(base, native_id):
+    """Read retired-sessions/<id>/tombstone.json beneath the machine-owned state dir.
+
+    Every component is lstat'ed and links/reparse points (symlinks, junctions,
+    mount points) are refused. POSIX additionally requires owner-private
+    dir and file; Windows relies on the per-user profile ACL because mode and
+    uid are not meaningful there."""
+    chain = [base, base / 'retired-sessions', base / 'retired-sessions' / native_id]
+    target = chain[-1] / 'tombstone.json'
+    try:
+        for index, directory in enumerate(chain):
+            info = os.lstat(directory)
+            if (stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & _REPARSE_POINT
+                    or not stat.S_ISDIR(info.st_mode)):
+                raise TombstoneOutputError('tombstone_unsafe_path')
+            if os.name == 'posix' and index == len(chain) - 1 and (
+                    info.st_uid != os.geteuid() or info.st_mode & 0o077):
+                raise TombstoneOutputError('tombstone_unsafe_path')
+        before = os.lstat(target)
+        if (stat.S_ISLNK(before.st_mode) or getattr(before, 'st_file_attributes', 0) & _REPARSE_POINT
+                or not stat.S_ISREG(before.st_mode) or before.st_nlink != 1):
+            raise TombstoneOutputError('tombstone_unsafe_path')
+        if os.name == 'posix' and (before.st_uid != os.geteuid() or before.st_mode & 0o077):
+            raise TombstoneOutputError('tombstone_unsafe_path')
+        if before.st_size > TOMBSTONE_ENVELOPE_BYTES:
+            raise TombstoneOutputError('tombstone_too_large')
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+        fd = os.open(target, flags)
+        with os.fdopen(fd, 'rb') as stream:
+            opened = os.fstat(stream.fileno())
+            if (opened.st_ino, opened.st_dev) != (before.st_ino, before.st_dev) and before.st_ino:
+                raise TombstoneOutputError('tombstone_unsafe_path')
+            raw = stream.read(TOMBSTONE_ENVELOPE_BYTES + 1)
+    except FileNotFoundError:
+        raise TombstoneOutputError('tombstone_absent') from None
+    except OSError:
+        raise TombstoneOutputError('tombstone_unreadable') from None
+    if len(raw) > TOMBSTONE_ENVELOPE_BYTES:
+        raise TombstoneOutputError('tombstone_too_large')
+    return raw
+
+
+def read_tombstone_output(native_id, expected_tag, expected_workspace, state_dir=None,
+                          limit=TOMBSTONE_OUTPUT_TAIL_BYTES):
+    """Bounded retained-PTY tail from the exact retired aplexer tombstone.
+
+    Narrow fallback for failed interactive launches whose retained task output
+    is unreadable (Windows has no dir_fd/O_NOFOLLOW). Requires the exact native
+    UUID, tag and normalized workspace, a private link-free path, a bounded
+    envelope and (when present) status 'complete'. Returns
+    {'retained_bytes': int, 'tail': str}; raises TombstoneOutputError(code).
+    The caller must treat tail as untrusted raw PTY: classify, never forward."""
+    if not isinstance(native_id, str) or not UUID_RE.fullmatch(native_id.strip()):
+        raise TombstoneOutputError('tombstone_identity_invalid')
+    if type(limit) is not int or not 1 <= limit <= TOMBSTONE_OUTPUT_TAIL_BYTES:
+        raise TombstoneOutputError('tombstone_limit_invalid')
+    canonical_id = native_id.strip().lower()
+    raw = _private_tombstone_bytes(native_state_directory(state_dir), canonical_id)
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique_pairs)
+    except ValueError:
+        raise TombstoneOutputError('tombstone_invalid') from None
+    if not isinstance(data, dict):
+        raise TombstoneOutputError('tombstone_invalid')
+    output = data.pop('output', None)
+    if len(json.dumps(data, ensure_ascii=True).encode('utf-8')) > TOMBSTONE_METADATA_BYTES:
+        raise TombstoneOutputError('tombstone_invalid')
+    if not isinstance(expected_tag, str) or not expected_tag:
+        raise TombstoneOutputError('tombstone_foreign')
+    valid, _ = verify_tombstone(data, canonical_id, expected_tag, expected_workspace)
+    if not valid:
+        raise TombstoneOutputError('tombstone_foreign')
+    if data.get('status', 'complete') != 'complete':
+        raise TombstoneOutputError('tombstone_incomplete')
+    if output is None or output == '' or output == []:
+        raise TombstoneOutputError('tombstone_output_absent')
+    if isinstance(output, str):
+        encoded = output.encode('utf-8', errors='replace')
+    elif (isinstance(output, list) and len(output) <= TOMBSTONE_ENVELOPE_BYTES
+            and all(type(item) is int and 0 <= item <= 255 for item in output)):
+        encoded = bytes(output)
+    else:
+        raise TombstoneOutputError('tombstone_invalid')
+    tail = encoded[-limit:].decode('utf-8', errors='ignore')
+    return {'retained_bytes': len(encoded), 'tail': tail}
+
+
 def retirement_private_json(path, limit):
     """Read owner-private retirement evidence without following any path link."""
     if os.name != 'posix':

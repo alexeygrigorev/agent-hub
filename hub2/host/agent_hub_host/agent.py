@@ -1501,12 +1501,38 @@ class Bridge:
                 diagnostic['output_tail'] = self._bounded_text(tail)
         except (RuntimeError, ValueError, OSError) as error:
             diagnostic['output_unavailable'] = str(error) if re.fullmatch(r'[a-z_]{1,80}', str(error)) else 'task_output_unavailable'
+            if 'interactive' in row.keys() and row['interactive'] == 1:
+                self._tombstone_evidence(row, diagnostic)
         if set(diagnostic) <= {'exit_code', 'output_unavailable'}:
             diagnostic['detail'] = 'no_native_error_reported'
         logging.getLogger(__name__).error(
             'NATIVE EXIT NONZERO session=%s operation=%s native=%s exit_code=%s diagnostic=%s',
             row['session_id'], row['operation_id'], row['native_id'], code, canonical(diagnostic)[:1500])
         return diagnostic
+
+    def _tombstone_evidence(self, row, diagnostic):
+        """Failed interactive launch whose retained task output is unreadable:
+        use the exact retired aplexer tombstone as proof. Raw PTY text stays
+        local; Hub gets availability, size and closed classifications only."""
+        launcher = getattr(self, 'launcher', None)
+        try:
+            found = native_launch.read_tombstone_output(
+                row['native_id'], row['tag'], row['workspace'], getattr(launcher, 'state_dir', None))
+        except native_launch.TombstoneOutputError as error:
+            diagnostic['tombstone_output'] = str(error)
+            return
+        except (OSError, ValueError, KeyError):
+            diagnostic['tombstone_output'] = 'tombstone_unreadable'
+            return
+        evidence = {'source': 'aplexer_tombstone', 'retained_bytes': found['retained_bytes']}
+        reason = engine_preflight_failure(found['tail'])
+        if reason:
+            evidence['classification'] = reason
+        facts = engine_preflight_facts(found['tail'])
+        if facts:
+            evidence['facts'] = facts
+        diagnostic['tombstone_output'] = 'available'
+        diagnostic['output_evidence'] = evidence
 
     def _engine_preflight_refusal(self, row):
         """An engine that refused to start on its auth/preflight check (intake 62ccfa1e).
