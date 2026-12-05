@@ -612,9 +612,14 @@ def _hub2_merge_check(args, intake):
             raise IntakeInputError('direct-to-main merge-check takes exactly one --sha')
         evidence = hub2_merge_evidence.collect_direct(repository, shas[0])
     else:
+        direct = None
         if not pr:
-            pr = hub2_merge_evidence.find_pr(repository, _hub2_events(intake_id))
-        evidence = hub2_merge_evidence.collect(repository, pr)
+            events = _hub2_events(intake_id)
+            # Direct-to-main work already evidenced by exact SHA: re-observe that SHA.
+            direct = hub2_merge_evidence.recorded_direct_main(events)
+            if not direct:
+                pr = hub2_merge_evidence.find_pr(repository, events)
+        evidence = hub2_merge_evidence.collect_direct(*direct) if direct else hub2_merge_evidence.collect(repository, pr)
     if args.dry_run:
         return {'dry_run': True, 'intake_id': intake_id, 'evidence': evidence}
     key = args.key or 'merge-check-' + _random_hex()

@@ -49,3 +49,13 @@ test('PR evidence is unchanged and a missing PR still blocks', () => {
   const noPr = { kind: 'merge_gate', repository: 'org/app', checked_at: '2026-12-01T00:00:00Z', observation_error: 'no pull request' };
   assert.equal(mergeGateAll(true, [noPr], 'org/app', () => true, true).ok, false);
 });
+
+test('a later "no PR" re-check never supersedes direct exact-SHA evidence on a direct-main intake', () => {
+  const noPr = { kind: 'merge_gate', repository: 'org/app', checked_at: '2026-12-02T00:00:00Z', observation_error: 'no pull request of org/app is cited in the intake' };
+  const r = mergeGateAll(true, [noPr, direct()], 'org/app', () => true, true);
+  assert.deepEqual(r.problems, []); assert.equal(r.ok, true);
+  // Not ordered direct-to-main: the newer "no PR" observation still blocks.
+  assert.equal(mergeGateAll(true, [noPr, direct()], 'org/app', () => true, false).ok, false);
+  // A newer red direct re-observation of the same repository still blocks.
+  assert.equal(mergeGateAll(true, [noPr, direct({ merge_commit_in_main: false }), direct()], 'org/app', () => true, true).ok, false);
+});

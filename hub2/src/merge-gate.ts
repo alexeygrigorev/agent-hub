@@ -173,7 +173,9 @@ export function mergeGate(required: boolean, value: unknown, expectedRepository?
  * observation that identified no pull request is superseded only by a newer
  * observation that did, so a first `merge-check` against the wrong default
  * repository never blocks the intake forever, while a newer "no PR" still
- * blocks an older pass. A PR outside the intake's project must also be cited
+ * blocks an older pass. On an intake that orders direct pushes to main, a "no
+ * PR" observation is expected and never supersedes that repository's direct
+ * exact-SHA evidence. A PR outside the intake's project must also be cited
  * in the intake (its text, a note or a DONE record), tying it to this work. */
 export function mergeGateAll(required: boolean, newestFirst: unknown[], expectedRepository?: string,
   cited: (prUrl: string) => boolean = () => true, directAllowed = false): MergeGateResult {
@@ -181,10 +183,11 @@ export function mergeGateAll(required: boolean, newestFirst: unknown[], expected
   const records = newestFirst.filter(v => !mergeEvidenceShapeError(v)) as Record<string, unknown>[];
   if (!records.length) return mergeGate(true, newestFirst[0], expectedRepository);
   const latest = new Map<string, Record<string, unknown>>();
+  const directRepos = new Set(directAllowed ? records.filter(isDirectMain).map(e => String(e.repository).toLowerCase()) : []);
   let newerIdentified = false;
   for (const e of records) {
     const identified = isDirectMain(e) || (typeof e.pr_url === 'string' && GITHUB_PR.test(e.pr_url));
-    if (!identified && newerIdentified) continue;
+    if (!identified && (newerIdentified || directRepos.has(String(e.repository).toLowerCase()))) continue;
     newerIdentified ||= identified;
     const repo = String(e.repository).toLowerCase();
     if (!latest.has(repo)) latest.set(repo, e);

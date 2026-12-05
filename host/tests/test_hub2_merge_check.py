@@ -2,6 +2,7 @@
 import argparse
 import json
 import subprocess
+import sys
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
@@ -189,6 +190,66 @@ class DirectMainTests(unittest.TestCase):
         direct.assert_called_once_with(REPO, HEAD)
         pr.assert_not_called()
         self.assertTrue(result['dry_run'])
+
+
+class DirectMainRecheckTests(unittest.TestCase):
+    """Follow-up of 9bcb59c5 (PocketShell intakes 5a97fea9, 3f796940): exact-SHA direct-main
+    evidence must survive the verifier's re-check, and gh's UTF-8 JSON must decode on Windows."""
+    DIRECT = {'kind': 'merge_gate', 'merge_path': 'direct_main', 'repository': REPO, 'head_sha': HEAD.upper()}
+
+    def parse(self, *argv):
+        parser = argparse.ArgumentParser()
+        intake.add_commands(parser.add_subparsers(dest='cmd', required=True))
+        return parser.parse_args(['intake', *argv])
+
+    def test_gh_json_is_decoded_as_utf8_not_the_ansi_code_page(self):
+        # Bytes cp1252 cannot decode (0x8d, 0x81 inside U+2014/U+0441) in a commit message.
+        payload = json.dumps({'sha': HEAD, 'commit': {'message': 'fix — сборка ✓'}}, ensure_ascii=False)
+        child = f'import sys; sys.stdout.buffer.write({payload.encode("utf-8")!r})'
+        seen = {}
+
+        def runner(argv, **kw):
+            seen.update(kw)
+            kw.pop('env', None)
+            return subprocess.run([sys.executable, '-c', child], **kw)
+        self.assertEqual(hme._gh(runner, ['api', 'x'])['commit']['message'], 'fix — сборка ✓')
+        self.assertEqual((seen['encoding'], seen['errors']), ('utf-8', 'replace'))
+
+    def test_newest_direct_main_observation_is_found_unless_a_newer_pr_observation_exists(self):
+        pr_obs = {'body': {'evidence': {'kind': 'merge_gate', 'repository': REPO, 'pr_url': PR}}}
+        no_pr = {'body': {'evidence': {'kind': 'merge_gate', 'repository': REPO, 'observation_error': 'no pull request'}}}
+        direct = {'body': {'evidence': self.DIRECT}}
+        self.assertEqual(hme.recorded_direct_main([pr_obs, direct, no_pr]), (REPO, HEAD))
+        self.assertIsNone(hme.recorded_direct_main([direct, pr_obs]))
+        self.assertIsNone(hme.recorded_direct_main([no_pr, {'body': {'note': PR}}]))
+        self.assertIsNone(hme.recorded_direct_main([{'body': {'evidence': {**self.DIRECT, 'head_sha': '288b5e0'}}}]))
+
+    def test_recheck_without_pr_or_sha_reobserves_the_recorded_direct_sha(self):
+        calls = []
+
+        def fake(method, path, payload=None, **kw):
+            calls.append((method, path, payload))
+            if path.endswith('/merge-state'):
+                return {'merge_gate': {'ok': True}}
+            if '/history' in path:
+                return {'events': [{'seq': 1, 'body': {'note': 'pushed straight to main, no PR'}},
+                                   {'seq': 2, 'body': {'evidence': self.DIRECT}}], 'next': None}
+            return {'intake': {'id': 'i-1', 'project': REPO}, 'task': {'id': 'i-1'}}
+        with patch.object(intake, 'request', side_effect=fake),                 patch.object(hme, 'collect_direct', return_value={'kind': 'merge_gate', 'merge_path': 'direct_main'}) as direct,                 patch.object(hme, 'collect') as pr, patch.object(hme, 'find_pr') as find:
+            intake.execute(self.parse('merge-check', 'i-1', '--key', 'verify-1'))
+        direct.assert_called_once_with(REPO, HEAD)
+        pr.assert_not_called(); find.assert_not_called()
+        self.assertIn(('POST', '/api/intake/tasks/i-1/merge-evidence', {'key': 'verify-1', 'evidence': {'kind': 'merge_gate', 'merge_path': 'direct_main'}}), calls)
+
+    def test_pr_intakes_keep_the_pr_path(self):
+        def fake(method, path, payload=None, **kw):
+            if '/history' in path:
+                return {'events': [{'seq': 1, 'body': {'note': 'PR ' + PR}}], 'next': None}
+            return {'intake': {'id': 'i-1', 'project': REPO}}
+        with patch.object(intake, 'request', side_effect=fake),                 patch.object(hme, 'collect_direct') as direct, patch.object(hme, 'collect', return_value={'kind': 'merge_gate'}) as pr:
+            intake.execute(self.parse('merge-check', 'i-1', '--dry-run'))
+        pr.assert_called_once_with(REPO, PR)
+        direct.assert_not_called()
 
 
 if __name__ == '__main__':

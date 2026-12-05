@@ -29,7 +29,9 @@ def _run(runner: Callable, argv: list, cwd: str, timeout: int = GIT_TIMEOUT):
             from .git_noninteractive import noninteractive_env
             extra['env'] = noninteractive_env()
             extra['stdin'] = subprocess.DEVNULL
-        return runner(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False, **extra)
+        # git and gh write UTF-8; the Windows ANSI code page would fail on commit titles.
+        return runner(argv, cwd=cwd, capture_output=True, text=True, encoding='utf-8', errors='replace',
+                      timeout=timeout, check=False, **extra)
     except (OSError, subprocess.SubprocessError):
         return None
 

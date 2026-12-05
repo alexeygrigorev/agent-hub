@@ -27,7 +27,10 @@ def _gh(runner: Callable, argv: list):
         if runner is subprocess.run:
             from .git_noninteractive import noninteractive_env
             extra.update(env=noninteractive_env(), stdin=subprocess.DEVNULL)
-        proc = runner(['gh', *argv], capture_output=True, text=True, timeout=GH_TIMEOUT, check=False, **extra)
+        # gh writes UTF-8 JSON; never decode it with the Windows ANSI code page
+        # (cp1252 fails on commit messages and patches and reads as "missing").
+        proc = runner(['gh', *argv], capture_output=True, text=True, encoding='utf-8', errors='replace',
+                      timeout=GH_TIMEOUT, check=False, **extra)
     except (OSError, subprocess.SubprocessError):
         return None
     if proc is None or proc.returncode != 0:
@@ -73,6 +76,24 @@ def salvage_branches(events: list) -> list:
         if isinstance(branch, str) and BRANCH.fullmatch(branch) and branch not in found:
             found.append(branch)
     return found
+
+
+def recorded_direct_main(events: list) -> Optional[tuple]:
+    """``(repository, sha)`` of the newest recorded direct-to-main observation,
+    when it is newer than any recorded PR observation; else None. A re-check
+    without ``--pr``/``--sha`` (the acceptance verifier's) then re-observes that
+    exact SHA instead of recording a "no PR" observation over it."""
+    for event in reversed(events or []):
+        body = event.get('body') if isinstance(event, dict) else None
+        evidence = body.get('evidence') if isinstance(body, dict) else None
+        if not isinstance(evidence, dict) or evidence.get('kind') != 'merge_gate':
+            continue
+        if isinstance(evidence.get('pr_url'), str) and PR_URL.match(evidence['pr_url']):
+            return None
+        sha, repository = str(evidence.get('head_sha') or '').lower(), evidence.get('repository')
+        if evidence.get('merge_path') == 'direct_main' and SHA.fullmatch(sha) and isinstance(repository, str) and REPO.fullmatch(repository):
+            return repository, sha
+    return None
 
 
 def find_pr(repository: str, events: list, runner: Callable = subprocess.run) -> Optional[str]:
