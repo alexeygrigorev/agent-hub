@@ -82,8 +82,10 @@ class EnginePreflightRefusalTest(unittest.TestCase):
         self.assertEqual(cleared, [])
         self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge), {'go'})
         # Passing probe clears the gate and records engine_health_checks for Hub.
+        # +1 s: `since` is a real monotonic float, and with a small value (a fresh CI
+        # runner) (since + 2i) - (since + i) can round below i and skip the probe.
         self.bridge.probe_engine_health = lambda engine: (True, None)
-        cleared = agent.Bridge.check_held_engines_once(self.bridge, now=since + agent.ENGINE_PREFLIGHT_PROBE_INTERVAL_S * 2, wall_now_ms=1_800_000_600_000)
+        cleared = agent.Bridge.check_held_engines_once(self.bridge, now=since + agent.ENGINE_PREFLIGHT_PROBE_INTERVAL_S * 2 + 1, wall_now_ms=1_800_000_600_000)
         self.assertEqual(cleared, ['go'])
         self.assertEqual(agent.Bridge.preflight_held_engines(self.bridge), set())
         self.assertEqual(self.bridge._engine_health_passed['go'], {'ok': True, 'checked_at': 1_800_000_600_000})
