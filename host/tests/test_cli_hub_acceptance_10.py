@@ -1770,7 +1770,8 @@ class ParserTests(unittest.TestCase):
             frames = provider_frames('antigravity', marker); change(frames)
             self.assertFalse(acc.probe_output_ok(jsonl(frames), prompt, marker, 'antigravity', transport('antigravity')), frames)
         valid = provider_frames('antigravity', marker)[1]['step_update']['tool_info']['output']
-        outputs = [marker, 'Command exited with code 0.\n\nCommand output:\n' + marker,
+        outputs = [marker, 'Command exited with code 1.\n\nCommand output:\n' + marker,
+                   'Created At: 2026-01-01T00:00:00+00:00\nCommand exited with code 0.\n\nCommand output:\n' + marker,
                    valid.replace('code 0.', 'code 1.') + '\nCommand exited with code 0.\n' + marker,
                    valid.replace('Command output:', 'Assistant output:'),
                    valid.replace('Created At: 2026-01-01T00:00:00+00:00', 'Created At: invalid'),
@@ -1779,6 +1780,10 @@ class ParserTests(unittest.TestCase):
             frames = provider_frames('antigravity', marker)
             frames[1]['step_update']['tool_info']['output'] = output
             self.assertFalse(acc.probe_output_ok(jsonl(frames), prompt, marker, 'antigravity', transport('antigravity')), output)
+        # Argon CLI builds since 2026-12-04 omit the Created/Completed header.
+        frames = provider_frames('antigravity', marker)
+        frames[1]['step_update']['tool_info']['output'] = 'Command exited with code 0.\n\nCommand output:\n' + marker + '\r\n'
+        self.assertTrue(acc.probe_output_ok(jsonl(frames), prompt, marker, 'antigravity', transport('antigravity')))
         frames = provider_frames('antigravity', marker)[:1]
         frames[0]['step_update']['tool_info']['parameters']['CommandLine'] = marker
         self.assertFalse(acc.probe_output_ok(jsonl(frames), prompt, marker, 'antigravity', transport('antigravity')))
