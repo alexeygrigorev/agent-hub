@@ -761,16 +761,17 @@ def paired_stream_output_ok(captured, expected, engine):
                     return False
                 if tool != 'run_command' or identity not in uses:
                     continue
-                match = re.fullmatch(r'Created At: ([^\n]+)\nCompleted At: ([^\n]+)\n'
+                match = re.fullmatch(r'(?:Created At: ([^\n]+)\nCompleted At: ([^\n]+)\n)?'
                                      r'Command exited with code 0\.\n\nCommand output:\n([\s\S]*)', info['output'])
                 if not match:
                     continue
-                try:
-                    created, completed = (datetime.datetime.fromisoformat(match[group]) for group in (1, 2))
-                    if created.tzinfo is None or completed.tzinfo is None or completed < created:
+                if match[1] is not None:
+                    try:
+                        created, completed = (datetime.datetime.fromisoformat(match[group]) for group in (1, 2))
+                        if created.tzinfo is None or completed.tzinfo is None or completed < created:
+                            return False
+                    except ValueError:
                         return False
-                except ValueError:
-                    return False
                 proven = proven or marker_in(match[3])
             else:
                 return False

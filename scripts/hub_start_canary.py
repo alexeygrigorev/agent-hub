@@ -781,19 +781,22 @@ def paired_stream_output_ok(captured, expected, engine):
                     continue
                 # Only the native wrapper's anchored zero status counts. A fake
                 # zero status embedded inside command output cannot override it.
+                # Argon CLI builds since 2026-12-04 omit the Created/Completed
+                # header; when present it must still be valid and ordered.
                 match = re.fullmatch(
-                    r"Created At: ([^\n]+)\nCompleted At: ([^\n]+)\n"
+                    r"(?:Created At: ([^\n]+)\nCompleted At: ([^\n]+)\n)?"
                     r"Command exited with code 0\.\n\nCommand output:\n([\s\S]*)",
                     info["output"],
                 )
                 if not match:
                     continue
-                try:
-                    created, completed = (datetime.datetime.fromisoformat(match[group]) for group in (1, 2))
-                    if created.tzinfo is None or completed.tzinfo is None or completed < created:
+                if match[1] is not None:
+                    try:
+                        created, completed = (datetime.datetime.fromisoformat(match[group]) for group in (1, 2))
+                        if created.tzinfo is None or completed.tzinfo is None or completed < created:
+                            return False
+                    except ValueError:
                         return False
-                except ValueError:
-                    return False
                 proven = proven or marker_in(match[3])
             else:
                 return False

@@ -3521,7 +3521,9 @@ class CanaryTest(unittest.TestCase):
         valid_out = provider_frames("antigravity", marker)[1]["step_update"]["tool_info"]["output"]
         for bad_out in (
             marker,
-            "Command exited with code 0.\n\nCommand output:\n" + marker,
+            "Command exited with code 1.\n\nCommand output:\n" + marker,
+            "Command exited with code 1.\n\nCommand output:\nCommand exited with code 0.\n\nCommand output:\n" + marker,
+            "Created At: 2026-01-01T00:00:00+00:00\nCommand exited with code 0.\n\nCommand output:\n" + marker,
             valid_out.replace("code 0.", "code 1.") + "\nCommand exited with code 0.\n" + marker,
             valid_out.replace("Command output:", "Assistant output:"),
             valid_out.replace("Created At: 2026-01-01T00:00:00+00:00", "Created At: invalid"),
@@ -3535,6 +3537,20 @@ class CanaryTest(unittest.TestCase):
                 mod.paired_stream_output_ok(text, marker, "antigravity"),
                 acc.paired_stream_output_ok(text, marker, "antigravity"),
             )
+
+        # 4b. Argon CLI builds since 2026-12-04 emit the native wrapper without the
+        # Created/Completed header (deploy run 47549464028 attempt 4 failed capture
+        # with hub_capture_exit_1 although the worker printed the marker at once).
+        for headerless in (
+            "Command exited with code 0.\n\nCommand output:\n" + marker + "\r\n",
+            "Command exited with code 0.\n\nCommand output:\n" + marker,
+        ):
+            frames = provider_frames("antigravity", marker)
+            frames[1]["step_update"]["tool_info"]["output"] = headerless
+            text = jsonl(frames)
+            self.assertTrue(mod.paired_stream_output_ok(text, marker, "antigravity"), headerless)
+            self.assertTrue(acc.paired_stream_output_ok(text, marker, "antigravity"), headerless)
+            self.assertTrue(c_full.output_has_marker(text, engine="antigravity"), headerless)
 
         # 5. Identical parser AST across canary and acceptance, plus Claude background-start control
         # non-proof handling and 4096-byte tail preservation at the quiet blocking-monitor point.
