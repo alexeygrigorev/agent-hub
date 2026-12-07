@@ -14,8 +14,8 @@ Hub stores one row per intake in `intake_merge_state`: tracked worktree
 - every worktree recorded for the intake (starts tracking, `state=tracking`),
 - every host worktree status result (head, unmerged count),
 - `hub intake merge-check <intake> [--repo DIR] [--sha SHA] [--dry-run]`, which
-  runs `git fetch origin main` in a private clone of the project repo (`--repo DIR` overrides and also checks that checkout's HEAD; the caller's cwd is never used), takes the latest report SHA as the current head checkpoint, retains every explicit `commit` event SHA, and adds DONE-note hex tokens verified with `git cat-file -e` (uuids and intake/session ids are ignored), ancestry (`merge-base --is-ancestor`) for the
-  DONE-note commits plus HEAD, and `gh run list --workflow deploy.yml` for the
+  runs `git fetch origin <default>` in a private clone of the project repo (`--repo DIR` overrides and also checks that checkout's HEAD; the caller's cwd is never used), resolving the default branch (`main`, `master` or a custom name) from `git remote HEAD` with `main`/`master` probes as fallback, takes the latest report SHA as the current head checkpoint, retains every explicit `commit` event SHA, and adds DONE-note hex tokens verified with `git cat-file -e` (uuids and intake/session ids are ignored), ancestry (`merge-base --is-ancestor`) for the
+  DONE-note commits plus HEAD, and `gh run list --workflow deploy.yml --branch <default>` for the
   exact commits (a later green Deploy that contains the commit counts; `[skip ci]`
   commits are `skipped`; `gh` failure is `unknown`, never green). It posts
   `POST /api/intake/tasks/ID/merge-evidence` (CLI/REST only: it runs git and gh locally, and the MCP
@@ -104,9 +104,12 @@ Hub2 validates and journals merge evidence; GitHub is read by the CLI, never by
 the Worker. The installed `hub` CLI speaks the Hub2 shape:
 
 - `hub intake merge-check <id> [--pr URL|N] [--dry-run]` reads the PR, the
-  exact-head check runs and statuses, `main` and the compare API through `gh`
-  (no local checkout), records `{kind:"merge_gate",...}` on the intake and
-  prints the resulting merge state. Without `--pr` it uses the newest PR of the
+  exact-head check runs and statuses, the repository's resolved default branch
+  (from GitHub repo metadata, falling back to the PR base and then `main`/`master`
+  probes) and the compare API through `gh`
+  (no local checkout), records `{kind:"merge_gate",...,default_branch,...}` on the intake and
+  prints the resulting merge state. The gate requires the PR base to equal the
+  resolved default (`main`/`master` for legacy evidence without it). Without `--pr` it uses the newest PR of the
   intake project cited in the intake journal, else a PR of a branch the host
   pushed for the intake. A merged PR whose exact head has no check run or status
   at all is recorded as `checks_state:"none"` (the repository runs no CI) and
@@ -128,10 +131,11 @@ cause (malformed verdict, wrong record kind, or its last note).
 
 `hub intake merge-check <id> --sha <full sha> [--dry-run]` with no `--pr` records
 `merge_path:"direct_main"` evidence. The CLI reads, through `gh` for that exact
-SHA: the commit, its check runs and statuses, `main` (`protected` must be
-`false`) and the compare ancestry of the SHA in `main`. No PR is invented. Hub
+SHA: the commit, its check runs and statuses, the resolved default branch
+(`protected` must be `false`) and the compare ancestry of the SHA in that
+branch. No PR is invented. Hub
 passes it only when the intake's own title, text or acceptance criteria
-explicitly order direct pushes to main (worker-written notes never count), the
-checks are green on that exact SHA (zero checks never count), main is
-unprotected and the SHA is in main. A foreign-repository SHA must be cited in
+explicitly order direct pushes to the default branch (worker-written notes never count), the
+checks are green on that exact SHA (zero checks never count), the default branch is
+unprotected and the SHA is in it. A foreign-repository SHA must be cited in
 the intake. PR evidence and its rules are unchanged; `--pr` always wins.

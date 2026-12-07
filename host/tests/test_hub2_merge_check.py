@@ -19,9 +19,10 @@ NOW = lambda: datetime(2026, 11, 13, 12, 0, tzinfo=timezone.utc)
 
 
 class FakeGh:
-    def __init__(self, merged=True, runs=(('completed', 'success'),), statuses=(), compare='ahead', pulls=None, fail=(), workflows=0):
+    def __init__(self, merged=True, runs=(('completed', 'success'),), statuses=(), compare='ahead', pulls=None, fail=(), workflows=0,
+                 default_branch='main', repo_default=True):
         self.merged, self.runs, self.statuses, self.compare, self.pulls, self.fail = merged, runs, statuses, compare, pulls or [], set(fail)
-        self.workflows = workflows
+        self.workflows, self.default_branch, self.repo_default = workflows, default_branch, repo_default
         self.calls = []
 
     def __call__(self, argv, **kw):
@@ -29,7 +30,7 @@ class FakeGh:
         assert argv[0] == 'gh', argv
         key, out = ' '.join(argv[1:3]), None
         if argv[1:3] == ['pr', 'view']:
-            out = {'url': PR, 'baseRefName': 'main', 'headRefOid': HEAD, 'mergedAt': '2026-11-13T10:00:00Z' if self.merged else None,
+            out = {'url': PR, 'baseRefName': self.default_branch, 'headRefOid': HEAD, 'mergedAt': '2026-11-13T10:00:00Z' if self.merged else None,
                    'mergeCommit': {'oid': MERGE} if self.merged else None}
         elif argv[1:3] == ['pr', 'list']:
             out = self.pulls
@@ -40,9 +41,13 @@ class FakeGh:
             key = 'status'
             out = {'state': 'success' if all(s == 'success' for s in self.statuses) and self.statuses else 'pending',
                    'statuses': [{'state': s} for s in self.statuses]}
-        elif argv[-1].endswith('/branches/main'):
-            key = 'main'
-            out = {'commit': {'sha': MAIN}}
+        elif argv[-1] == f'repos/{REPO}':
+            key = 'repo'
+            out = {'default_branch': self.default_branch} if self.repo_default else None
+        elif '/branches/' in argv[-1]:
+            name = argv[-1].rsplit('/branches/', 1)[-1]
+            key = name
+            out = {'commit': {'sha': MAIN}} if name == self.default_branch else None
         elif argv[-1].endswith('/actions/workflows'):
             key = 'workflows'
             out = {'total_count': self.workflows}
@@ -63,6 +68,40 @@ class CollectTests(unittest.TestCase):
         self.assertNotIn('observation_error', e)
         self.assertEqual(e['checked_at'], '2026-11-13T12:00:00Z')
 
+    def test_master_main_and_custom_default_branches_resolve_from_repo_metadata(self):
+        for default in ('master', 'main', 'production'):
+            with self.subTest(default=default):
+                gh = FakeGh(default_branch=default)
+                e = hme.collect(REPO, PR, runner=gh, now=NOW)
+                self.assertEqual(e['default_branch'], default)
+                self.assertEqual(e['base_ref'], default)
+                self.assertEqual(e['main_head_sha'], MAIN)
+                self.assertEqual(e['default_head_sha'], MAIN)
+                self.assertTrue(e['merge_commit_in_main'])
+                self.assertNotIn('observation_error', e)
+                branches = [c[-1] for c in gh.calls if '/branches/' in c[-1]]
+                self.assertTrue(branches, 'the default branch head must be read')
+                self.assertTrue(all(b.endswith(f'/branches/{default}') for b in branches),
+                                f'every branch read must target {default}: {branches}')
+
+    def test_unreadable_repo_metadata_falls_back_to_pr_base(self):
+        gh = FakeGh(default_branch='master', repo_default=False)
+        e = hme.collect(REPO, PR, runner=gh, now=NOW)
+        self.assertEqual(e['default_branch'], 'master')
+        self.assertNotIn('observation_error', e)
+
+    def test_undeterminable_default_branch_fails_closed(self):
+        gh = FakeGh(repo_default=False, fail={'main', 'master'})
+        branch, error = hme.default_branch(REPO, gh)
+        self.assertEqual(branch, 'main')
+        self.assertIn('could not be determined', error)
+        e = hme.collect(REPO, None, runner=gh, now=NOW)
+        self.assertIn('could not be determined', e['observation_error'])
+        self.assertFalse(e['merge_commit_in_main'])
+
+    def test_default_branch_resolution_order(self):
+        self.assertEqual(hme.default_branch(REPO, FakeGh(default_branch='master')), ('master', None))
+        self.assertEqual(hme.default_branch(REPO, FakeGh(repo_default=False), pr_base='staging'), ('staging', None))
     def test_merged_pr_without_any_ci_is_recorded_as_none_never_success(self):
         e = hme.collect(REPO, PR, runner=FakeGh(runs=()), now=NOW)
         self.assertEqual((e['checks_state'], e['checks_total']), ('none', 0))

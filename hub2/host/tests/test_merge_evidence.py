@@ -34,6 +34,8 @@ class MergeEvidenceTests(unittest.TestCase):
                 result = {"url": "https://github.com/org/repo/pull/23", "state": "MERGED", "baseRefName": "main",
                           "headRefOid": head, "mergedAt": "2026-11-13T10:00:00Z", "mergeCommit": {"oid": merge}}
                 return subprocess.CompletedProcess(argv, 0, json.dumps(result), "")
+            if argv == ["git", "symbolic-ref", "refs/remotes/origin/HEAD"]:
+                return subprocess.CompletedProcess(argv, 0, "refs/remotes/origin/main\n", "")
             if argv[:4] == ["gh", "api", "--paginate", "--slurp"]:
                 runs = [{"check_runs": [{"status": "completed", "conclusion": "success", "name": "CI"},
                                          {"status": "completed", "conclusion": "skipped", "name": "deploy"},
@@ -63,6 +65,8 @@ class MergeEvidenceTests(unittest.TestCase):
         self.assertEqual(evidence["checks_failed"], 0)
         self.assertEqual(evidence["merge_commit_sha"], merge)
         self.assertEqual(evidence["main_head_sha"], main)
+        self.assertEqual(evidence["default_branch"], "main")
+        self.assertEqual(evidence["default_head_sha"], main)
         self.assertTrue(evidence["merge_commit_in_main"])
         self.assertNotIn("observation_error", evidence)
         self.assertEqual(evidence["checked_at"], "2026-11-13T10:01:00Z")
@@ -80,6 +84,8 @@ class MergeEvidenceTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, "https://github.com/org/repo.git\n", "")
             if argv[:3] == ["gh", "pr", "view"]:
                 return subprocess.CompletedProcess(argv, 1, "", "private diagnostic")
+            if argv == ["git", "symbolic-ref", "refs/remotes/origin/HEAD"]:
+                return subprocess.CompletedProcess(argv, 0, "refs/remotes/origin/main\n", "")
             if argv == ["git", "fetch", "--quiet", "origin", "main"]:
                 return subprocess.CompletedProcess(argv, 0, "", "")
             if argv == ["git", "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]:
@@ -88,6 +94,7 @@ class MergeEvidenceTests(unittest.TestCase):
 
         evidence = collect("/repo", runner=runner)
         self.assertEqual(evidence["repository"], "org/repo")
+        self.assertEqual(evidence["default_branch"], "main")
         self.assertIn("pull request could not be read", evidence["observation_error"])
         self.assertNotIn("private diagnostic", json.dumps(evidence))
         self.assertFalse(evidence["merge_commit_in_main"])
@@ -122,6 +129,8 @@ class MergeEvidenceTests(unittest.TestCase):
                 result = {"url": "https://github.com/org/zero-ci/pull/7", "state": "MERGED", "baseRefName": "master",
                           "headRefOid": head, "mergedAt": "2026-11-18T10:00:00Z", "mergeCommit": {"oid": merge}}
                 return subprocess.CompletedProcess(argv, 0, json.dumps(result), "")
+            if argv == ["git", "symbolic-ref", "refs/remotes/origin/HEAD"]:
+                return subprocess.CompletedProcess(argv, 0, "refs/remotes/origin/master\n", "")
             if argv[:4] == ["gh", "api", "--paginate", "--slurp"]:
                 return subprocess.CompletedProcess(argv, 0, json.dumps([{"check_runs": []}]), "")
             if argv[:2] == ["gh", "api"] and argv[-1].endswith("/status"):
@@ -137,11 +146,70 @@ class MergeEvidenceTests(unittest.TestCase):
         evidence = collect("/repo", "7", runner,
                            lambda: datetime(2026, 11, 18, 10, 1, tzinfo=timezone.utc))
         self.assertEqual(evidence["base_ref"], "master")
+        self.assertEqual(evidence["default_branch"], "master")
         self.assertEqual(evidence["checks_state"], "none")
         self.assertEqual(evidence["checks_total"], 0)
         self.assertEqual(evidence["main_head_sha"], master)
+        self.assertEqual(evidence["default_head_sha"], master)
         self.assertTrue(evidence["merge_commit_in_main"])
         self.assertNotIn("observation_error", evidence)
+
+
+    def test_remote_head_wins_over_pr_base_for_custom_defaults(self):
+        from agent_hub_host.merge_evidence import default_branch
+        head = "d" * 40
+        merge = "e" * 40
+        default = "f" * 40
+
+        def runner(argv, **kwargs):
+            if argv == ["git", "rev-parse", "--show-toplevel"]:
+                return subprocess.CompletedProcess(argv, 0, "/repo\n", "")
+            if argv == ["git", "remote", "get-url", "origin"]:
+                return subprocess.CompletedProcess(argv, 0, "git@github.com:org/custom.git\n", "")
+            if argv[:3] == ["gh", "pr", "view"]:
+                result = {"url": "https://github.com/org/custom/pull/9", "state": "MERGED", "baseRefName": "production",
+                          "headRefOid": head, "mergedAt": "2026-11-18T10:00:00Z", "mergeCommit": {"oid": merge}}
+                return subprocess.CompletedProcess(argv, 0, json.dumps(result), "")
+            if argv[:4] == ["gh", "api", "--paginate", "--slurp"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps([{"check_runs": []}]), "")
+            if argv[:2] == ["gh", "api"] and argv[-1].endswith("/status"):
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"state": "pending", "statuses": []}), "")
+            if argv == ["git", "symbolic-ref", "refs/remotes/origin/HEAD"]:
+                return subprocess.CompletedProcess(argv, 0, "refs/remotes/origin/production\n", "")
+            if argv == ["git", "fetch", "--quiet", "origin", "production"]:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv == ["git", "rev-parse", "--verify", "refs/remotes/origin/production^{commit}"]:
+                return subprocess.CompletedProcess(argv, 0, default + "\n", "")
+            if argv == ["git", "merge-base", "--is-ancestor", merge, "refs/remotes/origin/production"]:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            raise AssertionError(argv)
+
+        self.assertEqual(default_branch("/repo", runner, "production"), ("production", None))
+        evidence = collect("/repo", "9", runner,
+                           lambda: datetime(2026, 11, 18, 10, 1, tzinfo=timezone.utc))
+        self.assertEqual(evidence["base_ref"], "production")
+        self.assertEqual(evidence["default_branch"], "production")
+        self.assertEqual(evidence["main_head_sha"], default)
+        self.assertEqual(evidence["default_head_sha"], default)
+        self.assertTrue(evidence["merge_commit_in_main"])
+        self.assertNotIn("observation_error", evidence)
+
+    def test_pr_base_is_the_fallback_without_a_local_remote_head(self):
+        from agent_hub_host.merge_evidence import default_branch
+
+        def runner(argv, **kwargs):
+            if argv == ["git", "symbolic-ref", "refs/remotes/origin/HEAD"]:
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            if argv[:3] == ["git", "rev-parse", "--verify"]:
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            if argv[:2] == ["git", "ls-remote"]:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            raise AssertionError(argv)
+
+        self.assertEqual(default_branch("/repo", runner, "master"), ("master", None))
+        branch, error = default_branch("/repo", runner)
+        self.assertEqual(branch, "main")
+        self.assertIn("could not be determined", error or "")
 
 
 if __name__ == "__main__":

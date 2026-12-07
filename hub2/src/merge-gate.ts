@@ -7,6 +7,8 @@ export type MergeEvidence = {
   repository: string;
   pr_url?: string;
   base_ref?: string;
+  /** Resolved default branch of the repository (main, master, or a custom name). */
+  default_branch?: string;
   merged_at?: string | null;
   head_sha?: string;
   checks_head_sha?: string;
@@ -17,6 +19,8 @@ export type MergeEvidence = {
   checks_failed?: number;
   merge_commit_sha?: string;
   main_head_sha?: string;
+  /** Same head as main_head_sha, named for the resolved default branch. */
+  default_head_sha?: string;
   merge_commit_in_main?: boolean;
   /** `direct_main`: no PR; the SHA itself was pushed to an unprotected main. */
   merge_path?: 'direct_main';
@@ -29,6 +33,14 @@ export type MergeGateResult = { required: boolean; ok: boolean; evidence?: Merge
 
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const GITHUB_PR = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9][0-9]*(?:\?.*)?$/;
+const BRANCH_RE = /^[A-Za-z0-9._/-]{1,200}$/;
+
+/** Resolved default branch carried by the evidence, or '' when the collector
+ * did not (or could not) resolve one. Callers fall back to the legacy
+ * main/master rule so old evidence without the field keeps validating. */
+export function evidenceDefaultBranch(e: Record<string, unknown>): string {
+  return typeof e.default_branch === 'string' && BRANCH_RE.test(e.default_branch) ? e.default_branch : '';
+}
 
 /** API ingestion accepts failed observations too, so they can be shown and
  * escalated. This only protects the journal from unbounded or malformed data. */
@@ -39,7 +51,7 @@ export function mergeEvidenceShapeError(value: unknown): string | undefined {
   if (JSON.stringify(e).length > 12_000) return 'merge evidence is too large';
   if (typeof e.repository !== 'string' || e.repository.length > 200) return 'repository must be bounded text';
   if (e.pr_url !== undefined && (typeof e.pr_url !== 'string' || e.pr_url.length > 500)) return 'pr_url must be bounded text';
-  for (const field of ['base_ref','merged_at','head_sha','checks_head_sha','checks_state','merge_commit_sha','main_head_sha','observation_error'] as const)
+  for (const field of ['base_ref','default_branch','merged_at','head_sha','checks_head_sha','checks_state','merge_commit_sha','main_head_sha','default_head_sha','observation_error'] as const)
     if (e[field] !== undefined && e[field] !== null && (typeof e[field] !== 'string' || e[field].length > 1000)) return `${field} must be bounded text`;
   for (const field of ['checks_total','checks_successful','checks_pending','checks_failed'] as const)
     if (e[field] !== undefined && (!Number.isSafeInteger(e[field]) || Number(e[field]) < 0)) return `${field} must be a non-negative integer`;
@@ -87,13 +99,15 @@ const NEGATED_AFTER = /^\W*(?:\w+ ){0,3}(?:is |are |was |must be |will be )?(?:n
 
 export const isDirectMain = (e: Record<string, unknown>): boolean => e.merge_path === 'direct_main';
 
-/** Direct-to-main observation: the exact SHA is on an unprotected main with
+/** Direct-to-main observation: the exact SHA is on the default branch (unprotected) with
  * green checks on that same SHA. There is no PR, so none is invented. */
 function directMainProblems(e: Record<string, unknown>, allowed: boolean): string[] {
   const problems: string[] = [];
+  const def = evidenceDefaultBranch(e);
   if (!allowed) problems.push('direct-to-main evidence is not allowed: the intake does not explicitly order direct pushes to main; merge through a PR');
-  if (e.base_ref !== 'main' && e.base_ref !== 'master') problems.push('the direct commit base is not main or master');
-  if (e.main_protected !== false) problems.push('main is protected (or its protection is unknown), so direct pushes are not allowed; merge through a PR');
+  if (def ? e.base_ref !== def : (e.base_ref !== 'main' && e.base_ref !== 'master'))
+    problems.push(def ? `the direct commit base is not ${def}` : 'the direct commit base is not main or master');
+  if (e.main_protected !== false) problems.push(`${def || 'main'} is protected (or its protection is unknown), so direct pushes are not allowed; merge through a PR`);
   for (const name of ['head_sha', 'checks_head_sha', 'merge_commit_sha', 'main_head_sha'] as const)
     if (typeof e[name] !== 'string' || !SHA.test(e[name] as string)) problems.push(`${name} must be a full commit SHA`);
   const sha = String(e.head_sha).toLowerCase();
@@ -102,7 +116,7 @@ function directMainProblems(e: Record<string, unknown>, allowed: boolean): strin
   if (e.checks_state !== 'success' || !Number.isSafeInteger(e.checks_total) || Number(e.checks_total) < 1
     || e.checks_successful !== e.checks_total || e.checks_pending !== 0 || e.checks_failed !== 0)
     problems.push('all checks must be green for the exact pushed SHA');
-  if (e.merge_commit_in_main !== true) problems.push('the pushed SHA is not present in origin/main');
+  if (e.merge_commit_in_main !== true) problems.push(`the pushed SHA is not present in origin/${def || 'main'}`);
   return problems;
 }
 
@@ -113,10 +127,15 @@ export function mergeEvidenceError(value: unknown): string | undefined {
   if (typeof e.repository !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(e.repository)) return 'repository must be owner/name';
   if (isDirectMain(e)) return directMainProblems(e, true)[0];
   if (typeof e.pr_url !== 'string' || !GITHUB_PR.test(e.pr_url)) return 'pr_url must identify a GitHub pull request';
-  if (e.base_ref !== 'main' && e.base_ref !== 'master') return 'pull request base_ref must be main or master';
+  const def = evidenceDefaultBranch(e);
+  if (e.default_branch !== undefined && !def) return 'default_branch must be a branch name';
+  if (def ? e.base_ref !== def : (e.base_ref !== 'main' && e.base_ref !== 'master'))
+    return def ? `pull request base_ref must be ${def}` : 'pull request base_ref must be main or master';
   if (typeof e.merged_at !== 'string' || !e.merged_at.trim() || !Number.isFinite(Date.parse(e.merged_at))) return 'pull request must be merged';
   for (const name of ['head_sha', 'checks_head_sha', 'merge_commit_sha', 'main_head_sha'] as const)
     if (typeof e[name] !== 'string' || !SHA.test(e[name] as string)) return `${name} must be a full commit SHA`;
+  if (e.default_head_sha !== undefined && (typeof e.default_head_sha !== 'string' || !SHA.test(e.default_head_sha)))
+    return 'default_head_sha must be a full commit SHA';
   if (String(e.checks_head_sha).toLowerCase() !== String(e.head_sha).toLowerCase()) return 'checks must belong to the exact pull request head';
   for (const name of ['checks_total', 'checks_successful', 'checks_pending', 'checks_failed'] as const)
     if (!Number.isSafeInteger(e[name]) || Number(e[name]) < 0) return `${name} must be a non-negative integer`;
@@ -124,7 +143,7 @@ export function mergeEvidenceError(value: unknown): string | undefined {
   if (!noChecks && e.checks_state !== 'success') return 'checks_state must be success';
   if (!noChecks && (Number(e.checks_total) < 1 || e.checks_successful !== e.checks_total || e.checks_pending !== 0 || e.checks_failed !== 0))
     return 'all checks must be green for the exact head SHA';
-  if (e.merge_commit_in_main !== true) return 'merge commit must be present in origin/main';
+  if (e.merge_commit_in_main !== true) return `merge commit must be present in origin/${def || 'main'}`;
   if (typeof e.checked_at !== 'string' || !e.checked_at.trim() || !Number.isFinite(Date.parse(e.checked_at))) return 'checked_at is required';
   return undefined;
 }
@@ -145,7 +164,9 @@ export function mergeGate(required: boolean, value: unknown, expectedRepository?
   if (typeof e.pr_url !== 'string' || !GITHUB_PR.test(e.pr_url)) problems.push('a GitHub pull request is not identified');
   else if (typeof e.repository === 'string' && !e.pr_url.toLowerCase().startsWith(`https://github.com/${e.repository.toLowerCase()}/pull/`))
     problems.push(`the pull request ${e.pr_url} is not in ${e.repository}`);
-  if (e.base_ref !== 'main' && e.base_ref !== 'master') problems.push('the pull request base is not main or master');
+  const def = evidenceDefaultBranch(e);
+  if (def ? e.base_ref !== def : (e.base_ref !== 'main' && e.base_ref !== 'master'))
+    problems.push(def ? `the pull request base is not ${def}` : 'the pull request base is not main or master');
   if (typeof e.merged_at !== 'string' || !e.merged_at.trim() || !Number.isFinite(Date.parse(e.merged_at))) problems.push('the pull request is not merged');
   if (typeof e.head_sha !== 'string' || !SHA.test(e.head_sha)) problems.push('the pull request head SHA is missing or invalid');
   if (typeof e.checks_head_sha !== 'string' || String(e.checks_head_sha).toLowerCase() !== String(e.head_sha).toLowerCase()) problems.push('checks are not for the exact pull request head');
@@ -160,8 +181,8 @@ export function mergeGate(required: boolean, value: unknown, expectedRepository?
       problems.push('all checks must be green for the exact head SHA');
   }
   if (typeof e.merge_commit_sha !== 'string' || !SHA.test(e.merge_commit_sha)) problems.push('the merge commit SHA is missing or invalid');
-  if (typeof e.main_head_sha !== 'string' || !SHA.test(e.main_head_sha)) problems.push('origin/main head SHA is missing or invalid');
-  if (e.merge_commit_in_main !== true) problems.push('the merge commit is not present in origin/main');
+  if (typeof e.main_head_sha !== 'string' || !SHA.test(e.main_head_sha)) problems.push(`origin/${def || 'main'} head SHA is missing or invalid`);
+  if (e.merge_commit_in_main !== true) problems.push(`the merge commit is not present in origin/${def || 'main'}`);
   if (!problems.length) return {required:true,ok:true,evidence:value as MergeEvidence,problems:[]};
   return {required:true,ok:false,evidence:value as MergeEvidence,problems};
 }

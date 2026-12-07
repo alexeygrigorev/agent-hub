@@ -1,8 +1,11 @@
 """Merge evidence for the Hub merge gate (intake 2e00e01f, docs/MERGE-GATE.md).
 
-``hub intake merge-check <intake>`` runs git (ancestry against a freshly
-fetched origin/main) and ``gh`` (Deploy workflow runs for the exact commits)
-locally and posts the result to Hub. Hub never runs git itself. Anything that
+``hub intake merge-check <intake>`` runs git (ancestry against the freshly
+fetched origin default branch) and ``gh`` (Deploy workflow runs for the exact
+commits) locally and posts the result to Hub. Hub never runs git itself. The
+default branch (``main``, ``master`` or a custom name) is resolved from
+``git remote HEAD`` (``refs/remotes/origin/HEAD``, ``ls-remote --symref``) with
+a ``main``/``master`` probe as fallback, never assumed. Anything that
 cannot be determined stays unknown; ancestry errors never read as merged and a
 missing deploy run never reads as green.
 """
@@ -15,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 SHA = re.compile(r'^[0-9a-f]{7,40}$', re.I)
+BRANCH = re.compile(r'^[A-Za-z0-9._/-]{1,200}$')
 DEPLOY_WORKFLOW = 'deploy.yml'
 GIT_TIMEOUT = 30
 FETCH_TIMEOUT = 90
@@ -128,13 +132,47 @@ def _is_ancestor(runner, repo, sha, ref):
     return proc.returncode == 0
 
 
-def deploy_state(repo: str, sha: str, runner: Callable = subprocess.run) -> dict:
-    """Deploy outcome for ``sha`` on main: the earliest-or-any Deploy run whose
+def resolve_default_branch(repo: str, runner: Callable = subprocess.run) -> str:
+    """Default branch of origin (e.g. main, master, or a custom name).
+
+    Order: ``refs/remotes/origin/HEAD`` → a locally known ``origin/main`` or
+    ``origin/master`` → live ``ls-remote --symref`` → live ``--heads`` probes
+    → ``'main'``. Local sources come before any network so offline checkouts
+    resolve without one; the final fallback preserves the old behaviour when
+    the remote cannot be inspected at all, and the subsequent fetch then fails
+    closed.
+    """
+    proc = _run(runner, ['git', 'symbolic-ref', 'refs/remotes/origin/HEAD'], repo)
+    if proc is not None and proc.returncode == 0:
+        ref = (proc.stdout or '').strip()
+        prefix = 'refs/remotes/origin/'
+        if ref.startswith(prefix) and BRANCH.fullmatch(ref[len(prefix):]):
+            return ref[len(prefix):]
+    for candidate in ('main', 'master'):
+        proc = _run(runner, ['git', 'rev-parse', '--verify', 'refs/remotes/origin/' + candidate], repo)
+        if proc is not None and proc.returncode == 0:
+            return candidate
+    proc = _run(runner, ['git', 'ls-remote', '--symref', 'origin', 'HEAD'], repo)
+    if proc is not None and proc.returncode == 0:
+        for line in (proc.stdout or '').splitlines():
+            if line.startswith('ref: refs/heads/') and line.rstrip().endswith('\tHEAD'):
+                name = line[len('ref: refs/heads/'):].split('\t')[0]
+                if BRANCH.fullmatch(name):
+                    return name
+    for candidate in ('main', 'master'):
+        proc = _run(runner, ['git', 'ls-remote', '--heads', 'origin', 'refs/heads/' + candidate], repo)
+        if proc is not None and proc.returncode == 0 and (proc.stdout or '').strip():
+            return candidate
+    return 'main'
+
+
+def deploy_state(repo: str, sha: str, runner: Callable = subprocess.run, branch: str = 'main') -> dict:
+    """Deploy outcome for ``sha`` on the default branch: the earliest-or-any Deploy run whose
     head contains it. [skip ci] commits never deploy on their own, but a later
-    Deploy run for a descendant main SHA can still prove they were deployed."""
+    Deploy run for a descendant default-branch SHA can still prove they were deployed."""
     subject = _run(runner, ['git', 'log', '-1', '--format=%B', sha], repo)
     skip_ci = subject is not None and subject.returncode == 0 and SKIP_CI.search(subject.stdout or '')
-    proc = _run(runner, ['gh', 'run', 'list', '--workflow', DEPLOY_WORKFLOW, '--branch', 'main', '--limit', '40',
+    proc = _run(runner, ['gh', 'run', 'list', '--workflow', DEPLOY_WORKFLOW, '--branch', branch, '--limit', '40',
                          '--json', 'databaseId,headSha,conclusion,status,url'], repo, FETCH_TIMEOUT)
     if proc is None or proc.returncode != 0:
         return {'state': 'unknown', 'sha': sha}
@@ -180,26 +218,30 @@ def deploy_state(repo: str, sha: str, runner: Callable = subprocess.run) -> dict
     return {'state': 'missing', 'sha': sha}
 
 
-def fetch_origin(repo: str, runner: Callable = subprocess.run) -> None:
-    proc = _run(runner, ['git', 'fetch', '--quiet', 'origin', 'main'], repo, FETCH_TIMEOUT)
+def fetch_origin(repo: str, runner: Callable = subprocess.run, branch: str = 'main') -> None:
+    proc = _run(runner, ['git', 'fetch', '--quiet', 'origin', branch], repo, FETCH_TIMEOUT)
     if proc is None or proc.returncode != 0:
-        raise RuntimeError('git fetch origin main failed; merge state cannot be verified')
+        raise RuntimeError(f'git fetch origin {branch} failed; merge state cannot be verified')
 
 
 def collect(repo: str, shas: Optional[list] = None, runner: Callable = subprocess.run, fetch: bool = True,
-            deploy: bool = True, include_head: bool = True, preferred_deploy_sha: Optional[str] = None) -> dict:
+            deploy: bool = True, include_head: bool = True, preferred_deploy_sha: Optional[str] = None,
+            default_branch: Optional[str] = None) -> dict:
     """Evidence body for POST /api/intake/tasks/<id>/merge-evidence."""
     out: dict[str, Any] = {}
+    branch = default_branch if isinstance(default_branch, str) and BRANCH.fullmatch(default_branch) \
+        else resolve_default_branch(repo, runner)
+    out['default_branch'] = branch
     if fetch:
-        fetch_origin(repo, runner)
+        fetch_origin(repo, runner, branch)
     head = _run(runner, ['git', 'rev-parse', 'HEAD'], repo) if include_head else None
     head_sha = (head.stdout or '').strip() if head is not None and head.returncode == 0 else ''
     if SHA.match(head_sha):
         out['head'] = head_sha
-    branch = _run(runner, ['git', 'rev-parse', '--abbrev-ref', 'HEAD'], repo) if include_head else None
-    if branch is not None and branch.returncode == 0 and (branch.stdout or '').strip() not in ('', 'HEAD'):
-        out['branch'] = branch.stdout.strip()[:255]
-    cherry = _run(runner, ['git', 'cherry', 'origin/main', 'HEAD'], repo) if include_head else None
+    branch_proc = _run(runner, ['git', 'rev-parse', '--abbrev-ref', 'HEAD'], repo) if include_head else None
+    if branch_proc is not None and branch_proc.returncode == 0 and (branch_proc.stdout or '').strip() not in ('', 'HEAD'):
+        out['branch'] = branch_proc.stdout.strip()[:255]
+    cherry = _run(runner, ['git', 'cherry', 'origin/' + branch, 'HEAD'], repo) if include_head else None
     if cherry is not None and cherry.returncode == 0:
         out['unmerged'] = sum(1 for line in (cherry.stdout or '').splitlines() if line.startswith('+'))
     wanted = []
@@ -216,7 +258,7 @@ def collect(repo: str, shas: Optional[list] = None, runner: Callable = subproces
             continue
         if any(c['sha'] == resolved for c in commits):
             continue
-        in_main = _is_ancestor(runner, repo, resolved, 'origin/main')
+        in_main = _is_ancestor(runner, repo, resolved, 'origin/' + branch)
         subject = _run(runner, ['git', 'log', '-1', '--format=%s', resolved], repo)
         commits.append({'sha': resolved, 'in_main': in_main is True,
                         **({'subject': subject.stdout.strip()[:160]} if subject is not None and subject.returncode == 0 else {})})
@@ -234,7 +276,7 @@ def collect(repo: str, shas: Optional[list] = None, runner: Callable = subproces
             local_head = head_sha if include_head else ''
             merged_shas = {c['sha'] for c in merged}
             target = local_head if local_head in merged_shas else preferred if preferred in merged_shas else merged[0]['sha']
-            out['deploy'] = deploy_state(repo, target, runner)
+            out['deploy'] = deploy_state(repo, target, runner, branch)
         elif merged:
             out['deploy'] = {'state': 'pending', 'sha': merged[0]['sha']}
         else:

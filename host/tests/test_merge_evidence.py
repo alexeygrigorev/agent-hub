@@ -10,9 +10,11 @@ B = 'b2' * 20
 
 
 class FakeRunner:
-    def __init__(self, in_main=(), runs=None, subject='feat: x', cherry='+ ' + A + '\n', fetch_rc=0, ancestors=None):
+    def __init__(self, in_main=(), runs=None, subject='feat: x', cherry='+ ' + A + '\n', fetch_rc=0, ancestors=None,
+                 default_ref='refs/remotes/origin/main', local_refs=('main',), symref='', remote_heads=('main',)):
         self.in_main, self.runs, self.subject, self.cherry, self.fetch_rc = set(in_main), runs or [], subject, cherry, fetch_rc
         self.ancestors = {sha: set(items) for sha, items in (ancestors or {}).items()}
+        self.default_ref, self.local_refs, self.symref, self.remote_heads = default_ref, tuple(local_refs), symref, tuple(remote_heads)
         self.calls = []
 
     def __call__(self, argv, **kw):
@@ -20,6 +22,23 @@ class FakeRunner:
         out, rc = '', 0
         if argv[:2] == ['git', 'fetch']:
             rc = self.fetch_rc
+        elif argv == ['git', 'symbolic-ref', 'refs/remotes/origin/HEAD']:
+            if self.default_ref is None:
+                rc = 1
+            else:
+                out = self.default_ref + '\n'
+        elif argv[:4] == ['git', 'rev-parse', '--verify', 'refs/remotes/origin/main'] or \
+                argv[:4] == ['git', 'rev-parse', '--verify', 'refs/remotes/origin/master']:
+            name = argv[3].rsplit('/', 1)[-1]
+            if name not in self.local_refs:
+                rc = 128
+            else:
+                out = argv[3] + '\n'
+        elif argv == ['git', 'ls-remote', '--symref', 'origin', 'HEAD']:
+            out = self.symref
+        elif argv[:4] == ['git', 'ls-remote', '--heads', 'origin']:
+            name = argv[-1].rsplit('/', 1)[-1]
+            out = f'abc123\t{argv[-1]}\n' if name in self.remote_heads else ''
         elif argv[:2] == ['git', 'rev-parse'] and '--abbrev-ref' in argv:
             out = 'demo-wt-1\n'
         elif argv[:2] == ['git', 'rev-parse'] and '--verify' in argv:
@@ -30,7 +49,7 @@ class FakeRunner:
             out = self.cherry
         elif argv[:3] == ['git', 'merge-base', '--is-ancestor']:
             sha, ref = argv[3], argv[4]
-            rc = 0 if (ref == 'origin/main' and sha in self.in_main) or (ref != 'origin/main' and (sha == ref or sha in self.ancestors.get(ref, set()))) else 1
+            rc = 0 if (ref.startswith('origin/') and sha in self.in_main) or (sha == ref or sha in self.ancestors.get(ref, set())) else 1
         elif argv[:2] == ['git', 'log']:
             out = self.subject + '\n'
         elif argv[0] == 'gh':
@@ -214,6 +233,62 @@ class OwnCloneTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 128, stdout='', stderr='')
         with self.assertRaises(RuntimeError):
             me.fetch_origin('/tmp', bad)
+
+
+class DefaultBranchTests(unittest.TestCase):
+    def test_resolve_prefers_remote_head_then_local_then_symref_then_probe(self):
+        self.assertEqual(me.resolve_default_branch('/r', FakeRunner()), 'main')
+        self.assertEqual(me.resolve_default_branch('/r', FakeRunner(default_ref='refs/remotes/origin/master')), 'master')
+        self.assertEqual(me.resolve_default_branch('/r', FakeRunner(default_ref='refs/remotes/origin/production', local_refs=())), 'production')
+        # No local HEAD: a locally known origin/master wins without network.
+        no_head = FakeRunner(default_ref=None, local_refs=('master',))
+        self.assertEqual(me.resolve_default_branch('/r', no_head), 'master')
+        self.assertFalse(any(c[:2] == ['git', 'ls-remote'] for c in no_head.calls))
+        # Nothing local: live ls-remote --symref wins.
+        symref = FakeRunner(default_ref=None, local_refs=(),
+                            symref='ref: refs/heads/staging\tHEAD\nabc123\tHEAD\n')
+        self.assertEqual(me.resolve_default_branch('/r', symref), 'staging')
+        # Only a remote --heads probe answers.
+        probe = FakeRunner(default_ref=None, local_refs=(), remote_heads=('master',))
+        self.assertEqual(me.resolve_default_branch('/r', probe), 'master')
+        # Nothing answers: the old 'main' fallback, and fetch then fails closed.
+        nothing = FakeRunner(default_ref=None, local_refs=(), remote_heads=())
+        self.assertEqual(me.resolve_default_branch('/r', nothing), 'main')
+        # Garbage symrefs never become branch names.
+        junk = FakeRunner(default_ref='refs/remotes/origin/evil;rm -rf', local_refs=(),
+                          symref='ref: refs/heads/evil;rm\tHEAD\n', remote_heads=())
+        self.assertEqual(me.resolve_default_branch('/r', junk), 'main')
+
+    def test_master_repo_fetches_checks_and_reports_master(self):
+        runs = [{'databaseId': 41, 'headSha': B, 'conclusion': 'success', 'status': 'completed', 'url': 'u'}]
+        runner = FakeRunner(in_main=[A, B], cherry='', ancestors={B: [A]}, runs=runs,
+                            default_ref='refs/remotes/origin/master', local_refs=('master',))
+        out = me.collect('/r', [], runner)
+        self.assertEqual(out['default_branch'], 'master')
+        fetch = [c for c in runner.calls if c[:2] == ['git', 'fetch']]
+        self.assertEqual(fetch, [['git', 'fetch', '--quiet', 'origin', 'master']])
+        cherry = [c for c in runner.calls if c[:2] == ['git', 'cherry']]
+        self.assertEqual(cherry, [['git', 'cherry', 'origin/master', 'HEAD']])
+        gh_branch = [c for c in runner.calls if c[0] == 'gh'][0]
+        self.assertIn('master', gh_branch)
+        self.assertTrue(out['commits'][0]['in_main'])
+        self.assertEqual(out['deploy']['state'], 'success')
+
+    def test_custom_default_branch_is_used_end_to_end(self):
+        runs = [{'databaseId': 42, 'headSha': A, 'conclusion': 'success', 'status': 'completed', 'url': 'u'}]
+        runner = FakeRunner(in_main=[A], cherry='', runs=runs,
+                            default_ref='refs/remotes/origin/production', local_refs=())
+        out = me.collect('/r', [], runner)
+        self.assertEqual(out['default_branch'], 'production')
+        self.assertTrue(out['commits'][0]['in_main'])
+        self.assertEqual(out['deploy']['state'], 'success')
+
+    def test_explicit_default_branch_overrides_remote(self):
+        runner = FakeRunner(in_main=[A], cherry='',
+                            default_ref='refs/remotes/origin/master', local_refs=('master',))
+        out = me.collect('/r', [], runner, fetch=False, default_branch='main')
+        self.assertEqual(out['default_branch'], 'main')
+        self.assertFalse(any(c[:2] == ['git', 'fetch'] for c in runner.calls))
 
 
 if __name__ == '__main__':
