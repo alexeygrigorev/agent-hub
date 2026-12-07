@@ -2188,7 +2188,7 @@ export class MachineDO {
     const inboxWakes=wakeCaps.includes('session-wakes:strict-inbox:v1');
     const strictWakes=inboxWakes||wakeCaps.includes('session-wakes:strict-submit:v1');
     const supportsWakes=inboxWakes||strictWakes||wakeCaps.includes('session-wakes:v1');
-    const command=this.db.one<CommandRow>(`
+    const candidates=this.db.all<CommandRow>(`
       SELECT c.* FROM session_commands c
       JOIN sessions s ON s.id=c.session_id AND s.machine_id=c.machine_id AND c.epoch=s.epoch
       WHERE c.machine_id=? AND (c.state='pending' OR (c.kind='wake_send' AND c.state='wake_pending')) AND (CASE WHEN json_valid(c.result_json) THEN json_extract(c.result_json,'$.wake_binding.transport') END IS NULL OR (?=1 AND json_extract(c.result_json,'$.wake_binding.transport')='strict-submit:v1') OR (?=1 AND json_extract(c.result_json,'$.wake_binding.transport')='strict-inbox:v1')) AND (CASE WHEN json_valid(c.result_json) THEN json_type(c.result_json,'$.wake_binding') END IS NULL OR (?=1 AND COALESCE(json_extract(c.result_json,'$.wake_binding.ack_deadline_ms'),json_extract(c.result_json,'$.wake_binding.deadline_ms'))>?)) AND (
@@ -2202,42 +2202,68 @@ export class MachineDO {
             WHERE a.operation_id=s.operation_id AND a.session_id=s.id AND a.epoch=s.epoch))
         ))
       ) ${stop?"AND c.kind='stop'":''}
-      ORDER BY CASE WHEN c.kind='stop' THEN 0 WHEN c.kind='wake_send' THEN 2 ELSE 1 END,c.created_at,c.id LIMIT 1`,machineId,strictWakes?1:0,inboxWakes?1:0,supportsWakes?1:0,Date.now());
+      ORDER BY CASE WHEN c.kind='stop' THEN 0 WHEN c.kind='wake_send' THEN 2 ELSE 1 END,c.created_at,c.id LIMIT 500`,machineId,strictWakes?1:0,inboxWakes?1:0,supportsWakes?1:0,Date.now());
     if(!stop){
       const native=this.nativeCommands.next();
       if(native&&await this.authorizedAttachment(socket,'machine:offer',true,env)){
         try{socket.send(JSON.stringify({type:'session.command',command:native}));}catch{}
       }
     }
-    if(!command)return;
+    if(!candidates.length)return;
     if(!await this.authorizedAttachment(socket,'machine:offer',true,env))return;
-    try{
-      const view=this.commandView(command);
-      const session=this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=? AND machine_id=?',command.session_id,machineId);
-      if(session&&command.kind!=='stop'){
-        const launch=this.parse(session.launch_json) as JsonRecord;
-        if(String(launch.engine??'').toLowerCase()==='shell'&&launch.interactive===true){
-          const grantState=typeof launch.shell_actor_id==='string'
-            ? await this.checkShellGrantState(launch.shell_actor_id,machineId,env)
-            : 'denied';
-          if(grantState==='unavailable')return;
-          if(grantState==='denied'){
-            const now=Date.now();
-            this.cancelRevokedShellCommands(session,now);
-            await this.enqueueInternalStop(session,`shell-revoke:${session.id}:${session.epoch}:dispatch`,'shell_grant_revoked',now);
-            await this.scheduleNext();
-            if(depth<1)await this.sendPendingCommands(socket,machineId,env,depth+1);
-            return;
+    // Prevent machine-wide head-of-line blocking (intake 0852bf19): dispatch at
+    // most one mutating command (stop/send/wake_send) and one read-only capture
+    // per session. A pending stop preempts other commands for its own session
+    // only, never blocking unrelated sessions on the same host.
+    const selected:CommandRow[]=[],stoppedSessions=new Set<string>(),mutatingSessions=new Set<string>(),captureSessions=new Set<string>();
+    for(const command of candidates){
+      if(selected.length>=64)break;
+      if(stoppedSessions.has(command.session_id))continue;
+      if(command.kind==='stop'){
+        stoppedSessions.add(command.session_id);
+        mutatingSessions.add(command.session_id);
+        selected.push(command);
+      }else if(command.kind==='capture'){
+        if(captureSessions.has(command.session_id))continue;
+        captureSessions.add(command.session_id);
+        selected.push(command);
+      }else{
+        if(mutatingSessions.has(command.session_id))continue;
+        mutatingSessions.add(command.session_id);
+        selected.push(command);
+      }
+    }
+    let revokedShell=false;
+    for(const command of selected){
+      try{
+        const view=this.commandView(command);
+        const session=this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=? AND machine_id=?',command.session_id,machineId);
+        if(session&&command.kind!=='stop'){
+          const launch=this.parse(session.launch_json) as JsonRecord;
+          if(String(launch.engine??'').toLowerCase()==='shell'&&launch.interactive===true){
+            const grantState=typeof launch.shell_actor_id==='string'
+              ? await this.checkShellGrantState(launch.shell_actor_id,machineId,env)
+              : 'denied';
+            if(grantState==='unavailable')continue;
+            if(grantState==='denied'){
+              const now=Date.now();
+              this.cancelRevokedShellCommands(session,now);
+              await this.enqueueInternalStop(session,`shell-revoke:${session.id}:${session.epoch}:dispatch`,'shell_grant_revoked',now);
+              await this.scheduleNext();
+              revokedShell=true;
+              continue;
+            }
           }
         }
-      }
-      if(command.kind==='capture'&&session&&session.state!=='running'&&session.state!=='claimed'&&!this.retainedCaptureReady(session))return;
-      if (session && !session.native_id && (session.state === 'claimed' || session.state === 'expired' || session.state === 'failed')) {
-        const launch=this.parse(session.launch_json) as JsonRecord;
-        view.pre_native=true;view.workspace=boundWorkspace(launch);view.tag=`task-hub2-${session.id}`;
-      }
-      socket.send(JSON.stringify({type:'session.command',command:view}));
-    }catch{}
+        if(command.kind==='capture'&&session&&session.state!=='running'&&session.state!=='claimed'&&!this.retainedCaptureReady(session))continue;
+        if (session && !session.native_id && (session.state === 'claimed' || session.state === 'expired' || session.state === 'failed')) {
+          const launch=this.parse(session.launch_json) as JsonRecord;
+          view.pre_native=true;view.workspace=boundWorkspace(launch);view.tag=`task-hub2-${session.id}`;
+        }
+        socket.send(JSON.stringify({type:'session.command',command:view}));
+      }catch{}
+    }
+    if(revokedShell&&depth<1)await this.sendPendingCommands(socket,machineId,env,depth+1);
   }
 
   private async notifyPendingCommands(machineId: string): Promise<void> {

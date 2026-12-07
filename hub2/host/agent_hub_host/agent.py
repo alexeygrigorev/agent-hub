@@ -553,6 +553,7 @@ class Bridge:
             self.engines.add('antigravity')
         self._session_locks = {}
         self._inflight = set()
+        self._inflight_commands = set()
         self._inflight_lock = threading.Lock()
         self.machine_id=machine_id
         self.budget_paused_until=0
@@ -1942,7 +1943,10 @@ class Bridge:
 
     INPUT_OBSERVE_SECONDS = 8.0
     INPUT_POLL_SECONDS = 1.0
-    BUSY_WAIT_SECONDS = 90.0
+    # Keep pre-send busy wait bounded well below the 60s operator-visible ack
+    # expectation (intake 0852bf19): post-send queue observation + Alt+M flush
+    # remain the delivery guarantee when a turn runs longer than this window.
+    BUSY_WAIT_SECONDS = 15.0
 
     def observe_input_queue(self, native_id, window_seconds=None, poll_seconds=None, clear_frames=2):
         """Bounded observation of whether the just-sent text sits in the engine's composer queue.
@@ -2688,6 +2692,8 @@ class Bridge:
         self.machine_id=machine_id
         if not hasattr(self, '_inflight'):
             self._inflight, self._inflight_lock = set(), threading.Lock()
+        if not hasattr(self, '_inflight_commands'):
+            self._inflight_commands = set()
         self._session_locks = getattr(self, '_session_locks', {})
         self._command_busy = 0
         # Offers that arrive while every worker slot is busy wait here, unacked,
@@ -2727,14 +2733,21 @@ class Bridge:
                             with _lock:
                                 _waiters.pop((session, epoch), None)
                     def execute(event, session, _socket=socket, _acknowledge=acknowledge, _slots=slots):
+                        is_command = event.get('type') == 'session.command'
+                        command_obj = event.get('command') if is_command and isinstance(event.get('command'), dict) else None
+                        command_id = command_obj.get('id') if command_obj and isinstance(command_obj.get('id'), str) else None
+                        is_readonly_capture = bool(command_obj and command_obj.get('kind') == 'capture' and command_obj.get('target_kind') != 'native')
                         try:
-                            is_command = event.get('type') == 'session.command'
                             if is_command:
-                                self._command_busy += 1
+                                with self._inflight_lock:
+                                    self._command_busy += 1
                             logging.getLogger(__name__).info('Host event type=%s session=%s', event.get('type'), session)
-                            with self._session_locks[session]:
+                            lock_key = ('capture:' + command_id) if (is_readonly_capture and command_id) else session
+                            with self._inflight_lock:
+                                lock = self._session_locks.setdefault(lock_key, threading.RLock())
+                            with lock:
                                 self.dispatch(event, _socket, _acknowledge)
-                            self.journal.flush(self.client)
+                            self._flush_tolerant()
                             if is_command:
                                 # Distinct from the per-offer line: a command is not a launch result.
                                 logging.getLogger(__name__).info('Host command complete kind=%s command_id=%s session=%s',
@@ -2744,15 +2757,19 @@ class Bridge:
                         except Exception:
                             logging.getLogger(__name__).exception('Host worker failed session=%s', session)
                         finally:
-                            if event.get('type') == 'session.command':
+                            if is_command:
                                 # Let the receive loop reconcile promptly (e.g. a confirmed
                                 # stop's exit receipt) instead of idling in a long recv.
                                 with self._inflight_lock:
                                     self._command_busy -= 1
+                                    if command_id:
+                                        self._inflight_commands.discard(command_id)
                                 self._command_settled_at = time.monotonic()
                             with self._inflight_lock:
                                 if event.get('type') == 'session.offer':
                                     self._inflight.discard(session)
+                                if is_readonly_capture and command_id:
+                                    self._session_locks.pop('capture:' + command_id, None)
                             _slots.release()
                             self.journal.close_thread()
                     next_live_session_heartbeat = time.monotonic() + LIVE_SESSION_HEARTBEAT_SECONDS
@@ -2853,15 +2870,22 @@ class Bridge:
                             elif event.get('type') == 'session.command' and isinstance(event.get('command'), dict) and isinstance(event['command'].get('session_id'), str):
                                 # Never run a command on the receive loop: a 28s
                                 # send would starve recv/heartbeats and delay every
-                                # later ack. The per-session lock keeps ordering and
-                                # makes a re-delivered command wait for the first run.
+                                # later ack. The per-session lock keeps ordering for
+                                # mutating commands; read-only captures run on their
+                                # own lock; in-flight command IDs are deduplicated so
+                                # redeliveries cannot saturate the command pool.
                                 session = event['command']['session_id']
-                                logging.getLogger(__name__).info('Host command received kind=%s command_id=%s session=%s',
-                                    event['command'].get('kind'), event['command'].get('id'), session)
+                                command_id = event['command'].get('id') if isinstance(event['command'].get('id'), str) else None
                                 with self._inflight_lock:
+                                    if command_id and command_id in self._inflight_commands:
+                                        continue
+                                    if command_id:
+                                        self._inflight_commands.add(command_id)
                                     self._session_locks.setdefault(session, threading.RLock())
+                                logging.getLogger(__name__).info('Host command received kind=%s command_id=%s session=%s',
+                                    event['command'].get('kind'), command_id, session)
                                 if pending or not slots.acquire(blocking=False):
-                                    pending.append({'kind': 'command', 'event': event, 'session': session, 'pool': commands})
+                                    pending.append({'kind': 'command', 'event': event, 'session': session, 'command_id': command_id, 'pool': commands})
                                     continue
                                 commands.submit(execute, event, session)
                             else:
@@ -2881,6 +2905,8 @@ class Bridge:
                         entry = pending.popleft()
                         if entry['kind'] == 'offer':
                             self._inflight.discard(entry['session'])
+                        elif entry.get('command_id'):
+                            self._inflight_commands.discard(entry['command_id'])
                 logging.getLogger(__name__).exception('Host disconnected machine=%s', machine_id)
                 if isinstance(error,ApiError) and error.retry_at:
                     self.budget_paused_until=max(self.budget_paused_until,error.retry_at)

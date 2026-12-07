@@ -1253,7 +1253,9 @@ test('failed legacy screen capture releases the machine queue without changing s
  const poison=await enqueue(first,'poison');
  const waiting=await enqueue(next,'waiting');
  f.database.prepare('UPDATE session_commands SET created_at=? WHERE id=?').run(1,poison.id);
- frames.length=0;await (f.machine as any).sendPendingCommands(socket,'h1');assert.equal(frames.at(-1).command.id,poison.id);
+ frames.length=0;await (f.machine as any).sendPendingCommands(socket,'h1');
+ assert.equal(frames[0].command.id,poison.id);
+ assert.ok(frames.some(m=>m.command.id===waiting.id));
  const path='/api/sessions/'+first+'/commands/'+poison.id+'/ack';
  const receipt={epoch:poison.epoch,result:{error:'capture_outcome_uncertain',reason:'capture_outcome_uncertain'}};
  assert.equal((await f.call(path,'POST',receipt)).status,200);
@@ -2203,7 +2205,9 @@ async function sendQueueFixture(){
  f.database.prepare('UPDATE session_commands SET created_at=1 WHERE id=?').run(send.id);
  const madeCapture=await f.call('/api/sessions/'+other+'/commands','POST',{kind:'capture',mode:'screen',key:'other-capture-once'},captureOperator);assert.equal(madeCapture.status,201);
  const capture=(await madeCapture.json() as any).command;
- frames.length=0;await(f.machine as any).sendPendingCommands(socket,'h1');assert.equal(frames.at(-1).command.id,send.id);
+ frames.length=0;await(f.machine as any).sendPendingCommands(socket,'h1');
+ assert.equal(frames[0].command.id,send.id);
+ assert.ok(frames.some(m=>m.command.id===capture.id),'other-session capture dispatches without head-of-line blocking');
  return{f,sender,other,native,otherNative,epoch,send,capture,socket,frames};
 }
 
@@ -2231,7 +2235,7 @@ test('ordinary send uncertainty joined real Host error event releases other-sess
  try{
   const base=fileURLToPath(new URL('../../.local/tmp/',import.meta.url));mkdirSync(base,{recursive:true,mode:0o700});root=mkdtempSync(join(base,'ordinary-send-joined-'));
   const report=ordinarySendHost(root,q.send,q.native);
-  q.frames.length=0;await(q.f.machine as any).sendPendingCommands(q.socket,'h1');assert.equal(q.frames.at(-1).command.id,q.send.id,'no ACK still blocks before settlement');
+  q.frames.length=0;await(q.f.machine as any).sendPendingCommands(q.socket,'h1');assert.ok(q.frames.some(m=>m.command.id===q.send.id),'unsettled send remains pending before settlement');
   assert.deepEqual(report.result,{error:'command_outcome_uncertain',reason:'command_outcome_uncertain'});
   assert.equal(report.command_state,'done');assert.equal(report.effects.send,1);assert.equal(report.launch.state,'running');
   assert.equal(report.path,null);assert.equal(report.payload,null,'negative uncertainty must never use normal ACK on old servers');
@@ -2356,4 +2360,70 @@ test('intake f488c75c AC3: per-machine health gate persists until a real check p
  assert.equal(hbOk.unhealthy_engines,undefined);
  const view3=await (await f.call('/_internal/routing')).json() as any;
  assert.equal(view3.unhealthy_engines,undefined,'passing health check restores engine');
+});
+
+test('intake 0852bf19: failing stop on another session never head-of-line blocks interactive send/capture or command ledger acks',async()=>{
+ const f=fixture();
+ const stuckEpoch=await startClaimed(f,'stuck-stop-session','11111111-1111-4111-8111-111111111111');
+ const liveEpoch=await startClaimed(f,'live-ag-session','22222222-2222-4222-8222-222222222222');
+ f.database.prepare("UPDATE sessions SET launch_json=? WHERE id=?").run(
+  JSON.stringify({workspace:'/tmp',engine:'antigravity',model:'gemini-4-carbon-medium',prompt:'work',interactive:true}),'live-ag-session');
+ f.clearCache();
+ const operator={'x-hub2-actor':JSON.stringify({id:'human:operator',kind:'operator',scopes:['operator:admin']})};
+ const frames:any[]=[];
+ const socket={readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:'c-0852'}),send:(value:string)=>frames.push(JSON.parse(value))};
+ f.sockets.push(socket);
+
+ // Unrelated session has a pending stop that stays unacked (e.g. native_identity_mismatch on hetzner-aplexer).
+ const stopRes=await f.call('/api/sessions/stuck-stop-session/commands','POST',{kind:'stop',key:'stuck-stop-1',reason:'cleanup'},operator);
+ assert.equal(stopRes.status,201);
+ const stopCmd=(await stopRes.json() as any).command;
+ frames.length=0;
+
+ // Interactive Antigravity session receives a send: must be dispatched immediately alongside the stuck stop.
+ const send1Res=await f.call('/api/sessions/live-ag-session/commands','POST',{kind:'send',key:'send-1',text:'unique-prompt-1'},operator);
+ assert.equal(send1Res.status,201);
+ const send1=(await send1Res.json() as any).command;
+ assert.ok(frames.some(m=>m.type==='session.command'&&m.command.id===send1.id),'send must not be blocked behind unrelated stop');
+
+ // A second send on the same session stays strictly FIFO behind send-1, while a read-only capture --screen dispatches immediately.
+ frames.length=0;
+ const send2Res=await f.call('/api/sessions/live-ag-session/commands','POST',{kind:'send',key:'send-2',text:'unique-prompt-2'},operator);
+ assert.equal(send2Res.status,201);
+ const send2=(await send2Res.json() as any).command;
+ assert.ok(frames.some(m=>m.type==='session.command'&&m.command.id===send1.id));
+ assert.ok(!frames.some(m=>m.type==='session.command'&&m.command.id===send2.id),'second send must wait for first send ack');
+
+ frames.length=0;
+ const capRes=await f.call('/api/sessions/live-ag-session/commands','POST',{kind:'capture',mode:'screen',key:'cap-1'},operator);
+ assert.equal(capRes.status,201);
+ const cap=(await capRes.json() as any).command;
+ assert.ok(frames.some(m=>m.type==='session.command'&&m.command.id===cap.id),'capture --screen must dispatch even while send and unrelated stop are pending');
+
+ // Reconnect re-dispatches pending send-1 and capture; host acks both -> ledger matches delivery (state=acked, non-null ack).
+ frames.length=0;
+ await (f.machine as any).sendPendingCommands(socket,'h1');
+ assert.ok(frames.some(m=>m.type==='session.command'&&m.command.id===stopCmd.id));
+ assert.ok(frames.some(m=>m.type==='session.command'&&m.command.id===send1.id));
+ assert.ok(frames.some(m=>m.type==='session.command'&&m.command.id===cap.id));
+ assert.ok(!frames.some(m=>m.type==='session.command'&&m.command.id===send2.id));
+
+ frames.length=0;
+ assert.equal((await f.call(`/api/sessions/live-ag-session/commands/${cap.id}/ack`,'POST',{epoch:liveEpoch,result:{output:'screen-line-1'}})).status,200);
+ assert.equal((await f.call(`/api/sessions/live-ag-session/commands/${send1.id}/ack`,'POST',{epoch:liveEpoch,result:{delivery:'native_acknowledged'}})).status,200);
+ // Acking send-1 immediately releases send-2 over the socket.
+ assert.ok(frames.some(m=>m.type==='session.command'&&m.command.id===send2.id),'second send dispatches as soon as first send acks');
+ assert.equal((await f.call(`/api/sessions/live-ag-session/commands/${send2.id}/ack`,'POST',{epoch:liveEpoch,result:{delivery:'native_acknowledged'}})).status,200);
+
+ // Verify operator-visible command ledger reflects all three terminal acks (no silent pending/ack:null split).
+ const listRes=await f.call('/api/sessions/live-ag-session/commands','GET',undefined,operator);
+ assert.equal(listRes.status,200);
+ const byId=new Map(((await listRes.json() as any).commands as any[]).map(c=>[c.id,c]));
+ assert.equal(byId.get(send1.id).state,'acked');
+ assert.deepEqual(byId.get(send1.id).ack,{delivery:'native_acknowledged'});
+ assert.equal(byId.get(cap.id).state,'acked');
+ assert.equal(byId.get(cap.id).ack.output,'screen-line-1');
+ assert.equal(byId.get(send2.id).state,'acked');
+ assert.deepEqual(byId.get(send2.id).ack,{delivery:'native_acknowledged'});
+ assert.equal(stuckEpoch,1);
 });

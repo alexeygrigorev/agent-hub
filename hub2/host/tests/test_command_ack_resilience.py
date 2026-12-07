@@ -95,6 +95,129 @@ class CommandAckTests(unittest.TestCase):
             finally:
                 journal.close_thread()
 
+    def test_busy_wait_budget_stays_well_under_60s_ack_sla(self):
+        # Intake 0852bf19: worst-case wait_until_ready + 2x observe_input_queue
+        # must stay strictly below the 60s operator-visible ack expectation.
+        self.assertLessEqual(Bridge.BUSY_WAIT_SECONDS, 20.0)
+        self.assertLess(Bridge.BUSY_WAIT_SECONDS + 2 * Bridge.INPUT_OBSERVE_SECONDS, 60.0)
+
+    def test_capture_runs_concurrently_with_inflight_send_and_duplicate_send_is_deduped(self):
+        # Intake 0852bf19: a slow send on sess-1 (plus repeated Hub redeliveries
+        # of that same send) must not block read-only capture --screen on sess-1
+        # or saturate the 4-worker command pool.
+        with tempfile.TemporaryDirectory() as temp:
+            journal = Journal(Path(temp) / 'journal.sqlite')
+            send_started = threading.Event()
+            release_send = threading.Event()
+            capture_done = threading.Event()
+            send_done = threading.Event()
+            send_calls = []
+            acked = []
+
+            send_cmd = {'id': 'cmd-send-1', 'kind': 'send', 'session_id': 'sess-1', 'epoch': 1, 'text': 'hi'}
+            cap_cmd = {'id': 'cmd-cap-1', 'kind': 'capture', 'mode': 'screen', 'session_id': 'sess-1', 'epoch': 1}
+            frames = [
+                json.dumps({'type': 'session.command', 'command': send_cmd}),
+                # 4 duplicate redeliveries while send is still running must not clog _command_pool.
+                json.dumps({'type': 'session.command', 'command': send_cmd}),
+                json.dumps({'type': 'session.command', 'command': send_cmd}),
+                json.dumps({'type': 'session.command', 'command': send_cmd}),
+                json.dumps({'type': 'session.command', 'command': send_cmd}),
+                json.dumps({'type': 'session.command', 'command': cap_cmd}),
+            ]
+
+            def recv(timeout=None):
+                if frames:
+                    return frames.pop(0)
+                if send_done.wait(5):
+                    raise StopServe()
+                raise TimeoutError()
+
+            def request(method, path, body, key):
+                acked.append(path)
+                if path == '/api/sessions/sess-1/commands/cmd-send-1/ack':
+                    send_done.set()
+                return {'acknowledged': True}
+
+            socket = Mock()
+            socket.__enter__ = Mock(return_value=socket)
+            socket.__exit__ = Mock(return_value=False)
+            socket.recv.side_effect = recv
+            bridge = _bridge(journal, socket, request)
+
+            def run(cmd):
+                if cmd['kind'] == 'send':
+                    send_calls.append(cmd['id'])
+                    send_started.set()
+                    # Block until capture completes, proving capture did NOT wait on sess-1 lock.
+                    self.assertTrue(capture_done.wait(5), 'capture was blocked behind in-flight send')
+                    release_send.wait(5)
+                    journal.emit('command:' + cmd['id'], f"/api/sessions/sess-1/commands/{cmd['id']}/ack",
+                                 {'epoch': 1, 'result': {'delivery': 'native_acknowledged'}})
+                    return {'delivery': 'native_acknowledged'}
+                self.assertTrue(send_started.wait(5))
+                journal.emit('command:' + cmd['id'], f"/api/sessions/sess-1/commands/{cmd['id']}/ack",
+                             {'epoch': 1, 'result': {'output': 'live-screen'}})
+                capture_done.set()
+                release_send.set()
+                return {'output': 'live-screen'}
+
+            bridge.command = run
+            try:
+                with self.assertRaises(StopServe):
+                    bridge.serve('machine', [])
+                self.assertEqual(send_calls, ['cmd-send-1'], 'in-flight send redeliveries must be deduplicated')
+                self.assertIn('/api/sessions/sess-1/commands/cmd-cap-1/ack', acked)
+                self.assertIn('/api/sessions/sess-1/commands/cmd-send-1/ack', acked)
+            finally:
+                journal.close_thread()
+
+    def test_transient_502_in_command_worker_preserves_outbox_and_delivers_ack_on_retry(self):
+        # Intake 0852bf19 AC3: after native delivery, a transient 502 during the
+        # worker's immediate flush must not lose the ack or crash the worker; the
+        # next flush delivers native_acknowledged so Hub ledger matches delivery.
+        with tempfile.TemporaryDirectory() as temp:
+            journal = Journal(Path(temp) / 'journal.sqlite')
+            attempts = {'n': 0}
+            delivered = threading.Event()
+            command = {'id': 'cmd-retry-1', 'kind': 'send', 'session_id': 'sess-1', 'epoch': 1, 'text': 'hi'}
+            frames = [json.dumps({'type': 'session.command', 'command': command})]
+
+            def recv(timeout=None):
+                if frames:
+                    return frames.pop(0)
+                if delivered.wait(5):
+                    raise StopServe()
+                raise TimeoutError()
+
+            def request(method, path, body, key):
+                attempts['n'] += 1
+                if attempts['n'] == 1:
+                    raise ApiError('Hub HTTP 502', 502, None)
+                delivered.set()
+                return {'acknowledged': True}
+
+            socket = Mock()
+            socket.__enter__ = Mock(return_value=socket)
+            socket.__exit__ = Mock(return_value=False)
+            socket.recv.side_effect = recv
+            bridge = _bridge(journal, socket, request)
+
+            def run(cmd):
+                journal.emit('command:' + cmd['id'], f"/api/sessions/sess-1/commands/{cmd['id']}/ack",
+                             {'epoch': 1, 'result': {'delivery': 'native_acknowledged'}})
+                return {'delivery': 'native_acknowledged'}
+
+            bridge.command = run
+            try:
+                with self.assertRaises(StopServe):
+                    bridge.serve('machine', [])
+                self.assertGreaterEqual(attempts['n'], 2)
+                self.assertTrue(delivered.is_set())
+                self.assertIsNone(journal.db.execute('SELECT 1 FROM outbox').fetchone())
+            finally:
+                journal.close_thread()
+
 
 class NativeExitDiagnosticTests(unittest.TestCase):
     def test_nonzero_exit_names_the_real_error_and_scrubs_secrets(self):
