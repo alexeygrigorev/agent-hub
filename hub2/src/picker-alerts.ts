@@ -32,6 +32,81 @@ export type PickerAlertCounters = {
   total_picks: number; degraded_picks: number; consecutive_degraded: number;
   occurrence_watermark: number; receipt_watermark: number;
 };
+/** One excluded account/reason pair that removed a requested route for health reasons. */
+export type PickerAlertCause = { account_id: string; reason: string; policy_ids: string[] };
+export type PickerAlertEntry = {
+  kind: 'pool_degraded' | 'credential'; key: string; causes: PickerAlertCause[];
+  action: string; repeat_after_ms: number;
+};
+/** Same root cause stays quiet this long; a different cause alerts at once. */
+export const PICKER_ALERT_QUIET_MS = 6 * 60 * 60_000;
+const DEGRADED_STREAK = 3;
+// Exclusions caused by account/engine health. Request-scoped narrowing (pinned
+// engine/model/effort, verification exclusions, tier, workspace, capability or
+// goal advertisement) is the caller's choice and never makes a pick degraded.
+const HEALTH_REASONS = new Set(['codex_reserve','assistant_reserve','quota_below_minimum',
+  'central_credentials_unavailable','local_credentials_missing','credential_missing','credential_unknown',
+  'credential_expired','credential_refresh_failed','credential_unavailable','engine_unhealthy']);
+// Credential problems need a human relogin; they alert even when the pool stays wide.
+const CREDENTIAL_REASONS = new Set(['credential_expired','credential_refresh_failed','credential_missing',
+  'credential_unavailable','local_credentials_missing','central_credentials_unavailable']);
+const MAX_RECENT_DELIVERIES = 64;
+
+function causeIdentifier(value: unknown): string {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/.test(value) ? value : 'unknown';
+}
+
+/** Health causes from a committed draw's diagnostics.excluded, grouped per account and reason. */
+export function pickerAlertCauses(excluded: unknown): PickerAlertCause[] {
+  if (!Array.isArray(excluded)) return [];
+  const grouped = new Map<string, PickerAlertCause>();
+  for (const entry of excluded.slice(0, 64)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const value = entry as Record<string, unknown>;
+    if (typeof value.reason !== 'string' || !HEALTH_REASONS.has(value.reason)) continue;
+    const account_id = causeIdentifier(value.account_id), reason = value.reason;
+    const key = account_id + '=' + reason;
+    const row = grouped.get(key) ?? { account_id, reason, policy_ids: [] };
+    const policy = causeIdentifier(value.policy_id);
+    if (!row.policy_ids.includes(policy) && row.policy_ids.length < 16) row.policy_ids.push(policy);
+    grouped.set(key, row);
+  }
+  return [...grouped.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, row]) =>
+    ({ ...row, policy_ids: [...row.policy_ids].sort() }));
+}
+
+function causeKey(causes: PickerAlertCause[]): string {
+  return causes.map(row => row.account_id + '=' + row.reason).join(',');
+}
+
+/** Operator command that heals the account; engines follow the policy id prefix. */
+export function reloginAction(cause: PickerAlertCause): string {
+  const account = cause.account_id === 'unknown' ? '<account>' : cause.account_id;
+  const engine = (cause.policy_ids.find(id => id !== 'unknown') ?? account).split('-')[0].toLowerCase();
+  const verify = '; verify with hub engines list (credential status ok) and hub quota';
+  if (engine === 'claude') return `Relogin: hub engines login --provider claude --label ${account}` + verify;
+  if (engine === 'codex') return `Relogin: run codex login on a trusted host, then hub engines add --provider codex --label ${account} --auth-file ~/.codex/auth.json` + verify;
+  if (engine === 'zai' || engine === 'zcodex') return `Relogin: hub engines add --provider zai --label ${account} --token-file <private-token-file>` + verify;
+  if (engine === 'antigravity' || engine === 'gemini') return `Relogin: hub engines add --provider gemini --label ${account}, then complete Sign in with Google on each host` + verify;
+  if (engine === 'go' || engine === 'opencode') return `Relogin: opencode auth login on the host (docs/OPENCODE-AUTH.md) for account ${account}` + verify;
+  return `Relogin: re-import the credential for ${account} with hub engines add (docs/ENGINE-PROVISIONING.md)` + verify;
+}
+
+function degradedAction(causes: PickerAlertCause[]): string {
+  const credentials = causes.filter(row => CREDENTIAL_REASONS.has(row.reason));
+  if (credentials.length) return credentials.map(reloginAction).join(' | ');
+  return 'Wait for quota/engine recovery or add capacity; no relogin needed for '
+    + causes.map(row => row.account_id + '=' + row.reason).join(', ');
+}
+
+function alertSubject(alerts: PickerAlertEntry[]): string {
+  const credential = alerts.filter(alert => alert.kind === 'credential');
+  const text = credential.length
+    ? 'Hub credential needs relogin: ' + credential.map(alert => causeKey(alert.causes)).join(', ')
+    : 'Hub picker pool degraded: ' + alerts.map(alert => causeKey(alert.causes)).join('; ');
+  return text.length <= 240 ? text : text.slice(0, 237) + '...';
+}
+
 type Delivery = {
   occurrence: number; receipt_seq: number; payload_json: string; status: string;
   attempts: number; available_at: number; lease_hash: string | null;
@@ -117,7 +192,8 @@ export class PickerAlerts {
     return this.db.transaction(this.state,()=>{
       const prior=this.replayDraw(facts.project_id,facts.operation_id,facts.attempt,digest);
       if(prior!==undefined)return prior;
-      this.recordWithin(facts,now);
+      const diagnostics=(response&&typeof response==='object'?(response as Record<string,unknown>).diagnostics:undefined) as Record<string,unknown>|undefined;
+      this.recordWithin(facts,now,diagnostics&&typeof diagnostics==='object'?diagnostics.excluded:undefined);
       this.db.run('INSERT INTO picker_draws VALUES(?,?,?,?,?)',facts.project_id,facts.operation_id,facts.attempt,digest,JSON.stringify(response));
       return response;
     });
@@ -207,13 +283,27 @@ export class PickerAlerts {
   }
 
   /** @internal Production draws use commitDraw to commit their complete response. */
-  record(value: unknown, now = Date.now()) {
+  record(value: unknown, now = Date.now(), excluded: unknown = undefined) {
     timestamp(now);
     const facts = receipt(value);
-    return this.db.transaction(this.state, () => this.recordWithin(facts,now));
+    return this.db.transaction(this.state, () => this.recordWithin(facts,now,excluded));
   }
 
-  private recordWithin(facts:PickerReceipt,now:number) {
+  /** Keys alerted inside the quiet window, from the delivery journal itself (no extra schema). */
+  private recentAlertKeys(now: number): Set<string> {
+    const keys = new Set<string>();
+    const rows = this.db.all<{ payload_json: string }>(
+      'SELECT payload_json FROM picker_alert_deliveries ORDER BY occurrence DESC LIMIT ?', MAX_RECENT_DELIVERIES);
+    for (const row of rows) {
+      const payload = storedObject(row.payload_json);
+      if (!payload || !Number.isSafeInteger(payload.raised_at) || now - payload.raised_at >= PICKER_ALERT_QUIET_MS
+          || payload.raised_at > now || !Array.isArray(payload.alerts)) continue;
+      for (const alert of payload.alerts) if (alert && typeof alert.key === 'string') keys.add(alert.key);
+    }
+    return keys;
+  }
+
+  private recordWithin(facts:PickerReceipt,now:number,excluded:unknown=undefined) {
     timestamp(now);
     const factsJson=JSON.stringify(facts);
     const prior = this.db.one<{ receipt_seq: number; facts_json: string }>(
@@ -226,9 +316,20 @@ export class PickerAlerts {
     }
     const before = this.counters();
     if (before.total_picks >= Number.MAX_SAFE_INTEGER) throw new HttpError('picker_counter_capacity',503);
-    const degraded = new Set(facts.picker.pool.map(row => row.model)).size < 3;
+    const causes = pickerAlertCauses(excluded);
+    // A narrow pool is degraded only when health exclusions removed requested routes.
+    const degraded = new Set(facts.picker.pool.map(row => row.model)).size < 3 && causes.length > 0;
     const streak = degraded ? before.consecutive_degraded + 1 : 0;
-    const occurrence = before.occurrence_watermark + Number(streak === 3);
+    const candidates: PickerAlertEntry[] = [];
+    for (const cause of causes) if (CREDENTIAL_REASONS.has(cause.reason))
+      candidates.push({ kind: 'credential', key: 'credential:' + causeKey([cause]), causes: [cause],
+        action: reloginAction(cause), repeat_after_ms: PICKER_ALERT_QUIET_MS });
+    if (degraded && streak >= DEGRADED_STREAK)
+      candidates.push({ kind: 'pool_degraded', key: 'pool:' + causeKey(causes), causes,
+        action: degradedAction(causes), repeat_after_ms: PICKER_ALERT_QUIET_MS });
+    const quiet = candidates.length ? this.recentAlertKeys(now) : new Set<string>();
+    const alerts = candidates.filter(alert => !quiet.has(alert.key));
+    const occurrence = before.occurrence_watermark + Number(alerts.length > 0);
     this.db.run('INSERT INTO picker_receipts(project_id,operation_id,attempt,facts_json) VALUES(?,?,?,?)',
       facts.project_id, facts.operation_id, facts.attempt, factsJson);
     const accepted = this.db.one<{ receipt_seq: number }>(
@@ -243,9 +344,10 @@ export class PickerAlerts {
       consecutive_degraded=excluded.consecutive_degraded,occurrence_watermark=excluded.occurrence_watermark,
       receipt_watermark=excluded.receipt_watermark`,
     counts.total_picks, counts.degraded_picks, streak, occurrence, accepted.receipt_seq);
-    if (streak === 3) {
-      const payload = { to: PICKER_ALERT_RECIPIENT, subject: 'Hub picker has three consecutive degraded picks',
-        occurrence, receipt_seq: accepted.receipt_seq, ...facts };
+    if (alerts.length) {
+      const payload = { to: PICKER_ALERT_RECIPIENT, subject: alertSubject(alerts),
+        occurrence, receipt_seq: accepted.receipt_seq, raised_at: now, quiet_period_ms: PICKER_ALERT_QUIET_MS,
+        alerts, ...facts };
       this.db.run(`INSERT INTO picker_alert_deliveries
         (occurrence,receipt_seq,payload_json,status,attempts,available_at) VALUES(?,?,?,'pending',0,?)`,
       occurrence, accepted.receipt_seq, JSON.stringify(payload), now);
