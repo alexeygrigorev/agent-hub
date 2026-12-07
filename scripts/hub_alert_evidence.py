@@ -332,7 +332,7 @@ def picker_control_observation(value, entry, *, observed_at_ms):
     total, degraded, consecutive = (value[k] for k in
         ('total_picks', 'degraded_picks', 'consecutive_degraded'))
     require(consecutive <= degraded <= total
-            and value['occurrence_watermark'] <= degraded // 3
+            and value['occurrence_watermark'] <= total
             and value['receipt_watermark'] >= total, 'picker_control_counter_inconsistent')
     coverage = value['coverage']
     require(isinstance(coverage, dict) and set(coverage) == {'available', 'epoch', 'since'}

@@ -60,7 +60,7 @@ class AdapterTests(unittest.TestCase):
 
     def test_inconsistent_counter_relationships_refuse(self):
         for changes in [dict(degraded_picks=101), dict(consecutive_degraded=21),
-                        dict(occurrence_watermark=7), dict(receipt_watermark=99)]:
+                        dict(occurrence_watermark=101), dict(receipt_watermark=99)]:
             with self.subTest(changes=changes), self.assertRaises(m.EvidenceUnavailable):
                 m.picker_control_observation({**wire(), **changes}, entry(), observed_at_ms=NOW)
 

@@ -100,8 +100,25 @@ def render(offer):
     attempt = number(payload.get('attempt'))
     if attempt > 1:
         raise ValueError('invalid picker attempt')
+    lines = []
+    alerts = payload.get('alerts', [])
+    if not isinstance(alerts, list) or len(alerts) > 32:
+        raise ValueError('invalid picker alert causes')
+    for alert in alerts:
+        if not isinstance(alert, dict) or alert.get('kind') not in ('pool_degraded', 'credential'):
+            raise ValueError('invalid picker alert cause')
+        causes = alert.get('causes')
+        if not isinstance(causes, list) or not 1 <= len(causes) <= 64:
+            raise ValueError('invalid picker alert cause')
+        named = ', '.join(text(c.get('account_id'), 80) + '=' + text(c.get('reason'), 80)
+                          for c in causes if isinstance(c, dict))
+        hours = number(alert.get('repeat_after_ms'), 1) / 3_600_000
+        lines += [('Credential' if alert['kind'] == 'credential' else 'Degraded pool') + ' cause: ' + named,
+                  'Action: ' + text(alert.get('action'), 600),
+                  f'Same cause stays quiet for {hours:g}h; a different cause alerts immediately.']
     return '\n'.join([
         text(payload.get('subject'), 240),
+        *lines,
         f'Picker alert occurrence {occurrence}, receipt {number(payload.get("receipt_seq"), 1)}',
         'Project ' + text(payload.get('project_id'), 180),
         'Operation ' + text(payload.get('operation_id'), 180) + f', attempt {attempt}',
@@ -202,7 +219,7 @@ def watermark(transport):
         raise ValueError('invalid picker counter recipient')
     fields = ('total_picks', 'degraded_picks', 'consecutive_degraded', 'occurrence_watermark', 'receipt_watermark')
     verified = {key: number(counts.get(key)) for key in fields}
-    if verified['consecutive_degraded'] > verified['degraded_picks'] or verified['degraded_picks'] > verified['total_picks'] or verified['occurrence_watermark'] > verified['degraded_picks'] // 3:
+    if verified['consecutive_degraded'] > verified['degraded_picks'] or verified['degraded_picks'] > verified['total_picks'] or verified['occurrence_watermark'] > verified['total_picks']:
         raise ValueError('inconsistent picker counters')
     coverage = counts.get('coverage')
     if (not isinstance(coverage, dict) or coverage.get('available') is not True

@@ -74,6 +74,21 @@ raise SystemExit(int(os.environ.get('TEST_HELPER_RC', '0')))
     def run_delivery(self):
         return consumer.deliver(self.transport, self.state, self.helper)
 
+    def test_render_names_cause_action_and_quiet_window(self):
+        value = offer()
+        value['payload']['alerts'] = [{'kind': 'credential', 'key': 'credential:codex=credential_expired',
+            'causes': [{'account_id': 'codex', 'reason': 'credential_expired', 'policy_ids': ['codex-sol-medium']}],
+            'action': 'Relogin: hub engines add --provider codex --label codex --auth-file ~/.codex/auth.json',
+            'repeat_after_ms': 21_600_000}]
+        message = consumer.render(value)
+        self.assertIn('Credential cause: codex=credential_expired', message)
+        self.assertIn('Action: Relogin: hub engines add --provider codex', message)
+        self.assertIn('quiet for 6h', message)
+        self.assertNotIn('private-body-marker', message)
+        value['payload']['alerts'][0]['kind'] = 'other'
+        with self.assertRaises(ValueError):
+            consumer.render(value)
+
     def test_success_saves_private_receipt_before_ack_and_lost_ack_replays_without_send(self):
         self.transport.fail_ack = True
         with patch.dict(os.environ, {'ALERT_LOG': 'bypass-must-not-propagate'}):
@@ -140,7 +155,7 @@ raise SystemExit(int(os.environ.get('TEST_HELPER_RC', '0')))
         self.assertEqual(value['occurrence_watermark'], 1)
         self.assertEqual(value['coverage'], {'available': True, 'epoch': 'epoch-1', 'since': 1})
         self.assertEqual(self.transport.calls, [('GET', '/api/picker-alerts/counters', None)])
-        for changes in ({'recipient': 'other@example.com'}, {'total_picks': True}, {'occurrence_watermark': 2}):
+        for changes in ({'recipient': 'other@example.com'}, {'total_picks': True}, {'occurrence_watermark': 4}):
             with self.subTest(changes=changes), patch.dict(self.transport.counts, changes):
                 with self.assertRaises(ValueError):
                     consumer.watermark(self.transport)
