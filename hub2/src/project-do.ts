@@ -23,7 +23,7 @@ import { nativeReturncode } from './native-exit';
 import { HOST_INVENTORY_LOST_MS } from './session-liveness';
 import { PROJECT_WORK_SCHEMA, ProjectWork, type ProjectWorkHooks } from './project-work';
 import {
-  BLOCKED_WAIT_MS, COMPLETION_ACTOR, ENGINE_PREFLIGHT_FAILURES, isFastStartRefusal, RETRY_ACTOR, VERIFICATION_ACTOR, DEVELOPER_ALERT_RECIPIENT, HARD_BLOCKERS, DEADLINE_REASON, OOM_REASON, MAX_DEADLINE_CONTINUATIONS, continuationLimit, MAX_AUTO_CONTINUATIONS, MAX_AUTO_RETRIES, MAX_CONTINUATION_TRIES, MAX_DELIVERY_TRIES, MAX_RETRY_START_TRIES, MAX_VERIFICATION_ATTEMPTS, MAX_VERIFICATION_START_TRIES,
+  BLOCKED_WAIT_MS, COMPLETION_ACTOR, ENGINE_PREFLIGHT_FAILURES, isFastStartRefusal, RETRY_ACTOR, VERIFICATION_ACTOR, DEVELOPER_ALERT_RECIPIENT, HARD_BLOCKERS, DEADLINE_REASON, OOM_REASON, MAX_DEADLINE_CONTINUATIONS, continuationLimit, urgentContinuationLimit, isUrgentPriority, shouldSwitchRoute, shouldEarlyRecover, SILENT_NO_PROGRESS_MS, LAUNCH_EXPIRED_UNCONFIRMED_REASON, NATIVE_EXIT_124_REASON, MAX_AUTO_CONTINUATIONS, MAX_AUTO_RETRIES, MAX_CONTINUATION_TRIES, MAX_DELIVERY_TRIES, MAX_RETRY_START_TRIES, MAX_VERIFICATION_ATTEMPTS, MAX_VERIFICATION_START_TRIES,
   LAUNCH_SPEC_LIMIT, basePrompt, completionClaim, continuationBudget, continuationPrompt, deliveryBody, exitCause, promptWithContract, retryDelay, retryPrompt, stripCompletion, taskBlocker, unwrapEvidence, verificationPrompt, verificationVerdict, verdictProblem, verifierNoVerdictCause,
   type CompletionClaim, type CompletionRecord, type ContinuationSnapshot, type TaskBlocker, type VerificationAction, type VerificationVerdict,
 } from './task-completion';
@@ -973,7 +973,7 @@ export class ProjectDO {
     }
     let excludedMachineIds:string[]|undefined;
     if(body.exclude_machine_ids!==undefined){
-      if(!retryStart)return error('exclude_machine_forbidden',403,'only Hub retry starts may exclude machines');
+      if(!fallbackStart)return error('exclude_machine_forbidden',403,'only Hub retry and continuation starts may exclude machines');
       const raw=body.exclude_machine_ids;
       if(!Array.isArray(raw)||raw.length>8||raw.some(v=>typeof v!=='string'||!/^[A-Za-z0-9_.-]{1,80}$/.test(v)))return error('invalid_machine_exclusions',400);
       excludedMachineIds=[...new Set(raw as string[])];
@@ -1029,8 +1029,11 @@ export class ProjectDO {
     const interactive = body.interactive === undefined ? false : body.interactive;
     // Implementation/fix sessions do real multi-step work (PR, CI, deploy) and
     // must not be killed at 30 minutes; review/think keep the short default.
+    // Urgent/high-priority intakes (priority 0/1) always default to the full
+    // 2 h budget: a working urgent session must survive past the old 30-min
+    // limit instead of timing out mid-fix (intake 62f78b5d class).
     const timeoutSeconds = body.timeout_seconds === undefined
-      ? (purpose === 'implement' || purpose === 'fix' || purpose === 'orchestrate' ? 7200 : 1800) : body.timeout_seconds;
+      ? (purpose === 'implement' || purpose === 'fix' || purpose === 'orchestrate' || isUrgentPriority(intake.priority) ? 7200 : 1800) : body.timeout_seconds;
     const absoluteWorkspace = typeof workspace === 'string' && (workspace.startsWith('/') || /^[A-Za-z]:[\\/]/.test(workspace));
     const workspaceLabel = typeof workspace === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(workspace);
     if (typeof workspace !== 'string' || workspace.length > 1024
@@ -2155,7 +2158,10 @@ export class ProjectDO {
       ...(unfinished?{cause:unfinished.cause}:{}),...(blocker?{blocker}:{})};
     // A fresh session cannot clear a permission, credential or external blocker:
     // never spend the bounded continuations on one. A running job gets time first.
-    if(!claim&&continuable&&!contractOmitted&&!hard&&depth<continuationLimit(reason))
+    // Urgent intakes get a higher bound (fresh deadlines each attempt); deadline,
+    // exit-124 and silent ends always consume that bound with a switched route.
+    const limit = urgentContinuationLimit(reason, intake.priority);
+    if(!claim&&continuable&&!contractOmitted&&!hard&&depth<limit)
       record.continuation={state:'pending',key:'continue:'+saga.operation_id,tries:0,next_action_at:blocker?.cause==='waiting'?now+BLOCKED_WAIT_MS:now};
     else if(deliver)record.delivery={state:'pending',key:'terminal:'+saga.operation_id,tries:0,next_action_at:now};
     // Fail loudly (intake 42b42c9b): a session that ended on its own with no completion
@@ -2378,14 +2384,16 @@ export class ProjectDO {
 
   private raiseDeveloperAlert(intakeId:string,sessionId:string,kind:string,reason:string,depth:number,now:number,why?:{cause:string;blocker?:TaskBlocker;blockerEvent?:{seq:number;at:number};failureReason?:string},receiptKey?:string):void{
     const blockerEvent=why?.blocker&&why?.blockerEvent?{seq:why.blockerEvent.seq,at:why.blockerEvent.at,age_ms:Math.max(0,now-why.blockerEvent.at)}:undefined;
-    const alert={recipient:DEVELOPER_ALERT_RECIPIENT,kind,reason,session_id:sessionId,depth,max_continuations:continuationLimit(reason),
+    const priority=this.db.one<{priority:number}>('SELECT priority FROM intakes WHERE id=?',intakeId)?.priority;
+    const maxContinuations=urgentContinuationLimit(reason,priority);
+    const alert={recipient:DEVELOPER_ALERT_RECIPIENT,kind,reason,session_id:sessionId,depth,max_continuations:maxContinuations,
       ...(why?.failureReason?{failure_reason:why.failureReason}:{}),
       ...(why?{cause:why.cause}:{}),...(why?.blocker?{blocker:why.blocker}:{}),...(blockerEvent?{blocker_event:blockerEvent}:{})};
     this.appendEvent(intakeId,'developer-alert:'+kind+':'+(receiptKey??sessionId),COMPLETION_ACTOR,'developer_alert_raised',alert,now);
     const blockerRef=blockerEvent?` Blocker event: seq ${blockerEvent.seq}, age ${this.formatBlockerAge(blockerEvent.age_ms)}.`:'';
     this.appendEvent(intakeId,'developer-owner:'+kind+':'+(receiptKey??sessionId),COMPLETION_ACTOR,'intake_context_updated',{...this.intakeContext(intakeId),
       owner:DEVELOPER_ALERT_RECIPIENT,
-      current_state:`Hub could not finish this intake automatically (${kind}: ${reason}; session ${sessionId}; ${depth} of ${continuationLimit(reason)} recovery sessions used).${why?` Cause: ${why.cause}`:''}${blockerRef}`,
+      current_state:`Hub could not finish this intake automatically (${kind}: ${reason}; session ${sessionId}; ${depth} of ${maxContinuations} recovery sessions used).${why?` Cause: ${why.cause}`:''}${blockerRef}`,
       next_step:'Developer: inspect the intake notes, fix the blocker and restart the intake (hub intake start).'},now);
     console.error('[hub2] INTAKE_RECOVERY_ALERT alert='+DEVELOPER_ALERT_RECIPIENT,JSON.stringify({intake_id:intakeId,...alert}));
   }
@@ -2470,25 +2478,41 @@ export class ProjectDO {
       // Repick immediately for an engine start fault, or after a repeated
       // unclaimed native crash. Preserve the checkout and the bounded budget,
       // and carry exclusions so a later crash cannot select a broken route again.
-      const exitCode=record.reason==='native_exit_75'?75:record.reason==='native_exit_127'?127:undefined;
+      const exitCode=record.reason==='native_exit_75'?75:record.reason==='native_exit_127'?127:record.reason==='native_exit_124'?124:undefined;
       const span=exitCode!==undefined?this.db.one<{created_at:number;updated_at:number}>(
         'SELECT created_at,updated_at FROM dispatch_sagas WHERE operation_id=?',previousSaga.operation_id):undefined;
       const startRefused=!!span&&isFastStartRefusal(exitCode,span.created_at,span.updated_at);
       const repeatedCrash=record.depth>0&&/^native_exit_-?[1-9][0-9]*$/.test(record.reason);
+      // A silent end (no appends since start) means the route produced no
+      // progress: never re-pin it. Deadline/exit-124/launch-expired ends always
+      // switch engine/model/host with a fresh deadline (intake 62f78b5d: the
+      // antigravity route died at 2 h with exit 124 and no output, and both
+      // recoveries re-pinned it and burned).
+      const silentNoOutput=this.appendsSinceStart(intake,previousSaga).length===0;
+      // Urgent intakes never re-pin a dead route (AC3: exit-124/deadline/silent
+      // failover); ordinary intakes keep the established same-route renewal so
+      // bounded deadline budgets do not exhaust the routing pool.
+      const mustSwitch=shouldSwitchRoute(record.reason,silentNoOutput)&&isUrgentPriority(intake.priority);
       // An explicit model pin is never repicked: same pin (same host) or an accurate refusal.
       const pinned=!!route?.model_pin;
-      const repick=!pinned&&(ENGINE_PREFLIGHT_FAILURES.has(record.reason)||startRefused||repeatedCrash)&&launch.managed_credential_label===undefined&&typeof route?.policy_id==='string';
+      const repick=!pinned&&(ENGINE_PREFLIGHT_FAILURES.has(record.reason)||startRefused||repeatedCrash||mustSwitch)&&launch.managed_credential_label===undefined&&typeof route?.policy_id==='string';
       const excluded=Array.isArray(route?.exclude_policy_ids)?route.exclude_policy_ids.filter((id):id is string=>typeof id==='string'):[];
       if(repick&&!excluded.includes(String(route!.policy_id)))excluded.push(String(route!.policy_id));
-      const body:JsonRecord={key:action.key,workspace:checkoutWorkspace(launch,this.workspaceBinding(saga)),machine_id:saga.machine_id,
+      // Policy exclusion switches engine/model; the picker may still move
+      // machines on its own. Forcing a machine exclusion here would refuse the
+      // recovery on single-host fleets (the only host is the failed one).
+      const body:JsonRecord={key:action.key,workspace:checkoutWorkspace(launch,this.workspaceBinding(saga)),...(repick?{}:{machine_id:saga.machine_id}),
         ...(repick?{exclude_policy_ids:excluded}:{engine:launch.engine,model:launch.model,...(typeof launch.effort==='string'?{effort:launch.effort}:{})}),
         ...(pinned?{model_pin:true}:{}),
         interactive:launch.interactive===true,with_goal:launch.with_goal===true,
         ...(launch.orchestrator===true?{orchestrator:true}:{}),
-        purpose:launch.purpose??'implement',override_reason:'hub_completion_continuation',continuation_of:record.session_id,
+        purpose:launch.purpose??'implement',override_reason:mustSwitch?'hub_deadline_silent_failover':'hub_completion_continuation',continuation_of:record.session_id,
         ...(launch.managed_credential_label!==undefined?{managed_credential_label:launch.managed_credential_label}:{}),
         ...(Array.isArray(route?.required_capabilities)?{required_capabilities:route!.required_capabilities}:{}),
-        // A session killed at its deadline gets more time, within the start limit.
+        // A session killed at its deadline gets a fresh full deadline on the
+        // successor (new admission), within the start limit; urgent keeps 7200.
+        // Work is preserved: workspace reuses the parent checkout of the
+        // retained intake worktree and the snapshot carries the pushed branch.
         timeout_seconds:record.reason===DEADLINE_REASON?Math.min(7200,timeout*2):timeout};
       if(typeof launch.repository_clone_url==='string'&&body.workspace===launch.workspace)body.repository_clone_url=launch.repository_clone_url;
       // Budget the whole continuation launch (same fields the start builds) in
@@ -2719,11 +2743,15 @@ export class ProjectDO {
     const evidence=(this.parse(intake.final_evidence_json??'{}') as JsonRecord|null)??{};
     const preflight=ENGINE_PREFLIGHT_FAILURES.has(String(evidence.failure_reason));
     // Only engine start faults: a workspace/request refusal keeps the pinned route.
-    const fastFailure=reason!==DEADLINE_REASON&&(evidence.launch_failed===true&&evidence.failure_reason==='host_operation_failed'
-      ||isFastStartRefusal(evidence.exit_code,row.saga_created_at,row.saga_updated_at));
+    // Deadline/exit-124/silent ends always fail over: never burn a retry on the
+    // same engine/host/model that just died with no output (intake 62f78b5d).
+    const silentNoOutput=(this.parse(intake.final_evidence_json??'{}') as JsonRecord|null)===null?false:this.appendsSinceStart(intake,{session_id:sagaSession,operation_id:row.saga_operation_id} as SagaRow).length===0;
+    const mustSwitchRetry=shouldSwitchRoute(reason,silentNoOutput)&&isUrgentPriority(intake.priority);
+    const fastFailure=(reason!==DEADLINE_REASON||mustSwitchRetry)&&(evidence.launch_failed===true&&evidence.failure_reason==='host_operation_failed'
+      ||isFastStartRefusal(evidence.exit_code,row.saga_created_at,row.saga_updated_at)||mustSwitchRetry);
     // An explicit model pin is never repicked: same pin on retry, or an accurate refusal.
     const pinned=!shell&&!!route.model_pin;
-    const routeFallback=!pinned&&(depth>0||preflight||fastFailure)&&typeof route.policy_id==='string';
+    const routeFallback=!pinned&&(depth>0||preflight||fastFailure||mustSwitchRetry)&&typeof route.policy_id==='string';
     const body:JsonRecord={key:`retry:${row.saga_operation_id}:${attempt}`,workspace:checkoutWorkspace(launch,mergeWorkspaceBinding(launch.workspace,(route as JsonRecord|undefined)?.workspace_binding)),
       ...(shell?{engine:'shell'}:routeFallback?{}:{engine:launch.engine,model:launch.model,...(typeof launch.effort==='string'?{effort:launch.effort}:{})}),
       ...(pinned?{model_pin:true}:{}),
@@ -2733,7 +2761,9 @@ export class ProjectDO {
       ...(Array.isArray(route.required_capabilities)?{required_capabilities:route.required_capabilities}:{}),
       ...(routeFallback?{exclude_policy_ids:[String(route.policy_id)]}:{}),
       ...(shell?{exclude_machine_ids:[row.saga_machine_id]}:{}),
-      // A session killed at its deadline gets more time, within the start limit.
+      // A session killed at its deadline gets a fresh full deadline on the
+      // successor (new admission), within the start limit; worktree/branch is
+      // reused via checkoutWorkspace + preserved_work snapshot.
       timeout_seconds:reason===DEADLINE_REASON?Math.min(7200,timeout*2):timeout};
     if(typeof launch.repository_clone_url==='string'&&body.workspace===launch.workspace)body.repository_clone_url=launch.repository_clone_url;
     const criteria=this.parse(intake.acceptance_criteria_json);

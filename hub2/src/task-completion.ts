@@ -25,6 +25,49 @@ export const OOM_REASON = 'oom';
  * Hub renews it with two extra continuations beyond the ordinary budget. */
 export const MAX_DEADLINE_CONTINUATIONS = MAX_AUTO_CONTINUATIONS + 2;
 export const continuationLimit = (reason: string): number => reason === DEADLINE_REASON ? MAX_DEADLINE_CONTINUATIONS : MAX_AUTO_CONTINUATIONS;
+/** Urgent/high-priority intakes (priority 0 urgent, 1 high; default 2) run
+ * longer: two extra continuations beyond the already-deadline-aware budget, so
+ * a deadline-killed urgent session gets up to 6 recoveries and any other
+ * failure up to 4. The 2 h native cap stays (credential lifetime); urgency buys
+ * more attempts with fresh deadlines, not a longer single attempt. */
+export const URGENT_PRIORITY_MAX = 1;
+export const MAX_URGENT_EXTRA_CONTINUATIONS = 2;
+export const isUrgentPriority = (priority: unknown): boolean =>
+  Number.isInteger(priority) && Number(priority) <= URGENT_PRIORITY_MAX;
+export const urgentContinuationLimit = (reason: string, priority: unknown): number =>
+  continuationLimit(reason) + (isUrgentPriority(priority) ? MAX_URGENT_EXTRA_CONTINUATIONS : 0);
+/** A silent session (exit without output/progress) must be detected early, not
+ * after the full 2 h deadline. Hub treats this long with zero appends as no
+ * progress: recover immediately with a switched route. */
+export const SILENT_NO_PROGRESS_MS = 30 * 60_000;
+/** Reasons that must never be retried on the same engine/host/model: the route
+ * just died with a hard deadline kill (exit 124) or produced no output, or the
+ * native process never confirmed (launch_expired_unconfirmed). */
+export const LAUNCH_EXPIRED_UNCONFIRMED_REASON = 'launch_expired_unconfirmed';
+export const NATIVE_EXIT_124_REASON = 'native_exit_124';
+export const SWITCH_ROUTE_REASONS: ReadonlySet<string> = new Set([
+  DEADLINE_REASON,
+  NATIVE_EXIT_124_REASON,
+  LAUNCH_EXPIRED_UNCONFIRMED_REASON,
+]);
+/** True when a recovery must switch engine/model/host instead of re-pinning the
+ * route that just died. Deadline/exit-124/launch-expired ends always switch,
+ * even with output: retrying the same dead route burned both recoveries on
+ * intake 62f78b5d (session 19f9e10b, antigravity/gemini-4-hydrogen-medium,
+ * 2 h to exit 124 with no output). Silent no-claim/session ends also switch;
+ * an ordinary nonzero exit keeps the route on its first recovery (existing
+ * repeated-crash policy still upgrades later crashes). */
+export function shouldSwitchRoute(reason: string, silentNoOutput: boolean): boolean {
+  if (SWITCH_ROUTE_REASONS.has(reason)) return true;
+  if (!silentNoOutput) return false;
+  return reason === 'exit_without_completion_claim' || reason.startsWith('session_');
+}
+/** True when a still-running session shows no progress and should be recovered
+ * early instead of waiting for the hard deadline. Callers pass intake appends
+ * since start and millis since the attempt started. */
+export function shouldEarlyRecover(appendsSinceStart: number, elapsedMs: number): boolean {
+  return appendsSinceStart === 0 && elapsedMs >= SILENT_NO_PROGRESS_MS;
+}
 /** Consecutive Hub retries of a failed intake whose sessions carry no
  * completion contract (operator shells and legacy attempts). Controlled
  * sessions are bounded by MAX_AUTO_CONTINUATIONS instead. */
