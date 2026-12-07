@@ -884,7 +884,7 @@ def execute(args):
             from pathlib import Path
             repo = str(Path(args.repo).resolve()) if args.repo else merge_evidence.own_clone()
             candidates = merge_evidence.shas_from_text(text, exclude=(task.get('id'),) + tuple(e.get('hub_session_id') or e.get('id') for e in history if isinstance(e, dict)))
-            merge_evidence.fetch_origin(repo)
+            merge_evidence.fetch_origin(repo, branch=merge_evidence.resolve_default_branch(repo))
             remaining_recorded = [sha for sha in recorded if sha != recorded_head]
             wanted = ([recorded_head] if recorded_head else []) + explicit + merge_evidence.existing_commits(repo, candidates) + [x for x in args.sha if isinstance(x, str)] + remaining_recorded
             evidence = merge_evidence.collect(str(Path(repo).resolve()), wanted, fetch=False, include_head=args.repo is not None,
@@ -895,7 +895,10 @@ def execute(args):
             return {'dry_run': True, 'evidence': evidence}
         key = args.key or 'merge-check-' + _random_hex()
         valid_key(key)
-        return request('POST', BASE + '/tasks/' + safe_id(args.id) + '/merge-evidence', {'key': key, **evidence})
+        # The legacy Hub merge-evidence route accepts only its documented
+        # fields; the resolved default branch stays a dry-run diagnostic.
+        posted = {k: v for k, v in evidence.items() if k != 'default_branch'}
+        return request('POST', BASE + '/tasks/' + safe_id(args.id) + '/merge-evidence', {'key': key, **posted})
     if command in ('rules', 'grants'):
         return request('POST' if args.payload_file else 'GET', BASE + '/' + command,
                        json_file(args.payload_file) if args.payload_file else None)

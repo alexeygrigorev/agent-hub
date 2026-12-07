@@ -1,7 +1,10 @@
-"""Collect GitHub PR, exact-head check and origin/main evidence for Hub2.
+"""Collect GitHub PR, exact-head check and default-branch evidence for Hub2.
 
 Hub never shells out to git or gh. This command runs locally and posts even a
-failed observation so the Hub can keep the task open and explain the gap.
+failed observation so the Hub can keep the task open and explain the gap. The
+default branch (``main``, ``master`` or a custom name) is resolved from the
+local ``git remote HEAD`` first, then the PR base, then live ``ls-remote``
+probes, never assumed.
 """
 from __future__ import annotations
 
@@ -16,6 +19,8 @@ from urllib.parse import urlparse
 
 SHA = re.compile(r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$', re.I)
 REPO = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
+BRANCH = re.compile(r'^[A-Za-z0-9._/-]{1,200}$')
+ORIGIN_HEAD = 'refs/remotes/origin/'
 
 
 def _run(runner: Callable, argv: list[str], cwd: str, timeout: int = 30):
@@ -50,6 +55,46 @@ def _json(proc):
         return json.loads(proc.stdout or '')
     except (TypeError, ValueError):
         return None
+
+
+def _symref_target(stdout: str) -> Optional[str]:
+    for line in (stdout or '').splitlines():
+        if line.startswith('ref: refs/heads/') and line.rstrip().endswith('\tHEAD'):
+            name = line[len('ref: refs/heads/'):].split('\t')[0]
+            if BRANCH.fullmatch(name):
+                return name
+    return None
+
+
+def default_branch(cwd: str, runner: Callable, pr_base: Optional[str] = None) -> tuple:
+    """Resolve the default branch of origin (e.g. main, master, or a custom name).
+
+    Order: local ``refs/remotes/origin/HEAD`` → the PR base → a locally known
+    ``origin/main`` or ``origin/master`` → live ``ls-remote --symref`` →
+    live ``--heads`` probes → ``'main'``. Local sources come before any
+    network so offline checkouts and fixture repositories resolve without
+    one; the final fallback keeps old callers working and is reported so Hub
+    fails closed instead of checking the wrong branch.
+    """
+    proc = _run(runner, ['git', 'symbolic-ref', 'refs/remotes/origin/HEAD'], cwd)
+    if proc is not None and proc.returncode == 0:
+        ref = (proc.stdout or '').strip()
+        if ref.startswith(ORIGIN_HEAD) and BRANCH.fullmatch(ref[len(ORIGIN_HEAD):]):
+            return ref[len(ORIGIN_HEAD):], None
+    if isinstance(pr_base, str) and BRANCH.fullmatch(pr_base):
+        return pr_base, None
+    for candidate in ('main', 'master'):
+        proc = _run(runner, ['git', 'rev-parse', '--verify', f'refs/remotes/origin/{candidate}'], cwd)
+        if proc is not None and proc.returncode == 0:
+            return candidate, None
+    proc = _run(runner, ['git', 'ls-remote', '--symref', 'origin', 'HEAD'], cwd, 120)
+    if proc is not None and proc.returncode == 0 and _symref_target(proc.stdout or ''):
+        return _symref_target(proc.stdout or ''), None
+    for candidate in ('main', 'master'):
+        proc = _run(runner, ['git', 'ls-remote', '--heads', 'origin', f'refs/heads/{candidate}'], cwd, 120)
+        if proc is not None and proc.returncode == 0 and (proc.stdout or '').strip():
+            return candidate, None
+    return 'main', 'default branch of origin could not be determined'
 
 
 def _checks(repo: str, sha: str, cwd: str, runner: Callable) -> dict:
@@ -104,10 +149,10 @@ def collect(repo_path: Optional[str] = None, pr: Optional[str] = None,
         return {'kind': 'merge_gate', 'repository': 'unknown/unknown', 'checked_at': checked_at,
                 'observation_error': 'origin is not a GitHub repository'}
     evidence = {'kind': 'merge_gate', 'repository': repository, 'checked_at': checked_at,
-                'base_ref': '', 'merged_at': None, 'head_sha': '', 'checks_head_sha': '',
+                'base_ref': '', 'default_branch': '', 'merged_at': None, 'head_sha': '', 'checks_head_sha': '',
                 'checks_state': 'unknown', 'checks_total': 0, 'checks_successful': 0,
                 'checks_pending': 0, 'checks_failed': 0, 'merge_commit_sha': '',
-                'main_head_sha': '', 'merge_commit_in_main': False}
+                'main_head_sha': '', 'default_head_sha': '', 'merge_commit_in_main': False}
     command = ['gh', 'pr', 'view']
     if pr:
         command.append(pr)
@@ -127,7 +172,10 @@ def collect(repo_path: Optional[str] = None, pr: Optional[str] = None,
             evidence.update(_checks(repository, evidence['head_sha'], cwd, runner))
         else:
             evidence['observation_error'] = 'GitHub pull request head SHA is missing or invalid'
-    target_branch = evidence['base_ref'] if evidence['base_ref'] in ('main', 'master') else 'main'
+    target_branch, default_error = default_branch(cwd, runner, evidence['base_ref'] or None)
+    evidence['default_branch'] = target_branch
+    if default_error and not evidence.get('observation_error'):
+        evidence['observation_error'] = default_error
     target_ref = f'refs/remotes/origin/{target_branch}'
     fetch = _run(runner, ['git', 'fetch', '--quiet', 'origin', target_branch], cwd, 120)
     main = _run(runner, ['git', 'rev-parse', '--verify', f'{target_ref}^{{commit}}'], cwd)
@@ -135,6 +183,7 @@ def collect(repo_path: Optional[str] = None, pr: Optional[str] = None,
         evidence['observation_error'] = f'origin/{target_branch} could not be fetched and verified'
     else:
         evidence['main_head_sha'] = (main.stdout or '').strip().lower()
+        evidence['default_head_sha'] = evidence['main_head_sha']
         if SHA.fullmatch(str(evidence.get('merge_commit_sha') or '')):
             ancestor = _run(runner, ['git', 'merge-base', '--is-ancestor', evidence['merge_commit_sha'], target_ref], cwd)
             evidence['merge_commit_in_main'] = ancestor is not None and ancestor.returncode == 0

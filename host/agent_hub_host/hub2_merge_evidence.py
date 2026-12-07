@@ -1,10 +1,12 @@
 """GitHub merge evidence for the Hub2 merge gate (``hub intake merge-check``).
 
 Hub2 validates and journals the evidence; it never calls GitHub itself. This
-collector reads GitHub only through ``gh`` (the PR, exact-head checks, main and
-the compare API for ancestry), so it needs no local checkout of the intake's
-repository and works for any project the caller's ``gh`` can read. A failed
-observation is still evidence: Hub shows its problems and keeps the gate shut.
+collector reads GitHub only through ``gh`` (the repo's default branch, the PR,
+exact-head checks, the default-branch head and the compare API for ancestry),
+so it needs no local checkout of the intake's repository and works for any
+project the caller's ``gh`` can read, whether its default branch is ``main``,
+``master`` or a custom name. A failed observation is still evidence: Hub shows
+its problems and keeps the gate shut.
 """
 from __future__ import annotations
 
@@ -19,6 +21,30 @@ REPO = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 PR_URL = re.compile(r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]{0,9})\b')
 BRANCH = re.compile(r'^[A-Za-z0-9._/-]{1,200}$')
 GH_TIMEOUT = 90
+
+
+def default_branch(repository: str, runner: Callable = subprocess.run,
+                   pr_base: Optional[str] = None) -> tuple:
+    """Resolve the repository's default branch (e.g. main, master, or a custom name).
+
+    Order: GitHub repository metadata (the registry equivalent for any repo
+    the caller's ``gh`` can read) → the PR's base ref → a readable
+    ``branches/main`` or ``branches/master`` → ``'main'``. The final fallback
+    keeps old callers working; the observation then records which branch it
+    could not determine so Hub fails closed instead of checking the wrong one.
+    """
+    repo = _gh(runner, ['api', f'repos/{repository}'])
+    if isinstance(repo, dict):
+        name = repo.get('default_branch')
+        if isinstance(name, str) and BRANCH.fullmatch(name):
+            return name, None
+    if isinstance(pr_base, str) and BRANCH.fullmatch(pr_base):
+        return pr_base, None
+    for candidate in ('main', 'master'):
+        branch = _gh(runner, ['api', f'repos/{repository}/branches/{candidate}'])
+        if isinstance(branch, dict):
+            return candidate, None
+    return 'main', f'default branch of {repository} could not be determined'
 
 
 def _gh(runner: Callable, argv: list):
@@ -146,9 +172,9 @@ def collect(repository: str, pr: Optional[str], runner: Callable = subprocess.ru
         return {'kind': 'merge_gate', 'repository': 'unknown/unknown', 'checked_at': checked_at,
                 'observation_error': 'the intake project is not a GitHub owner/name repository'}
     evidence = {'kind': 'merge_gate', 'repository': repository, 'checked_at': checked_at, 'base_ref': '',
-                'merged_at': None, 'head_sha': '', 'checks_head_sha': '', 'checks_state': 'unknown',
+                'default_branch': '', 'merged_at': None, 'head_sha': '', 'checks_head_sha': '', 'checks_state': 'unknown',
                 'checks_total': 0, 'checks_successful': 0, 'checks_pending': 0, 'checks_failed': 0,
-                'merge_commit_sha': '', 'main_head_sha': '', 'merge_commit_in_main': False}
+                'merge_commit_sha': '', 'main_head_sha': '', 'default_head_sha': '', 'merge_commit_in_main': False}
     errors = []
     pull = None
     if not pr:
@@ -158,6 +184,11 @@ def collect(repository: str, pr: Optional[str], runner: Callable = subprocess.ru
         if not isinstance(pull, dict):
             errors.append(f'GitHub pull request {pr} of {repository} could not be read')
             pull = None
+    pr_base = pull.get('baseRefName') if isinstance(pull, dict) and isinstance(pull.get('baseRefName'), str) else ''
+    default, default_error = default_branch(repository, runner, pr_base or None)
+    evidence['default_branch'] = default
+    if default_error:
+        errors.append(default_error)
     if pull:
         evidence['pr_url'] = pull.get('url') if isinstance(pull.get('url'), str) else ''
         evidence['base_ref'] = pull.get('baseRefName') if isinstance(pull.get('baseRefName'), str) else ''
@@ -182,19 +213,20 @@ def collect(repository: str, pr: Optional[str], runner: Callable = subprocess.ru
             evidence.update(checks)
         else:
             errors.append('GitHub pull request head SHA is missing or invalid')
-    branch = _gh(runner, ['api', f'repos/{repository}/branches/main'])
+    branch = _gh(runner, ['api', f'repos/{repository}/branches/{default}'])
     main_sha = str(((branch or {}).get('commit') or {}).get('sha') or '').lower() if isinstance(branch, dict) else ''
     if not SHA.fullmatch(main_sha):
-        errors.append(f'main of {repository} could not be read')
+        errors.append(f'{default} of {repository} could not be read')
     else:
         evidence['main_head_sha'] = main_sha
+        evidence['default_head_sha'] = main_sha
         merge_sha = evidence['merge_commit_sha']
         if SHA.fullmatch(merge_sha):
             compare = _gh(runner, ['api', f'repos/{repository}/compare/{merge_sha}...{main_sha}'])
             if isinstance(compare, dict) and compare.get('status') in {'ahead', 'identical'}:
                 evidence['merge_commit_in_main'] = True
             elif not isinstance(compare, dict):
-                errors.append('ancestry of the merge commit in main could not be read')
+                errors.append(f'ancestry of the merge commit in {default} could not be read')
     if errors:
         evidence['observation_error'] = '; '.join(errors)[:1000]
     return evidence
@@ -214,10 +246,15 @@ def collect_direct(repository: str, sha: str, runner: Callable = subprocess.run,
                 'observation_error': 'the intake project is not a GitHub owner/name repository'}
     sha = str(sha or '').lower()
     evidence = {'kind': 'merge_gate', 'merge_path': 'direct_main', 'repository': repository, 'checked_at': checked_at,
-                'base_ref': 'main', 'merged_at': None, 'head_sha': sha, 'checks_head_sha': '', 'checks_state': 'unknown',
+                'base_ref': '', 'default_branch': '', 'merged_at': None, 'head_sha': sha, 'checks_head_sha': '', 'checks_state': 'unknown',
                 'checks_total': 0, 'checks_successful': 0, 'checks_pending': 0, 'checks_failed': 0,
-                'merge_commit_sha': '', 'main_head_sha': '', 'merge_commit_in_main': False, 'main_protected': True}
+                'merge_commit_sha': '', 'main_head_sha': '', 'default_head_sha': '', 'merge_commit_in_main': False, 'main_protected': True}
     errors = []
+    default, default_error = default_branch(repository, runner)
+    evidence['default_branch'] = default
+    evidence['base_ref'] = default
+    if default_error:
+        errors.append(default_error)
     if not SHA.fullmatch(sha):
         evidence['head_sha'] = ''
         errors.append('--sha must be a full commit SHA for direct-to-main evidence')
@@ -234,19 +271,20 @@ def collect_direct(repository: str, sha: str, runner: Callable = subprocess.run,
             if checks.get('observation_error'):
                 errors.append(checks.pop('observation_error'))
             evidence.update(checks)
-    branch = _gh(runner, ['api', f'repos/{repository}/branches/main'])
+    branch = _gh(runner, ['api', f'repos/{repository}/branches/{default}'])
     main_sha = str(((branch or {}).get('commit') or {}).get('sha') or '').lower() if isinstance(branch, dict) else ''
     if not SHA.fullmatch(main_sha):
-        errors.append(f'main of {repository} could not be read')
+        errors.append(f'{default} of {repository} could not be read')
     else:
         evidence['main_head_sha'] = main_sha
+        evidence['default_head_sha'] = main_sha
         evidence['main_protected'] = branch.get('protected') is not False
         if SHA.fullmatch(sha) and evidence['merge_commit_sha']:
             compare = _gh(runner, ['api', f'repos/{repository}/compare/{sha}...{main_sha}'])
             if isinstance(compare, dict) and compare.get('status') in {'ahead', 'identical'}:
                 evidence['merge_commit_in_main'] = True
             elif not isinstance(compare, dict):
-                errors.append('ancestry of the commit in main could not be read')
+                errors.append(f'ancestry of the commit in {default} could not be read')
     if errors:
         evidence['observation_error'] = '; '.join(errors)[:1000]
     return evidence
