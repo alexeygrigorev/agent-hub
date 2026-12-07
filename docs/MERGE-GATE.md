@@ -132,10 +132,13 @@ cause (malformed verdict, wrong record kind, or its last note).
 `hub intake merge-check <id> --sha <full sha> [--dry-run]` with no `--pr` records
 `merge_path:"direct_main"` evidence. The CLI reads, through `gh` for that exact
 SHA: the commit, its check runs and statuses, the resolved default branch
-(`protected` must be `false`) and the compare ancestry of the SHA in that
-branch. No PR is invented. Hub
+(its GitHub `protected` flag is recorded as `main_protected`, for information
+only) and the compare ancestry of the SHA in that branch. No PR is invented. Hub
 passes it only when the intake's own title, text or acceptance criteria
 explicitly order direct pushes to the default branch (worker-written notes never count), the
-checks are green on that exact SHA (zero checks never count), the default branch is
-unprotected and the SHA is in it. A foreign-repository SHA must be cited in
+checks are green on that exact SHA (zero, red or pending checks never count) and the SHA
+is an ancestor of the default branch. Branch protection is not a condition
+(ff6ba8d3, t4013u): protection rules can still admit the pushing identity, and a SHA
+that already reached the default branch proves the push was permitted. A failed or
+unknown observation still fails closed. A foreign-repository SHA must be cited in
 the intake. PR evidence and its rules are unchanged; `--pr` always wins.

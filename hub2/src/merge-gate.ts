@@ -22,8 +22,11 @@ export type MergeEvidence = {
   /** Same head as main_head_sha, named for the resolved default branch. */
   default_head_sha?: string;
   merge_commit_in_main?: boolean;
-  /** `direct_main`: no PR; the SHA itself was pushed to an unprotected main. */
+  /** `direct_main`: no PR; the SHA itself was pushed straight to the default branch. */
   merge_path?: 'direct_main';
+  /** Informational only: GitHub's `protected` flag for the default branch. A
+   * protected branch can still admit direct pushes (admins, bypass actors), and
+   * an exact SHA already in origin/<default> proves the push was permitted. */
   main_protected?: boolean;
   observation_error?: string;
   checked_at: string;
@@ -101,15 +104,19 @@ const NEGATED_AFTER = /^\W*(?:\w+ ){0,3}(?:is |are |was |must be |will be )?(?:n
 
 export const isDirectMain = (e: Record<string, unknown>): boolean => e.merge_path === 'direct_main';
 
-/** Direct-to-main observation: the exact SHA is on the default branch (unprotected) with
- * green checks on that same SHA. There is no PR, so none is invented. */
+/** Direct-to-main observation: the exact SHA is an ancestor of the default branch
+ * with green checks on that same SHA, and the intake orders direct pushes. There
+ * is no PR, so none is invented. GitHub's branch `protected` flag is not a
+ * condition (t4013u): protection rules may still let our identity push, and a
+ * SHA that already reached origin/<default> without a PR proves the push was
+ * permitted. Unknown observations, red/pending checks and a SHA outside the
+ * default branch still fail closed. */
 function directMainProblems(e: Record<string, unknown>, allowed: boolean): string[] {
   const problems: string[] = [];
   const def = evidenceDefaultBranch(e);
   if (!allowed) problems.push('direct-to-main evidence is not allowed: the intake does not explicitly order direct pushes to main; merge through a PR');
   if (def ? e.base_ref !== def : (e.base_ref !== 'main' && e.base_ref !== 'master'))
     problems.push(def ? `the direct commit base is not ${def}` : 'the direct commit base is not main or master');
-  if (e.main_protected !== false) problems.push(`${def || 'main'} is protected (or its protection is unknown), so direct pushes are not allowed; merge through a PR`);
   for (const name of ['head_sha', 'checks_head_sha', 'merge_commit_sha', 'main_head_sha'] as const)
     if (typeof e[name] !== 'string' || !SHA.test(e[name] as string)) problems.push(`${name} must be a full commit SHA`);
   const sha = String(e.head_sha).toLowerCase();

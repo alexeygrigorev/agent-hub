@@ -1,6 +1,7 @@
 """Hub2 merge gate from the installed CLI (intake 52f5e130). Fake gh and Hub; no network."""
 import argparse
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -16,6 +17,7 @@ MAIN = 'c3' * 20
 REPO = 'org/project'
 PR = f'https://github.com/{REPO}/pull/7'
 NOW = lambda: datetime(2026, 11, 13, 12, 0, tzinfo=timezone.utc)
+FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'hub2', 'tests', 'fixtures', 'merge-gate-direct-main-protected.json')
 
 
 class FakeGh:
@@ -196,9 +198,9 @@ class CliTests(unittest.TestCase):
 
 class DirectMainTests(unittest.TestCase):
     class Gh(FakeGh):
-        def __init__(self, protected=False, **kw):
+        def __init__(self, protected=False, branch_ok=True, **kw):
             super().__init__(**kw)
-            self.protected = protected
+            self.protected, self.branch_ok = protected, branch_ok
 
         def __call__(self, argv, **kw):
             if argv[-1].endswith(f'/commits/{HEAD}'):
@@ -206,6 +208,8 @@ class DirectMainTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({'sha': HEAD, 'commit': {'committer': {'date': '2026-12-01T00:00:00Z'}}}), stderr='')
             if argv[-1].endswith('/branches/main'):
                 self.calls.append(argv)
+                if not self.branch_ok:
+                    return subprocess.CompletedProcess(argv, 1, stdout='', stderr='boom')
                 return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({'commit': {'sha': MAIN}, 'protected': self.protected}), stderr='')
             return super().__call__(argv, **kw)
 
@@ -221,6 +225,56 @@ class DirectMainTests(unittest.TestCase):
         self.assertEqual(hme.collect_direct(REPO, HEAD, runner=self.Gh(runs=(('completed', 'failure'),)))['checks_state'], 'failure')
         self.assertEqual(hme.collect_direct(REPO, HEAD, runner=self.Gh(runs=()))['checks_state'], 'failure')
         self.assertIn('full commit SHA', hme.collect_direct(REPO, 'abc123')['observation_error'])
+
+    def test_protected_main_green_ancestor_is_complete_direct_evidence(self):
+        # ff6ba8d3 (t4013u): protection is recorded but never an observation failure.
+        # The shared fixture is checked by the Hub2 gate (hub2/tests/merge-gate-direct-main.test.ts).
+        e = hme.collect_direct(REPO, HEAD, runner=self.Gh(protected=True), now=NOW)
+        with open(FIXTURE, encoding='utf-8') as f:
+            self.assertEqual(e, json.load(f))
+        self.assertEqual((e['main_protected'], e['checks_state'], e['merge_commit_in_main']), (True, 'success', True))
+        self.assertEqual((e['checks_total'], e['checks_successful'], e['checks_pending'], e['checks_failed']), (1, 1, 0, 0))
+        self.assertNotIn('observation_error', e); self.assertNotIn('pr_url', e)
+
+    def test_protected_main_fail_closed_observations(self):
+        cases = {
+            'red checks': (dict(runs=(('completed', 'failure'),)), lambda e: e['checks_state'] == 'failure' and e['checks_failed'] == 1),
+            'pending checks': (dict(runs=(('in_progress', None),)), lambda e: e['checks_state'] == 'pending' and e['checks_pending'] == 1),
+            'pending status': (dict(statuses=('pending',)), lambda e: e['checks_state'] == 'pending'),
+            'no checks': (dict(runs=()), lambda e: e['checks_state'] == 'failure' and e['checks_total'] == 0),
+            'checks unreadable': (dict(fail={'check-runs'}), lambda e: 'checks could not be read' in e['observation_error']),
+            'sha not on main': (dict(compare='diverged'), lambda e: e['merge_commit_in_main'] is False),
+            'sha behind main only': (dict(compare='behind'), lambda e: e['merge_commit_in_main'] is False),
+            'ancestry unreadable': (dict(fail={'compare'}), lambda e: 'ancestry' in e['observation_error'] and not e['merge_commit_in_main']),
+            'main unreadable': (dict(branch_ok=False), lambda e: 'could not be read' in e['observation_error'] and not e['merge_commit_in_main']),
+        }
+        for name, (kw, failed) in cases.items():
+            with self.subTest(name):
+                e = hme.collect_direct(REPO, HEAD, runner=self.Gh(protected=True, **kw), now=NOW)
+                self.assertTrue(e['main_protected'])
+                self.assertTrue(failed(e), e)
+        e = hme.collect_direct(REPO, 'abc123', runner=self.Gh(protected=True), now=NOW)
+        self.assertIn('full commit SHA', e['observation_error'])
+
+    def test_cli_merge_check_sha_on_protected_main_records_green_direct_evidence(self):
+        # End to end through the CLI collector: `hub intake merge-check <id> --sha <sha>`.
+        parser = argparse.ArgumentParser()
+        intake.add_commands(parser.add_subparsers(dest='cmd', required=True))
+        args = parser.parse_args(['intake', 'merge-check', 'i-1', '--sha', HEAD, '--key', 'mc-1'])
+        calls = []
+
+        def fake(method, url, body=None):
+            calls.append((method, url, body))
+            return {'intake': {'id': 'i-1', 'project': REPO}} if url.endswith('/tasks/i-1') else {'merge_gate': {'ok': True}}
+        real = hme.collect_direct
+        with patch.object(intake, 'request', side_effect=fake), \
+                patch.object(hme, 'collect_direct', side_effect=lambda repo, sha: real(repo, sha, runner=self.Gh(protected=True), now=NOW)):
+            result = intake.execute(args)
+        posted = [b for m, u, b in calls if m == 'POST' and u.endswith('/tasks/i-1/merge-evidence')]
+        self.assertEqual(len(posted), 1)
+        with open(FIXTURE, encoding='utf-8') as f:
+            self.assertEqual(posted[0], {'key': 'mc-1', 'evidence': json.load(f)})
+        self.assertEqual(result, {'merge_gate': {'ok': True}})
 
     def test_cli_with_sha_and_no_pr_uses_direct_path_and_keeps_dry_run(self):
         parser = argparse.ArgumentParser()

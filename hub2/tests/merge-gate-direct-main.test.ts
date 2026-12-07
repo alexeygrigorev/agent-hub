@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { directMainAllowed, mergeGateAll } from '../src/merge-gate.ts';
+import { readFileSync } from 'node:fs';
+import { directMainAllowed, mergeEvidenceError, mergeGateAll } from '../src/merge-gate.ts';
 
 const SHA = 'a'.repeat(40), MAIN = 'b'.repeat(40);
 const direct = (over: Record<string, unknown> = {}) => ({
@@ -24,11 +25,46 @@ test('allowed: exact SHA in unprotected main with green exact-SHA checks, no PR'
   assert.deepEqual(r.problems, []); assert.equal(r.ok, true);
 });
 
+// ff6ba8d3 (t4013u): GitHub's `protected` flag is not a condition. A protected
+// main can still admit our identity's push; the exact SHA in origin/main proves it.
+for (const [name, over] of [
+  ['protected main', { main_protected: true }],
+  ['protection not reported', { main_protected: undefined }],
+  ['protected custom default branch', { main_protected: true, default_branch: 'trunk', base_ref: 'trunk' }],
+] as const) test(`allowed: ${name} + direct-main ordered + green + ancestor`, () => {
+  const r = mergeGateAll(true, [direct(over as Record<string, unknown>)], 'org/app', () => true, true);
+  assert.deepEqual(r.problems, []); assert.equal(r.ok, true);
+  assert.equal(mergeEvidenceError(direct(over as Record<string, unknown>)), undefined);
+});
+
+test('allowed: the CLI collector\'s exact evidence for a protected main (shared fixture)', () => {
+  // Written by host/tests/test_hub2_merge_check.py from hub2_merge_evidence.collect_direct.
+  const e = JSON.parse(readFileSync(new URL('./fixtures/merge-gate-direct-main-protected.json', import.meta.url), 'utf8'));
+  assert.equal(e.main_protected, true);
+  const r = mergeGateAll(true, [e], 'org/project', () => true, true);
+  assert.deepEqual(r.problems, []); assert.equal(r.ok, true);
+  assert.equal(mergeGateAll(true, [e], 'org/project', () => true, false).ok, false);
+  assert.equal(mergeGateAll(true, [{ ...e, checks_state: 'pending', checks_pending: 1, checks_successful: 0 }], 'org/project', () => true, true).ok, false);
+});
+
+test('allowed: protected main through the server path (directMainAllowed from the brief)', () => {
+  const allowed = directMainAllowed('Fix gate', 'Alexey t4013u: push straight to main, no PRs.', []);
+  const r = mergeGateAll(true, [direct({ main_protected: true })], 'org/app', () => true, allowed);
+  assert.equal(allowed, true); assert.deepEqual(r.problems, []); assert.equal(r.ok, true);
+});
+
 for (const [name, over, allowed, needle] of [
   ['intake does not order direct main', {}, false, 'not allowed'],
-  ['main protected', { main_protected: true }, true, 'protected'],
-  ['protection unknown', { main_protected: undefined }, true, 'protected'],
+  ['protected main, intake does not order direct main', { main_protected: true }, false, 'not allowed'],
   ['red checks', { checks_state: 'failure', checks_failed: 1, checks_successful: 1 }, true, 'green'],
+  ['protected main, red checks', { main_protected: true, checks_state: 'failure', checks_failed: 1, checks_successful: 1 }, true, 'green'],
+  ['pending checks', { checks_state: 'pending', checks_pending: 1, checks_successful: 1 }, true, 'green'],
+  ['protected main, pending checks', { main_protected: true, checks_state: 'pending', checks_pending: 1, checks_successful: 1 }, true, 'green'],
+  ['checks unknown', { checks_state: 'unknown', checks_total: 0, checks_successful: 0 }, true, 'green'],
+  ['protected main, sha not in main', { main_protected: true, merge_commit_in_main: false }, true, 'origin/main'],
+  ['protected main, observation error', { main_protected: true, observation_error: 'main of org/app could not be read' }, true, 'could not be read'],
+  ['protected main, base is not the default branch', { main_protected: true, base_ref: 'feature' }, true, 'base is not'],
+  ['protected main, sha missing', { main_protected: true, head_sha: '' }, true, 'full commit SHA'],
   ['no checks at all', { checks_state: 'none', checks_total: 0, checks_successful: 0 }, true, 'green'],
   ['checks for another sha', { checks_head_sha: 'c'.repeat(40) }, true, 'exact pushed SHA'],
   ['sha not in main', { merge_commit_in_main: false }, true, 'origin/main'],

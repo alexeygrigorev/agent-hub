@@ -240,8 +240,10 @@ def collect_direct(repository: str, sha: str, runner: Callable = subprocess.run,
     """Evidence for work pushed straight to main (no PR exists, none is invented).
 
     Everything is read from GitHub for the exact SHA: the commit, its own check
-    runs and statuses, whether main is unprotected, and ancestry in main. Hub
-    additionally requires the intake itself to order direct pushes to main.
+    runs and statuses, ancestry in main, and main's GitHub ``protected`` flag
+    (``main_protected``, informational: a protected branch can still admit our
+    push, and the SHA in main proves it did). Hub additionally requires the
+    intake itself to order direct pushes to main.
     """
     checked_at = now().isoformat().replace('+00:00', 'Z')
     if not isinstance(repository, str) or not REPO.fullmatch(repository):
