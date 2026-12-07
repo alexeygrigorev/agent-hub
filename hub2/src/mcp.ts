@@ -11,6 +11,7 @@ const definitions = [
   ['intake_show', 'GET', '/api/intakes/:id', 'Read intake.'],
   ['intake_history', 'GET', '/api/intakes/:id/history', 'Read intake event page.'],
   ['intake_start', 'POST', '/api/intakes/:id/start', 'Request admitted native launch.'],
+  ['intake_amend', 'POST', '/api/intakes/:id/amend', 'Append acceptance criteria or notes to an intake with provenance.'],
   ['sessions_list', 'GET', '/api/sessions', 'Read session page.'],
   ['sessions_show', 'GET', '/api/sessions/:id', 'Read native session.'],
   ['session_send', 'POST', '/api/sessions/:id/commands', 'Create idempotent native command.'],

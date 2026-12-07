@@ -23,8 +23,8 @@ from . import api, auth, config
 
 MAX_REQUEST = 32768
 MAX_ACK_REQUEST = 262144
-MAX_BRIEF = 8192
-MAX_BRIEF_CHARS = 8000
+MAX_BRIEF = 32768
+MAX_BRIEF_CHARS = 32000
 MAX_BODY = 16384
 SESSION_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 TIERS = ('quick', 'daily', 'deep')

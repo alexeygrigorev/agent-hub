@@ -141,3 +141,15 @@ class TestQueuePriorityCli(unittest.TestCase):
             cli.main()
         request.assert_called_once_with('GET', '/api/intake/queue?project=demo&limit=10')
         self.assertEqual(json.loads(output.getvalue())['items'][0]['id'], 'q-1')
+
+    def test_amend_sends_criteria_note_and_provenance(self):
+        output = io.StringIO()
+        with patch('sys.argv', ['hub', 'intake', 'amend', 'fixture-task', '--ac', 'AC2 (t4308u): New req', '--note', 'clarified', '--ask-id', 't4308u', '--reason', 'user follow-up', '--key', 'am-1']), patch('sys.stdout', output), patch.object(intake, 'request', return_value={'ac_revision': 2}) as request:
+            cli.main()
+        method, path, body = request.call_args.args
+        self.assertEqual((method, path), ('POST', '/api/intake/tasks/fixture-task/amend'))
+        self.assertEqual(body['acceptance_criteria'], ['AC2 (t4308u): New req'])
+        self.assertEqual(body['note'], 'clarified')
+        self.assertEqual(body['ask_id'], 't4308u')
+        self.assertEqual(body['reason'], 'user follow-up')
+        self.assertEqual(body['key'], 'am-1')
