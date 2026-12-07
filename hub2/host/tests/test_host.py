@@ -178,7 +178,8 @@ class HostTests(unittest.TestCase):
         self.bridge.launcher.config = {'routes': {k: dict(v) for k, v in LOCAL_ROUTES.items()}}
         self.bridge.engines = {'codex', 'go'}
         self.bridge.launcher.capabilities = lambda: {'codex': {'headless'}, 'go': {'headless'}}
-        now_mono = time.monotonic()
+        # Integer seconds make the exact probe boundary deterministic.
+        now_mono = int(time.monotonic())
         self.bridge._engine_preflight_holds = {'go': now_mono}
         self.bridge._engine_preflight_last_probe = {'go': now_mono}
         self.bridge.heartbeat([], include_native_sessions=False)

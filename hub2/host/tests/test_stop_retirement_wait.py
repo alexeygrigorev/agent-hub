@@ -59,6 +59,15 @@ class StopRetirementWaitTests(unittest.TestCase):
         self.bridge.lookup=Mock(return_value={**self.dead,'exit':None})
         self.assertFalse(self.stop(100250)['stopped'])
 
+    def test_initial_qualified_exit_confirms_without_kill_or_second_lookup(self):
+        self.bridge.resolve_launch_native = Mock(return_value=(NATIVE, self.dead))
+        self.bridge.lookup = Mock()
+        self.assertEqual(self.stop(), {"stopped": True, "evidence": "native_exit", "native_id": NATIVE})
+        self.assertTrue(self.stop()["stopped"])
+        self.bridge.resolve_launch_native.assert_called_once()
+        self.bridge.native.assert_not_called()
+        self.bridge.lookup.assert_not_called()
+
     def test_expired_deadline_does_not_sleep(self):
         self.bridge.lookup=Mock(return_value=None)
         self.assertFalse(self.stop(99000)['stopped']);self.assertEqual(self.clock,0);self.bridge.native.assert_not_called()

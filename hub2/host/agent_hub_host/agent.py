@@ -1884,6 +1884,17 @@ class Bridge:
             raise ValueError("command_fence_conflict")
         if kind == "send" and row["interactive"] != 1:
             raise ValueError("headless_send_refused")
+        # A qualified exit from the initial status already satisfies STOP.
+        # Killing an exited session can retire the native status and leave
+        # a tombstone without the containment proof it just supplied.
+        if (kind == "stop" and _status and _status.get("phase", _status.get("state")) == "exited"
+                and _status.get("containment_empty") is True
+                and native_returncode(_status.get("exit")) is not None):
+            result = {"stopped": True, "evidence": "native_exit", "native_id": native_id}
+            with db:
+                self.begin_command(identity, digest)
+                self.finish_command(identity, command, result)
+            return result
         with db:
             self.begin_command(identity, digest)
         if kind == "stop":
