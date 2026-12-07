@@ -1502,10 +1502,12 @@ export class MachineDO {
       // Freeze it before forwarding; this is never proof of STOP confirmation.
       stop_requested:!!this.db.one(`SELECT id FROM session_commands WHERE session_id=? AND machine_id=? AND epoch=?
         AND kind='stop' LIMIT 1`,row.id,row.machine_id,row.epoch),
-      // The first stop of this epoch came from the progress watchdog: Hub's own
+      // Every stop of this epoch came from the progress watchdog: Hub's own
       // early recovery, independent of whether ProjectDO saw the stop reply.
-      ...(this.db.one<{request_key:string}>(`SELECT request_key FROM session_commands WHERE session_id=? AND machine_id=? AND epoch=?
-        AND kind='stop' ORDER BY created_at,id LIMIT 1`,row.id,row.machine_id,row.epoch)?.request_key?.startsWith('progress-watchdog:')?{watchdog_stop:true}:{}),
+      // Any operator/deadline stop, before or after it, keeps the stop an operator stop.
+      ...((stops=>stops.length>0&&stops.every(stop=>stop.request_key.startsWith('progress-watchdog:')))(
+        this.db.all<{request_key:string}>(`SELECT request_key FROM session_commands WHERE session_id=? AND machine_id=? AND epoch=?
+        AND kind='stop'`,row.id,row.machine_id,row.epoch))?{watchdog_stop:true}:{}),
       exit_code: Number(body.exit_code), native_exit_confirmed: true, evidence, evidence_digest: evidenceDigest };
     if (lateLost) {
       if (row.evidence_digest !== null) return row.evidence_digest===evidenceDigest
