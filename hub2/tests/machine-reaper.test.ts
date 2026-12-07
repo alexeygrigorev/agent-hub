@@ -2427,3 +2427,42 @@ test('intake 0852bf19: failing stop on another session never head-of-line blocks
  assert.deepEqual(byId.get(send2.id).ack,{delivery:'native_acknowledged'});
  assert.equal(stuckEpoch,1);
 });
+
+// Progress watchdog (intake 85929613): the machine stops a session on the
+// project's no-progress request only when a watchdog-capable host reports the
+// native work signal (output log writes, agent hooks) silent for the whole
+// window. PTY last_activity_at stays at launch time for headless engines, so a
+// host without progress_at (older release) never gets a session stopped.
+async function watchdogStop(progressAgoMs:number|null,staleLiveness=false){
+ const f=fixture(),session='watchdog-'+String(progressAgoMs)+(staleLiveness?'-stale':''),native='11111111-2222-4333-8444-555555555555';
+ const epoch=await startClaimed(f,session,native),now=Date.now();
+ assert.equal((await f.call('/api/heartbeat','POST',{labels:[],engines:['codex'],capabilities:['headless'],native_sessions:[{
+  session_id:session,native_id:native,phase:'running',last_activity_at:now-3*60*60_000,exit_code:null,containment_empty:false,
+  ...(progressAgoMs===null?{}:{progress_at:now-progressAgoMs}),
+ }]})).status,200);
+ if(staleLiveness)f.database.prepare('UPDATE machine_liveness SET observed_at=? WHERE singleton=1').run(now-LIVE_SNAPSHOT_TTL_MS-1);
+ f.clearCache();
+ const r=await f.call('/_internal/progress-stop','POST',{session_id:session,epoch,attempt_operation_id:'op-'+session});
+ assert.equal(r.status,200);
+ const stops=f.database.prepare("SELECT request_key,result_json FROM session_commands WHERE session_id=? AND kind='stop'").all(session) as any[];
+ return{result:await r.json() as any,stops};
+}
+
+test('progress watchdog stops a natively silent running session',async()=>{
+ const {result,stops}=await watchdogStop(31*60_000);
+ assert.equal(result.stopped,true);assert.equal(result.outcome,'stop_requested');
+ assert.equal(stops.length,1);assert.match(stops[0].request_key,/^progress-watchdog:/);
+ assert.equal(JSON.parse(stops[0].result_json).reason,'silent_no_progress');
+});
+
+test('progress watchdog never stops a session whose output log or hooks moved recently',async()=>{
+ const {result,stops}=await watchdogStop(60_000);
+ assert.equal(result.stopped,false);assert.equal(result.reason,'recent_activity');assert.equal(stops.length,0);
+});
+
+test('progress watchdog never stops on a legacy host without progress reports or a stale host snapshot',async()=>{
+ const legacy=await watchdogStop(null);
+ assert.equal(legacy.result.stopped,false);assert.equal(legacy.result.reason,'activity_unknown');assert.equal(legacy.stops.length,0);
+ const stale=await watchdogStop(31*60_000,true);
+ assert.equal(stale.result.stopped,false);assert.equal(stale.result.reason,'host_liveness_stale');assert.equal(stale.stops.length,0);
+});

@@ -26,6 +26,28 @@ def output_parts(task_id, operation_id, epoch):
     return ('.local', 'hub2-output', token)
 
 
+def output_activity_ms(task_id, operation_id, epoch, workspace):
+    """Newest stdout/stderr write of the exact launch attempt, in epoch ms.
+
+    Headless engines stream to these logs, not to the PTY, so this is the
+    progress signal the Hub watchdog trusts (intake 85929613). Links are never
+    followed; any error means unknown (None)."""
+    try:
+        root = Path(workspace).resolve(strict=True) / Path(*output_parts(task_id, operation_id, epoch))
+        newest = None
+        for name in ('stdout.log', 'stderr.log'):
+            try:
+                info = os.lstat(root / name)
+            except FileNotFoundError:
+                continue
+            if _is_link(info) or not stat.S_ISREG(info.st_mode):
+                continue
+            newest = max(newest or 0, int(info.st_mtime * 1000))
+        return newest
+    except Exception:
+        return None
+
+
 def _dirfd_supported():
     return os.open in os.supports_dir_fd and hasattr(os, 'O_NOFOLLOW')
 
