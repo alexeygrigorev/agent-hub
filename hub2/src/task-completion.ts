@@ -188,8 +188,9 @@ export function stripCompletion<T>(value: T): T {
 
 /** The contract appended to a controlled session's prompt. `budget` is in
  * escaped-JSON bytes so the whole launch spec stays under the Machine limit. */
-export function completionContract(intakeId: string, sessionId: string, criteria: string[], budget: number): string {
-  const head = `Hub intake ${intakeId}, Hub session ${sessionId}. Process exit is not task completion: Hub marks this task finished only from your completion record, and a session that exits without one is treated as unfinished.\n`;
+export function completionContract(intakeId: string, sessionId: string, criteria: string[], budget: number, acRevision = 1): string {
+  const head = `Hub intake ${intakeId}, Hub session ${sessionId} (ac_revision ${acRevision}). Process exit is not task completion: Hub marks this task finished only from your completion record, and a session that exits without one is treated as unfinished.\n`
+    + `Required: read the full live intake (full task text, acceptance criteria, ac_revision, and notes) via \`hub intake show ${intakeId}\` at startup, and re-check \`hub intake show ${intakeId}\` for AC amendments before calling \`hub sessions finish\`.\n`;
   const tail = `When every criterion is met with proof, before you exit send the explicit session-finished event:\n`
     + `  hub sessions finish ${sessionId} --intake-task-id ${intakeId} --key finished-${sessionId} --file <file>\n`
     + `with <file> containing {"kind":"session_finished","session_id":"${sessionId}","summary":"<what was delivered>","acceptance":[{"status":"met","proof":"<commit, PR, CI, deploy or live evidence>"}]} and exactly one acceptance entry per criterion, in order. This tells Hub to start independent acceptance verification as soon as the native session ends. For code work, first merge the PR to main with green checks on its exact head and record it: hub intake merge-check ${intakeId} --pr <PR URL>.\n`
@@ -230,11 +231,31 @@ export function verificationPrompt(intakeId: string, verifierSessionId: string, 
   return clip(head+checks+tail,PROMPT_LIMIT);
 }
 
+/** Clip a prompt to fit the Machine launch frame, pointing at the live intake when clipped. */
+export function fitPromptToLaunchBudget(prompt: string, launchWithoutPrompt: unknown, intakeId: string, acRevision = 1): string {
+  const baseEmpty = bytes(JSON.stringify({ ...(launchWithoutPrompt as object), prompt: '' }));
+  const totalBudget = Math.max(0, LAUNCH_SPEC_LIMIT - LAUNCH_MARGIN - baseEmpty);
+  if (jsonBytes(prompt) <= totalBudget) return prompt;
+  const notice = `[Brief exceeds launch frame; full task text, acceptance criteria (ac_revision ${acRevision}), and notes are on live intake ${intakeId}. Required: run \`hub intake show ${intakeId}\` before starting work.]\n\n`;
+  const previewBudget = Math.max(64, totalBudget - jsonBytes(notice));
+  return notice + clip(prompt, previewBudget, jsonBytes, `… [truncated; see \`hub intake show ${intakeId}\`]`);
+}
+
 /** Attach the contract to the prompt within the launch budget. */
-export function promptWithContract(prompt: string, launchWithoutPrompt: unknown, intakeId: string, sessionId: string, criteria: string[]): string {
-  const base = bytes(JSON.stringify({ ...(launchWithoutPrompt as object), prompt }));
-  const budget = Math.min(6000, LAUNCH_SPEC_LIMIT - LAUNCH_MARGIN - base);
-  return prompt + completionContract(intakeId, sessionId, criteria, budget);
+export function promptWithContract(prompt: string, launchWithoutPrompt: unknown, intakeId: string, sessionId: string, criteria: string[], acRevision = 1): string {
+  if (bytes(prompt) <= PROMPT_LIMIT) {
+    const base = bytes(JSON.stringify({ ...(launchWithoutPrompt as object), prompt }));
+    const budget = Math.min(6000, LAUNCH_SPEC_LIMIT - LAUNCH_MARGIN - base);
+    return prompt + completionContract(intakeId, sessionId, criteria, budget, acRevision);
+  }
+  const baseEmpty = bytes(JSON.stringify({ ...(launchWithoutPrompt as object), prompt: '' }));
+  const totalBudget = Math.max(0, LAUNCH_SPEC_LIMIT - LAUNCH_MARGIN - baseEmpty);
+  const contractBudget = Math.min(4500, Math.max(2400, Math.floor(totalBudget * 0.45)));
+  const contract = completionContract(intakeId, sessionId, criteria, contractBudget, acRevision);
+  const remainingForPrompt = Math.max(256, totalBudget - jsonBytes(contract));
+  const notice = `[Brief exceeds launch frame; full task text, acceptance criteria (ac_revision ${acRevision}), and notes are on live intake ${intakeId}. Required: run \`hub intake show ${intakeId}\` before starting work.]\n\n`;
+  const previewBudget = Math.max(64, remainingForPrompt - jsonBytes(notice));
+  return notice + clip(prompt, previewBudget, jsonBytes, `… [truncated; see \`hub intake show ${intakeId}\`]`) + contract;
 }
 
 /** The task prompt without Hub-added contract or continuation preamble. */

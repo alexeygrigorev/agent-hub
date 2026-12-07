@@ -2033,3 +2033,68 @@ test('an unpinned task still repicks after repeated crashes and records no pin',
     for(const s of sagas(f,id))assert.equal(JSON.parse(s.routing_json).model_pin,undefined);
   }finally{f.close();}
 });
+
+test('running intake can be amended with provenance, increments ac_revision, and gates stale session_finished',async()=>{
+  const f=fixture([muse,candidates[0]]);
+  try{
+    const id=await createIntake(f,'amend-running');
+    assert.equal((await start(f,id,'s1')).status,201);
+    const {session_id:sid}=await run(f,id);
+    // Destructive PATCH still returns 409 intake_active with amend guidance.
+    const patch=await f.call('/api/intakes/'+id,'PATCH',{key:'p1',acceptance_criteria:['Replaced']});
+    assert.equal(patch.status,409);
+    assert.equal((await patch.json()).error,'intake_active');
+    // Append-only amend succeeds on running intake with provenance.
+    const amend=await f.call('/api/intakes/'+id+'/amend','POST',{
+      key:'am1',
+      acceptance_criteria:['AC2 (t4308u): Verify amended criterion'],
+      note:'Added mid-run by requester',
+      ask_id:'t4308u',
+      reason:'follow-up ask',
+    });
+    assert.equal(amend.status,200);
+    const amendBody=await amend.json() as any;
+    assert.equal(amendBody.ac_revision,2);
+    assert.equal(amendBody.intake.ac_revision,2);
+    assert.deepEqual(amendBody.intake.acceptance_criteria,['Feature works for the requester','PR merged with green CI (t1a)','AC2 (t4308u): Verify amended criterion']);
+    assert.equal(amendBody.intake.ac_amendments.length,1);
+    assert.equal(amendBody.intake.ac_amendments[0].provenance.ask_id,'t4308u');
+    // Stale session_finished with only 2 acceptance entries is rejected with 409 acceptance_criteria_amended.
+    const worker={kind:'agent' as const,id:'session:'+sid,scopes:['intake:read','intake:append'],resource_id:id};
+    const stale=await f.call('/api/intakes/'+id+'/finished','POST',{
+      key:'fin-stale',kind:'session_finished',session_id:sid,summary:'done',
+      acceptance:[{status:'met',proof:'ac1'},{status:'met',proof:'ac2'}],
+    },worker);
+    assert.equal(stale.status,409);
+    assert.equal((await stale.json()).error,'acceptance_criteria_amended');
+    // Worker cannot amend its own intake.
+    const workerAmend=await f.call('/api/intakes/'+id+'/amend','POST',{key:'wam1',note:'sneaky'},worker);
+    assert.equal(workerAmend.status,403);
+    // Updated session_finished with all 3 acceptance entries succeeds.
+    const ok=await f.call('/api/intakes/'+id+'/finished','POST',{
+      key:'fin-ok',kind:'session_finished',session_id:sid,summary:'done all',
+      acceptance:[{status:'met',proof:'ac1'},{status:'met',proof:'ac2'},{status:'met',proof:'ac3'}],
+    },worker);
+    assert.equal(ok.status,201);
+  }finally{f.close();}
+});
+
+test('briefs over 8 KiB are accepted on intake create and start, pointing at live intake within launch limit',async()=>{
+  const f=fixture([muse,candidates[0]]);
+  try{
+    const longText='Detailed requirement:\n'+'x'.repeat(12_000);
+    const op={kind:'operator' as const,id:'op-1',scopes:['operator:admin']};
+    const created=await f.call('/api/intakes?project=org/completion','POST',{
+      key:'long-intake',title:'Long brief test',text:longText,acceptance_criteria:['AC1: read live intake'],
+    },op);
+    assert.equal(created.status,201);
+    const id=(await created.json() as any).intake.id;
+    const started=await start(f,id,'long-start');
+    assert.equal(started.status,201);
+    const launchRaw=sagas(f,id)[0].launch_spec_json;
+    assert(new TextEncoder().encode(launchRaw).byteLength<=12_000,'launch_spec_json must fit within LAUNCH_SPEC_LIMIT');
+    const launch=JSON.parse(launchRaw);
+    assert(launch.prompt.includes('hub intake show '+id),'pointer brief must direct session to hub intake show');
+    assert(launch.prompt.includes('hub sessions finish'),'completion contract must be preserved');
+  }finally{f.close();}
+});
