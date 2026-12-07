@@ -384,6 +384,11 @@ test('CLI priority names make an intake urgent on create and update (hub intake 
     const bad = await f.call('/api/intakes?project=org/urgent', 'POST', { key: 'prio-bad', title: 'Urgent fix', text: 'Urgent fix text.', acceptance_criteria: AC, priority: 'asap' });
     assert.equal(bad.status, 400);
     assert.equal((await json(bad)).error, 'invalid_priority');
+    const worker = { id: 'session:prio-worker', kind: 'agent', resource_id: plain, scopes: ['intake:read', 'intake:append', 'intake:create', 'worker_project:org/urgent'] };
+    const escalated = await f.call('/api/intakes?project=org/urgent', 'POST', { key: 'prio-worker-high', title: 'Urgent fix', text: 'Urgent fix text.', acceptance_criteria: AC, priority: 'high' }, worker);
+    assert.equal(escalated.status, 403);
+    const normal = await f.call('/api/intakes?project=org/urgent', 'POST', { key: 'prio-worker-normal', title: 'Urgent fix', text: 'Urgent fix text.', acceptance_criteria: AC, priority: 'normal' }, worker);
+    assert.equal(normal.status, 201, await normal.clone().text());
     // review purpose normally gets 1800 s; the high-priority intake gets the full 2 h.
     const started = await f.call('/api/intakes/' + high + '/start', 'POST', { key: 'prio-start', workspace: '/srv/work/feature', prompt: 'Urgent fix prompt.', purpose: 'review' });
     assert.ok(started.status < 300, String(started.status));
