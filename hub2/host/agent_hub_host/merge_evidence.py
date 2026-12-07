@@ -3,8 +3,8 @@
 Hub never shells out to git or gh. This command runs locally and posts even a
 failed observation so the Hub can keep the task open and explain the gap. The
 default branch (``main``, ``master`` or a custom name) is resolved from the
-local ``git remote HEAD`` first, then the PR base, then live ``ls-remote``
-probes, never assumed.
+local ``git remote HEAD`` and refs first, then live ``ls-remote`` probes,
+with the PR base as a last resort, never assumed.
 """
 from __future__ import annotations
 
