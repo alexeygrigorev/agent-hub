@@ -142,14 +142,19 @@ def worker_env(env: Mapping[str, str] | None = None, runner: Callable = subproce
     gh = find_gh(source)
     if gh is None:
         raise RuntimeError("host_gh_auth_unavailable")
-    ok, _finding = probe(source, runner, timeout)
-    if not ok:
-        raise RuntimeError("host_gh_auth_unavailable")
-    entries: dict[str, str] = {}
-    for name in TOKEN_VARS:
-        value = source.get(name)
-        if isinstance(value, str) and value and _TOKEN_RE.fullmatch(value):
-            entries[name] = value
+    entries = {name: source[name] for name in token_sources(source)}
+    if not entries:
+        # Check the local login without querying GitHub on the dispatch path.
+        # A GitHub API outage should not block unrelated native workloads.
+        try:
+            result = runner([gh, "auth", "token", "--hostname", "github.com"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL, timeout=timeout, check=False,
+                            env=source)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise RuntimeError("host_gh_auth_unavailable") from None
+        if result.returncode:
+            raise RuntimeError("host_gh_auth_unavailable")
     entries.update(git_helper_entries(gh, source))
     entries["GIT_TERMINAL_PROMPT"] = "0"
     entries["GCM_INTERACTIVE"] = "never"

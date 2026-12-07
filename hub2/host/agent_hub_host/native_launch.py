@@ -343,20 +343,11 @@ def same_workspace(left, right):
     """Compare workspace identity across equivalent OS path spellings: Windows
     can report a temporary directory through its long path and its DOS 8.3
     alias, and both must resolve to the same existing directory for the
-    native identity fence.
-
-    Intake 7051a7c4: Linux reports a deleted cwd with a " (deleted)" suffix.
-    A native whose worktree was removed (sessions 0be0c42d, 41f44e5e) then
-    mismatches forever and the host logs native_identity_mismatch every few
-    seconds without ever reconciling. Strip that kernel suffix before the
-    samefile check so an exited/deleted native is observed as exited instead
-    of looping on mismatch."""
+    native identity fence."""
     if not isinstance(left, str) or not isinstance(right, str):
         return False
-    def strip_deleted(value: str) -> str:
-        return value[:-len(" (deleted)")] if value.endswith(" (deleted)") else value
     try:
-        left_path, right_path = Path(strip_deleted(left)), Path(strip_deleted(right))
+        left_path, right_path = Path(left), Path(right)
         return left_path.is_absolute() and right_path.is_absolute() and left_path.samefile(right_path)
     except (OSError, RuntimeError, ValueError):
         return False

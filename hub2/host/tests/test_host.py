@@ -1914,8 +1914,13 @@ class HostTests(unittest.TestCase):
         for index, error in enumerate([TypeError('PRIVATE /secret/path prompt body'),
                                       RuntimeError('opaque_secret'), Hostile('PRIVATE')]):
             offer=self.offer(session_id='privacy-'+str(index),operation_id='privacy-op-'+str(index))
-            with patch.object(self.bridge.launcher, 'launch', side_effect=error):
+            with patch.object(self.bridge.launcher, 'launch', side_effect=error), \
+                    self.assertLogs("agent_hub_host.agent", level="ERROR") as journal_log:
                 self.assertIsNone(self.bridge.offer(offer,None))
+            log = '\n'.join(journal_log.output)
+            self.assertIn('Traceback (most recent call last):', log)
+            self.assertIn(type(error).__name__, log)
+            self.assertNotIn('PRIVATE', log)
             row=self.journal.db.execute('SELECT payload FROM outbox WHERE key LIKE ?',
                                        ('no-dispatch:'+offer['operation_id']+':%',)).fetchone()
             payload=json.loads(row[0])

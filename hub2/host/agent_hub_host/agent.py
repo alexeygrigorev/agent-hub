@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 import time
 from pathlib import Path
@@ -582,9 +583,21 @@ class Bridge:
         row = json.loads(result.stdout)
         if not isinstance(row, dict) or not isinstance(row.get("id"), str):
             raise RuntimeError("invalid_native_status")
-        if expected and (row["id"] != selector or row.get("tag") != expected["tag"]
-                         or not same_workspace(row.get("workspace"), expected["workspace"])):
-            raise RuntimeError("native_identity_mismatch")
+        if expected:
+            workspace = expected["workspace"]
+            # Linux can retain the exact UUID, tag and path of an exited
+            # native after its checkout is deleted. Stop and finish still
+            # require their existing independent exit-code evidence.
+            exited_identity = (sys.platform == "linux" and isinstance(workspace, str)
+                               and Path(workspace).is_absolute()
+                               and row.get("workspace") in (workspace, workspace + " (deleted)")
+                               and row.get("phase", row.get("state")) == "exited"
+                               and row.get("worker_alive") is False
+                               and row.get("containment_empty") is True
+                               and native_returncode(row.get("exit")) is not None)
+            if (row["id"] != selector or row.get("tag") != expected["tag"]
+                    or not (exited_identity or same_workspace(row.get("workspace"), workspace))):
+                raise RuntimeError("native_identity_mismatch")
         return row
 
     # Intake 4b6f6d3f AC1: on DESKTOP-FP4OP26 the post-start `aplexer status`
@@ -972,7 +985,13 @@ class Bridge:
                     if throttled:
                         raise
                     return None
-                logging.getLogger(__name__).error('Native launch failed session=%s', session)
+                reason, detail = closed_host_failure(error)
+                # Raw exception text can embed native argv, credentials or prompts.
+                logging.getLogger(__name__).error(
+                    'Native launch failed session=%s error_type=%s reason=%s detail=%s\n'
+                    'Traceback (most recent call last):\n%s',
+                    session, type(error).__name__, reason, detail,
+                    ''.join(traceback.format_tb(error.__traceback__)))
                 if current and current['native_dispatch_started']==0:
                     self.settle_undispatched_launch(current, error)
                     if throttled:
@@ -2713,12 +2732,8 @@ class Bridge:
                 logging.getLogger(__name__).info('GitHub auth ready source=%s', github_source)
             else:
                 logging.getLogger(__name__).error(
-                    'ALERT hub2-host: host_gh_auth_unavailable (github): no GH_TOKEN/GITHUB_TOKEN '
-                    'in the daemon environment and `gh auth status` fails; managed starts refuse '
-                    'until the host is provisioned (finding=%s)', github_source)
-                print('ALERT hub2-host: host_gh_auth_unavailable (github): managed starts will '
-                      'refuse until GH_TOKEN/GITHUB_TOKEN is provisioned or `gh auth login` succeeds',
-                      file=sys.stderr, flush=True)
+                    'ALERT hub2-host: GitHub authentication status check failed (finding=%s)',
+                    github_source)
         except Exception:
             logging.getLogger(__name__).warning('GitHub auth bootstrap probe failed')
         with _NATIVE_INVENTORY_START_LOCK:

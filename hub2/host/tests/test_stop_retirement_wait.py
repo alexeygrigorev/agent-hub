@@ -78,6 +78,24 @@ class StopRetirementWaitTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'native_identity_mismatch'):
                     Bridge.lookup(self.bridge,NATIVE,{'tag':self.live['tag'],'workspace':str(self.root)})
 
+    def test_deleted_workspace_requires_exact_qualified_exit(self):
+        workspace = str(self.root / "missing-worktree")
+        expected = {"tag": self.live["tag"], "workspace": workspace}
+        exited = {**self.dead, "workspace": workspace + " (deleted)", "worker_alive": False}
+        with patch("agent_hub_host.agent.sys.platform", "linux"):
+            self.bridge.native.return_value = types.SimpleNamespace(returncode=0, stdout=json.dumps(exited))
+            self.assertEqual(self.bridge.lookup(NATIVE, expected), exited)
+            signalled = {**exited, "workspace": workspace, "exit": {"code": None, "signal": 1}}
+            self.bridge.native.return_value.stdout = json.dumps(signalled)
+            self.assertEqual(self.bridge.lookup(NATIVE, expected), signalled)
+            for change in ({"phase": "running"}, {"worker_alive": True}, {"containment_empty": False},
+                           {"exit": None}, {"tag": "wrong"}, {"id": "wrong"},
+                           {"workspace": workspace + "-other (deleted)"}):
+                with self.subTest(change=change):
+                    self.bridge.native.return_value.stdout = json.dumps({**exited, **change})
+                    with self.assertRaisesRegex(RuntimeError, "native_identity_mismatch"):
+                        self.bridge.lookup(NATIVE, expected)
+
     def test_late_status_evidence_is_refused(self):
         def status(*args, **kwargs):
             self.assertLessEqual(kwargs['timeout'], .25)

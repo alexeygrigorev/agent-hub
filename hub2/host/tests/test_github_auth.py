@@ -117,15 +117,21 @@ class GithubAuthWorkerEnvTests(unittest.TestCase):
         self.assertEqual(entries["GCM_INTERACTIVE"], "never")
 
     def test_helper_appends_without_token(self):
+        def local_credential_only(argv, **kwargs):
+            self.assertEqual(argv, ["/synthetic/gh", "auth", "token", "--hostname", "github.com"])
+            self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+            return subprocess.CompletedProcess(argv, 0)
+
         with mock.patch.object(github_auth, "find_gh", return_value="/synthetic/gh"):
-            entries = github_auth.worker_env({}, runner=ok_runner("/synthetic/gh"))
+            entries = github_auth.worker_env({}, runner=local_credential_only)
         self.assertNotIn("GH_TOKEN", entries)
         self.assertEqual(entries["GIT_CONFIG_COUNT"], "1")
 
     def test_malformed_count_starts_at_zero(self):
         with mock.patch.object(github_auth, "find_gh", return_value="/synthetic/gh"):
             entries = github_auth.worker_env({"GIT_CONFIG_COUNT": "bogus"},
-                                             runner=ok_runner("/synthetic/gh"))
+                                             runner=lambda argv, **_: subprocess.CompletedProcess(argv, 0))
         self.assertEqual(entries["GIT_CONFIG_COUNT"], "1")
 
     def test_refuses_without_identity(self):
@@ -197,21 +203,6 @@ class GithubAuthLaunchGateTests(unittest.TestCase):
         reason, _ = host_agent.closed_host_failure(
             RuntimeError("host_gh_auth_unavailable"), "native_dispatch_not_started")
         self.assertEqual(reason, "host_gh_auth_unavailable")
-
-
-class SameWorkspaceDeletedSuffixTests(unittest.TestCase):
-    def test_intake_7051a7c4_deleted_suffix_matches_live_directory(self):
-        # Sessions 0be0c42d and 41f44e5e looped on native_identity_mismatch:
-        # aplexer reports the native workspace with a kernel " (deleted)"
-        # suffix while the journal holds the live path. The suffix must not
-        # fence the identity when both resolve to the same directory.
-        root = Path(tempfile.mkdtemp(prefix="same-workspace-"))
-        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
-        live = root / "ws"
-        live.mkdir(mode=0o700)
-        self.assertTrue(nl.same_workspace(str(live) + " (deleted)", str(live)))
-        self.assertTrue(nl.same_workspace(str(live), str(live) + " (deleted)"))
-        self.assertFalse(nl.same_workspace(str(live) + " (deleted)", str(root / "other")))
 
 
 class GithubAuthBootstrapTests(unittest.TestCase):
