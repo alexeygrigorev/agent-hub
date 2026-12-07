@@ -2263,13 +2263,14 @@ class Bridge:
         agent-hook events and the attempt's stdout/stderr log writes (headless
         engines stream there, so PTY activity alone stays at launch time)."""
         from .task_output import output_activity_ms
-        values=[activity,(status or {}).get('reported_state_event_ms')]
         try:
-            values.append(output_activity_ms('hub2-'+row['session_id'],row['operation_id'],row['epoch'],row['workspace']))
+            output=output_activity_ms('hub2-'+row['session_id'],row['operation_id'],row['epoch'],row['workspace'])
         except Exception:
-            pass
-        values=[value for value in values if type(value) is int and value>0]
-        return max(values) if values else None
+            output=None
+        # Without a streaming output log silence cannot be proven: report nothing.
+        if type(output) is not int:return None
+        values=[value for value in (activity,(status or {}).get('reported_state_event_ms'),output) if type(value) is int and value>0]
+        return max(values)
     def live_sessions(self):
         rows=self.journal.db.execute("SELECT session_id,operation_id,epoch,native_id,tag,workspace,state,native_dispatch_started FROM launches WHERE state IN ('launching','running','aborting','deadline_stopping') ORDER BY session_id LIMIT 100").fetchall()
         result=[]
@@ -2299,7 +2300,8 @@ class Bridge:
                    'last_activity_at':activity,'exit_code':exit_code,
                    'containment_empty':(status or {}).get('containment_empty') is True}
             progress=self._native_progress(row,status,activity)
-            if progress is not None:entry['progress_at']=progress
+            # Relative age on the host clock: Hub never compares host and hub clocks.
+            if progress is not None:entry['progress_age_ms']=max(0,int(time.time()*1000)-progress)
             result.append(entry)
         return result
 

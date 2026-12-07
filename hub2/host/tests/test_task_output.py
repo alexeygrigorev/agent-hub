@@ -259,6 +259,10 @@ class OutputActivityTest(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.directory = self.root.joinpath(*output.output_parts('hub2-s1', 'op-1:0', 3))
         self.directory.mkdir(parents=True)
+        self.start(['claude', '-p', 'goal', '--output-format', 'stream-json', '--verbose'])
+
+    def start(self, argv):
+        (self.directory / 'START.json').write_text(json.dumps({'argv': argv}))
 
     def test_newest_log_write_is_reported_in_ms(self):
         (self.directory / 'stdout.log').write_text('{}')
@@ -266,6 +270,14 @@ class OutputActivityTest(unittest.TestCase):
         os.utime(self.directory / 'stdout.log', (1000, 1000))
         os.utime(self.directory / 'stderr.log', (2000, 2000))
         self.assertEqual(output.output_activity_ms('hub2-s1', 'op-1:0', 3, str(self.root)), 2_000_000)
+
+    def test_plain_text_launch_proves_nothing(self):
+        (self.directory / 'stdout.log').write_text('')
+        self.start(['claude', '-p', 'goal'])
+        self.assertIsNone(output.output_activity_ms('hub2-s1', 'op-1:0', 3, str(self.root)))
+        for argv in (['codex', 'exec', '--json', 'g'], ['go', 'run', '--format', 'json', 'g'], ['agy', '--output-format', 'stream-json', '-p', 'g']):
+            self.start(argv)
+            self.assertIsInstance(output.output_activity_ms('hub2-s1', 'op-1:0', 3, str(self.root)), int)
 
     def test_missing_foreign_or_linked_output_is_unknown(self):
         self.assertIsNone(output.output_activity_ms('hub2-s1', 'op-1:0', 3, str(self.root)))
@@ -286,5 +298,4 @@ class NativeProgressTest(unittest.TestCase):
         with mock.patch.object(output, 'output_activity_ms', return_value=5_000):
             self.assertEqual(Bridge._native_progress(None, row, {'reported_state_event_ms': 4_000}, 1_000), 5_000)
         with mock.patch.object(output, 'output_activity_ms', return_value=None):
-            self.assertEqual(Bridge._native_progress(None, row, {'reported_state_event_ms': 4_000}, 1_000), 4_000)
-            self.assertIsNone(Bridge._native_progress(None, row, None, None))
+            self.assertIsNone(Bridge._native_progress(None, row, {'reported_state_event_ms': 4_000}, 1_000))

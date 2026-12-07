@@ -95,8 +95,8 @@ async function run(f: F, id: string) {
   assert.equal(started.status, 201);
   return binding;
 }
-async function finish(f: F, binding: any, exit: number, deadline = false, stopRequested = false) {
-  const r = await f.call('/_internal/finish', 'POST', { ...binding, exit_code: exit, native_exit_confirmed: true, ...(stopRequested ? { stop_requested: true } : {}), evidence: { result: 'exit', native_deadline: { exceeded: deadline } } });
+async function finish(f: F, binding: any, exit: number, deadline = false, stopRequested = false, watchdogStop = false) {
+  const r = await f.call('/_internal/finish', 'POST', { ...binding, exit_code: exit, native_exit_confirmed: true, ...(stopRequested ? { stop_requested: true } : {}), ...(watchdogStop ? { watchdog_stop: true } : {}), evidence: { result: 'exit', native_deadline: { exceeded: deadline } } });
   assert.equal(r.status, 200);
 }
 async function setPriority(f: F, id: string, priority: number) {
@@ -325,5 +325,22 @@ test('launch_expired_unconfirmed on a working session: no watchdog stop while it
     // Its late verified exit is still accepted.
     await finish(f, binding, 0);
     assert.equal(intakeRow(f, id).session_id, binding.session_id);
+  } finally { f.close(); }
+});
+
+test('a watchdog stop whose reply ProjectDO never saw is still typed silent_no_progress from the machine finish', async () => {
+  const f = fixture();
+  f.machine.progressReply = { error: 'lost' };
+  try {
+    const id = await createIntake(f, 'watchdog-lost-reply');
+    await setPriority(f, id, 0);
+    assert.equal((await start(f, id, 'first')).status, 201);
+    const first = await run(f, id);
+    age(f, id, 31 * 60_000);
+    await f.project.alarm();
+    assert.equal(watchdogMarkers(f, id).length, 0);
+    await finish(f, first, 143, false, true, true);
+    assert.equal(completion(f, id).reason, 'silent_no_progress');
+    assert.ok(completion(f, id).continuation);
   } finally { f.close(); }
 });

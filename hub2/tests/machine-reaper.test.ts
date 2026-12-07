@@ -2433,14 +2433,16 @@ test('intake 0852bf19: failing stop on another session never head-of-line blocks
 // native work signal (output log writes, agent hooks) silent for the whole
 // window. PTY last_activity_at stays at launch time for headless engines, so a
 // host without progress_at (older release) never gets a session stopped.
-async function watchdogStop(progressAgoMs:number|null,staleLiveness=false){
+async function watchdogStop(progressAgoMs:number|null,staleLiveness=false,pendingStop=false){
  const f=fixture(),session='watchdog-'+String(progressAgoMs)+(staleLiveness?'-stale':''),native='11111111-2222-4333-8444-555555555555';
  const epoch=await startClaimed(f,session,native),now=Date.now();
  assert.equal((await f.call('/api/heartbeat','POST',{labels:[],engines:['codex'],capabilities:['headless'],native_sessions:[{
   session_id:session,native_id:native,phase:'running',last_activity_at:now-3*60*60_000,exit_code:null,containment_empty:false,
-  ...(progressAgoMs===null?{}:{progress_at:now-progressAgoMs}),
+  ...(progressAgoMs===null?{}:{progress_age_ms:progressAgoMs}),
  }]})).status,200);
  if(staleLiveness)f.database.prepare('UPDATE machine_liveness SET observed_at=? WHERE singleton=1').run(now-LIVE_SNAPSHOT_TTL_MS-1);
+ if(pendingStop)f.database.prepare(`INSERT INTO session_commands(id,session_id,machine_id,epoch,request_key,request_digest,kind,text,state,result_json,created_at,updated_at)
+  VALUES('operator-stop',?,'h1',?,'operator','digest','stop',NULL,'pending','{}',?,?)`).run(session,epoch,now,now);
  f.clearCache();
  const r=await f.call('/_internal/progress-stop','POST',{session_id:session,epoch,attempt_operation_id:'op-'+session});
  assert.equal(r.status,200);
@@ -2465,4 +2467,10 @@ test('progress watchdog never stops on a legacy host without progress reports or
  assert.equal(legacy.result.stopped,false);assert.equal(legacy.result.reason,'activity_unknown');assert.equal(legacy.stops.length,0);
  const stale=await watchdogStop(31*60_000,true);
  assert.equal(stale.result.stopped,false);assert.equal(stale.result.reason,'host_liveness_stale');assert.equal(stale.stops.length,0);
+});
+
+test('progress watchdog does not claim an operator stop that is already pending',async()=>{
+ const {result,stops}=await watchdogStop(31*60_000,false,true);
+ assert.equal(result.stopped,false);assert.equal(result.outcome,'already_pending');
+ assert.deepEqual(stops.map(row=>row.request_key),['operator']);
 });
