@@ -64,27 +64,40 @@ def output_activity_ms(task_id, operation_id, epoch, workspace):
         return None
 
 
-# CPU the workload cgroup must use since the last mark to count as work
-# (intake 85929613): an idle Node/Python engine uses far less in 30 min, a
-# running test suite, build or CI poll loop far more.
-CPU_PROGRESS_USEC = 10_000_000
-
-
-def cgroup_cpu_usec(cgroup, root='/sys/fs/cgroup'):
-    """Total CPU usage (usec) of a cgroup v2 path such as the native
-    workload scope; None when unknown."""
+def newest_process_start_ms(cgroup, root='/sys/fs/cgroup', proc='/proc'):
+    """Start time (epoch ms) of the youngest live process in a cgroup v2 path
+    such as the native workload scope (all nested cgroups included); None
+    when unknown. A tool call the engine runs (tests, build, `gh run watch`,
+    `sleep`) is a process spawned after the engine streamed its tool_use, so
+    a process younger than the last output write means an open tool call
+    (intake 85929613), however little CPU it uses."""
     if not isinstance(cgroup, str) or not cgroup.startswith('/') or '..' in cgroup.split('/'):
         return None
     path = cgroup if cgroup.startswith(root + '/') else root + cgroup
     try:
-        with open(os.path.join(path, 'cpu.stat'), encoding='ascii') as handle:
-            for line in handle:
-                key, _, value = line.partition(' ')
-                if key == 'usage_usec':
-                    return int(value)
-    except (OSError, ValueError):
+        ticks = os.sysconf('SC_CLK_TCK')
+        with open(os.path.join(proc, 'stat'), encoding='ascii') as handle:
+            boot = next(int(line.split()[1]) for line in handle if line.startswith('btime '))
+        pids = []
+        for directory, _, files in os.walk(path, followlinks=False):
+            if 'cgroup.procs' in files:
+                with open(os.path.join(directory, 'cgroup.procs'), encoding='ascii') as handle:
+                    pids.extend(int(line) for line in handle if line.strip())
+        newest = None
+        for pid in pids:
+            try:
+                with open(os.path.join(proc, str(pid), 'stat'), encoding='ascii', errors='replace') as handle:
+                    fields = handle.read().rsplit(')', 1)[1].split()
+            except OSError:
+                continue
+            # fields[0] is state (field 3); starttime is field 22.
+            if fields[0] in ('Z', 'X'):
+                continue
+            started = boot * 1000 + int(fields[19]) * 1000 // ticks
+            newest = started if newest is None else max(newest, started)
+        return newest
+    except (OSError, ValueError, StopIteration):
         return None
-    return None
 
 
 def _dirfd_supported():

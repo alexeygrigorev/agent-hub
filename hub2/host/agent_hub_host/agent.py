@@ -537,6 +537,11 @@ def native_control_step(diagnostic, stage, operation, *args, **kwargs):
         raise
 
 
+# A tool process may start up to this long before the log mtime of the
+# tool_use line that announced it (mtime granularity, buffered writes).
+TOOL_START_SLACK_MS=5_000
+
+
 class Bridge:
     admission_backpressure_seconds = ADMISSION_BACKPRESSURE_SECONDS
 
@@ -2269,25 +2274,16 @@ class Bridge:
             output=None
         # Without a streaming output log silence cannot be proven: report nothing.
         if type(output) is not int:return None
-        # A long tool call (test suite, build, CI wait) writes nothing to the
-        # stream until it ends: CPU used by the workload cgroup is work too.
-        # Unreadable CPU accounting means silence cannot be proven either.
-        from .task_output import cgroup_cpu_usec
-        cpu=cgroup_cpu_usec((status or {}).get('containment_cgroup') or (status or {}).get('workload_cgroup'))
-        if cpu is None:return None
-        cpu_mark=self._cpu_progress_mark(row['session_id'],cpu)
-        values=[value for value in (activity,(status or {}).get('reported_state_event_ms'),output,cpu_mark) if type(value) is int and value>0]
+        # A long tool call (test suite, build, CI wait, sleep) writes nothing
+        # to the stream until it ends: a workload process started after the
+        # last output write is an open tool call, i.e. work in progress now.
+        # Unreadable process accounting means silence cannot be proven.
+        from .task_output import newest_process_start_ms
+        youngest=newest_process_start_ms((status or {}).get('containment_cgroup') or (status or {}).get('workload_cgroup'))
+        if youngest is None:return None
+        open_tool=int(time.time()*1000) if youngest+TOOL_START_SLACK_MS>=output else None
+        values=[value for value in (activity,(status or {}).get('reported_state_event_ms'),output,open_tool) if type(value) is int and value>0]
         return max(values,default=None)
-    def _cpu_progress_mark(self,session_id,usage_usec,now_ms=None):
-        """Last time the workload burned CPU_PROGRESS_USEC since the previous
-        mark; an idle or SIGSTOPped engine stays below it."""
-        from .task_output import CPU_PROGRESS_USEC
-        now_ms=int(time.time()*1000) if now_ms is None else now_ms
-        marks=self.__dict__.setdefault('_cpu_marks',{})
-        base=marks.get(session_id)
-        if base is None or usage_usec<base[0] or usage_usec-base[0]>=CPU_PROGRESS_USEC:
-            marks[session_id]=(usage_usec,now_ms);return now_ms
-        return base[1]
     def live_sessions(self):
         rows=self.journal.db.execute("SELECT session_id,operation_id,epoch,native_id,tag,workspace,state,native_dispatch_started FROM launches WHERE state IN ('launching','running','aborting','deadline_stopping') ORDER BY session_id LIMIT 100").fetchall()
         result=[]
