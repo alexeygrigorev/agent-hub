@@ -370,12 +370,26 @@ class NativeProgressTest(unittest.TestCase):
         out.mkdir(parents=True)
         check = lambda: output.open_stream_tool_call('hub2-s1', 'op-1:0', 3, str(base))
         self.assertIsNone(check())
+        start = lambda engine, argv: (out / 'START.json').write_text(json.dumps({'engine': engine, 'argv': argv}))
+        claude = ['x', '-p', '--output-format', 'stream-json']
+        start('claude', claude)
+        self.assertIsNone(check())  # no stdout yet
         use = lambda i: json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': i, 'name': 'Bash'}]}})
         result = lambda i: json.dumps({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': i}]}})
         (out / 'stdout.log').write_text('partial-line}\n' + use('a') + '\n' + use('b') + '\n' + result('b') + '\n')
         self.assertIs(check(), True)   # parallel call a still running after b answered
         (out / 'stdout.log').write_text(use('a') + '\n' + result('a') + '\n' + result('older') + '\n')
         self.assertIs(check(), False)
+        # Formats we do not parse are unknown (opencode reports a tool only once finished).
+        start('opencode', ['x', '--format', 'json'])
+        self.assertIsNone(check())
+        start('claude', ['x', '-p'])
+        self.assertIsNone(check())
+        # Oversized logs are unknown, not tail-guessed.
+        start('claude', claude)
+        with mock.patch.object(output, 'OPEN_TOOL_MAX_BYTES', 10):
+            self.assertIsNone(check())
+        start('codex', ['x', 'exec', '--json'])
         (out / 'stdout.log').write_text(json.dumps({'type': 'item.started', 'item': {'id': 'item_1'}}) + '\n')
         self.assertIs(check(), True)
         (out / 'stdout.log').write_text(json.dumps({'type': 'item.started', 'item': {'id': 'item_1'}}) + '\n'
