@@ -28,22 +28,25 @@ def default_branch(repository: str, runner: Callable = subprocess.run,
     """Resolve the repository's default branch (e.g. main, master, or a custom name).
 
     Order: GitHub repository metadata (the registry equivalent for any repo
-    the caller's ``gh`` can read) → the PR's base ref → a readable
-    ``branches/main`` or ``branches/master`` → ``'main'``. The final fallback
-    keeps old callers working; the observation then records which branch it
-    could not determine so Hub fails closed instead of checking the wrong one.
+    the caller's ``gh`` can read) → a readable ``branches/main`` or
+    ``branches/master`` → the PR's base ref → ``'main'``. The PR base is only
+    a last resort: trusting it before the live probes would make the gate
+    tautological (``base_ref == default_branch`` by construction) for work
+    merged to a non-default branch. The final fallback keeps old callers
+    working; the observation then records which branch it could not determine
+    so Hub fails closed instead of checking the wrong one.
     """
     repo = _gh(runner, ['api', f'repos/{repository}'])
     if isinstance(repo, dict):
         name = repo.get('default_branch')
         if isinstance(name, str) and BRANCH.fullmatch(name):
             return name, None
-    if isinstance(pr_base, str) and BRANCH.fullmatch(pr_base):
-        return pr_base, None
     for candidate in ('main', 'master'):
         branch = _gh(runner, ['api', f'repos/{repository}/branches/{candidate}'])
         if isinstance(branch, dict):
             return candidate, None
+    if isinstance(pr_base, str) and BRANCH.fullmatch(pr_base):
+        return pr_base, None
     return 'main', f'default branch of {repository} could not be determined'
 
 

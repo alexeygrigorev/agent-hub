@@ -105,8 +105,8 @@ the Worker. The installed `hub` CLI speaks the Hub2 shape:
 
 - `hub intake merge-check <id> [--pr URL|N] [--dry-run]` reads the PR, the
   exact-head check runs and statuses, the repository's resolved default branch
-  (from GitHub repo metadata, falling back to the PR base and then `main`/`master`
-  probes) and the compare API through `gh`
+  (from GitHub repo metadata, then live `main`/`master` probes, then the PR base
+  as a last resort) and the compare API through `gh`
   (no local checkout), records `{kind:"merge_gate",...,default_branch,...}` on the intake and
   prints the resulting merge state. The gate requires the PR base to equal the
   resolved default (`main`/`master` for legacy evidence without it). Without `--pr` it uses the newest PR of the

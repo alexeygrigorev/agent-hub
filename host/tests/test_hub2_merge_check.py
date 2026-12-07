@@ -101,7 +101,11 @@ class CollectTests(unittest.TestCase):
 
     def test_default_branch_resolution_order(self):
         self.assertEqual(hme.default_branch(REPO, FakeGh(default_branch='master')), ('master', None))
-        self.assertEqual(hme.default_branch(REPO, FakeGh(repo_default=False), pr_base='staging'), ('staging', None))
+        # The PR base is a last resort: live probes beat it.
+        probing = FakeGh(default_branch='other', repo_default=False)
+        self.assertEqual(hme.default_branch(REPO, probing, pr_base='staging'), ('staging', None))
+        self.assertEqual([c[-1] for c in probing.calls if '/branches/' in c[-1]],
+                         [f'repos/{REPO}/branches/main', f'repos/{REPO}/branches/master'])
     def test_merged_pr_without_any_ci_is_recorded_as_none_never_success(self):
         e = hme.collect(REPO, PR, runner=FakeGh(runs=()), now=NOW)
         self.assertEqual((e['checks_state'], e['checks_total']), ('none', 0))
