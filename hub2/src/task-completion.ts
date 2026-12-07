@@ -40,6 +40,12 @@ export const urgentContinuationLimit = (reason: string, priority: unknown): numb
  * after the full 2 h deadline. Hub treats this long with zero appends as no
  * progress: recover immediately with a switched route. */
 export const SILENT_NO_PROGRESS_MS = 30 * 60_000;
+/** A running session stopped by the progress watchdog (no appends, no other
+ * session events and no native activity for SILENT_NO_PROGRESS_MS). */
+export const NO_PROGRESS_REASON = 'silent_no_progress';
+/** How often a running session past the silent window is re-checked while it
+ * keeps showing native activity. */
+export const WATCHDOG_RECHECK_MS = 5 * 60_000;
 /** Reasons that must never be retried on the same engine/host/model: the route
  * just died with a hard deadline kill (exit 124) or produced no output, or the
  * native process never confirmed (launch_expired_unconfirmed). */
@@ -49,6 +55,7 @@ export const SWITCH_ROUTE_REASONS: ReadonlySet<string> = new Set([
   DEADLINE_REASON,
   NATIVE_EXIT_124_REASON,
   LAUNCH_EXPIRED_UNCONFIRMED_REASON,
+  NO_PROGRESS_REASON,
 ]);
 /** True when a recovery must switch engine/model/host instead of re-pinning the
  * route that just died. Deadline/exit-124/launch-expired ends always switch,
@@ -63,10 +70,18 @@ export function shouldSwitchRoute(reason: string, silentNoOutput: boolean): bool
   return reason === 'exit_without_completion_claim' || reason.startsWith('session_');
 }
 /** True when a still-running session shows no progress and should be recovered
- * early instead of waiting for the hard deadline. Callers pass intake appends
- * since start and millis since the attempt started. */
+ * early instead of waiting for the hard deadline. Callers pass the session's
+ * progress events (appends, evidence, wake heartbeats) inside the last
+ * SILENT_NO_PROGRESS_MS and millis since the attempt started. */
 export function shouldEarlyRecover(appendsSinceStart: number, elapsedMs: number): boolean {
   return appendsSinceStart === 0 && elapsedMs >= SILENT_NO_PROGRESS_MS;
+}
+/** Native-side half of the watchdog: the host must have reported activity
+ * (output, heartbeats, git commands all move it) and that activity must be
+ * older than the silent window. Unknown activity never stops a session. */
+export function nativeSilent(lastActivityAt: unknown, now: number): boolean {
+  return typeof lastActivityAt === 'number' && Number.isSafeInteger(lastActivityAt)
+    && now - lastActivityAt >= SILENT_NO_PROGRESS_MS;
 }
 /** Consecutive Hub retries of a failed intake whose sessions carry no
  * completion contract (operator shells and legacy attempts). Controlled

@@ -32,7 +32,8 @@ function fixture(routes = candidates) {
   const directory = mkdtempSync(join(parent, 'urgent-deadline-')), file = join(directory, 'project.sqlite');
   const controlSql = new NodeSqlStorage(join(directory, 'control.sqlite'));
   let control: ControlDO, sql: NodeSqlStorage, project: ProjectDO;
-  const reservations: any[] = [], mail: any[] = [];
+  const reservations: any[] = [], mail: any[] = [], progressStops: any[] = [];
+  const machine = { progressReply: { stopped: true, outcome: 'stop_requested', last_activity_at: Date.now() - 40 * 60_000 } as any };
   const namespace = (handle: (id: string, request: Request) => Promise<Response>) => ({idFromName: (id: string) => id,
     get: (id: string) => ({fetch: (input: string | Request, init?: RequestInit) => handle(id, input instanceof Request ? input : new Request(input, init))})});
   const env: any = {
@@ -46,6 +47,7 @@ function fixture(routes = candidates) {
       const path = new URL(r.url).pathname;
       if (path === '/_internal/routing') return Response.json({ machine_id: id, connected: true, engines: ['codex', 'claude', 'go'], capabilities: ['headless', 'interactive'], unhealthy_engines: [] });
       const body = await r.json() as any;
+      if (path === '/_internal/progress-stop') { progressStops.push(body); return Response.json(machine.progressReply); }
       if (path === '/_internal/reserve') { reservations.push(body); return Response.json({ state: 'staged', epoch: body.attempt + 1 }); }
       return Response.json({ state: 'offered' });
     }),
@@ -65,7 +67,7 @@ function fixture(routes = candidates) {
   const call = (path: string, method = 'GET', body?: unknown, actor: object = admin, headers: Record<string, string> = {}) =>
     project.fetch(new Request('https://project.test' + path, { method, headers: { 'Content-Type': 'application/json', 'x-hub2-actor': JSON.stringify(actor), ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }));
   const db = () => (project as any).db;
-  return { call, reservations, mail, db, get project() { return project; }, reopen() { sql.close(); open(); }, close() { sql.close(); controlSql.close(); rmSync(directory, { recursive: true }); } };
+  return { call, reservations, mail, progressStops, machine, db, get project() { return project; }, reopen() { sql.close(); open(); }, close() { sql.close(); controlSql.close(); rmSync(directory, { recursive: true }); } };
 }
 type F = ReturnType<typeof fixture>;
 const json = async (r: Response) => await r.json() as any;
@@ -93,8 +95,8 @@ async function run(f: F, id: string) {
   assert.equal(started.status, 201);
   return binding;
 }
-async function finish(f: F, binding: any, exit: number, deadline = false) {
-  const r = await f.call('/_internal/finish', 'POST', { ...binding, exit_code: exit, native_exit_confirmed: true, evidence: { result: 'exit', native_deadline: { exceeded: deadline } } });
+async function finish(f: F, binding: any, exit: number, deadline = false, stopRequested = false) {
+  const r = await f.call('/_internal/finish', 'POST', { ...binding, exit_code: exit, native_exit_confirmed: true, ...(stopRequested ? { stop_requested: true } : {}), evidence: { result: 'exit', native_deadline: { exceeded: deadline } } });
   assert.equal(r.status, 200);
 }
 async function setPriority(f: F, id: string, priority: number) {
@@ -213,5 +215,115 @@ test('recovery exhaustion on an urgent intake alerts dev@ immediately', async ()
     assert.equal(alerts[0].body.recipient, 'dev@dtcdev.click');
     const view = await json(await f.call('/api/intakes/' + id));
     assert.equal(view.task.owner, 'dev@dtcdev.click');
+  } finally { f.close(); }
+});
+
+// Progress watchdog (intake 85929613, AC2/AC4/AC5): a running session silent for
+// SILENT_NO_PROGRESS_MS is recovered early on a switched route in the same
+// checkout; a session that makes progress is never stopped.
+const age = (f: F, id: string, ms: number, where = "event_key LIKE 'started:%'") =>
+  f.db().run(`UPDATE intake_events SET at=at-? WHERE task_id=? AND ${where}`, ms, id);
+const watchdogMarkers = (f: F, id: string) => events(f, id).filter(e => e.kind === 'session_no_progress_stop');
+
+test('watchdog recovers a silent running urgent session early with a switched route in the same checkout', async () => {
+  const f = fixture();
+  try {
+    const id = await createIntake(f, 'watchdog-silent');
+    await setPriority(f, id, 0);
+    assert.equal((await start(f, id, 'first')).status, 201);
+    const first = await run(f, id);
+    // Before the silent window nothing is checked.
+    await f.project.alarm();
+    assert.equal(f.progressStops.length, 0);
+    // The session pushed a commit and noted it, then went silent for 31 min.
+    assert.equal((await workerAppend(f, id, { key: 'pushed', note: 'pushed commit abc1234 to branch fix/urgent' })).status, 201);
+    age(f, id, 31 * 60_000);
+    age(f, id, 31 * 60_000, "kind='worker_append'");
+    await f.project.alarm();
+    assert.equal(f.progressStops.length, 1);
+    assert.equal(f.progressStops[0].session_id, first.session_id);
+    assert.equal(watchdogMarkers(f, id).length, 1);
+    // The second alarm does not re-request the stop.
+    await f.project.alarm();
+    assert.equal(f.progressStops.length, 1);
+    // Host executes the Hub stop: the end is Hub's own early recovery.
+    await finish(f, first, 143, false, true);
+    assert.equal(completion(f, id).reason, 'silent_no_progress');
+    assert.ok(completion(f, id).continuation, 'watchdog stop is continuable, unlike an operator stop');
+    await f.project.alarm();
+    const all = sagas(f, id);
+    assert.equal(all.length, 2);
+    const firstPolicy = JSON.parse(all[0].routing_json).policy_id as string;
+    assert.ok((JSON.parse(all[1].routing_json).exclude_policy_ids ?? []).includes(firstPolicy), 'silent route is excluded');
+    // AC4: the successor reuses the checkout and carries the pushed work.
+    const before = JSON.parse(all[0].launch_spec_json), after = JSON.parse(all[1].launch_spec_json);
+    assert.equal(after.workspace, before.workspace);
+    assert.match(after.prompt, /abc1234/);
+    assert.match(after.prompt, new RegExp(first.session_id));
+    assert.equal(after.timeout_seconds, 7200);
+  } finally { f.close(); }
+});
+
+test('watchdog never stops a session that keeps appending progress', async () => {
+  const f = fixture();
+  try {
+    const id = await createIntake(f, 'watchdog-progress');
+    await setPriority(f, id, 0);
+    assert.equal((await start(f, id, 'first')).status, 201);
+    await run(f, id);
+    age(f, id, 90 * 60_000);
+    assert.equal((await workerAppend(f, id, { key: 'recent', note: 'still working' })).status, 201);
+    await f.project.alarm();
+    assert.equal(f.progressStops.length, 0);
+    assert.equal(watchdogMarkers(f, id).length, 0);
+    assert.equal(sagas(f, id).length, 1);
+  } finally { f.close(); }
+});
+
+test('watchdog keeps a session the host reports as natively active; a later operator stop stays an operator stop', async () => {
+  const f = fixture();
+  f.machine.progressReply = { stopped: false, reason: 'recent_activity', last_activity_at: Date.now() };
+  try {
+    const id = await createIntake(f, 'watchdog-native-active');
+    await setPriority(f, id, 0);
+    assert.equal((await start(f, id, 'first')).status, 201);
+    const first = await run(f, id);
+    age(f, id, 45 * 60_000);
+    await f.project.alarm();
+    assert.equal(f.progressStops.length, 1);
+    assert.equal(watchdogMarkers(f, id).length, 0);
+    // Recheck is throttled, not every alarm.
+    await f.project.alarm();
+    assert.equal(f.progressStops.length, 1);
+    await finish(f, first, 143, false, true);
+    assert.equal(completion(f, id).reason, 'stop_requested');
+    assert.equal(completion(f, id).continuation, undefined);
+  } finally { f.close(); }
+});
+
+test('launch_expired_unconfirmed on a working session: no watchdog stop while it reports progress, deadline-free completion', async () => {
+  const f = fixture();
+  try {
+    const id = await createIntake(f, 'watchdog-expired-working');
+    await setPriority(f, id, 0);
+    assert.equal((await start(f, id, 'first')).status, 201);
+    const saga = sagas(f, id)[0];
+    const binding = await run(f, id);
+    const receipt = await f.call('/_internal/finish-dead-letter', 'POST', {
+      operation_id: saga.operation_id, attempt_operation_id: saga.attempt_operation_id,
+      session_id: saga.session_id, intake_id: id, machine_id: saga.machine_id, epoch: saga.epoch ?? 0,
+      kind: 'launch_expired_unconfirmed', reason: 'deadline_expired_native_absent', status: 0, recipient: 'dev@dtcdev.click',
+    });
+    assert.equal(receipt.status, 200);
+    // The session keeps working past the old 2 h limit, appending progress.
+    age(f, id, 150 * 60_000);
+    assert.equal((await workerAppend(f, id, { key: 'late-progress', note: 'still fixing' })).status, 201);
+    await f.project.alarm();
+    assert.equal(f.progressStops.length, 0);
+    assert.equal(sagas(f, id).length, 1);
+    assert.equal(intakeRow(f, id).status, 'running');
+    // Its late verified exit is still accepted.
+    await finish(f, binding, 0);
+    assert.equal(intakeRow(f, id).session_id, binding.session_id);
   } finally { f.close(); }
 });

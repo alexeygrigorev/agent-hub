@@ -247,3 +247,44 @@ class TaskOutputTest(unittest.TestCase):
         self.directory.chmod(0o700)
         (self.root/'.local').chmod(0o777)
         with self.assertRaisesRegex(RuntimeError,'private_path_required'):self.retained()
+
+
+class OutputActivityTest(unittest.TestCase):
+    """Progress watchdog signal (intake 85929613): newest stdout/stderr write of the attempt."""
+    def setUp(self):
+        base = Path(__file__).resolve().parents[3] / '.local' / 'tmp'
+        base.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir=base)
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.directory = self.root.joinpath(*output.output_parts('hub2-s1', 'op-1:0', 3))
+        self.directory.mkdir(parents=True)
+
+    def test_newest_log_write_is_reported_in_ms(self):
+        (self.directory / 'stdout.log').write_text('{}')
+        (self.directory / 'stderr.log').write_text('')
+        os.utime(self.directory / 'stdout.log', (1000, 1000))
+        os.utime(self.directory / 'stderr.log', (2000, 2000))
+        self.assertEqual(output.output_activity_ms('hub2-s1', 'op-1:0', 3, str(self.root)), 2_000_000)
+
+    def test_missing_foreign_or_linked_output_is_unknown(self):
+        self.assertIsNone(output.output_activity_ms('hub2-s1', 'op-1:0', 3, str(self.root)))
+        self.assertIsNone(output.output_activity_ms('hub2-s1', 'op-1:0', 4, str(self.root)))
+        self.assertIsNone(output.output_activity_ms('bad/id', 'op-1:0', 3, str(self.root)))
+        self.assertIsNone(output.output_activity_ms('hub2-s1', 'op-1:0', 3, str(self.root / 'missing')))
+        target = self.root / 'elsewhere.log'
+        target.write_text('x')
+        if hasattr(os, 'symlink'):
+            os.symlink(target, self.directory / 'stdout.log')
+            self.assertIsNone(output.output_activity_ms('hub2-s1', 'op-1:0', 3, str(self.root)))
+
+
+class NativeProgressTest(unittest.TestCase):
+    def test_progress_is_newest_of_pty_hooks_and_output_log(self):
+        from agent_hub_host.agent import Bridge
+        row = {'session_id': 's1', 'operation_id': 'op-1:0', 'epoch': 3, 'workspace': '/nonexistent'}
+        with mock.patch.object(output, 'output_activity_ms', return_value=5_000):
+            self.assertEqual(Bridge._native_progress(None, row, {'reported_state_event_ms': 4_000}, 1_000), 5_000)
+        with mock.patch.object(output, 'output_activity_ms', return_value=None):
+            self.assertEqual(Bridge._native_progress(None, row, {'reported_state_event_ms': 4_000}, 1_000), 4_000)
+            self.assertIsNone(Bridge._native_progress(None, row, None, None))

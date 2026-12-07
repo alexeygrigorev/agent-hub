@@ -2258,6 +2258,18 @@ class Bridge:
                 )
             except Exception:
                 logging.getLogger(__name__).exception("Failed to ack engine update job_id=%s", job_id)
+    def _native_progress(self,row,status,activity):
+        """Newest real work signal for the Hub progress watchdog: PTY activity,
+        agent-hook events and the attempt's stdout/stderr log writes (headless
+        engines stream there, so PTY activity alone stays at launch time)."""
+        from .task_output import output_activity_ms
+        values=[activity,(status or {}).get('reported_state_event_ms')]
+        try:
+            values.append(output_activity_ms('hub2-'+row['session_id'],row['operation_id'],row['epoch'],row['workspace']))
+        except Exception:
+            pass
+        values=[value for value in values if type(value) is int and value>0]
+        return max(values) if values else None
     def live_sessions(self):
         rows=self.journal.db.execute("SELECT session_id,operation_id,epoch,native_id,tag,workspace,state,native_dispatch_started FROM launches WHERE state IN ('launching','running','aborting','deadline_stopping') ORDER BY session_id LIMIT 100").fetchall()
         result=[]
@@ -2283,9 +2295,12 @@ class Bridge:
             activity=(status or {}).get('last_activity_ms',(status or {}).get('updated_at_ms',(status or {}).get('created_at_ms')))
             if type(activity) is not int:activity=None
             exit_code=native_returncode((status or {}).get('exit') or {}) if phase=='exited' else None
-            result.append({'session_id':row['session_id'],'native_id':native_id,'phase':phase,
-                           'last_activity_at':activity,'exit_code':exit_code,
-                           'containment_empty':(status or {}).get('containment_empty') is True})
+            entry={'session_id':row['session_id'],'native_id':native_id,'phase':phase,
+                   'last_activity_at':activity,'exit_code':exit_code,
+                   'containment_empty':(status or {}).get('containment_empty') is True}
+            progress=self._native_progress(row,status,activity)
+            if progress is not None:entry['progress_at']=progress
+            result.append(entry)
         return result
 
     def resolve_launch_native(self,row, *, timeout=None):

@@ -23,7 +23,7 @@ import { nativeReturncode } from './native-exit';
 import { HOST_INVENTORY_LOST_MS } from './session-liveness';
 import { PROJECT_WORK_SCHEMA, ProjectWork, type ProjectWorkHooks } from './project-work';
 import {
-  BLOCKED_WAIT_MS, COMPLETION_ACTOR, ENGINE_PREFLIGHT_FAILURES, isFastStartRefusal, RETRY_ACTOR, VERIFICATION_ACTOR, DEVELOPER_ALERT_RECIPIENT, HARD_BLOCKERS, DEADLINE_REASON, OOM_REASON, MAX_DEADLINE_CONTINUATIONS, continuationLimit, urgentContinuationLimit, isUrgentPriority, shouldSwitchRoute, shouldEarlyRecover, SILENT_NO_PROGRESS_MS, LAUNCH_EXPIRED_UNCONFIRMED_REASON, NATIVE_EXIT_124_REASON, MAX_AUTO_CONTINUATIONS, MAX_AUTO_RETRIES, MAX_CONTINUATION_TRIES, MAX_DELIVERY_TRIES, MAX_RETRY_START_TRIES, MAX_VERIFICATION_ATTEMPTS, MAX_VERIFICATION_START_TRIES,
+  BLOCKED_WAIT_MS, COMPLETION_ACTOR, ENGINE_PREFLIGHT_FAILURES, isFastStartRefusal, RETRY_ACTOR, VERIFICATION_ACTOR, DEVELOPER_ALERT_RECIPIENT, HARD_BLOCKERS, DEADLINE_REASON, OOM_REASON, MAX_DEADLINE_CONTINUATIONS, continuationLimit, urgentContinuationLimit, isUrgentPriority, shouldSwitchRoute, shouldEarlyRecover, SILENT_NO_PROGRESS_MS, NO_PROGRESS_REASON, WATCHDOG_RECHECK_MS, LAUNCH_EXPIRED_UNCONFIRMED_REASON, NATIVE_EXIT_124_REASON, MAX_AUTO_CONTINUATIONS, MAX_AUTO_RETRIES, MAX_CONTINUATION_TRIES, MAX_DELIVERY_TRIES, MAX_RETRY_START_TRIES, MAX_VERIFICATION_ATTEMPTS, MAX_VERIFICATION_START_TRIES,
   LAUNCH_SPEC_LIMIT, basePrompt, completionClaim, continuationBudget, continuationPrompt, deliveryBody, exitCause, promptWithContract, retryDelay, retryPrompt, stripCompletion, taskBlocker, unwrapEvidence, verificationPrompt, verificationVerdict, verdictProblem, verifierNoVerdictCause,
   type CompletionClaim, type CompletionRecord, type ContinuationSnapshot, type TaskBlocker, type VerificationAction, type VerificationVerdict,
 } from './task-completion';
@@ -144,6 +144,9 @@ export class ProjectDO {
   private readonly eventSequences=new Map<string,number>();
   private pendingSequences:Map<string,number>|undefined;
   private routingQueue:Promise<void>=Promise.resolve();
+  /** Progress watchdog: next check time per running attempt (in memory; after a
+   * restart every running attempt is simply re-checked once). */
+  private readonly watchdogNext=new Map<string,number>();
 
   constructor(private readonly ctx: DurableObjectState, env: Hub2Env) {
     const started = performance.now();
@@ -250,6 +253,7 @@ export class ProjectDO {
       }
       await this.runCompletionActions(now);
       await this.runFailedIntakeRetries(now);
+      await this.runProgressWatchdog(now);
     } catch (caught) {
       console.error('[hub2] project alarm failed:', caught);
     } finally {
@@ -1914,7 +1918,11 @@ export class ProjectDO {
     // Typed native cause first: a deadline or memcg-OOM exit is never relabelled
     // as a launch/host failure, whatever else the host's journal recorded.
     const oomKilled=(evidence.native_exit as JsonRecord|undefined)?.oom_killed===true;
-    const typedExit:string|undefined=stopRequested?undefined:deadlineExceeded?DEADLINE_REASON:oomKilled?OOM_REASON:undefined;
+    // A stop the progress watchdog requested is Hub's own early recovery of a
+    // silent session, not an operator stop: it stays continuable and switches route.
+    const watchdogStop=stopRequested&&!launchFailed&&!!this.db.one('SELECT 1 FROM intake_events WHERE task_id=? AND event_key=?',
+      saga.intake_id,`progress-watchdog:${saga.attempt_operation_id}:${saga.epoch}`);
+    const typedExit:string|undefined=watchdogStop?NO_PROGRESS_REASON:stopRequested?undefined:deadlineExceeded?DEADLINE_REASON:oomKilled?OOM_REASON:undefined;
     const finishedStatus = body.exit_code === 0 && !launchFailed && !deadlineExceeded ? 'completed-awaiting-review' : 'failed';
     // The host names an engine that refused to start on its auth/preflight
     // check; recovery must repick instead of retrying that engine (intake 62ccfa1e).
@@ -1965,7 +1973,7 @@ export class ProjectDO {
           const claim=launchFailed?undefined:this.findCompletionClaim(current,saga);
           status=claim?'completed-awaiting-review':'failed';
           completion=this.completionOutcome(current,saga,claim,typedExit??(launchFailed?'launch_failed':stopRequested?'stop_requested'
-            :preflight??(body.exit_code===0?'exit_without_completion_claim':'native_exit_'+String(body.exit_code))),(!launchFailed||typedExit!==undefined)&&!stopRequested,true,now);
+            :preflight??(body.exit_code===0?'exit_without_completion_claim':'native_exit_'+String(body.exit_code))),(!launchFailed||typedExit!==undefined)&&(!stopRequested||watchdogStop),true,now);
         }
       }
       // An uncontrolled failed exit is Hub's own retry candidate: schedule its
@@ -2167,7 +2175,7 @@ export class ProjectDO {
     // Fail loudly (intake 42b42c9b): a session that ended on its own with no completion
     // claim and nothing appended (no note, evidence or blocker) produced no visible work.
     // Typed alert to the developer even when a continuation follows; owner is not changed.
-    const silent=!claim&&(reason==='exit_without_completion_claim'||reason.startsWith('native_exit_')||reason.startsWith('session_')&&reason!=='session_stop_confirmed')&&this.appendsSinceStart(intake,saga).length===0;
+    const silent=!claim&&(reason==='exit_without_completion_claim'||reason===NO_PROGRESS_REASON||reason.startsWith('native_exit_')||reason.startsWith('session_')&&reason!=='session_stop_confirmed')&&this.appendsSinceStart(intake,saga).length===0;
     if(silent&&record.continuation){
       const alert={recipient:DEVELOPER_ALERT_RECIPIENT,kind:'session_ended_no_output',reason,session_id:saga.session_id,machine_id:saga.machine_id,
         detail:'Session ended with containment empty, no completion claim and no appended output.'};
@@ -2839,6 +2847,73 @@ export class ProjectDO {
     const result=await response.json() as {session?:{id?:string}};if(!result.session?.id)throw new Error('scheduled_session_missing');
     return {intake_id:id,session_id:result.session.id};
   }
+  /** Running, Hub-controlled task attempts the progress watchdog may recover.
+   * Interactive, shell, canary, verifier and scheduled sessions are exempt. */
+  private watchdogCandidates():Array<{saga:SagaRow;intake:IntakeRow;startedAt:number}>{
+    const rows=this.db.all<SagaRow>(`SELECT s.* FROM dispatch_sagas s JOIN intakes i ON i.id=s.intake_id AND i.session_id=s.session_id
+      WHERE s.state='running' AND i.status='running' AND i.schedule_id IS NULL ORDER BY s.created_at,s.operation_id LIMIT 50`);
+    const out:Array<{saga:SagaRow;intake:IntakeRow;startedAt:number}>=[];
+    for(const saga of rows){
+      if(!this.completionControlled(saga))continue;
+      const route=(this.parse(saga.routing_json) as JsonRecord|null)??{},launch=(this.parse(saga.launch_spec_json) as JsonRecord|null)??{};
+      if(route.acceptance_verification===true||launch.engine==='shell'||launch.start_canary===true||launch.interactive===true)continue;
+      const intake=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',saga.intake_id);if(!intake)continue;
+      const startedAt=this.db.one<{at:number}>('SELECT at FROM intake_events WHERE task_id=? AND event_key=?',intake.id,`started:${saga.attempt_operation_id}:${saga.epoch}`)?.at;
+      if(startedAt===undefined)continue;
+      out.push({saga,intake,startedAt});
+    }
+    return out;
+  }
+
+  private watchdogNextDeadline():number|undefined{
+    let due:number|undefined;
+    for(const {saga,startedAt} of this.watchdogCandidates()){
+      const at=Math.max(startedAt+SILENT_NO_PROGRESS_MS,this.watchdogNext.get(saga.attempt_operation_id)??0);
+      if(due===undefined||at<due)due=at;
+    }
+    return due;
+  }
+
+  /** Session progress inside the silent window: its own intake events (notes,
+   * evidence, blockers, merge records) and its wake heartbeats. */
+  private recentProgress(intake:IntakeRow,saga:SagaRow,since:number):number{
+    return this.db.one<{n:number}>(`SELECT COUNT(*) AS n FROM intake_events WHERE task_id=? AND at>=?
+      AND (actor_id=? OR (kind IN ('session_wake_updated','session_wake_missed') AND json_extract(body_json,'$.session_id')=?))`,
+      intake.id,since,'session:'+saga.session_id,saga.session_id)?.n??0;
+  }
+
+  /** Progress watchdog (intake 85929613, t4302u): a running session with no
+   * progress for SILENT_NO_PROGRESS_MS is recovered early with a switched route
+   * instead of burning the full native deadline. The machine stops it only when
+   * the host also reports no native activity (output, heartbeats, git) for the
+   * same window, so a working session is never killed. */
+  private async runProgressWatchdog(now:number):Promise<void>{
+    const live=new Set<string>();
+    for(const {saga,intake,startedAt} of this.watchdogCandidates()){
+      live.add(saga.attempt_operation_id);
+      if(now<Math.max(startedAt+SILENT_NO_PROGRESS_MS,this.watchdogNext.get(saga.attempt_operation_id)??0))continue;
+      const markerKey=`progress-watchdog:${saga.attempt_operation_id}:${saga.epoch}`;
+      if(this.db.one('SELECT 1 FROM intake_events WHERE task_id=? AND event_key=?',intake.id,markerKey)){
+        this.watchdogNext.set(saga.attempt_operation_id,now+WATCHDOG_RECHECK_MS);continue;
+      }
+      this.watchdogNext.set(saga.attempt_operation_id,now+WATCHDOG_RECHECK_MS);
+      if(!shouldEarlyRecover(this.recentProgress(intake,saga,now-SILENT_NO_PROGRESS_MS),now-startedAt))continue;
+      let result:JsonRecord={};
+      try{
+        const response=await this.env.MACHINES.get(this.env.MACHINES.idFromName(saga.machine_id)).fetch('https://machine.internal/_internal/progress-stop',{
+          method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({session_id:saga.session_id,epoch:saga.epoch,attempt_operation_id:saga.attempt_operation_id})});
+        result=response.ok?await response.json() as JsonRecord:{};
+      }catch(caught){console.error('[hub2] progress watchdog check failed',saga.session_id,caught instanceof Error?caught.message:'');continue;}
+      if(result.stopped!==true)continue;
+      this.transaction(()=>this.appendEvent(intake.id,markerKey,COMPLETION_ACTOR,'session_no_progress_stop',{
+        session_id:saga.session_id,machine_id:saga.machine_id,reason:NO_PROGRESS_REASON,silent_ms:SILENT_NO_PROGRESS_MS,
+        last_activity_at:result.last_activity_at??null,started_at:startedAt},now));
+      console.error('[hub2] SESSION_NO_PROGRESS_STOP',JSON.stringify({intake_id:intake.id,session_id:saga.session_id,machine_id:saga.machine_id}));
+    }
+    for(const key of this.watchdogNext.keys())if(!live.has(key))this.watchdogNext.delete(key);
+  }
+
   private sagaByAttempt(attempt:string):SagaRow|undefined{
     const split=attempt.lastIndexOf(':');if(split<1)return;
     const row=this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE operation_id=?',attempt.slice(0,split));return row?.attempt_operation_id===attempt?row:undefined;
@@ -2851,6 +2926,7 @@ export class ProjectDO {
       this.work.nextDeadline() ?? undefined,
       this.completionNextDeadline(),
       this.failedRetryNextDeadline(),
+      this.watchdogNextDeadline(),
     ].filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value));
     const due = deadlines.length ? Math.min(...deadlines) : null;
     this.db.alarmOperation();

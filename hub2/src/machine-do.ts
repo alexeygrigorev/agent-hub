@@ -4,7 +4,7 @@ import {MachineNativeCommands,NATIVE_COMMAND_SCHEMA} from './machine-native-comm
 import {boundWorkspace,mergeWorkspaceBinding,WORKSPACE_BINDING_FIELD,WORKSPACE_REPAIR_FIELD,WORKSPACE_RECOVERY_TURN_FIELD} from './workspace-binding';
 import {MachineNativeInventory, NATIVE_INVENTORY_SCHEMA, validNativeAbsenceEvidence, nativeAbsenceObservation, type Meta, type NativeAbsenceEvidence} from './machine-native-inventory';
 import { nativeReturncode } from './native-exit';
-import { ENGINE_PREFLIGHT_FAILURES, isFastStartRefusal } from './task-completion';
+import { ENGINE_PREFLIGHT_FAILURES, isFastStartRefusal, NO_PROGRESS_REASON, nativeSilent } from './task-completion';
 import { normalizeStartPickerEvidence } from './start-picker-evidence';
 import { MeteredDb, initializeSchema, schemaMigrationCeiling } from './db';
 import { SqlReceiptMeter, SQL_PROBE_HEADER, wrapSqlNamespaces } from './sql-receipt';
@@ -450,6 +450,8 @@ export class MachineDO {
   private readonly sqlReceipts: SqlReceiptMeter;
   private readonly env: Hub2Env;
   private readonly constructorMs: number;
+  /** Latest host progress report per session (in memory: refreshed by every heartbeat). */
+  private readonly nativeProgress=new Map<string,{native_id:string|null;progress_at:number;observed_at:number}>();
   private readonly ready:Promise<void>;
   private readonly nativeInventory:MachineNativeInventory;
   private readonly nativeCommands:MachineNativeCommands;
@@ -507,6 +509,7 @@ export class MachineDO {
       if (url.pathname === '/_internal/workspace-preflight' && request.method === 'POST') return await this.workspacePreflight(request);
       if (url.pathname === '/_internal/live-sessions' && request.method === 'GET') return this.liveSessionView();
       if (url.pathname === '/_internal/reap' && request.method === 'POST') return await this.reap(request);
+      if (url.pathname === '/_internal/progress-stop' && request.method === 'POST') return await this.progressStop(request);
       if (url.pathname === '/_internal/shell-grants/revoke' && request.method === 'POST') return await this.revokeShellGrantInternal(request);
       if (url.pathname === '/_metrics' && request.method === 'GET') return json({ counts: this.db.snapshot(), constructor_ms: this.constructorMs });
       if (url.pathname === '/api/connect' && request.method === 'GET') return await this.connect(request);
@@ -694,7 +697,12 @@ export class MachineDO {
     })))return error('invalid_native_session_snapshot',400);
     if(Array.isArray(nativeSessions))this.db.transaction(this.ctx,()=>{
       this.db.run('DELETE FROM native_sessions');
+      this.nativeProgress.clear();
       for(const value of nativeSessions as JsonRecord[]){
+        // Watchdog-capable hosts report the newest real work signal (output
+        // log writes, agent hooks, PTY); older hosts omit it and are never stopped.
+        if(Number.isSafeInteger(value.progress_at)&&Number(value.progress_at)>0&&Number(value.progress_at)<=now+5_000)
+          this.nativeProgress.set(String(value.session_id),{native_id:value.native_id as string|null,progress_at:Number(value.progress_at),observed_at:now});
         this.db.run('INSERT INTO native_sessions(session_id,native_id,phase,last_activity_at,exit_code,containment_empty,observed_at) VALUES(?,?,?,?,?,?,?)',
           value.session_id,value.native_id,value.phase,value.last_activity_at,value.exit_code,Number(value.containment_empty),now);
       }
@@ -2520,6 +2528,36 @@ export class MachineDO {
     const body=await bodyObject(request,4096);
     if(body.dry_run!==undefined&&typeof body.dry_run!=='boolean')return error('invalid_reap_request',400);
     return json(await this.reapInactive(body.dry_run===true));
+  }
+
+  /** Progress watchdog (intake 85929613): ProjectDO saw no appends or session
+   * events for SILENT_NO_PROGRESS_MS. Stop only on fresh host evidence that the
+   * native process itself has been silent just as long; any recent output,
+   * heartbeat or git activity keeps the session, and unknown activity or a
+   * stale host snapshot never stops anything. */
+  private async progressStop(request:Request):Promise<Response>{
+    const body=await bodyObject(request,4096);
+    if(typeof body.session_id!=='string'||!Number.isSafeInteger(body.epoch)||typeof body.attempt_operation_id!=='string')return error('invalid_progress_stop',400);
+    const now=Date.now(),session=this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=?',body.session_id);
+    if(!session||session.epoch!==body.epoch||session.operation_id!==body.attempt_operation_id||session.state!=='running'||!session.native_id)
+      return json({stopped:false,reason:'not_running'});
+    const inventory=this.db.one<{observed_at:number}>('SELECT observed_at FROM machine_liveness WHERE singleton=1');
+    if(!inventory||inventory.observed_at>now+5_000||now-inventory.observed_at>LIVE_SNAPSHOT_TTL_MS)return json({stopped:false,reason:'host_liveness_stale'});
+    const live=this.db.one<{native_id:string|null;phase:string;observed_at:number}>(
+      'SELECT native_id,phase,observed_at FROM native_sessions WHERE session_id=?',session.id);
+    if(!live||live.native_id!==session.native_id||live.phase!=='running'||now-live.observed_at>LIVE_SNAPSHOT_TTL_MS)return json({stopped:false,reason:'native_unobserved'});
+    // PTY last_activity_at stays at launch time for headless engines, so only
+    // the host's progress report (output log writes, agent hooks) can prove silence.
+    const progress=this.nativeProgress.get(session.id);
+    if(!progress||progress.native_id!==session.native_id||now-progress.observed_at>LIVE_SNAPSHOT_TTL_MS)return json({stopped:false,reason:'activity_unknown'});
+    if(!nativeSilent(progress.progress_at,now))return json({stopped:false,reason:'recent_activity',last_activity_at:progress.progress_at});
+    const lastActivity=progress.progress_at;
+    const outcome=await this.enqueueInternalStop(session,`progress-watchdog:${session.id}:${session.epoch}`,NO_PROGRESS_REASON,now);
+    if(outcome==='stop_requested'){
+      await this.notifyPendingCommands(session.machine_id);
+      console.info('[hub2] SESSION_PROGRESS_STOP_REQUESTED',JSON.stringify({session_id:session.id,machine_id:session.machine_id,last_activity_at:lastActivity}));
+    }
+    return json({stopped:outcome==='stop_requested'||outcome==='already_pending'||outcome==='stopped',outcome,last_activity_at:lastActivity});
   }
 
   private async reapInactive(dryRun:boolean):Promise<JsonRecord>{
