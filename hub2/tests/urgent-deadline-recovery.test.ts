@@ -13,7 +13,7 @@ import { MachineDO } from '../src/machine-do';
 import {
   DEADLINE_REASON, LAUNCH_EXPIRED_UNCONFIRMED_REASON, NATIVE_EXIT_124_REASON,
   SILENT_NO_PROGRESS_MS, continuationLimit, urgentContinuationLimit, isUrgentPriority,
-  shouldSwitchRoute, shouldEarlyRecover,
+  shouldSwitchRoute, shouldEarlyRecover, parseIntakePriority,
 } from '../src/task-completion';
 
 const admin = { id: 'human:urgent-owner', kind: 'operator', scopes: ['operator:admin'] };
@@ -360,5 +360,41 @@ test('an intake watchdog marker never turns an operator-first stop into a contin
     await finish(f, first, 143, false, true, false);
     assert.equal(completion(f, id).reason, 'stop_requested');
     assert.equal(completion(f, id).continuation, undefined);
+  } finally { f.close(); }
+});
+
+test('CLI priority names make an intake urgent on create and update (hub intake --priority high)', async () => {
+  const f = fixture();
+  try {
+    assert.equal(parseIntakePriority('urgent'), 0);
+    assert.equal(parseIntakePriority('high'), 1);
+    assert.equal(parseIntakePriority('normal'), 2);
+    assert.equal(parseIntakePriority('low'), 3);
+    assert.equal(parseIntakePriority(1), 1);
+    assert.equal(parseIntakePriority(4), null);
+    assert.equal(parseIntakePriority('HIGH'), null);
+    assert.equal(parseIntakePriority('toString'), null);
+    const plain = await createIntake(f, 'prio-plain');
+    assert.equal(intakeRow(f, plain).priority, 2);
+    const created = await f.call('/api/intakes?project=org/urgent', 'POST', { key: 'prio-high', title: 'Urgent fix', text: 'Urgent fix text.', acceptance_criteria: AC, priority: 'high' });
+    assert.equal(created.status, 201);
+    const high = (await json(created)).intake.id as string;
+    assert.equal(intakeRow(f, high).priority, 1);
+    assert.equal((await json(await f.call('/api/intakes/' + high))).intake.priority, 1);
+    const bad = await f.call('/api/intakes?project=org/urgent', 'POST', { key: 'prio-bad', title: 'Urgent fix', text: 'Urgent fix text.', acceptance_criteria: AC, priority: 'asap' });
+    assert.equal(bad.status, 400);
+    assert.equal((await json(bad)).error, 'invalid_priority');
+    // review purpose normally gets 1800 s; the high-priority intake gets the full 2 h.
+    const started = await f.call('/api/intakes/' + high + '/start', 'POST', { key: 'prio-start', workspace: '/srv/work/feature', prompt: 'Urgent fix prompt.', purpose: 'review' });
+    assert.ok(started.status < 300, String(started.status));
+    assert.equal(JSON.parse(sagas(f, high).at(-1).launch_spec_json).timeout_seconds, 7200);
+    const before = await json(await f.call('/api/intakes/' + plain));
+    const patched = await f.call('/api/intakes/' + plain, 'PATCH', { key: 'prio-urgent-name', expected_updated_at: before.task.control.version, priority: 'urgent' });
+    assert.equal(patched.status, 200);
+    assert.equal(intakeRow(f, plain).priority, 0);
+    const after = await json(await f.call('/api/intakes/' + plain));
+    const invalid = await f.call('/api/intakes/' + plain, 'PATCH', { key: 'prio-invalid', expected_updated_at: after.task.control.version, priority: 'asap' });
+    assert.equal(invalid.status, 400);
+    assert.equal(intakeRow(f, plain).priority, 0);
   } finally { f.close(); }
 });

@@ -32,6 +32,16 @@ export const continuationLimit = (reason: string): number => reason === DEADLINE
  * more attempts with fresh deadlines, not a longer single attempt. */
 export const URGENT_PRIORITY_MAX = 1;
 export const MAX_URGENT_EXTRA_CONTINUATIONS = 2;
+/** Intake priority accepts the CLI names (`hub intake create/update --priority
+ * high`) as well as the stored integers; any other value is invalid (null).
+ * Without the names a `--priority high` intake was stored as normal (2) and
+ * never got the urgent limits or route switching. */
+const PRIORITY_NAMES: Readonly<Record<string, number>> = { urgent: 0, high: 1, normal: 2, low: 3 };
+export const DEFAULT_INTAKE_PRIORITY = 2;
+export const parseIntakePriority = (value: unknown): number | null => {
+  if (Number.isInteger(value)) return Number(value) >= 0 && Number(value) <= 3 ? Number(value) : null;
+  return typeof value === 'string' && Object.hasOwn(PRIORITY_NAMES, value) ? PRIORITY_NAMES[value] : null;
+};
 export const isUrgentPriority = (priority: unknown): boolean =>
   Number.isInteger(priority) && Number(priority) <= URGENT_PRIORITY_MAX;
 export const urgentContinuationLimit = (reason: string, priority: unknown): number =>
