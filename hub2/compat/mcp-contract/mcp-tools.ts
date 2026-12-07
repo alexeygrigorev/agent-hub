@@ -85,6 +85,7 @@ const intakeDescriptions = {
   assign: 'Queue a Hub session; CLI payload requires key, expected_version. Returns placement holds. Empty AC: acceptance_criteria_required. Scope flag is informational and never refuses assign.',
 };
 for (const action of ['continue', 'update', 'append', 'assign'] as const) tool(`intake_${action}`, 'POST', `/api/intake/tasks/{id}${action === 'update' ? '' : '/'}${action === 'append' ? 'events' : action === 'update' ? '' : action}`, intakeDescriptions[action], action === 'update' ? ['intake update', 'intake close'] : [`intake ${action}`]);
+tool('intake_amend', 'POST', '/api/intake/tasks/{id}/amend', 'Append AC or notes with provenance to a running intake.', ['intake amend']);
 tool('worktree_list', 'GET', '/api/intake/tasks/{id}/worktrees', 'Intake worktrees and close_gate.', ['worktree list']);
 tool('worktree_write', 'POST', '/api/intake/tasks/{id}/worktrees/{action}', 'action register {key, worktree: {machine, path, branch?}} | refresh | remove {key, worktree_id?}.', ['worktree register', 'worktree refresh', 'worktree remove']);
 for (const group of ['rules', 'grants']) {
