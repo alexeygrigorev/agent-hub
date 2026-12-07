@@ -41,9 +41,11 @@ class NonblockingLaunchTests(unittest.TestCase):
             bridge.budget_paused_until = bridge.budget_safety_paused_until = 0
             bridge.heartbeat, bridge.reconcile = Mock(), Mock()
             try:
-                with self.assertLogs('agent_hub_host.agent', level='ERROR') as logs:
-                    with self.assertRaises(StopServe):
-                        bridge.serve('machine', [])
+                with patch('agent_hub_host.agent.github_auth.bootstrap_status',
+                           return_value=(True, 'host_login')):
+                    with self.assertLogs('agent_hub_host.agent', level='ERROR') as logs:
+                        with self.assertRaises(StopServe):
+                            bridge.serve('machine', [])
                 self.assertTrue(socket.recv.called, 'poison receipt prevented socket processing')
                 self.assertEqual(delivered, ['good'])
                 self.assertFalse(journal.db.execute('SELECT 1 FROM outbox').fetchone())
