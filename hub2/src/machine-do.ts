@@ -701,8 +701,9 @@ export class MachineDO {
       for(const value of nativeSessions as JsonRecord[]){
         // Watchdog-capable hosts report the newest real work signal (output
         // log writes, agent hooks, PTY); older hosts omit it and are never stopped.
-        if(Number.isSafeInteger(value.progress_at)&&Number(value.progress_at)>0&&Number(value.progress_at)<=now+5_000)
-          this.nativeProgress.set(String(value.session_id),{native_id:value.native_id as string|null,progress_at:Number(value.progress_at),observed_at:now});
+        // The age is host-relative, so host/hub clock skew cannot fake silence.
+        if(Number.isSafeInteger(value.progress_age_ms)&&Number(value.progress_age_ms)>=0)
+          this.nativeProgress.set(String(value.session_id),{native_id:value.native_id as string|null,progress_at:now-Number(value.progress_age_ms),observed_at:now});
         this.db.run('INSERT INTO native_sessions(session_id,native_id,phase,last_activity_at,exit_code,containment_empty,observed_at) VALUES(?,?,?,?,?,?,?)',
           value.session_id,value.native_id,value.phase,value.last_activity_at,value.exit_code,Number(value.containment_empty),now);
       }
@@ -1501,6 +1502,10 @@ export class MachineDO {
       // Freeze it before forwarding; this is never proof of STOP confirmation.
       stop_requested:!!this.db.one(`SELECT id FROM session_commands WHERE session_id=? AND machine_id=? AND epoch=?
         AND kind='stop' LIMIT 1`,row.id,row.machine_id,row.epoch),
+      // The first stop of this epoch came from the progress watchdog: Hub's own
+      // early recovery, independent of whether ProjectDO saw the stop reply.
+      ...(this.db.one<{request_key:string}>(`SELECT request_key FROM session_commands WHERE session_id=? AND machine_id=? AND epoch=?
+        AND kind='stop' ORDER BY created_at,id LIMIT 1`,row.id,row.machine_id,row.epoch)?.request_key?.startsWith('progress-watchdog:')?{watchdog_stop:true}:{}),
       exit_code: Number(body.exit_code), native_exit_confirmed: true, evidence, evidence_digest: evidenceDigest };
     if (lateLost) {
       if (row.evidence_digest !== null) return row.evidence_digest===evidenceDigest
@@ -2557,7 +2562,9 @@ export class MachineDO {
       await this.notifyPendingCommands(session.machine_id);
       console.info('[hub2] SESSION_PROGRESS_STOP_REQUESTED',JSON.stringify({session_id:session.id,machine_id:session.machine_id,last_activity_at:lastActivity}));
     }
-    return json({stopped:outcome==='stop_requested'||outcome==='already_pending'||outcome==='stopped',outcome,last_activity_at:lastActivity});
+    // Only a stop this request queued is the watchdog's: an already pending
+    // operator or deadline stop keeps its own meaning.
+    return json({stopped:outcome==='stop_requested',outcome,last_activity_at:lastActivity});
   }
 
   private async reapInactive(dryRun:boolean):Promise<JsonRecord>{

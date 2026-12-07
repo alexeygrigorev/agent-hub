@@ -26,6 +26,14 @@ def output_parts(task_id, operation_id, epoch):
     return ('.local', 'hub2-output', token)
 
 
+def streaming_argv(argv):
+    """True when the engine argv streams events (claude/agy stream-json, codex/zai --json, go --format json)."""
+    if not isinstance(argv, list) or not all(isinstance(item, str) for item in argv):
+        return False
+    pairs = list(zip(argv, argv[1:]))
+    return '--json' in argv or ('--output-format', 'stream-json') in pairs or ('--format', 'json') in pairs
+
+
 def output_activity_ms(task_id, operation_id, epoch, workspace):
     """Newest stdout/stderr write of the exact launch attempt, in epoch ms.
 
@@ -34,6 +42,14 @@ def output_activity_ms(task_id, operation_id, epoch, workspace):
     followed; any error means unknown (None)."""
     try:
         root = Path(workspace).resolve(strict=True) / Path(*output_parts(task_id, operation_id, epoch))
+        # Only a streaming launch writes while it works; plain `-p` text output
+        # appears once at exit, so its log age proves nothing (unknown).
+        start = root / 'START.json'
+        info = os.lstat(start)
+        if _is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_size > 262144:
+            return None
+        if not streaming_argv(json.loads(start.read_text(encoding='utf-8')).get('argv')):
+            return None
         newest = None
         for name in ('stdout.log', 'stderr.log'):
             try:
