@@ -2433,7 +2433,7 @@ test('intake 0852bf19: failing stop on another session never head-of-line blocks
 // native work signal (output log writes, agent hooks) silent for the whole
 // window. PTY last_activity_at stays at launch time for headless engines, so a
 // host without progress_at (older release) never gets a session stopped.
-async function watchdogStop(progressAgoMs:number|null,staleLiveness=false,pendingStop=false){
+async function watchdogStop(progressAgoMs:number|null,staleLiveness=false,pendingStop:false|true|'acked'|'failed'=false,laterMs=0){
  const f=fixture(),session='watchdog-'+String(progressAgoMs)+(staleLiveness?'-stale':''),native='11111111-2222-4333-8444-555555555555';
  const epoch=await startClaimed(f,session,native),now=Date.now();
  assert.equal((await f.call('/api/heartbeat','POST',{labels:[],engines:['codex'],capabilities:['headless'],native_sessions:[{
@@ -2442,9 +2442,12 @@ async function watchdogStop(progressAgoMs:number|null,staleLiveness=false,pendin
  }]})).status,200);
  if(staleLiveness)f.database.prepare('UPDATE machine_liveness SET observed_at=? WHERE singleton=1').run(now-LIVE_SNAPSHOT_TTL_MS-1);
  if(pendingStop)f.database.prepare(`INSERT INTO session_commands(id,session_id,machine_id,epoch,request_key,request_digest,kind,text,state,result_json,created_at,updated_at)
-  VALUES('operator-stop',?,'h1',?,'operator','digest','stop',NULL,'pending','{}',?,?)`).run(session,epoch,now,now);
+  VALUES('operator-stop',?,'h1',?,'operator','digest','stop',NULL,?,'{}',?,?)`).run(session,epoch,pendingStop===true?'pending':pendingStop,now,now);
  f.clearCache();
- const r=await f.call('/_internal/progress-stop','POST',{session_id:session,epoch,attempt_operation_id:'op-'+session});
+ const realNow=Date.now;
+ if(laterMs)Date.now=()=>realNow()+laterMs;
+ let r:Response;
+ try{r=await f.call('/_internal/progress-stop','POST',{session_id:session,epoch,attempt_operation_id:'op-'+session});}finally{Date.now=realNow;}
  assert.equal(r.status,200);
  const stops=f.database.prepare("SELECT request_key,result_json FROM session_commands WHERE session_id=? AND kind='stop'").all(session) as any[];
  return{result:await r.json() as any,stops};
@@ -2469,8 +2472,16 @@ test('progress watchdog never stops on a legacy host without progress reports or
  assert.equal(stale.result.stopped,false);assert.equal(stale.result.reason,'host_liveness_stale');assert.equal(stale.stops.length,0);
 });
 
-test('progress watchdog does not claim an operator stop that is already pending',async()=>{
- const {result,stops}=await watchdogStop(31*60_000,false,true);
- assert.equal(result.stopped,false);assert.equal(result.outcome,'already_pending');
- assert.deepEqual(stops.map(row=>row.request_key),['operator']);
+test('progress watchdog never adds a stop after an operator stop of the epoch (pending, acked or failed)',async()=>{
+ for(const state of [true,'acked','failed'] as const){
+  const {result,stops}=await watchdogStop(31*60_000,false,state);
+  assert.equal(result.stopped,false);assert.equal(result.reason,'stop_already_requested');
+  assert.deepEqual(stops.map(row=>row.request_key),['operator']);
+ }
+});
+
+test('progress watchdog counts only silence the host observed, not time since its last snapshot',async()=>{
+ // Snapshot said 29 min silent; 80 s later (snapshot still fresh) is not 30 min of observed silence.
+ const {result,stops}=await watchdogStop(29*60_000,false,false,80_000);
+ assert.equal(result.stopped,false);assert.equal(result.reason,'recent_activity');assert.equal(stops.length,0);
 });

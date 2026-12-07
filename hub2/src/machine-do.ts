@@ -2555,7 +2555,13 @@ export class MachineDO {
     // the host's progress report (output log writes, agent hooks) can prove silence.
     const progress=this.nativeProgress.get(session.id);
     if(!progress||progress.native_id!==session.native_id||now-progress.observed_at>LIVE_SNAPSHOT_TTL_MS)return json({stopped:false,reason:'activity_unknown'});
-    if(!nativeSilent(progress.progress_at,now))return json({stopped:false,reason:'recent_activity',last_activity_at:progress.progress_at});
+    // Only silence the host actually observed counts: time since its last
+    // snapshot is unknown, never assumed silent.
+    if(!nativeSilent(progress.progress_at,progress.observed_at))return json({stopped:false,reason:'recent_activity',last_activity_at:progress.progress_at});
+    // Any earlier stop of this epoch (operator, deadline, reaper; pending, acked
+    // or failed) keeps its own meaning: the watchdog never relabels it.
+    if(this.db.one(`SELECT id FROM session_commands WHERE session_id=? AND machine_id=? AND epoch=? AND kind='stop' LIMIT 1`,session.id,session.machine_id,session.epoch))
+      return json({stopped:false,reason:'stop_already_requested'});
     const lastActivity=progress.progress_at;
     const outcome=await this.enqueueInternalStop(session,`progress-watchdog:${session.id}:${session.epoch}`,NO_PROGRESS_REASON,now);
     if(outcome==='stop_requested'){

@@ -246,8 +246,9 @@ test('watchdog recovers a silent running urgent session early with a switched ro
     // The second alarm does not re-request the stop.
     await f.project.alarm();
     assert.equal(f.progressStops.length, 1);
-    // Host executes the Hub stop: the end is Hub's own early recovery.
-    await finish(f, first, 143, false, true);
+    // Host executes the Hub stop; the machine's first-stop check forwards
+    // watchdog_stop, so the end is Hub's own early recovery.
+    await finish(f, first, 143, false, true, true);
     assert.equal(completion(f, id).reason, 'silent_no_progress');
     assert.ok(completion(f, id).continuation, 'watchdog stop is continuable, unlike an operator stop');
     await f.project.alarm();
@@ -342,5 +343,22 @@ test('a watchdog stop whose reply ProjectDO never saw is still typed silent_no_p
     await finish(f, first, 143, false, true, true);
     assert.equal(completion(f, id).reason, 'silent_no_progress');
     assert.ok(completion(f, id).continuation);
+  } finally { f.close(); }
+});
+
+test('an intake watchdog marker never turns an operator-first stop into a continuable watchdog stop', async () => {
+  const f = fixture();
+  try {
+    const id = await createIntake(f, 'watchdog-marker-operator');
+    await setPriority(f, id, 0);
+    assert.equal((await start(f, id, 'first')).status, 201);
+    const first = await run(f, id);
+    age(f, id, 31 * 60_000);
+    await f.project.alarm();
+    assert.equal(watchdogMarkers(f, id).length, 1);
+    // The machine saw an operator stop first and therefore omits watchdog_stop.
+    await finish(f, first, 143, false, true, false);
+    assert.equal(completion(f, id).reason, 'stop_requested');
+    assert.equal(completion(f, id).continuation, undefined);
   } finally { f.close(); }
 });
