@@ -716,7 +716,9 @@ export class ProjectDO {
     const criteria=ensured.criteria;
     if(body.kind==='session_finished'&&typeof body.session_id==='string'&&Array.isArray(body.acceptance)&&body.acceptance.length!==criteria.length){
       const rev=this.acRevision(source);
-      return error('acceptance_criteria_amended',409,`intake has ${criteria.length} acceptance criteria (ac_revision ${rev}), got ${body.acceptance.length}; run \`hub intake show ${intakeId}\` and satisfy all criteria before finishing`);
+      if(rev>1||this.acAmendments(intake.id).length>0){
+        return error('acceptance_criteria_amended',409,`intake has ${criteria.length} acceptance criteria (ac_revision ${rev}), got ${body.acceptance.length}; run \`hub intake show ${intakeId}\` and satisfy all criteria before finishing`);
+      }
     }
     if(body.kind!=='session_finished'||typeof body.session_id!=='string'
       ||!completionClaim(body,body.session_id,criteria.length))return error('invalid_session_finished',400);
