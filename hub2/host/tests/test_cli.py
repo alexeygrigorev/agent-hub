@@ -318,6 +318,28 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(Handler.calls[-1][2]["acceptance_criteria"], ["File AC1", "File AC2 t22u"])
 
+    def test_intake_create_and_update_ui_flags(self):
+        code, _ = self.invoke(
+            "intake", "create", "--project", "canonical-project",
+            "--title", "Research", "--text", "Inspect page", "--no-ui", "--key", "ui-c-1",
+        )
+        self.assertEqual(code, 0)
+        self.assertIs(Handler.calls[-1][2]["ui"], False)
+
+        code, _ = self.invoke(
+            "intake", "update", "task-1", "--project", "canonical-project",
+            "--ui", "--key", "ui-u-1",
+        )
+        self.assertEqual(code, 0)
+        self.assertIs(Handler.calls[-1][2]["ui"], True)
+
+        code, _ = self.invoke(
+            "intake", "update", "task-1", "--project", "canonical-project",
+            "--no-ui", "--key", "ui-u-2",
+        )
+        self.assertEqual(code, 0)
+        self.assertIs(Handler.calls[-1][2]["ui"], False)
+
 
 if __name__ == "__main__":
     unittest.main()

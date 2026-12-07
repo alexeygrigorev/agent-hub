@@ -40,6 +40,33 @@ class IntakeDesignGateCliTests(unittest.TestCase):
             intake.execute(args)
             self.assertFalse(req.call_args[0][2]['ui'])
 
+    def test_update_passes_ui_and_no_ui_flags(self):
+        ap = argparse.ArgumentParser()
+        sub = ap.add_subparsers(dest='cmd')
+        intake.add_commands(sub)
+
+        with mock.patch.object(intake, 'cas_update', return_value={'intake': {'id': '1'}}) as cas:
+            args = ap.parse_args([
+                'intake', 'update', 'abcdef12',
+                '--version', '5',
+                '--ui',
+                '--key', 'k-upd-ui',
+            ])
+            intake.execute(args)
+            self.assertTrue(cas.call_args[0][1]['ui'])
+
+        with mock.patch.object(intake, 'cas_update', return_value={'intake': {'id': '1'}}) as cas:
+            args = ap.parse_args([
+                'intake', 'update', 'abcdef12',
+                '--version', '5',
+                '--no-ui',
+                '--note', 'clear false ui_task',
+                '--key', 'k-upd-no-ui',
+            ])
+            intake.execute(args)
+            self.assertFalse(cas.call_args[0][1]['ui'])
+            self.assertEqual(cas.call_args[0][1]['note'], 'clear false ui_task')
+
     def test_close_passes_changed_files(self):
         ap = argparse.ArgumentParser()
         sub = ap.add_subparsers(dest='cmd')

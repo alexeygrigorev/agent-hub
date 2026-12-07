@@ -9,6 +9,7 @@ import {
   hasDesignAc,
   isUiFilePath,
 } from '../src/design-gate.ts';
+import { readOnlyBrief } from '../src/merge-gate.ts';
 import { ProjectDO } from '../src/project-do.ts';
 
 function makeFixture() {
@@ -346,6 +347,141 @@ test('ProjectDO integration: cancelled UI intake archives cleanly without screen
     });
     assert.equal(cancelled.status, 200, await cancelled.clone().text());
     assert.equal(((await cancelled.json()) as any).intake.status, 'archived');
+  } finally {
+    sql.close();
+  }
+});
+
+test('readOnlyBrief treats negated delivery and research/report-only phrasing as read-only', () => {
+  for (const [title, text, criteria] of [
+    ['Site speed audit', 'Research only, do NOT implement, do NOT open PRs.', ['Deliver report']],
+    ['Analyze /events/past', "Investigate slow queries. Don't implement anything yet.", ['Report findings']],
+    ['CDN check', 'Not implementing changes — report only on CloudFront /static.', ['Summarize metrics']],
+    ['Page speed research', 'Research only: inspect landing page and Tailwind CDN.', ['Write plan']],
+    ['DB study', 'Report only: check EXPLAIN output.', ['Attach findings']],
+  ] as const) {
+    assert.equal(readOnlyBrief(title, text, [...criteria]), true, `expected read-only: ${text}`);
+  }
+  for (const [title, text, criteria] of [
+    ['Cache fix', 'Do not implement X; implement Y and open a PR.', ['Tests pass']],
+    ['Speed fix', 'Implement caching on /events/past.', ['Latency < 100ms']],
+  ] as const) {
+    assert.equal(readOnlyBrief(title, text, [...criteria]), false, `expected code task: ${text}`);
+  }
+});
+
+test('detectUiTask ignores brief_ui_signal and ui_repo for research-only or code_task=false', () => {
+  assert.equal(
+    detectUiTask({
+      project: 'org/website',
+      title: 'Site speed research (B)',
+      text: 'Analyze landing page, templates/index.html, and frontend CSS. Research only, do NOT implement, do NOT open PRs.',
+      acceptance_criteria: ['Report written'],
+    }).ui,
+    false,
+  );
+  assert.equal(
+    detectUiTask({
+      project: 'DataTalksClub/dakit',
+      title: 'Audit dakit bundle',
+      text: 'Check landing page CSS size.',
+      acceptance_criteria: ['Report written'],
+      code_task: false,
+    }).ui,
+    false,
+  );
+});
+
+test('ProjectDO integration: research-only intake mentioning pages and do-not-implement skips Design AC and closes without design/merge evidence', async () => {
+  const { sql, call } = makeFixture();
+  try {
+    const created = await call('/api/intakes?project=org/website', 'POST', {
+      key: 'research-only-create',
+      title: 'Audit landing page and Tailwind Play CDN',
+      text: 'Inspect landing page, templates/index.html, and frontend CSS. Research only, do NOT implement, do NOT open PRs.',
+      acceptance_criteria: ['Report saved to ~/tmp/agent-reports/site-speed/research-B.md'],
+    });
+    assert.equal(created.status, 201, await created.clone().text());
+    const data: any = await created.json();
+    const id = data.intake.id;
+    assert.equal(data.intake.provenance.code_task, false);
+    assert.notEqual(data.intake.provenance.ui_task, true);
+    assert.equal(data.intake.acceptance_criteria.length, 1);
+
+    const closed = await call(`/api/intakes/${id}`, 'POST', {
+      key: 'research-only-close',
+      status: 'done',
+      note: 'Research report completed; no UI or code changed.',
+    });
+    assert.equal(closed.status, 200, await closed.clone().text());
+    assert.equal(((await closed.json()) as any).intake.status, 'archived');
+  } finally {
+    sql.close();
+  }
+});
+
+test('ProjectDO integration: updating code_task=false does not promote heuristic ui_task to ui_flag/ui_explicit, and --no-ui clears it', async () => {
+  const { sql, call } = makeFixture();
+  try {
+    // 1. Created without research-only wording -> heuristic brief_ui_signal fires
+    const created = await call('/api/intakes?project=org/website', 'POST', {
+      key: 'heuristic-ui-create',
+      title: 'Analyze landing page speed',
+      text: 'Inspect landing page and frontend CSS.',
+      acceptance_criteria: ['Report written'],
+    });
+    assert.equal(created.status, 201, await created.clone().text());
+    const initial: any = await created.json();
+    const id = initial.intake.id;
+    assert.equal(initial.intake.provenance.ui_task, true);
+    assert.deepEqual(initial.intake.provenance.ui_reasons, ['brief_ui_signal']);
+    assert.equal(initial.intake.provenance.ui_explicit, undefined);
+
+    // 2. Reclassify with code_task: false -> must clear ui_task and NOT invent ui_flag / ui_explicit
+    const updated = await call(`/api/intakes/${id}`, 'PATCH', {
+      key: 'reclassify-non-code',
+      code_task: false,
+      note: 'Research-only intake',
+    });
+    assert.equal(updated.status, 200, await updated.clone().text());
+    const updatedBody: any = await updated.json();
+    assert.equal(updatedBody.intake.provenance.code_task, false);
+    assert.equal(updatedBody.intake.provenance.ui_task, false);
+    assert.equal(updatedBody.intake.provenance.ui_explicit, undefined);
+    assert.equal(updatedBody.intake.provenance.ui_reasons, undefined);
+
+    // 3. Close without design-review or merge evidence -> succeeds
+    const closed = await call(`/api/intakes/${id}`, 'POST', {
+      key: 'reclassified-close',
+      status: 'done',
+      note: 'Research done.',
+    });
+    assert.equal(closed.status, 200, await closed.clone().text());
+    assert.equal(((await closed.json()) as any).intake.status, 'archived');
+
+    // 4. Separate intake: operator clears heuristic ui_task explicitly with ui: false
+    const created2 = await call('/api/intakes?project=org/website', 'POST', {
+      key: 'heuristic-ui-create-2',
+      title: 'Check dashboard page',
+      text: 'Check dashboard page latency.',
+      acceptance_criteria: ['Done'],
+    });
+    assert.equal(created2.status, 201);
+    const id2 = ((await created2.json()) as any).intake.id;
+    const cleared = await call(`/api/intakes/${id2}`, 'PATCH', {
+      key: 'clear-ui-explicit',
+      ui: false,
+    });
+    assert.equal(cleared.status, 200, await cleared.clone().text());
+    const clearedBody: any = await cleared.json();
+    assert.equal(clearedBody.intake.provenance.ui_explicit, false);
+    assert.equal(clearedBody.intake.provenance.ui_task, false);
+    const closed2 = await call(`/api/intakes/${id2}`, 'POST', {
+      key: 'cleared-close',
+      status: 'done',
+      note: 'Closed after --no-ui.',
+    });
+    assert.equal(closed2.status, 200, await closed2.clone().text());
   } finally {
     sql.close();
   }

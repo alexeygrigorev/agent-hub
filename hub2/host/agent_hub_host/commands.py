@@ -36,6 +36,9 @@ def add_commands(subparsers):
         parser.add_argument("--epoch", type=int)
         for flag in ("json", "all", "stopped-by-human", "interactive", "with-goal", "no-browser", "non-code-task"):
             parser.add_argument("--" + flag, action="store_true")
+        ui_group = parser.add_mutually_exclusive_group()
+        ui_group.add_argument("--ui", dest="ui", action="store_true", default=None)
+        ui_group.add_argument("--no-ui", dest="ui", action="store_false")
     subparsers.add_parser("status")
     subparsers.add_parser("model-policy")
 
@@ -88,6 +91,8 @@ def execute(client, args, config):
                         **({"code_task": False} if args.non_code_task else {}))
             if args.code_task is not None:
                 body["code_task"] = parse_bool(args.code_task)
+            if getattr(args, "ui", None) is not None:
+                body["ui"] = args.ui
             if args.parent is not None:
                 body["parent_intake_id"] = None if args.parent.lower() in {"", "none", "null"} else args.parent
             method = "POST"
@@ -107,6 +112,8 @@ def execute(client, args, config):
                 body["code_task"] = parse_bool(args.code_task)
             elif args.non_code_task:
                 body["code_task"] = False
+            if getattr(args, "ui", None) is not None:
+                body["ui"] = args.ui
         elif action == "merge-check":
             if not identity:
                 raise ValueError("intake required")

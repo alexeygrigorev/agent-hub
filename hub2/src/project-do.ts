@@ -620,7 +620,7 @@ export class ProjectDO {
     const source=(this.parse(intake.source_json) as JsonRecord|null)??{};
     const uiCheck=detectUiTask({
       project:intake.project,title:intake.title,text:intake.text,acceptance_criteria:currentCriteria,
-      ui:typeof source.ui_explicit==='boolean'?source.ui_explicit:source.ui_task===true?true:undefined,
+      ui:typeof source.ui_explicit==='boolean'?source.ui_explicit:undefined,
       code_task:codeTask(source),
       changed_files:[...(changedNorm.paths??[]),...extractChangedFilesFromEvents(designEvents)],
     });
@@ -864,7 +864,7 @@ export class ProjectDO {
         ?(body.acceptance_criteria as string[]).map(v=>v.trim())
         :(Array.isArray(existingCriteria)?existingCriteria.filter((c:unknown):c is string=>typeof c==='string'):[]);
       const designEvents=this.designGateEvents(row.id);
-      const uiExplicit=typeof body.ui==='boolean'?body.ui:(typeof sourceObj.ui_explicit==='boolean'?sourceObj.ui_explicit:(sourceObj.ui_task===true?true:undefined));
+      const uiExplicit=typeof body.ui==='boolean'?body.ui:(typeof sourceObj.ui_explicit==='boolean'?sourceObj.ui_explicit:undefined);
       const uiCheck=detectUiTask({
         project:typeof body.project==='string'?body.project:row.project,
         title:typeof body.title==='string'?body.title.trim():row.title,
@@ -908,8 +908,9 @@ export class ProjectDO {
         const source={...sourceObj},was=codeTask(source);
         if(typeof body.code_task==='boolean')source.code_task=body.code_task;
         if(typeof body.ui==='boolean')source.ui_explicit=body.ui;
-        if(uiCheck.ui||typeof body.ui==='boolean')source.ui_task=uiCheck.ui;
+        if(uiCheck.ui||typeof body.ui==='boolean'||uiCheck.ui!==Boolean(sourceObj.ui_task))source.ui_task=uiCheck.ui;
         if(uiCheck.reasons.length)source.ui_reasons=uiCheck.reasons;
+        else delete source.ui_reasons;
         if(body.model_constraints!==undefined){
           if(body.model_constraints===null)delete source.model_constraints;
           else source.model_constraints=body.model_constraints;

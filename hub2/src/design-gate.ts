@@ -3,6 +3,8 @@
  * or brief signals; idempotently ensures the canonical Design AC; and refuses close
  * without substantive design-review evidence (screenshots or a desktop+mobile review note). */
 
+import { readOnlyBrief } from './merge-gate';
+
 export const DESIGN_AC_CANONICAL =
   'Design review (dakit): before coding, plan the layout (one primary action, minimal clutter, dakit tokens/components); self-review desktop + mobile (360px) screenshots before push; attach desktop and mobile screenshots and a design-review note (or APPROVED designer review) before close.';
 
@@ -128,14 +130,16 @@ export function detectUiTask(input: UiDetectionInput): UiDetectionResult {
     return { ui: uiExplicitPaths.length > 0, reasons };
   }
 
-  if (isUiRepo(input.project)) {
+  const isReadOnly = input.code_task === false || readOnlyBrief(input.title, input.text, input.acceptance_criteria);
+
+  if (!isReadOnly && isUiRepo(input.project)) {
     reasons.push(`ui_repo:${input.project}`);
   }
 
   const corpus = [input.title, input.text, ...input.acceptance_criteria].join('\n');
   const negated = BRIEF_NEGATION_RE.test(corpus);
 
-  if (!negated && input.code_task !== false) {
+  if (!negated && !isReadOnly) {
     const textPaths = extractUiPathsFromText(corpus);
     if (textPaths.length > 0) {
       reasons.push(`brief_ui_paths:${textPaths.slice(0, 3).join(',')}`);
