@@ -537,11 +537,6 @@ def native_control_step(diagnostic, stage, operation, *args, **kwargs):
         raise
 
 
-# A tool process may start up to this long before the log mtime of the
-# tool_use line that announced it (mtime granularity, buffered writes).
-TOOL_START_SLACK_MS=5_000
-
-
 class Bridge:
     admission_backpressure_seconds = ADMISSION_BACKPRESSURE_SECONDS
 
@@ -2274,15 +2269,17 @@ class Bridge:
             output=None
         # Without a streaming output log silence cannot be proven: report nothing.
         if type(output) is not int:return None
-        # A long tool call (test suite, build, CI wait, sleep) writes nothing
-        # to the stream until it ends: a workload process started after the
-        # last output write is an open tool call, i.e. work in progress now.
-        # Unreadable process accounting means silence cannot be proven.
-        from .task_output import newest_process_start_ms
-        youngest=newest_process_start_ms((status or {}).get('containment_cgroup') or (status or {}).get('workload_cgroup'))
-        if youngest is None:return None
-        open_tool=int(time.time()*1000) if youngest+TOOL_START_SLACK_MS>=output else None
-        values=[value for value in (activity,(status or {}).get('reported_state_event_ms'),output,open_tool) if type(value) is int and value>0]
+        # A long tool call (test suite, build, CI wait, sleep, MCP call) writes
+        # nothing to the stream until it ends: an unanswered tool call in the
+        # stream or a process the engine spawned after launch (an open,
+        # parallel or background tool) is work now. Unknown means silence
+        # cannot be proven, so nothing is reported.
+        from .task_output import open_stream_tool_call, spawned_tool_process
+        tool_open=open_stream_tool_call('hub2-'+row['session_id'],row['operation_id'],row['epoch'],row['workspace'])
+        spawned=spawned_tool_process((status or {}).get('containment_cgroup') or (status or {}).get('workload_cgroup'))
+        if tool_open is None or spawned is None:return None
+        busy=int(time.time()*1000) if tool_open or spawned else None
+        values=[value for value in (activity,(status or {}).get('reported_state_event_ms'),output,busy) if type(value) is int and value>0]
         return max(values,default=None)
     def live_sessions(self):
         rows=self.journal.db.execute("SELECT session_id,operation_id,epoch,native_id,tag,workspace,state,native_dispatch_started FROM launches WHERE state IN ('launching','running','aborting','deadline_stopping') ORDER BY session_id LIMIT 100").fetchall()
