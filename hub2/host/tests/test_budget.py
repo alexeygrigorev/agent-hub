@@ -65,7 +65,9 @@ class BudgetTests(unittest.TestCase):
         bridge.budget_paused_until=int(time.time()*1000)+60000
         bridge.budget_safety_paused_until=bridge.budget_paused_until
         bridge.reconcile=Mock();bridge.heartbeat=Mock()
-        with patch('agent_hub_host.agent.time.sleep',side_effect=KeyboardInterrupt):
+        with patch('agent_hub_host.agent.time.sleep',side_effect=KeyboardInterrupt), patch(
+                'agent_hub_host.agent.github_auth.bootstrap_status',
+                return_value=(True, 'host_login')):
             with self.assertRaises(KeyboardInterrupt):bridge.serve('machine-1',[])
         bridge.reconcile.assert_called_once();bridge.client.socket.assert_not_called()
         bridge.journal.flush.assert_not_called();bridge.heartbeat.assert_not_called()

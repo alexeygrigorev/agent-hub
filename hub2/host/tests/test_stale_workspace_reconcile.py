@@ -92,7 +92,9 @@ class StaleWorkspaceReconcileTests(unittest.TestCase):
             with patch("agent_hub_host.agent.time.monotonic", side_effect=lambda: next(ticks)), patch(
                     "agent_hub_host.agent.threading.Thread") as thread, patch(
                     "agent_hub_host.agent.time.sleep",
-                    side_effect=AssertionError("unexpected daemon reconnect")):
+                    side_effect=AssertionError("unexpected daemon reconnect")), patch(
+                    "agent_hub_host.agent.github_auth.bootstrap_status",
+                    return_value=(True, "host_login")):
                 with self.assertLogs("agent_hub_host.agent", level="WARNING") as captured:
                     with self.assertRaises(_StopServe):
                         bridge.serve("machine-1", ["headless"])
@@ -158,7 +160,9 @@ class StaleWorkspaceReconcileTests(unittest.TestCase):
 
             with patch("agent_hub_host.agent.threading.Thread") as thread, patch(
                     "agent_hub_host.agent.time.sleep",
-                    side_effect=AssertionError("unexpected daemon reconnect")):
+                    side_effect=AssertionError("unexpected daemon reconnect")), patch(
+                    "agent_hub_host.agent.github_auth.bootstrap_status",
+                    return_value=(True, "host_login")):
                 with self.assertLogs("agent_hub_host.agent", level="WARNING") as captured:
                     with self.assertRaises(_StopServe):
                         bridge.serve("machine-1", ["headless"])
