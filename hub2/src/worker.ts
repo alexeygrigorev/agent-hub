@@ -233,10 +233,10 @@ const router = {
         path === '/api/schedules' ||
         /^\/api\/schedules\/[^/]+(?:\/(?:pause|resume|cancel|occurrences))?$/.test(path) ||
         path === '/api/intakes' ||
-        /^\/api\/intakes\/[^/]+(?:\/(?:start|history|append|events|context|audit|depend|links|artifacts|finished|merge-evidence|merge-state|reevaluate|stats|promote))?$/.test(path) ||
+        /^\/api\/intakes\/[^/]+(?:\/(?:start|history|append|amend|events|context|audit|depend|links|artifacts|finished|merge-evidence|merge-state|reevaluate|stats|promote))?$/.test(path) ||
         /^\/api\/intakes\/[^/]+\/artifacts\/[^/]+$/.test(path) ||
         path === '/api/intake/tasks' ||
-        /^\/api\/intake\/tasks\/[^/]+(?:\/(?:start|history|append|events|context|audit|depend|links|artifacts|finished|merge-evidence|merge-state|reevaluate|stats|promote))?$/.test(path) ||
+        /^\/api\/intake\/tasks\/[^/]+(?:\/(?:start|history|append|amend|events|context|audit|depend|links|artifacts|finished|merge-evidence|merge-state|reevaluate|stats|promote))?$/.test(path) ||
         /^\/api\/intake\/tasks\/[^/]+\/artifacts\/[^/]+$/.test(path);
       if (projectPath) {
         const url = requestUrl(request);
@@ -776,7 +776,7 @@ const SCRATCH_PROJECT = 'hub/scratch';
 async function startSession(request: Request, env: Hub2Env, actor: Actor): Promise<Response> {
   let body: JsonRecord;
   try {
-    const parsed = JSON.parse(await boundedText(request, 32_768));
+    const parsed = JSON.parse(await boundedText(request, 65_536));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return error('invalid_json_object', 400);
     body = parsed as JsonRecord;
   } catch (caught) {

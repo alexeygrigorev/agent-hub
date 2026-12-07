@@ -24,7 +24,7 @@ import { HOST_INVENTORY_LOST_MS } from './session-liveness';
 import { PROJECT_WORK_SCHEMA, ProjectWork, type ProjectWorkHooks } from './project-work';
 import {
   BLOCKED_WAIT_MS, COMPLETION_ACTOR, ENGINE_PREFLIGHT_FAILURES, isFastStartRefusal, RETRY_ACTOR, VERIFICATION_ACTOR, DEVELOPER_ALERT_RECIPIENT, HARD_BLOCKERS, DEADLINE_REASON, OOM_REASON, MAX_DEADLINE_CONTINUATIONS, continuationLimit, urgentContinuationLimit, isUrgentPriority, shouldSwitchRoute, shouldEarlyRecover, SILENT_NO_PROGRESS_MS, LAUNCH_EXPIRED_UNCONFIRMED_REASON, NATIVE_EXIT_124_REASON, MAX_AUTO_CONTINUATIONS, MAX_AUTO_RETRIES, MAX_CONTINUATION_TRIES, MAX_DELIVERY_TRIES, MAX_RETRY_START_TRIES, MAX_VERIFICATION_ATTEMPTS, MAX_VERIFICATION_START_TRIES,
-  LAUNCH_SPEC_LIMIT, basePrompt, completionClaim, continuationBudget, continuationPrompt, deliveryBody, exitCause, promptWithContract, retryDelay, retryPrompt, stripCompletion, taskBlocker, unwrapEvidence, verificationPrompt, verificationVerdict, verdictProblem, verifierNoVerdictCause,
+  LAUNCH_SPEC_LIMIT, basePrompt, completionClaim, continuationBudget, continuationPrompt, deliveryBody, exitCause, fitPromptToLaunchBudget, promptWithContract, retryDelay, retryPrompt, stripCompletion, taskBlocker, unwrapEvidence, verificationPrompt, verificationVerdict, verdictProblem, verifierNoVerdictCause,
   type CompletionClaim, type CompletionRecord, type ContinuationSnapshot, type TaskBlocker, type VerificationAction, type VerificationVerdict,
 } from './task-completion';
 import type { Actor, Hub2Env, JsonRecord } from './types';
@@ -210,13 +210,14 @@ export class ProjectDO {
         ?? error('method_not_allowed', 405, `${request.method} is not supported on /${relation[2]}`);
       const prerequisites = url.pathname.match(/^\/_internal\/prerequisites\/([^/]+)$/);
       if (prerequisites && request.method === 'GET') return this.relations.internalPrerequisites(decodeURIComponent(prerequisites[1]));
-      const match = url.pathname.match(/^\/api\/intakes\/([^/]+)(?:\/(start|history|append|events|context|audit|discard|finished|merge-evidence|merge-state|reevaluate|stats|promote))?$/);
+      const match = url.pathname.match(/^\/api\/intakes\/([^/]+)(?:\/(start|history|append|amend|events|context|audit|discard|finished|merge-evidence|merge-state|reevaluate|stats|promote))?$/);
       if (!match) return error('not_found', 404);
       const intakeId = this.resolveIntakeRef(actorFrom(request), decodeURIComponent(match[1]));
       if (match[2] === 'start' && request.method === 'POST') return await this.startIntake(request, intakeId);
       if (match[2] === 'discard' && request.method === 'POST') return await this.discardUnused(request, intakeId);
       if (match[2] === 'history' && request.method === 'GET') return this.history(request, intakeId);
       if(match[2]==='append'&&request.method==='POST')return await this.appendIntake(request,intakeId);
+      if(match[2]==='amend'&&request.method==='POST')return await this.amendIntake(request,intakeId);
       if(match[2]==='finished'&&request.method==='POST')return await this.sessionFinished(request,intakeId);
       if(match[2]==='merge-evidence'&&request.method==='POST')return await this.mergeEvidence(request,intakeId);
       if(match[2]==='merge-state'&&request.method==='GET')return this.mergeState(request,intakeId);
@@ -264,7 +265,7 @@ export class ProjectDO {
     if (!this.canCreateIntake(actor, project)) {
       return forbiddenScope('intake:write', `grant intake:write with project:${project} (or worker intake:create with worker_project:${project}) or operator:admin`);
     }
-    const body = await bodyObject(request, 16_384);
+    const body = await bodyObject(request, 65_536);
     normalizeCriteria(body);
     if(body.model_constraints!==undefined){
       if(!hasScope(actor,'operator:admin'))return error('forbidden',403,'only an operator can set model constraints');
@@ -279,7 +280,7 @@ export class ProjectDO {
     if (body.parent_intake_id !== undefined && body.parent_intake_id !== null && (typeof body.parent_intake_id !== 'string' || !body.parent_intake_id.trim())) return error('invalid_parent_intake_id', 400);
     if (typeof body.parent_intake_id === 'string' && body.parent_intake_id.trim().length < 6) return error('prefix_too_short', 400, 'parent_intake_id prefix must be at least 6 characters');
     if (typeof body.title !== 'string' || body.title.trim().length < 1 || body.title.length > 240) return error('invalid_title', 400);
-    if (typeof body.text !== 'string' || body.text.trim().length < 1 || new TextEncoder().encode(body.text).byteLength > 8192) return error('invalid_text', 400);
+    if (typeof body.text !== 'string' || body.text.trim().length < 1 || new TextEncoder().encode(body.text).byteLength > 32_768) return error('invalid_text', 400);
     const criteriaProblem = criteriaError(body.acceptance_criteria);
     if (criteriaProblem) return criteriaProblem;
     const key = this.idempotencyKey(request, body);
@@ -595,6 +596,88 @@ export class ProjectDO {
 
   /** Agent-facing completion event. It is explicitly session-scoped and has
    * the same full-criteria proof requirements as the legacy task_complete. */
+  private async amendIntake(request:Request,intakeId:string):Promise<Response>{
+    const actor=actorFrom(request),body=await bodyObject(request,65_536),key=this.idempotencyKey(request,body);
+    if(!key)return error('idempotency_key_required',400);
+    if(body.criterion!==undefined&&body.acceptance_criteria===undefined)body.acceptance_criteria=[body.criterion];
+    normalizeCriteria(body);
+    const allowed=['key','acceptance_criteria','criterion','note','ask_id','reason','provenance'];
+    if(Object.keys(body).some(k=>!allowed.includes(k)))return error('invalid_amendment',400,'unknown field in amend payload');
+    let addedCriteria:string[]=[];
+    if(body.acceptance_criteria!==undefined){
+      if(!Array.isArray(body.acceptance_criteria)||body.acceptance_criteria.length<1)return error('invalid_amendment',400,'acceptance_criteria must be a non-empty list');
+      for(let i=0;i<body.acceptance_criteria.length;i++){
+        const item=body.acceptance_criteria[i];
+        if(typeof item!=='string'||!item.trim())return error('acceptance_criterion_empty',400,`amended criterion ${i+1} must be non-empty text`);
+        if(item.length>ACCEPTANCE_CRITERION_MAX_CHARS)return error('acceptance_criterion_too_long',400,`amended criterion ${i+1} exceeds ${ACCEPTANCE_CRITERION_MAX_CHARS} characters`);
+        addedCriteria.push(item.trim());
+      }
+    }
+    const note=typeof body.note==='string'?body.note.trim():undefined;
+    if(body.note!==undefined&&(typeof body.note!=='string'||!note||new TextEncoder().encode(note).byteLength>8192))
+      return error('invalid_amendment',400,'note must be a non-empty string up to 8192 bytes');
+    if(addedCriteria.length===0&&note===undefined)return error('invalid_amendment',400,'provide acceptance_criteria or note');
+    const askId=typeof body.ask_id==='string'&&body.ask_id.trim()?body.ask_id.trim():undefined;
+    if(body.ask_id!==undefined&&(!askId||askId.length>64))return error('invalid_amendment',400,'invalid ask_id');
+    const reason=typeof body.reason==='string'&&body.reason.trim()?body.reason.trim():undefined;
+    if(body.reason!==undefined&&(!reason||reason.length>1000))return error('invalid_amendment',400,'invalid reason');
+    if(body.provenance!==undefined&&(typeof body.provenance!=='object'||body.provenance===null||Array.isArray(body.provenance)))
+      return error('invalid_amendment',400,'provenance must be a JSON object');
+    const digest=await sha256Hex(JSON.stringify({addedCriteria,note:note??null,askId:askId??null,reason:reason??null,provenance:body.provenance??null}));
+    const scope='intake:amend:'+intakeId,replay=this.idempotent(scope,key,digest);
+    if(replay instanceof Response)return replay;
+    const result=this.transaction(()=>{
+      const row=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',intakeId);
+      if(!row)return error('intake_not_found',404);
+      if(!this.canProject(actor,row.project,'intake:write'))return error('forbidden',403);
+      if(replay){
+        const source=this.parse(row.source_json) as JsonRecord|null;
+        return json({intake:this.viewIntake(row),ac_revision:this.acRevision(source),added_criteria:addedCriteria,duplicate:true});
+      }
+      if(['accepted','archived'].includes(row.status))return error('intake_closed',409,`cannot amend ${row.status} intake`);
+      const parsedCriteria=this.parse(row.acceptance_criteria_json);
+      const existingCriteria=Array.isArray(parsedCriteria)?parsedCriteria.filter((c:unknown):c is string=>typeof c==='string'):[];
+      const nextCriteria=[...existingCriteria,...addedCriteria];
+      if(nextCriteria.length>ACCEPTANCE_CRITERIA_MAX_COUNT)
+        return error('acceptance_criteria_too_many',400,`${nextCriteria.length} criteria; max ${ACCEPTANCE_CRITERIA_MAX_COUNT}`);
+      const sourceObj={...((this.parse(row.source_json) as JsonRecord|null)??{})};
+      const nextRevision=this.acRevision(sourceObj)+1;
+      sourceObj.ac_revision=nextRevision;
+      const at=Date.now();
+      const provenance:JsonRecord={
+        ...(body.provenance&&typeof body.provenance==='object'&&!Array.isArray(body.provenance)?body.provenance as JsonRecord:{}),
+        actor_id:actor!.id,actor_kind:actor!.kind,
+        ...(askId?{ask_id:askId}:{}),...(reason?{reason}:{}),at,
+      };
+      this.db.run('UPDATE intakes SET acceptance_criteria_json=?,source_json=?,updated_at=? WHERE id=?',
+        JSON.stringify(nextCriteria),JSON.stringify(sourceObj),at,row.id);
+      this.appendEvent(row.id,'amend:'+row.id+':'+key,actor!.id,'intake_amended',{
+        revision:nextRevision,added_criteria:addedCriteria,...(note?{note}:{}),provenance,
+        previous_count:existingCriteria.length,new_count:nextCriteria.length,request_digest:digest,
+      },at);
+      this.db.run('INSERT INTO idempotency(scope,request_key,request_digest,response_json,created_at,expires_at) VALUES(?,?,?,?,?,?)',
+        scope,key,digest,JSON.stringify({id:row.id,revision:nextRevision}),at,at+180*86400000);
+      const updated=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',row.id)!;
+      return {response:json({intake:this.viewIntake(updated),ac_revision:nextRevision,added_criteria:addedCriteria},200),
+        session_id:row.status==='running'?row.session_id:null,machine_id:row.assigned_machine_id,nextRevision,updated};
+    });
+    if(result instanceof Response)return result;
+    if(result.session_id&&result.machine_id){
+      // Best-effort notify running session (interactive sessions receive send; headless sessions poll hub intake show).
+      try{
+        const text=`[Hub intake ${intakeId} amended to ac_revision ${result.nextRevision}] `
+          +(addedCriteria.length?`Added ${addedCriteria.length} criterion(a). `:'')
+          +(note?`Note: ${note.slice(0,400)} `:'')
+          +`Run \`hub intake show ${intakeId}\` to read the updated acceptance criteria.`;
+        await this.env.MACHINES.get(this.env.MACHINES.idFromName(result.machine_id)).fetch(
+          `https://machine.internal/api/sessions/${encodeURIComponent(result.session_id)}/commands`,
+          {method:'POST',headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},
+            body:JSON.stringify({kind:'send',key:`amend-notify-${intakeId}-${result.nextRevision}`,text})});
+      }catch{}
+    }
+    return result.response;
+  }
+
   private async sessionFinished(request:Request,intakeId:string):Promise<Response>{
     const body=await bodyObject(request,16384),key=this.idempotencyKey(request,body);
     if(!key||Object.keys(body).some(k=>!['key','kind','session_id','summary','acceptance','changed_files'].includes(k)))return error('invalid_session_finished',400);
@@ -620,6 +703,10 @@ export class ProjectDO {
       this.appendEvent(intake.id,'design-ac-auto:'+intake.id+':'+key,COMPLETION_ACTOR,'design_ac_auto_added',{reasons:uiCheck.reasons,acceptance_criteria:ensured.criteria},at);
     }
     const criteria=ensured.criteria;
+    if(body.kind==='session_finished'&&typeof body.session_id==='string'&&Array.isArray(body.acceptance)&&body.acceptance.length!==criteria.length){
+      const rev=this.acRevision(source);
+      return error('acceptance_criteria_amended',409,`intake has ${criteria.length} acceptance criteria (ac_revision ${rev}), got ${body.acceptance.length}; run \`hub intake show ${intakeId}\` and satisfy all criteria before finishing`);
+    }
     if(body.kind!=='session_finished'||typeof body.session_id!=='string'
       ||!completionClaim(body,body.session_id,criteria.length))return error('invalid_session_finished',400);
     if(uiCheck.ui){
@@ -784,7 +871,7 @@ export class ProjectDO {
   }
 
   private async editIntake(request:Request,intakeId:string):Promise<Response>{
-    const actor=actorFrom(request),body=await bodyObject(request,16384),key=this.idempotencyKey(request,body);normalizeCriteria(body);
+    const actor=actorFrom(request),body=await bodyObject(request,65_536),key=this.idempotencyKey(request,body);normalizeCriteria(body);
     if(!key)return error('idempotency_key_required',400);
     const editable=['title','text','acceptance_criteria','status','priority','note','project','code_task','ui','paths','changed_files','parent_intake_id','model_constraints',...INTAKE_CONTEXT_FIELDS],allowed=['key','expected_updated_at','force','archive_reason',...editable];
     if(!editable.some(k=>body[k]!==undefined)||Object.keys(body).some(k=>!allowed.includes(k)))return error('unknown_intake_field',400);
@@ -803,7 +890,7 @@ export class ProjectDO {
     if(body.parent_intake_id!==undefined&&body.parent_intake_id!==null&&(typeof body.parent_intake_id!=='string'||!body.parent_intake_id.trim()))return error('invalid_parent_intake_id',400);
     if(typeof body.parent_intake_id==='string'&&body.parent_intake_id.trim().length<6)return error('prefix_too_short',400,'parent_intake_id prefix must be at least 6 characters');
     if(body.project!==undefined&&(typeof body.project!=='string'||!/^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/.test(body.project)))return error('invalid_intake_project',400);
-    if(body.title!==undefined&&(typeof body.title!=='string'||!body.title.trim()||body.title.length>240)||body.text!==undefined&&(typeof body.text!=='string'||!body.text.trim()||new TextEncoder().encode(body.text).length>8192)||body.note!==undefined&&(typeof body.note!=='string'||!body.note.trim()||body.note.length>4000)||body.priority!==undefined&&(!Number.isInteger(body.priority)||Number(body.priority)<0||Number(body.priority)>3)||body.status!==undefined&&!['open','archived','needs_attention','accepted'].includes(String(body.status)))return error('invalid_intake_edit',400);
+    if(body.title!==undefined&&(typeof body.title!=='string'||!body.title.trim()||body.title.length>240)||body.text!==undefined&&(typeof body.text!=='string'||!body.text.trim()||new TextEncoder().encode(body.text).length>32_768)||body.note!==undefined&&(typeof body.note!=='string'||!body.note.trim()||body.note.length>4000)||body.priority!==undefined&&(!Number.isInteger(body.priority)||Number(body.priority)<0||Number(body.priority)>3)||body.status!==undefined&&!['open','archived','needs_attention','accepted'].includes(String(body.status)))return error('invalid_intake_edit',400);
     if(INTAKE_CONTEXT_FIELDS.some(field=>body[field]!==undefined&&body[field]!==null&&(typeof body[field]!=='string'||new TextEncoder().encode(body[field] as string).length>8192)))return error('invalid_intake_context',400);
     if(body.acceptance_criteria!==undefined){const problem=criteriaError(body.acceptance_criteria);if(problem)return problem;}
     const digest=await sha256Hex(JSON.stringify(body)),scope='intake:edit:'+intakeId;
@@ -843,7 +930,7 @@ export class ProjectDO {
           return error('acceptance_verification_required',409,'Independent acceptance verification must pass before this intake can be accepted. When the merge gate is now satisfied, run hub intake reevaluate.');
       }
       const changesCore=body.title!==undefined||body.text!==undefined||body.acceptance_criteria!==undefined||body.status!==undefined;
-      if(changesCore&&(['queued','running'].includes(row.status)||(row.session_id&&this.db.one<SagaRow>("SELECT * FROM dispatch_sagas WHERE session_id=? AND state<>'complete'",row.session_id))))return error('intake_active',409);
+      if(changesCore&&(['queued','running'].includes(row.status)||(row.session_id&&this.db.one<SagaRow>("SELECT * FROM dispatch_sagas WHERE session_id=? AND state<>'complete'",row.session_id))))return error('intake_active',409,'intake is active; use POST /api/intakes/:id/amend (`hub intake amend`) to append acceptance criteria or notes without stopping the session');
       if(body.status==='accepted'&&(!['completed-awaiting-review','accepted'].includes(row.status)&&!mergeReleased||!hasScope(actor,'operator:admin')))return error('review_required',409);
       if(body.status==='archived'&&row.session_id!==null&&row.status!=='completed-awaiting-review'&&typeof body.note!=='string')return error('review_required',409);
       const sourceObj={...((this.parse(row.source_json) as JsonRecord|null)??{})};
@@ -939,7 +1026,7 @@ export class ProjectDO {
 
   private async prepareStartIntake(request: Request, intakeId: string): Promise<Response|string> {
     const actor = actorFrom(request);
-    const body = await bodyObject(request, 16_384);
+    const body = await bodyObject(request, 65_536);
     if(body.model_constraints!==undefined)return error('model_constraints_start_forbidden',403,'model constraints belong to operator-owned intake metadata');
     const key = this.idempotencyKey(request, body);
     if (!key) return error('idempotency_key_required', 400);
@@ -1050,7 +1137,7 @@ export class ProjectDO {
     if (modelInput !== undefined && (typeof modelInput !== 'string' || modelInput.length < 1 || modelInput.length > 128)) return error('invalid_model', 400);
     if (effortInput !== undefined && (typeof effortInput !== 'string' || !/^[A-Za-z0-9_.-]{1,48}$/.test(effortInput))) return error('invalid_effort', 400);
     if (reasonInput !== undefined && (typeof reasonInput !== 'string' || reasonInput.length > 500)) return error('invalid_override_reason', 400);
-    if (typeof prompt !== 'string' || prompt.trim().length < 1 || new TextEncoder().encode(prompt).byteLength > 8192) return error('invalid_prompt', 400);
+    if (typeof prompt !== 'string' || prompt.trim().length < 1 || new TextEncoder().encode(prompt).byteLength > 32_768) return error('invalid_prompt', 400);
     if (typeof interactive !== 'boolean') return error('invalid_interactive', 400);
     if (!Number.isInteger(timeoutSeconds) || Number(timeoutSeconds) < 60 || Number(timeoutSeconds) > 7200) return error('invalid_timeout', 400);
     const continuationOf = actor?.id === COMPLETION_ACTOR && typeof body.continuation_of === 'string' ? body.continuation_of : undefined;
@@ -1274,9 +1361,12 @@ export class ProjectDO {
     if (completionControlled) {
       // Verifiers receive their own verdict contract; the implementation
       // contract would ask them to submit a worker completion claim instead.
-      launchSpec.prompt = verificationOf!==undefined?prompt:promptWithContract(prompt, { ...launchSpec, prompt: '' }, intakeId, sessionId, criteria as string[]);
+      const rev = this.acRevision(this.parse(intake.source_json) as JsonRecord | null);
+      launchSpec.prompt = verificationOf!==undefined
+        ? fitPromptToLaunchBudget(prompt, { ...launchSpec, prompt: '' }, intakeId, rev)
+        : promptWithContract(prompt, { ...launchSpec, prompt: '' }, intakeId, sessionId, criteria as string[], rev);
       // The Machine counts the escaped JSON; a start that fits today must still fit.
-      if (new TextEncoder().encode(JSON.stringify(launchSpec)).byteLength > LAUNCH_SPEC_LIMIT) { launchSpec.prompt = prompt; contractOmitted = true; }
+      if (new TextEncoder().encode(JSON.stringify(launchSpec)).byteLength > LAUNCH_SPEC_LIMIT) { launchSpec.prompt = fitPromptToLaunchBudget(prompt, { ...launchSpec, prompt: '' }, intakeId, rev); contractOmitted = true; }
     }
     const now = Date.now();
     const machineId = route.machine_id;
@@ -2903,16 +2993,44 @@ export class ProjectDO {
     return event ? this.parse(event.body_json) as JsonRecord : Object.fromEntries(INTAKE_CONTEXT_FIELDS.map(field=>[field,null]));
   }
 
+  private acRevision(source: JsonRecord | null | undefined): number {
+    const raw = source?.ac_revision;
+    return typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 ? raw : 1;
+  }
+
+  private acAmendments(intakeId: string): JsonRecord[] {
+    const rows = this.db.all<{ seq: number; actor_id: string; body_json: string; at: number }>(
+      "SELECT seq, actor_id, body_json, at FROM intake_events WHERE task_id = ? AND kind = 'intake_amended' ORDER BY seq ASC LIMIT 100",
+      intakeId,
+    );
+    return rows.map(row => {
+      const body = (this.parse(row.body_json) as JsonRecord | null) ?? {};
+      return {
+        seq: row.seq,
+        revision: typeof body.revision === 'number' ? body.revision : null,
+        at: row.at,
+        actor_id: row.actor_id,
+        added_criteria: Array.isArray(body.added_criteria) ? body.added_criteria : [],
+        ...(typeof body.note === 'string' && body.note ? { note: body.note } : {}),
+        ...(body.provenance && typeof body.provenance === 'object' ? { provenance: body.provenance } : {}),
+      };
+    });
+  }
+
   private viewIntake(row: IntakeRow): JsonRecord {
     const saga = row.session_id ? this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE session_id = ?', row.session_id) : undefined;
+    const source = this.parse(row.source_json) as JsonRecord | null;
     return {
       id: row.id, project: row.project, title: row.title, text: row.text,
       ...this.intakeContext(row.id),
-      acceptance_criteria: this.parse(row.acceptance_criteria_json), status: row.status,
+      acceptance_criteria: this.parse(row.acceptance_criteria_json),
+      ac_revision: this.acRevision(source),
+      ac_amendments: this.acAmendments(row.id),
+      status: row.status,
       assigned_machine_id: row.assigned_machine_id, session_id: row.session_id,
       linked_sessions: this.sessionLinks.links(row.id),
       dispatch: saga ? this.sagaView(saga, row.status) : undefined,
-      priority:row.priority??2,promoted_at:this.promotedAt(row),original_ask:{title:row.original_title??row.title,text:row.original_text??row.text},provenance:this.parse(row.source_json),parent_intake_id:row.parent_intake_id??null,schedule_id:row.schedule_id??null,occurrence_id:row.occurrence_id??null,final_evidence: this.parse(row.final_evidence_json), created_at: row.created_at, updated_at: row.updated_at,
+      priority:row.priority??2,promoted_at:this.promotedAt(row),original_ask:{title:row.original_title??row.title,text:row.original_text??row.text},provenance:source,parent_intake_id:row.parent_intake_id??null,schedule_id:row.schedule_id??null,occurrence_id:row.occurrence_id??null,final_evidence: this.parse(row.final_evidence_json), created_at: row.created_at, updated_at: row.updated_at,
     };
   }
 

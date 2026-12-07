@@ -6,7 +6,7 @@ from urllib.parse import quote, urlencode
 
 
 ACTIONS = {
-    "repos": "list show edit", "intake": "create list show history context append update assign depend blocker forgotten merge-check",
+    "repos": "list show edit", "intake": "create list show history context append amend update assign depend blocker forgotten merge-check",
     "sessions": "start list show send commands capture stop wake finish count tree",
     "msg": "send inbox show reply ack status readdress", "quota": "show banked",
     "auth": "status login refresh logout", "schedules": "list create pause resume", "driver": "start status",
@@ -28,9 +28,9 @@ def add_commands(subparsers):
         parser.add_argument("identity", nargs="?")
         for flag in ("project", "status", "after", "cursor", "search", "title", "text", "text-file", "acceptance-criteria-file",
                      "intake-task-id", "machine", "machine-id", "key", "body-file", "prompt", "file", "to",
-                     "body", "mailbox", "thread", "state", "workspace", "tier", "engine", "model", "effort", "reason", "at", "repo", "pr", "code-task", "note", "parent"):
+                     "body", "mailbox", "thread", "state", "workspace", "tier", "engine", "model", "effort", "reason", "at", "repo", "pr", "code-task", "note", "parent", "ask-id"):
             parser.add_argument("--" + flag)
-        parser.add_argument("--acceptance-criteria", action="append", default=[])
+        parser.add_argument("--acceptance-criteria", "--ac", action="append", default=[])
         parser.add_argument("--required-capability", action="append", default=[])
         parser.add_argument("--limit", type=int, default=25)
         parser.add_argument("--epoch", type=int)
@@ -42,7 +42,7 @@ def add_commands(subparsers):
 
 def file_text(path):
     value = Path(path).read_text(encoding="utf-8")
-    if len(value.encode()) > 16384:
+    if len(value.encode()) > 65536:
         raise ValueError("input file too large")
     return value
 
@@ -71,7 +71,7 @@ def execute(client, args, config):
             if args.after:
                 query["after"] = args.after
     elif group == "intake":
-        query["project"] = args.project or config.get("project")
+        query["project"] = args.project or config.get("project") or (config.get("worker") or {}).get("project_id")
         if not query["project"]:
             raise ValueError("--project required")
         path = "/api/intakes" + ("/" + identity if identity else "")
@@ -107,6 +107,24 @@ def execute(client, args, config):
                 body["code_task"] = parse_bool(args.code_task)
             elif args.non_code_task:
                 body["code_task"] = False
+        elif action == "amend":
+            if not identity:
+                raise ValueError("intake required")
+            path += "/amend"
+            method = "POST"
+            body.setdefault("key", key)
+            criteria = list(args.acceptance_criteria)
+            if args.acceptance_criteria_file:
+                raw = file_text(args.acceptance_criteria_file)
+                criteria += json.loads(raw) if raw.lstrip().startswith("[") else raw.splitlines()
+            if criteria:
+                body["acceptance_criteria"] = criteria
+            if args.note is not None:
+                body["note"] = args.note
+            if getattr(args, "ask_id", None):
+                body["ask_id"] = args.ask_id
+            if getattr(args, "reason", None):
+                body["reason"] = args.reason
         elif action == "merge-check":
             if not identity:
                 raise ValueError("intake required")

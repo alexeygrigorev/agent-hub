@@ -496,6 +496,14 @@ def add_commands(sub):
     update.add_argument('--parent', help='Operator only: parent intake id (short or full; pass "none" to clear)')
     update.add_argument('--force', action='store_true', help='Override the worktree close gate when closing; requires --reason')
     update.add_argument('--note', help='Note recorded with this update (max 4000 characters); given alone it appends a plain note')
+    amend = commands.add_parser('amend', help='Append acceptance criteria or notes to an intake (including running intakes) with provenance')
+    amend.add_argument('id')
+    amend.add_argument('--key', help='Stable retry key; generated automatically when omitted')
+    amend.add_argument('--ac', '--acceptance-criteria', action='append', dest='acceptance_criteria', default=[], help='Acceptance criterion to append (repeatable)')
+    amend.add_argument('--acceptance-criteria-file', default=None, help='UTF-8 acceptance criteria file (or - for stdin; max 32768 bytes)')
+    amend.add_argument('--note', help='Note recorded with this amendment (max 8192 bytes)')
+    amend.add_argument('--ask-id', help='Requester ask id for provenance (e.g. t4308u)')
+    amend.add_argument('--reason', help='Reason for the amendment')
     close = commands.add_parser('close', help='CAS status done; refused while intake worktrees are present or unmerged unless --force --reason')
     close.add_argument('id')
     close.add_argument('--version', type=int, help='Explicit CAS version; otherwise fetch and retry version conflicts up to three times')
@@ -795,9 +803,9 @@ def execute(args):
             criteria = read_file(criteria_file, 8192, '--acceptance-criteria-file')
         if criteria is not None and len(criteria.encode('utf-8')) > 8192:
             raise IntakeInputError('Acceptance criteria exceed 8192 UTF-8 bytes')
-        text = None if args.voice_pending else (args.text if args.text is not None else read_file(args.text_file, 8192, '--text-file'))
-        if text is not None and len(text.encode('utf-8')) > 8192:
-            raise IntakeInputError('Text exceeds 8192 UTF-8 bytes')
+        text = None if args.voice_pending else (args.text if args.text is not None else read_file(args.text_file, 32768, '--text-file'))
+        if text is not None and len(text.encode('utf-8')) > 32768:
+            raise IntakeInputError('Text exceeds 32768 UTF-8 bytes')
         body = {'key': args.key, 'project': args.project, 'title': args.title,
                        'text': text,
                        'transcription': 'pending' if args.voice_pending else ('provided' if args.source_type == 'voice' else 'not_applicable'), 'source': {'type': args.source_type,
@@ -859,6 +867,32 @@ def execute(args):
         return request('GET', BASE + '/grantees?' + urlencode(params))
     if command == 'merge-state':
         return request('GET', BASE + ('/tasks/' + safe_id(args.id) + '/merge-state' if args.id else '/merge-state'))
+    if command == 'amend':
+        key = args.key or 'amend-' + _random_hex()
+        valid_key(key)
+        criteria = [c.strip() for c in getattr(args, 'acceptance_criteria', []) if isinstance(c, str) and c.strip()]
+        if getattr(args, 'acceptance_criteria_file', None):
+            raw = read_file(args.acceptance_criteria_file, 32768, '--acceptance-criteria-file')
+            stripped = raw.lstrip()
+            if stripped.startswith('['):
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, list):
+                    raise IntakeInputError('Invalid acceptance criteria JSON array')
+                criteria.extend(str(item).strip() for item in parsed if str(item).strip())
+            else:
+                criteria.extend(line.strip() for line in raw.splitlines() if line.strip())
+        payload = {'key': key}
+        if criteria:
+            payload['acceptance_criteria'] = criteria
+        if getattr(args, 'note', None) is not None:
+            payload['note'] = args.note
+        if getattr(args, 'ask_id', None):
+            payload['ask_id'] = args.ask_id
+        if getattr(args, 'reason', None):
+            payload['reason'] = args.reason
+        if 'acceptance_criteria' not in payload and 'note' not in payload:
+            raise IntakeInputError('amend requires at least one --ac/--acceptance-criteria-file or --note')
+        return request('POST', BASE + '/tasks/' + safe_id(args.id) + '/amend', payload)
     if command == 'reevaluate':
         key = args.key or 'reevaluate-' + _random_hex()
         valid_key(key)
@@ -979,8 +1013,8 @@ def execute(args):
             if session['mode'] == 'interactive':
                 raise IntakeInputError('Interactive sessions start at an empty native prompt')
             with (sys.stdin.buffer if args.brief_file == '-' else Path(args.brief_file).open('rb')) as stream:
-                raw = stream.read(8192 + 1)
-            if len(raw) > 8192:
+                raw = stream.read(32768 + 1)
+            if len(raw) > 32768:
                 raise IntakeInputError('Brief exceeds capacity')
             session['brief'] = raw.decode('utf-8')
         payload['session'] = session
