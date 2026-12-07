@@ -1280,7 +1280,7 @@ test('intake d3258fcc: claude engine_auth_expired routes around claude and refus
  env.MACHINES=view([expired]);
  const picked=await pickModelRouteDetailed(env,{interactive:false,machine_id:'h1'},()=>0);
  assert.equal(picked.route.engine,'go');
- assert(picked.diagnostics.excluded.some(row=>row.reason==='engine_unhealthy'&&row.account_id==='claude'));
+ assert(picked.diagnostics.excluded.some(row=>row.reason==='engine_auth_expired'&&row.account_id==='claude'));
  for(const input of [{interactive:false,engine:'claude'},{interactive:false,model:'opus'},{interactive:false,model:'sonnet'}]){
   await assert.rejects(()=>pickModelRouteDetailed(env,input,()=>0),
    (err:any)=>err?.code==='engine_auth_expired'&&err?.status===503);

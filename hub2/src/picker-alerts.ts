@@ -46,10 +46,16 @@ const DEGRADED_STREAK = 3;
 // goal advertisement) is the caller's choice and never makes a pick degraded.
 const HEALTH_REASONS = new Set(['codex_reserve','assistant_reserve','quota_below_minimum',
   'central_credentials_unavailable','local_credentials_missing','credential_missing','credential_unknown',
-  'credential_expired','credential_refresh_failed','credential_unavailable','engine_unhealthy']);
+  'credential_expired','credential_refresh_failed','credential_unavailable','engine_unhealthy','engine_auth_expired']);
 // Credential problems need a human relogin; they alert even when the pool stays wide.
 const CREDENTIAL_REASONS = new Set(['credential_expired','credential_refresh_failed','credential_missing',
-  'credential_unavailable','local_credentials_missing','central_credentials_unavailable']);
+  'credential_unavailable','local_credentials_missing','central_credentials_unavailable','engine_auth_expired']);
+const ADVISORY_CREDENTIAL_REASONS = new Set(['credential_expired','credential_refresh_failed','engine_auth_expired']);
+// The mail renderer refuses longer actions; keep every action deliverable.
+const MAX_ACTION = 480;
+function boundedAction(text: string): string {
+  return text.length <= MAX_ACTION ? text : text.slice(0, MAX_ACTION - 3) + '...';
+}
 const MAX_RECENT_DELIVERIES = 64;
 
 function causeIdentifier(value: unknown): string {
@@ -84,19 +90,22 @@ export function reloginAction(cause: PickerAlertCause): string {
   const account = cause.account_id === 'unknown' ? '<account>' : cause.account_id;
   const engine = (cause.policy_ids.find(id => id !== 'unknown') ?? account).split('-')[0].toLowerCase();
   const verify = '; verify with hub engines list (credential status ok) and hub quota';
-  if (engine === 'claude') return `Relogin: hub engines login --provider claude --label ${account}` + verify;
-  if (engine === 'codex') return `Relogin: run codex login on a trusted host, then hub engines add --provider codex --label ${account} --auth-file ~/.codex/auth.json` + verify;
-  if (engine === 'zai' || engine === 'zcodex') return `Relogin: hub engines add --provider zai --label ${account} --token-file <private-token-file>` + verify;
-  if (engine === 'antigravity' || engine === 'gemini') return `Relogin: hub engines add --provider gemini --label ${account}, then complete Sign in with Google on each host` + verify;
-  if (engine === 'go' || engine === 'opencode') return `Relogin: opencode auth login on the host (docs/OPENCODE-AUTH.md) for account ${account}` + verify;
-  return `Relogin: re-import the credential for ${account} with hub engines add (docs/ENGINE-PROVISIONING.md)` + verify;
+  if (cause.reason === 'engine_auth_expired') return boundedAction(`Relogin: the ${engine} login on the host expired; run the ${engine} native login on that host (hub engines login --provider ${engine} --label ${account} for central Claude)` + verify);
+  if (engine === 'claude') return boundedAction(`Relogin: hub engines login --provider claude --label ${account}` + verify);
+  if (engine === 'codex') return boundedAction(`Relogin: run codex login on a trusted host, then hub engines add --provider codex --label ${account} --auth-file ~/.codex/auth.json` + verify);
+  if (engine === 'zai' || engine === 'zcodex') return boundedAction(`Relogin: hub engines add --provider zai --label ${account} --token-file <private-token-file>` + verify);
+  if (engine === 'antigravity' || engine === 'gemini') return boundedAction(`Relogin: hub engines add --provider gemini --label ${account}, then complete Sign in with Google on each host` + verify);
+  if (engine === 'go' || engine === 'opencode') return boundedAction(`Relogin: opencode auth login on the host (docs/OPENCODE-AUTH.md) for account ${account}` + verify);
+  return boundedAction(`Relogin: re-import the credential for ${account} with hub engines add (docs/ENGINE-PROVISIONING.md)` + verify);
 }
 
 function degradedAction(causes: PickerAlertCause[]): string {
   const credentials = causes.filter(row => CREDENTIAL_REASONS.has(row.reason));
-  if (credentials.length) return credentials.map(reloginAction).join(' | ');
-  return 'Wait for quota/engine recovery or add capacity; no relogin needed for '
-    + causes.map(row => row.account_id + '=' + row.reason).join(', ');
+  // Relogin commands travel in the separate per-account credential alerts.
+  if (credentials.length) return boundedAction('Relogin needed for ' + credentials.map(row => row.account_id).join(', ')
+    + ' (see the credential alert for each command); other causes recover with quota/engine health');
+  return boundedAction('Wait for quota/engine recovery or add capacity; no relogin needed for '
+    + causes.map(row => row.account_id + '=' + row.reason).join(', '));
 }
 
 function alertSubject(alerts: PickerAlertEntry[]): string {
@@ -148,7 +157,7 @@ const DIAGNOSTIC_REASONS = new Set(['codex_reserve','assistant_reserve','quota_b
   'engine_not_advertised','capability_not_advertised','central_host_not_approved',
   'central_credentials_unavailable','local_credentials_missing','credential_missing','credential_unknown',
   'credential_expired','credential_refresh_failed','credential_unavailable','credential_ready','deep_prefers_strong_model','deep_prefers_high_effort',
-  'engine_unhealthy']);
+  'engine_unhealthy','engine_auth_expired']);
 const MAX_DRAW_JSON = 65536;
 function storedObject(raw: unknown): Record<string, any> | null {
   if(typeof raw!=='string')return null;
@@ -193,7 +202,8 @@ export class PickerAlerts {
       const prior=this.replayDraw(facts.project_id,facts.operation_id,facts.attempt,digest);
       if(prior!==undefined)return prior;
       const diagnostics=(response&&typeof response==='object'?(response as Record<string,unknown>).diagnostics:undefined) as Record<string,unknown>|undefined;
-      this.recordWithin(facts,now,diagnostics&&typeof diagnostics==='object'?diagnostics.excluded:undefined);
+      this.recordWithin(facts,now,diagnostics&&typeof diagnostics==='object'?diagnostics.excluded:undefined,
+        diagnostics&&typeof diagnostics==='object'?diagnostics.advisories:undefined);
       this.db.run('INSERT INTO picker_draws VALUES(?,?,?,?,?)',facts.project_id,facts.operation_id,facts.attempt,digest,JSON.stringify(response));
       return response;
     });
@@ -283,10 +293,10 @@ export class PickerAlerts {
   }
 
   /** @internal Production draws use commitDraw to commit their complete response. */
-  record(value: unknown, now = Date.now(), excluded: unknown = undefined) {
+  record(value: unknown, now = Date.now(), excluded: unknown = undefined, advisories: unknown = undefined) {
     timestamp(now);
     const facts = receipt(value);
-    return this.db.transaction(this.state, () => this.recordWithin(facts,now,excluded));
+    return this.db.transaction(this.state, () => this.recordWithin(facts,now,excluded,advisories));
   }
 
   /** Keys alerted inside the quiet window, from the delivery journal itself (no extra schema). */
@@ -303,7 +313,7 @@ export class PickerAlerts {
     return keys;
   }
 
-  private recordWithin(facts:PickerReceipt,now:number,excluded:unknown=undefined) {
+  private recordWithin(facts:PickerReceipt,now:number,excluded:unknown=undefined,advisories:unknown=undefined) {
     timestamp(now);
     const factsJson=JSON.stringify(facts);
     const prior = this.db.one<{ receipt_seq: number; facts_json: string }>(
@@ -317,11 +327,20 @@ export class PickerAlerts {
     const before = this.counters();
     if (before.total_picks >= Number.MAX_SAFE_INTEGER) throw new HttpError('picker_counter_capacity',503);
     const causes = pickerAlertCauses(excluded);
+    const narrow = new Set(facts.picker.pool.map(row => row.model)).size < 3;
     // A narrow pool is degraded only when health exclusions removed requested routes.
-    const degraded = new Set(facts.picker.pool.map(row => row.model)).size < 3 && causes.length > 0;
-    const streak = degraded ? before.consecutive_degraded + 1 : 0;
+    // A narrow pool without them (request pin) neither counts nor resets the streak;
+    // only a wide pool proves the fleet healthy again.
+    const degraded = narrow && causes.length > 0;
+    const streak = degraded ? before.consecutive_degraded + 1 : narrow ? before.consecutive_degraded : 0;
     const candidates: PickerAlertEntry[] = [];
-    for (const cause of causes) if (CREDENTIAL_REASONS.has(cause.reason))
+    // Credential observations also come from advisories when every candidate failed
+    // and the picker kept them rather than refusing the start.
+    // Advisory rows were still routable (e.g. a local login), so only a definite expiry alerts from them.
+    const credentialCauses = pickerAlertCauses([...(Array.isArray(excluded) ? excluded : []),
+      ...(Array.isArray(advisories) ? advisories.filter(row => row && typeof row === 'object'
+        && ADVISORY_CREDENTIAL_REASONS.has((row as Record<string, unknown>).reason as string)) : [])]);
+    for (const cause of credentialCauses) if (CREDENTIAL_REASONS.has(cause.reason))
       candidates.push({ kind: 'credential', key: 'credential:' + causeKey([cause]), causes: [cause],
         action: reloginAction(cause), repeat_after_ms: PICKER_ALERT_QUIET_MS });
     if (degraded && streak >= DEGRADED_STREAK)
