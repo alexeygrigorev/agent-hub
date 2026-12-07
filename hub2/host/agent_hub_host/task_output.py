@@ -107,22 +107,43 @@ def spawned_tool_process(cgroup, root='/sys/fs/cgroup', proc='/proc'):
         return None
 
 
-OPEN_TOOL_TAIL_BYTES = 1_048_576
+# Stream logs are parsed whole (a tail could drop a still-open tool_use);
+# larger logs are unknown rather than guessed.
+OPEN_TOOL_MAX_BYTES = 32 * 1_048_576
+# Engines whose stream format announces a tool call before it runs and its
+# result after: claude stream-json (tool_use/tool_result) and codex-family
+# --json (item.started/item.completed). Other formats (opencode emits a tool
+# only once finished, agy unverified) are unknown, so never stopped.
+PARSED_STREAM_ENGINES = {'claude': ('--output-format', 'stream-json'), 'codex': '--json', 'zcodex': '--json', 'zai': '--json'}
 
 
 def open_stream_tool_call(task_id, operation_id, epoch, workspace):
-    """True when the attempt's streaming stdout tail has a started tool call
-    with no result yet (claude/agy stream-json tool_use without tool_result,
-    codex item.started without item.completed): an MCP or in-process call that
-    spawns no process is still work. False when none; None when unknown."""
+    """True when the attempt's streaming stdout has a started tool call with
+    no result yet (claude tool_use without tool_result, codex item.started
+    without item.completed): an MCP or in-process call that spawns no process
+    is still work. False when none; None when the format is not one we parse
+    or anything is unreadable (never proves silence)."""
     try:
-        path = Path(workspace).resolve(strict=True) / Path(*output_parts(task_id, operation_id, epoch)) / 'stdout.log'
+        root = Path(workspace).resolve(strict=True) / Path(*output_parts(task_id, operation_id, epoch))
+        start = root / 'START.json'
+        info = os.lstat(start)
+        if _is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_size > 262144:
+            return None
+        meta = json.loads(start.read_text(encoding='utf-8'))
+        marker = PARSED_STREAM_ENGINES.get(meta.get('engine'))
+        argv = meta.get('argv')
+        if marker is None or not isinstance(argv, list):
+            return None
+        if (tuple(marker) not in list(zip(argv, argv[1:]))) if isinstance(marker, tuple) else (marker not in argv):
+            return None
+        path = root / 'stdout.log'
         info = os.lstat(path)
-        if _is_link(info) or not stat.S_ISREG(info.st_mode):
+        if _is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_size > OPEN_TOOL_MAX_BYTES:
             return None
         with open(path, 'rb') as handle:
-            handle.seek(max(0, info.st_size - OPEN_TOOL_TAIL_BYTES))
-            data = handle.read(OPEN_TOOL_TAIL_BYTES)
+            data = handle.read(OPEN_TOOL_MAX_BYTES + 1)
+        if len(data) > OPEN_TOOL_MAX_BYTES:
+            return None
     except Exception:
         return None
     started, finished = [], set()
