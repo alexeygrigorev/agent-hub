@@ -315,8 +315,10 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   const healthy = pool.map(row => ({...row, hosts: row.hosts.filter(id => !unhealthyOn(id, row.candidate.engine) && !authExpiredOn(id, row.candidate.engine))}));
   const lost = (index: number) => pool[index].hosts.length > 0 && healthy[index].hosts.length === 0;
   if (healthy.some(row => row.hosts.length > 0)) {
+    // Name an expired login (every lost host is auth-expired) so the alert carries the relogin path (t4308u).
     for (const [index, row] of pool.entries()) if (lost(index))
-      dropped.push({policy_id:row.candidate.id,account_id:row.candidate.account_id,reason:'engine_unhealthy'});
+      dropped.push({policy_id:row.candidate.id,account_id:row.candidate.account_id,
+        reason:row.hosts.every(id => authExpiredOn(id, row.candidate.engine)) ? 'engine_auth_expired' : 'engine_unhealthy'});
     pool = healthy.filter((_row, index) => !lost(index));
   } else {
     if (pool.every(row => row.hosts.length > 0 && row.hosts.every(id => authExpiredOn(id, row.candidate.engine)))) {

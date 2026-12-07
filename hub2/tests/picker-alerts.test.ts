@@ -359,3 +359,35 @@ test('cause projection keeps only health reasons and bounded public identifiers'
   ]);
   assert.deepEqual(pickerAlertCauses(undefined), []);
 });
+
+test('pinned narrow picks neither count nor reset a health streak; wide pools reset it', t => {
+  const f = fixture(); t.after(() => f.sqlite.close());
+  f.collector.record(pick('d1'), 100, QUOTA);
+  f.collector.record(pick('pinned'), 100);
+  f.collector.record(pick('d2'), 100, QUOTA);
+  assert.equal(f.collector.counters().consecutive_degraded, 2);
+  f.collector.record(pick('d3'), 100, QUOTA);
+  assert.equal(f.collector.counters().occurrence_watermark, 1);
+  f.collector.record(pick('wide', ['model-a', 'model-b', 'model-c']), 100);
+  assert.equal(f.collector.counters().consecutive_degraded, 0);
+});
+
+test('credential causes from advisories alert and every action stays deliverable', async t => {
+  const f = fixture(); t.after(() => f.sqlite.close());
+  // Every candidate failed: the picker kept them and moved the exclusion to advisories.
+  f.collector.record(pick('all-expired'), 100, [],
+    [{ policy_id: 'claude-opus-medium', account_id: 'claude', reason: 'engine_auth_expired' }]);
+  const [offer] = await f.collector.offers(200);
+  assert.equal((offer.payload as any).alerts[0].kind, 'credential');
+  assert.match((offer.payload as any).alerts[0].action, /login on the host expired/);
+  const many = ['codex-sol-medium:codex', 'claude-opus-medium:claude', 'zai-glm-5-3-flash:zai-central',
+    'antigravity-hydrogen-medium:gemini', 'go-muse:shared-go'].flatMap((pair, i) => {
+    const [policy_id, account_id] = pair.split(':');
+    return [{ policy_id, account_id, reason: 'credential_expired' },
+      ...Array.from({ length: 4 }, (_, j) => ({ policy_id, account_id: account_id + '-' + i + j, reason: 'quota_below_minimum' }))];
+  });
+  for (const id of ['m1', 'm2', 'm3']) f.collector.record(pick(id), 300, many);
+  const offers = await f.collector.offers(400);
+  for (const alert of offers.flatMap(o => (o.payload as any).alerts)) assert(alert.action.length <= 480, alert.action);
+  assert((offers[0].payload.subject as string).length <= 240);
+});

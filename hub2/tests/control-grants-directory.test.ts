@@ -9,7 +9,7 @@ function fixture(options:{beforeAccount?:()=>Promise<void>;schemaMode?:string}={
  let control:ControlDO;
  const env:any={HUB2_SCHEMA_MIGRATIONS:options.schemaMode,
  CONTROL:{idFromName:(id:string)=>id,get:()=>({fetch:(input:string|Request,init?:RequestInit)=>control.fetch(input instanceof Request?input:new Request(input,init))})},
- ACCOUNTS:{idFromName:(id:string)=>id,get:()=>({fetch:async()=>{await options.beforeAccount?.();return Response.json({account:{enabled:true},quota:{remaining:80,captured_at:Date.now(),valid_until:Date.now()+900000},fresh:true,hosts:['host-picker']});}})},
+ ACCOUNTS:{idFromName:(id:string)=>id,get:(id:string)=>({fetch:async()=>{await options.beforeAccount?.();return Response.json({account:{enabled:true},quota:{remaining:id==='codex-low'?1:80,captured_at:Date.now(),valid_until:Date.now()+900000},fresh:true,hosts:['host-picker']});}})},
  MACHINES:{idFromName:(id:string)=>id,get:(id:string)=>({fetch:async(input:string|Request)=>new URL(input instanceof Request?input.url:input).pathname.includes('routing')?Response.json({machine_id:id,connected:true,engines:['codex','claude'],capabilities:['headless']}):Response.json({sessions:snapshots.get(id)||[]})})}};
  control=new ControlDO(state,env);
  const call=(p:string,m='GET',b?:unknown,a:unknown=admin)=>control.fetch(new Request('https://control.test'+p,{method:m,headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(a)},...(b===undefined?{}:{body:JSON.stringify(b)})}));return{control,database,call,snapshots,env,restart:()=>{control=new ControlDO(state,env);}};}
@@ -143,6 +143,9 @@ test('canonical project route resource keeps bound intake and related session au
 
 const pickerCandidates=[
  {id:'sol',model:'gpt-6.1-sol',engine:'codex',effort:'medium',account_id:'codex',weight:1,capabilities:[],enabled:true},
+ // Second Sol account under its Codex reserve: a pinned Sol draw is degraded by a health
+ // exclusion (codex-low=codex_reserve), not only by the request pin (t4308u).
+ {id:'sol-low',model:'gpt-6.1-sol',engine:'codex',effort:'medium',account_id:'codex-low',weight:1,capabilities:[],enabled:true},
  {id:'sonnet',model:'sonnet',engine:'claude',effort:'medium',account_id:'claude',weight:1,capabilities:[],enabled:true},
  {id:'opus',model:'opus',engine:'claude',effort:'medium',account_id:'claude',weight:1,capabilities:[],enabled:true},
 ];
