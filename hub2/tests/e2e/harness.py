@@ -2,8 +2,8 @@
 
 Boots the production Node entry (hub2/node/main.ts) on a temp SQLite data
 dir, enrolls a machine through the public pairing API, runs the real Hub2
-host daemon (hub2/host, `agent_hub_host.cli serve`) with the stub `a` and
-`codex` binaries first on PATH, and drives the real `hub` CLI zipapp built
+host daemon (hub2/host, `agent_hub_host.cli serve`) with the stub `a`,
+`codex` and `gh` binaries first on PATH, and drives the real `hub` CLI zipapp built
 from host/ by scripts/build-hub-cli.py. Nothing here talks to production,
 a provider, or the real aplexer.
 """

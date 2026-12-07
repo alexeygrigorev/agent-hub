@@ -40,6 +40,25 @@ def _claude_workspace_trust_step(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _github_serve_probe(request, monkeypatch):
+    """Host-startup GitHub probe (intake f18603d5) is stubbed for serve() tests.
+
+    `Bridge.serve` probes the real `gh auth status` at startup; unit tests
+    that drive the real serve() must stay hermetic and independent of the
+    machine's gh state (and must not run a real subprocess under a patched
+    `time.sleep`, where KeyboardInterrupt escapes the probe). Production
+    serve() keeps the real probe; live verification covers it on a real host.
+    `GithubAuth*` tests exercise the real seam directly."""
+    cls = getattr(request.node, 'cls', None)
+    if cls is not None and cls.__name__.startswith('GithubAuth'):
+        return
+    import types
+    from agent_hub_host import agent as host_agent
+    monkeypatch.setattr(host_agent, 'github_auth',
+                        types.SimpleNamespace(bootstrap_status=lambda: (True, 'host_login')))
+
+
+@pytest.fixture(autouse=True)
 def _github_auth_worker_env(request, monkeypatch):
     """GitHub placement gate (intake f18603d5) is stubbed for launch tests.
 
@@ -47,7 +66,7 @@ def _github_auth_worker_env(request, monkeypatch):
     `github_auth.worker_env` (real `gh auth status` probe). Launch fakes
     predate that step and do not model gh; stub the seam to no-op so launch
     mechanics tests stay hermetic. `GithubAuth*` tests exercise the real seam
-    (rebinding the module attribute they saved at import)."""
+    (they rebind the module attribute themselves)."""
     cls = getattr(request.node, 'cls', None)
     if cls is not None and cls.__name__.startswith('GithubAuth'):
         return
