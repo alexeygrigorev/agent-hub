@@ -74,6 +74,7 @@
   "host-goal",
   "host-release",
   "inbox",
+  "intake amend",
   "intake append",
   "intake assign",
   "intake audit",

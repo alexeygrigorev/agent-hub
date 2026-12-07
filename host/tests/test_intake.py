@@ -743,7 +743,7 @@ class TestIntakeCli(unittest.TestCase):
         cases = [(['--text', 'body', '--key', 'gha/run 123'], 'Invalid retry key'),
                  (['--text-file', '/absent/private-token', '--key', 'good'], '--text-file: file not found'),
                  (['--text', 'body', '--key', 'good', '--acceptance-criteria-file', '/absent/private-token'], '--acceptance-criteria-file: file not found'),
-                 (['--text', '界' * 2731, '--key', 'good'], '8192 UTF-8 bytes'),
+                 (['--text', '界' * 10923, '--key', 'good'], '32768 UTF-8 bytes'),
                  (['--text-file', '-', '--acceptance-criteria-file', '-', '--key', 'good'], 'Cannot read both')]
         for args, expected in cases:
             with self.subTest(expected=expected), patch.object(intake, 'request') as send:

@@ -535,14 +535,14 @@ class TestSessionControlCli(unittest.TestCase):
             self.parse('start', '--no-wait', '--workspace', 'demo', '--prompt', 'x', '--brief-file', 'goal.txt')
         with self.assertRaises(SystemExit):
             self.parse('start', '--no-wait', '--workspace', 'demo', '--prompt', 'x', '--interactive')
-        # Same 8 KiB UTF-8 boundaries as --brief-file, never executed locally.
+        # Same 32 KiB UTF-8 boundaries as --brief-file, never executed locally.
         with patch.object(session_control, 'request', return_value={'id':'fixture-session','state':'running'}):
             with self.assertRaises(ValueError):
                 session_control.execute(self.parse('start', '--no-wait', '--workspace', 'demo', '--prompt', '   ', '--key', 'k'))
             with self.assertRaises(ValueError):
-                session_control.execute(self.parse('start', '--no-wait', '--workspace', 'demo', '--prompt', 'é' * 5000, '--key', 'k'))
+                session_control.execute(self.parse('start', '--no-wait', '--workspace', 'demo', '--prompt', 'é' * 20000, '--key', 'k'))
             with self.assertRaises(ValueError):
-                session_control.execute(self.parse('start', '--no-wait', '--workspace', 'demo', '--prompt', 'x' * 8001, '--key', 'k'))
+                session_control.execute(self.parse('start', '--no-wait', '--workspace', 'demo', '--prompt', 'x' * (session_control.MAX_BRIEF_CHARS + 1), '--key', 'k'))
 
     def test_send_prompt_inline_with_body_boundaries(self):
         with patch.object(session_control, 'request', return_value={'command_id': 'c1'}) as transport:
@@ -776,7 +776,7 @@ class TestSessionControlCli(unittest.TestCase):
             with self.assertRaises(session_control.SessionInputError) as ctx:
                 session_control.execute(args)
             self.assertIn('character limit', str(ctx.exception))
-            self.assertIn('8000', str(ctx.exception))
+            self.assertIn(str(session_control.MAX_BRIEF_CHARS), str(ctx.exception))
         finally:
             import os
             os.unlink(tf_path)
