@@ -1921,8 +1921,9 @@ export class ProjectDO {
     // A stop the progress watchdog requested is Hub's own early recovery of a
     // silent session, not an operator stop: it stays continuable and switches route.
     if(body.watchdog_stop!==undefined&&body.watchdog_stop!==true)return error('invalid_completion',400);
-    const watchdogStop=stopRequested&&!launchFailed&&(body.watchdog_stop===true||!!this.db.one('SELECT 1 FROM intake_events WHERE task_id=? AND event_key=?',
-      saga.intake_id,`progress-watchdog:${saga.attempt_operation_id}:${saga.epoch}`));
+    // Only the machine's first-stop check decides: an intake marker never turns
+    // an operator/deadline stop into a continuable watchdog stop.
+    const watchdogStop=stopRequested&&!launchFailed&&body.watchdog_stop===true;
     const typedExit:string|undefined=watchdogStop?NO_PROGRESS_REASON:stopRequested?undefined:deadlineExceeded?DEADLINE_REASON:oomKilled?OOM_REASON:undefined;
     const finishedStatus = body.exit_code === 0 && !launchFailed && !deadlineExceeded ? 'completed-awaiting-review' : 'failed';
     // The host names an engine that refused to start on its auth/preflight

@@ -64,6 +64,29 @@ def output_activity_ms(task_id, operation_id, epoch, workspace):
         return None
 
 
+# CPU the workload cgroup must use since the last mark to count as work
+# (intake 85929613): an idle Node/Python engine uses far less in 30 min, a
+# running test suite, build or CI poll loop far more.
+CPU_PROGRESS_USEC = 10_000_000
+
+
+def cgroup_cpu_usec(cgroup, root='/sys/fs/cgroup'):
+    """Total CPU usage (usec) of a cgroup v2 path such as the native
+    workload scope; None when unknown."""
+    if not isinstance(cgroup, str) or not cgroup.startswith('/') or '..' in cgroup.split('/'):
+        return None
+    path = cgroup if cgroup.startswith(root + '/') else root + cgroup
+    try:
+        with open(os.path.join(path, 'cpu.stat'), encoding='ascii') as handle:
+            for line in handle:
+                key, _, value = line.partition(' ')
+                if key == 'usage_usec':
+                    return int(value)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def _dirfd_supported():
     return os.open in os.supports_dir_fd and hasattr(os, 'O_NOFOLLOW')
 

@@ -292,10 +292,51 @@ class OutputActivityTest(unittest.TestCase):
 
 
 class NativeProgressTest(unittest.TestCase):
-    def test_progress_is_newest_of_pty_hooks_and_output_log(self):
+    def bridge(self):
         from agent_hub_host.agent import Bridge
+        bridge = Bridge.__new__(Bridge)
+        return Bridge, bridge
+
+    def test_progress_is_newest_of_pty_hooks_output_log_and_cpu(self):
+        Bridge, bridge = self.bridge()
         row = {'session_id': 's1', 'operation_id': 'op-1:0', 'epoch': 3, 'workspace': '/nonexistent'}
-        with mock.patch.object(output, 'output_activity_ms', return_value=5_000):
-            self.assertEqual(Bridge._native_progress(None, row, {'reported_state_event_ms': 4_000}, 1_000), 5_000)
-        with mock.patch.object(output, 'output_activity_ms', return_value=None):
-            self.assertIsNone(Bridge._native_progress(None, row, {'reported_state_event_ms': 4_000}, 1_000))
+        status = {'reported_state_event_ms': 4_000, 'containment_cgroup': '/x.scope'}
+        # First CPU sample marks now; later samples below the threshold keep that mark.
+        bridge._cpu_marks = {'s1': (100, 3_000)}
+        with mock.patch.object(output, 'output_activity_ms', return_value=5_000), \
+                mock.patch.object(output, 'cgroup_cpu_usec', return_value=200):
+            self.assertEqual(bridge._native_progress(row, status, 1_000), 5_000)
+        with mock.patch.object(output, 'output_activity_ms', return_value=None), \
+                mock.patch.object(output, 'cgroup_cpu_usec', return_value=200):
+            self.assertIsNone(bridge._native_progress(row, status, 1_000))
+        # Unknown CPU accounting means silence cannot be proven.
+        with mock.patch.object(output, 'output_activity_ms', return_value=5_000), \
+                mock.patch.object(output, 'cgroup_cpu_usec', return_value=None):
+            self.assertIsNone(bridge._native_progress(row, status, 1_000))
+        # Empty signal set never raises.
+        bridge._cpu_marks = {'s1': (100, 0)}
+        with mock.patch.object(output, 'output_activity_ms', return_value=0), \
+                mock.patch.object(output, 'cgroup_cpu_usec', return_value=100):
+            self.assertIsNone(bridge._native_progress(row, {'containment_cgroup': '/x.scope'}, None))
+
+    def test_long_tool_call_cpu_counts_as_progress_but_idle_or_stopped_engine_does_not(self):
+        _, bridge = self.bridge()
+        t0 = 1_000_000
+        self.assertEqual(bridge._cpu_progress_mark('s1', 0, t0), t0)
+        # Idle/SIGSTOPped: a little CPU over 40 min never moves the mark.
+        self.assertEqual(bridge._cpu_progress_mark('s1', output.CPU_PROGRESS_USEC - 1, t0 + 40 * 60_000), t0)
+        # A test suite/build burning CPU moves it.
+        self.assertEqual(bridge._cpu_progress_mark('s1', output.CPU_PROGRESS_USEC, t0 + 41 * 60_000), t0 + 41 * 60_000)
+        # A counter reset (new scope) re-baselines instead of going negative.
+        self.assertEqual(bridge._cpu_progress_mark('s1', 5, t0 + 42 * 60_000), t0 + 42 * 60_000)
+
+    def test_cgroup_cpu_usage_parses_cpu_stat_and_rejects_bad_paths(self):
+        directory = Path(tempfile.mkdtemp(dir=Path(__file__).resolve().parents[3] / '.local' / 'tmp'))
+        self.addCleanup(lambda: [p.unlink() for p in directory.iterdir()] and None or directory.rmdir())
+        (directory / 'cpu.stat').write_text('usage_usec 123456\nuser_usec 100000\n')
+        self.assertEqual(output.cgroup_cpu_usec('/' + directory.name, root=str(directory.parent)), 123456)
+        self.assertEqual(output.cgroup_cpu_usec(str(directory), root=str(directory.parent)), 123456)
+        self.assertIsNone(output.cgroup_cpu_usec(None))
+        self.assertIsNone(output.cgroup_cpu_usec('relative/x'))
+        self.assertIsNone(output.cgroup_cpu_usec('/a/../etc'))
+        self.assertIsNone(output.cgroup_cpu_usec('/no-such-cgroup.scope'))
