@@ -27,6 +27,25 @@ quota=importlib.util.module_from_spec(spec);spec.loader.exec_module(quota)
 REAL_MONOTONIC,REAL_SELECT=time.monotonic,select.select
 
 
+# The client connects to <temp>/broker/observer.sock by full path, and AF_UNIX
+# caps a pathname at 107 bytes. The longest socket path is the parent plus
+# '/qp-XXXXXXXX/broker/observer.sock' (33 bytes).
+SOCKET_SUFFIX_BYTES=33
+AF_UNIX_PATH_MAX=107
+
+
+def socket_parent():
+    """Owned repo temp dir when its socket paths fit AF_UNIX, else the private
+    per-user runtime dir (long checkouts such as Hub worktrees)."""
+    repo=Path.cwd()/'.local/tmp'
+    candidates=[repo]+[Path(os.environ[k]) for k in ('RUNNER_TEMP','XDG_RUNTIME_DIR') if os.environ.get(k)]
+    for parent in candidates:
+        if len(os.fsencode(parent))+SOCKET_SUFFIX_BYTES<=AF_UNIX_PATH_MAX:
+            parent.mkdir(parents=True,exist_ok=True);return parent
+    raise AssertionError(
+        f'no candidate temp dir fits AF_UNIX ({AF_UNIX_PATH_MAX} bytes): {[str(p) for p in candidates]}; set RUNNER_TEMP to a short owned dir')
+
+
 class Manager:
     def __init__(self, callback):self.wire=self;self.closed=False
     def start(self):pass
@@ -38,9 +57,7 @@ class Manager:
 
 class Tests(unittest.TestCase):
     def setUp(self):
-        # Short owned repo path also fits AF_UNIX's pathname bound.
-        parent=Path.cwd()/'.local/tmp';parent.mkdir(parents=True,exist_ok=True)
-        self.temp=tempfile.TemporaryDirectory(prefix='qp-',dir=parent);self.addCleanup(self.temp.cleanup)
+        self.temp=tempfile.TemporaryDirectory(prefix='qp-',dir=socket_parent());self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name);self.observer_dir=self.root/'broker';self.observer_dir.mkdir(mode=0o700)
         self.client=self.root/'client.py';self.client.write_bytes(CLIENT.read_bytes());self.client.chmod(0o600)
         self.state=self.root/'quota/state.json';quota.fsync_state_dir(self.state.parent,create=True)
