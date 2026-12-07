@@ -44,11 +44,30 @@ def token_sources(env: Mapping[str, str] | None = None) -> list[str]:
 
 
 def find_gh(env: Mapping[str, str] | None = None) -> str | None:
-    """gh executable: PATH first, then the standard Windows install locations."""
+    """gh executable: PATH first, then fixed Linux fallbacks, then Windows locations.
+
+    Intake 7051a7c4: release 901a78e3 refused every managed start on
+    hetzner-aplexer with host_gh_auth_unavailable because the freshly
+    activated daemon's PATH did not include the operator's ~/.local/bin where
+    gh lives. A minimal PATH must never be a single point of failure for all
+    launches: fall back to the exact install locations before giving up.
+    """
     source = os.environ if env is None else env
     found = shutil.which("gh", path=source.get("PATH"))
     if found:
         return found
+    home = source.get("HOME") or (os.path.expanduser("~") if env is None else None)
+    fallbacks: list[str] = []
+    if isinstance(home, str) and home and "\0" not in home:
+        fallbacks.append(os.path.join(home, ".local", "bin", "gh"))
+        fallbacks.append(os.path.join(home, "bin", "gh"))
+    fallbacks.extend(("/usr/local/bin/gh", "/usr/bin/gh", "/opt/homebrew/bin/gh"))
+    for candidate in fallbacks:
+        try:
+            if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        except (OSError, ValueError):
+            continue
     for var, tail in _GH_WINDOWS_TAILS:
         base = source.get(var)
         if not base or "\0" in base:

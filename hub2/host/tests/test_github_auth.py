@@ -91,6 +91,17 @@ class GithubAuthFindGhTests(unittest.TestCase):
             found = github_auth.find_gh({"ProgramFiles": "C:\\PF", "LOCALAPPDATA": "C:\\LA"})
             self.assertEqual(found, os.path.join("C:\\PF", "GitHub CLI", "gh.exe"))
 
+    def test_intake_7051a7c4_falls_back_to_home_local_bin_when_path_is_minimal(self):
+        # Release 901a78e3 refused every managed start on hetzner-aplexer with
+        # host_gh_auth_unavailable: the freshly activated daemon's PATH did not
+        # include ~/.local/bin where gh lives. A minimal PATH must never fail
+        # every launch on its own.
+        with mock.patch.object(github_auth.shutil, "which", return_value=None), \
+             mock.patch.object(github_auth.os.path, "isfile", return_value=True), \
+             mock.patch.object(github_auth.os, "access", return_value=True):
+            found = github_auth.find_gh({"PATH": "/usr/bin:/bin", "HOME": "/home/alexey"})
+            self.assertEqual(found, "/home/alexey/.local/bin/gh")
+
 
 class GithubAuthWorkerEnvTests(unittest.TestCase):
     def test_injects_token_and_helper(self):
@@ -149,13 +160,14 @@ class GithubAuthLaunchGateTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env or {}, clear=False):
             return adapter.launch("gate-task", spec)
 
-    def test_launch_injects_github_env_into_worker(self):
+    def test_launch_shell_skips_github_gate_intake_7051a7c4(self):
+        # The shell provider runs a literal OS command with no model and never
+        # touches GitHub: the shell start canary must stay a pure launch probe.
+        # Even with no gh binary and no identity, a shell start dispatches.
         seen = {}
         native_id = "d6cf9872-8597-48a5-be64-990cdef4db31"
 
         def runner(argv, **options):
-            if argv[:2] == ["/synthetic/gh", "auth"]:
-                return subprocess.CompletedProcess(argv, 0, "ok\n", "")
             row = {"id": native_id, "tag": "task-gate-task",
                    "workspace": str(self.workspace), "engine": "shell",
                    "command": argv[argv.index("--") + 1:],
@@ -163,22 +175,13 @@ class GithubAuthLaunchGateTests(unittest.TestCase):
             seen.update(argv=argv, options=options)
             return subprocess.CompletedProcess(argv, 0, json.dumps(row), "")
 
-        with mock.patch.object(github_auth, "find_gh", return_value="/synthetic/gh"):
+        with mock.patch.object(github_auth, "worker_env",
+                               side_effect=AssertionError("shell must not consult the GitHub gate")):
             receipt = self.launch_shell(runner, {"GH_TOKEN": TOKEN})
         self.assertEqual(receipt["mode"], "headless")
         self.assertEqual(receipt["session_id"], native_id)
-        pairs = dict(a.split("=", 1) for a in seen["argv"]
-                     if a.startswith("GH_TOKEN=") or a.startswith("GIT_CONFIG_"))
-        self.assertEqual(pairs.get("GH_TOKEN"), TOKEN)
-        self.assertIn("credential.helper", list(pairs.values()))
-
-    def test_launch_refuses_without_identity_before_dispatch(self):
-        def runner(argv, **options):  # pragma: no cover - must never dispatch
-            raise AssertionError("native dispatch must not happen: %r" % (argv,))
-
-        with mock.patch.object(github_auth, "find_gh", return_value=None):
-            with self.assertRaisesRegex(RuntimeError, "^host_gh_auth_unavailable$"):
-                self.launch_shell(runner)
+        self.assertFalse(any(str(a).startswith("GH_TOKEN=") for a in seen["argv"]),
+                         "shell launches carry no GitHub identity")
 
     def test_refusal_maps_to_typed_host_failure(self):
         reason, detail = host_agent.closed_host_failure(
@@ -186,6 +189,29 @@ class GithubAuthLaunchGateTests(unittest.TestCase):
         self.assertEqual(reason, "host_gh_auth_unavailable")
         self.assertIn("GitHub", detail)
         self.assertNotIn(TOKEN, detail)
+
+    def test_intake_7051a7c4_bare_refusal_survives_native_dispatch_fallback(self):
+        # The 901a78e3 outage surfaced as generic native_dispatch_not_started
+        # on the server because machine-do lacked the code; the host must keep
+        # the typed reason even when the caller passes that fallback.
+        reason, _ = host_agent.closed_host_failure(
+            RuntimeError("host_gh_auth_unavailable"), "native_dispatch_not_started")
+        self.assertEqual(reason, "host_gh_auth_unavailable")
+
+
+class SameWorkspaceDeletedSuffixTests(unittest.TestCase):
+    def test_intake_7051a7c4_deleted_suffix_matches_live_directory(self):
+        # Sessions 0be0c42d and 41f44e5e looped on native_identity_mismatch:
+        # aplexer reports the native workspace with a kernel " (deleted)"
+        # suffix while the journal holds the live path. The suffix must not
+        # fence the identity when both resolve to the same directory.
+        root = Path(tempfile.mkdtemp(prefix="same-workspace-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        live = root / "ws"
+        live.mkdir(mode=0o700)
+        self.assertTrue(nl.same_workspace(str(live) + " (deleted)", str(live)))
+        self.assertTrue(nl.same_workspace(str(live), str(live) + " (deleted)"))
+        self.assertFalse(nl.same_workspace(str(live) + " (deleted)", str(root / "other")))
 
 
 class GithubAuthBootstrapTests(unittest.TestCase):

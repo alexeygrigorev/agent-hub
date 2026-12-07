@@ -187,7 +187,8 @@ const HOST_FAILURE_DETAILS:Readonly<Record<string,string>> = {
   "provider_engine_version_report_unverified": "Launch preparation was refused.",
   "provider_sdk_native_binary_missing": "Launch preparation was refused.",
   "provider_fable_smoke_failed": "Launch preparation was refused.",
-  "provider_sdk_install_refused": "Launch preparation was refused."
+  "provider_sdk_install_refused": "Launch preparation was refused.",
+  "host_gh_auth_unavailable": "GitHub CLI authentication is unavailable: the host has no GitHub token or login for managed workers."
 };
 type EngineHealthEntry={reason:string;detail?:string;session_id:string;failed_at:number;gated?:boolean;until?:number;engine?:string;mode?:'interactive'|'headless';count?:number};
 const LAUNCH_QUARANTINE_BASE_MS=15*60_000,LAUNCH_QUARANTINE_MAX_MS=4*60*60_000;
@@ -1565,6 +1566,12 @@ export class MachineDO {
         ? evidence.failure_detail.trim().slice(0, 300) : undefined);
     if(typedFailure&&ENGINE_PREFLIGHT_FAILURES.has(typedFailure)&&typeof launch.engine==='string')
       await this.markEngineUnhealthy(launch.engine,typedFailure,row.id,now,failureDetail);
+    else if(typedFailure==='host_gh_auth_unavailable'&&typeof launch.engine==='string'&&launch.engine!=='shell')
+      // Intake 7051a7c4: a host release whose GitHub gate refuses every managed
+      // start must stop receiving placements here within seconds: quarantine
+      // this engine and mode until it backs off and a canary passes, instead of
+      // failing every intake as generic native_dispatch_not_started.
+      await this.markLaunchQuarantine(launch.engine,launch.interactive===true,typedFailure,row.id,now,failureDetail);
     else if(!typedFailure&&!launchFailed&&!payload.stop_requested&&nativeDeadline?.exceeded!==true&&typeof launch.engine==='string'
       &&launch.engine!=='shell'&&isFastStartRefusal(Number(body.exit_code),row.created_at,now))
       // The launcher refused within seconds (exit 75/127): route around this engine here too.
@@ -2538,6 +2545,10 @@ export class MachineDO {
     const refused=this.parse(session.launch_json) as JsonRecord|null;
     if((failureReason==='host_operation_failed'||ENGINE_PREFLIGHT_FAILURES.has(failureReason))&&typeof refused?.engine==='string'&&refused.engine!=='shell')
       await this.markEngineUnhealthy(refused.engine,failureReason,session.id,now,detail);
+    else if(failureReason==='host_gh_auth_unavailable'&&typeof refused?.engine==='string'&&refused.engine!=='shell')
+      // Intake 7051a7c4: a host release whose GitHub gate refuses every managed
+      // start before dispatch must stop receiving placements here within seconds.
+      await this.markLaunchQuarantine(refused.engine,refused.interactive===true,failureReason,session.id,now,detail);
   }
 
   private machineView(): Response {

@@ -2031,6 +2031,11 @@ export class ProjectDO {
     // check; recovery must repick instead of retrying that engine (intake 62ccfa1e).
     const preflight = typeof body.failure_reason === 'string' && ENGINE_PREFLIGHT_FAILURES.has(body.failure_reason)
       ? body.failure_reason : undefined;
+    // Intake 7051a7c4: a host release whose GitHub gate refuses every managed
+    // start (host_gh_auth_unavailable) must not terminally fail intakes: the
+    // intake is re-queued automatically with backoff instead of sitting in
+    // failed/launch_failed for a manual restart.
+    const hostGateUnavailable = body.failure_reason === 'host_gh_auth_unavailable';
     const duplicate=this.transaction(() => {
       const currentSaga=this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE operation_id=?',saga.operation_id);
       if(currentSaga?.state==='complete'&&currentSaga.native_id!==null&&(!reconcileLost||!lostAttempt(currentSaga))){replay();return true;}
@@ -2063,7 +2068,7 @@ export class ProjectDO {
         this.db.run('UPDATE dispatch_sagas SET routing_json=? WHERE operation_id=?',currentSaga.routing_json,saga.operation_id);
       }
       let status:string=finishedStatus,completion:CompletionRecord|undefined;
-      if(currentSaga&&this.completionControlled(currentSaga)){
+      if(currentSaga&&this.completionControlled(currentSaga)&&!hostGateUnavailable){
         const route=(this.parse(currentSaga.routing_json) as JsonRecord|null)??{};
         if(route.acceptance_verification===true){
           const verdict=launchFailed?undefined:this.findVerificationVerdict(current,saga);
@@ -2080,11 +2085,15 @@ export class ProjectDO {
         }
       }
       // An uncontrolled failed exit is Hub's own retry candidate: schedule its
-      // first (or next, after a Hub retry) bounded attempt with backoff.
-      const retryable=status==='failed'&&!completion&&currentLaunch?.start_canary!==true;
+      // first (or next, after a Hub retry) bounded attempt with backoff. A
+      // host-gate refusal (intake 7051a7c4) is always retryable, even for a
+      // controlled session: the engine never started, so there is no
+      // completion to judge.
+      const retryable=(status==='failed'&&!completion&&currentLaunch?.start_canary!==true)||(status==='failed'&&hostGateUnavailable&&currentLaunch?.start_canary!==true);
       this.db.run('UPDATE intakes SET status=?, final_evidence_json=?, updated_at=? WHERE id=?', status, JSON.stringify({ ...stripCompletion(evidence), native_id: body.native_id, exit_code: body.exit_code,native_exit_confirmed:true,
-        stop_requested:stopRequested,...(launchFailed?{launch_failed:true}:{}),...(preflight?{failure_reason:preflight}:{}),...(completion?{completion}:{...(retryable?{auto_retry:this.failedRetryMarker(intake.id,now)}:{})}) }), now, intake.id);
+        stop_requested:stopRequested,...(launchFailed?{launch_failed:true}:{}),...(preflight?{failure_reason:preflight}:{}),...(!preflight&&hostGateUnavailable?{failure_reason:'host_gh_auth_unavailable'}:{}),...(completion?{completion}:{...(retryable?{auto_retry:this.failedRetryMarker(intake.id,now)}:{})}) }), now, intake.id);
       if(preflight)this.engineUnhealthyAlert(intake.id,saga,preflight,now);
+      else if(hostGateUnavailable)this.engineUnhealthyAlert(intake.id,saga,'host_gh_auth_unavailable',now);
       else if(!launchFailed&&!stopRequested&&!deadlineExceeded&&isFastStartRefusal(body.exit_code,saga.created_at,now))
         this.engineUnhealthyAlert(intake.id,saga,'native_exit_'+String(body.exit_code),now);
       this.db.run("UPDATE dispatch_sagas SET state='complete', native_id=?, next_action_at=NULL, last_reason=NULL, updated_at=? WHERE operation_id=?", body.native_id, now, saga.operation_id);
@@ -2852,13 +2861,13 @@ export class ProjectDO {
     // within FAST_START_FAILURE_MS such as the Codex quota gate refusing a dead
     // credential) is never re-pinned: fail over on the first retry instead.
     const evidence=(this.parse(intake.final_evidence_json??'{}') as JsonRecord|null)??{};
-    const preflight=ENGINE_PREFLIGHT_FAILURES.has(String(evidence.failure_reason));
+    const preflight=ENGINE_PREFLIGHT_FAILURES.has(String(evidence.failure_reason))||String(evidence.failure_reason)==='host_gh_auth_unavailable';
     // Only engine start faults: a workspace/request refusal keeps the pinned route.
     // Deadline/exit-124/silent ends always fail over: never burn a retry on the
     // same engine/host/model that just died with no output (intake 62f78b5d).
     const silentNoOutput=(this.parse(intake.final_evidence_json??'{}') as JsonRecord|null)===null?false:this.appendsSinceStart(intake,{session_id:sagaSession,operation_id:row.saga_operation_id} as SagaRow).length===0;
     const mustSwitchRetry=shouldSwitchRoute(reason,silentNoOutput)&&isUrgentPriority(intake.priority);
-    const fastFailure=(reason!==DEADLINE_REASON||mustSwitchRetry)&&(evidence.launch_failed===true&&evidence.failure_reason==='host_operation_failed'
+    const fastFailure=(reason!==DEADLINE_REASON||mustSwitchRetry)&&(evidence.launch_failed===true&&(evidence.failure_reason==='host_operation_failed'||evidence.failure_reason==='host_gh_auth_unavailable')
       ||isFastStartRefusal(evidence.exit_code,row.saga_created_at,row.saga_updated_at)||mustSwitchRetry);
     // An explicit model pin is never repicked: same pin on retry, or an accurate refusal.
     const pinned=!shell&&!!route.model_pin;

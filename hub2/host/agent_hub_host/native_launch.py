@@ -343,11 +343,20 @@ def same_workspace(left, right):
     """Compare workspace identity across equivalent OS path spellings: Windows
     can report a temporary directory through its long path and its DOS 8.3
     alias, and both must resolve to the same existing directory for the
-    native identity fence."""
+    native identity fence.
+
+    Intake 7051a7c4: Linux reports a deleted cwd with a " (deleted)" suffix.
+    A native whose worktree was removed (sessions 0be0c42d, 41f44e5e) then
+    mismatches forever and the host logs native_identity_mismatch every few
+    seconds without ever reconciling. Strip that kernel suffix before the
+    samefile check so an exited/deleted native is observed as exited instead
+    of looping on mismatch."""
     if not isinstance(left, str) or not isinstance(right, str):
         return False
+    def strip_deleted(value: str) -> str:
+        return value[:-len(" (deleted)")] if value.endswith(" (deleted)") else value
     try:
-        left_path, right_path = Path(left), Path(right)
+        left_path, right_path = Path(strip_deleted(left)), Path(strip_deleted(right))
         return left_path.is_absolute() and right_path.is_absolute() and left_path.samefile(right_path)
     except (OSError, RuntimeError, ValueError):
         return False
@@ -1550,8 +1559,11 @@ class NativeLauncher:
         # GitHub identity is provisioned at placement, before anything is
         # written or spawned: without a usable `gh`/git identity the start
         # refuses loudly (host_gh_auth_unavailable) instead of failing mid-task
-        # on the first push or gh command.
-        github_env = github_auth.worker_env(runner=self.runner)
+        # on the first push or gh command. Intake 7051a7c4: the shell provider
+        # runs a literal OS command with no model and never touches GitHub, so
+        # the shell start canary stays a pure launch probe and a GitHub outage
+        # can never fail every shell start with it.
+        github_env = {} if provider == 'shell' else github_auth.worker_env(runner=self.runner)
         codex_wrapper = None
         if provider == 'codex' and sys.platform != 'win32':
             # Resolve and verify before anything is written or spawned. The

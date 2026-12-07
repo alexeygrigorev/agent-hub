@@ -2294,12 +2294,41 @@ class Bridge:
             else:
                 try:
                     native_id,status=self.resolve_launch_native(row)
-                except Exception:
+                except Exception as error:
                     # Never let one launch's resolution failure kill the host loop.
-                    logging.getLogger(__name__).exception(
-                        "resolve_launch_native failed session_id=%s; marking launch observation failed", row['session_id'])
+                    # Intake 7051a7c4: sessions 0be0c42d and 41f44e5e mismatched
+                    # forever (deleted worktree suffix), logging an ERROR every
+                    # few seconds. Bound it: count consecutive mismatches per
+                    # session, keep reporting the observation, but drop to a
+                    # throttled warning after 5 so the loop cannot spin loudly
+                    # forever; a reconciled (exited/absent) native ends it.
+                    counts=getattr(self,'_mismatch_counts',None)
+                    if not isinstance(counts,dict):
+                        counts=self._mismatch_counts={}
+                    last_warn=getattr(self,'_mismatch_last_warn',None)
+                    if not isinstance(last_warn,dict):
+                        last_warn=self._mismatch_last_warn={}
+                    mismatch=type(error) is RuntimeError and len(error.args)==1 and error.args[0]=='native_identity_mismatch'
+                    if mismatch:
+                        counts[row['session_id']]=int(counts.get(row['session_id'],0))+1
+                    else:
+                        counts.pop(row['session_id'],None)
+                    count=int(counts.get(row['session_id'],0)) if mismatch else 0
+                    if mismatch and count>5:
+                        now_ms=int(time.time()*1000)
+                        if now_ms-int(last_warn.get(row['session_id'],0))>=300_000:
+                            last_warn[row['session_id']]=now_ms
+                            logging.getLogger(__name__).warning(
+                                "resolve_launch_native still mismatched session_id=%s %d times; throttling further reports",row['session_id'],count)
+                    else:
+                        logging.getLogger(__name__).exception(
+                            "resolve_launch_native failed session_id=%s; marking launch observation failed", row['session_id'])
                     self._report_native_observation(row)
                     continue
+                else:
+                    counts=getattr(self,'_mismatch_counts',None)
+                    if isinstance(counts,dict):
+                        counts.pop(row['session_id'],None)
                 phase=str((status or {}).get('phase',(status or {}).get('state',
                     'launching' if row['state']=='launching' else 'missing')))
                 if phase == 'running' and (status or {}).get('worker_alive') is False:
