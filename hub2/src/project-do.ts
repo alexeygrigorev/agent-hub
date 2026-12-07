@@ -278,6 +278,10 @@ export class ProjectDO {
     if (body.ui !== undefined && typeof body.ui !== 'boolean') return error('invalid_ui_flag', 400);
     const priority = body.priority === undefined ? DEFAULT_INTAKE_PRIORITY : parseIntakePriority(body.priority);
     if (priority === null) return error('invalid_priority', 400);
+    // Urgency buys longer limits, extra continuations and route switching; a
+    // worker that may only create intakes must not self-escalate (edit needs intake:write).
+    if (priority !== DEFAULT_INTAKE_PRIORITY && !this.canProject(actor, project, 'intake:write'))
+      return forbiddenScope('intake:write', `setting priority needs intake:write with project:${project} or operator:admin`);
     const pathsNorm = normalizePathList(body.paths, 'paths');
     if (pathsNorm.error) return error('invalid_paths', 400, pathsNorm.error);
     const changedNorm = normalizePathList(body.changed_files, 'changed_files');
