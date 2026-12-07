@@ -126,6 +126,26 @@ class ArtifactCommands(unittest.TestCase):
             again = Run('artifact', 'b29f8382-a8b2-4e4b-bfe1-a6b00f829f8c', 'shot', '--output', str(out))
         self.assert_check(again, 'output')
 
+    def test_replace_and_delete_artifact_cli(self):
+        path = self.png('rep.png', 100)
+        with patch.object(intake, 'request', return_value={'name': 'shot', 'replaced': True}) as request:
+            run = Run('task-artifact', 'b29f8382-a8b2-4e4b-bfe1-a6b00f829f8c', '--name', 'shot', '--file', str(path), '--sanitized', '--replace')
+        self.assertEqual(run.code, 0, run.err.getvalue())
+        self.assertEqual(request.call_args.args[0], 'POST')
+        self.assertTrue(request.call_args.args[2]['replace'])
+
+        with patch.object(intake, 'request', return_value={'name': 'shot', 'deleted': True}) as request:
+            del_run = Run('task-artifact', 'b29f8382-a8b2-4e4b-bfe1-a6b00f829f8c', '--name', 'shot', '--delete')
+        self.assertEqual(del_run.code, 0, del_run.err.getvalue())
+        self.assertEqual(request.call_args.args, ('DELETE', '/api/intake/tasks/b29f8382-a8b2-4e4b-bfe1-a6b00f829f8c/artifacts/shot'))
+
+        with patch.object(intake, 'request') as request:
+            bad = Run('task-artifact', 'b29f8382-a8b2-4e4b-bfe1-a6b00f829f8c', '--name', 'shot', '--file', str(path), '--sanitized', '--delete')
+            self.assert_check(bad, 'input')
+            missing_file = Run('task-artifact', 'b29f8382-a8b2-4e4b-bfe1-a6b00f829f8c', '--name', 'shot', '--sanitized')
+            self.assert_check(missing_file, 'input')
+        request.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

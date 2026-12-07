@@ -14,8 +14,8 @@ import type { Actor, JsonRecord } from './types';
  * Every refusal names the failed check (error slug plus a short detail).
  */
 export const ARTIFACT_MAX_BYTES = 6 * 1024 * 1024;
-export const ARTIFACT_MAX_PER_INTAKE = 16;
-export const ARTIFACT_MAX_TOTAL_BYTES = 48 * 1024 * 1024;
+export const ARTIFACT_MAX_PER_INTAKE = 64;
+export const ARTIFACT_MAX_TOTAL_BYTES = 128 * 1024 * 1024;
 export const ARTIFACT_MAX_PROJECT_BYTES = 512 * 1024 * 1024;
 // base64 of the largest PNG plus a small JSON envelope.
 export const ARTIFACT_BODY_LIMIT = Math.ceil(ARTIFACT_MAX_BYTES / 3) * 4 + 16_384;
@@ -69,6 +69,7 @@ export class IntakeRelations {
     if (action === 'artifacts' && !name && request.method === 'POST') return await this.upload(request, intakeId);
     if (action === 'artifacts' && !name && request.method === 'GET') return this.listArtifacts(request, intakeId);
     if (action === 'artifacts' && name && request.method === 'GET') return this.download(request, intakeId, name);
+    if (action === 'artifacts' && name && request.method === 'DELETE') return this.removeArtifact(request, intakeId, name);
     return undefined;
   }
 
@@ -171,8 +172,9 @@ export class IntakeRelations {
     let body: JsonRecord;
     try { body = JSON.parse(raw) as JsonRecord; } catch { return error('invalid_json', 400, 'request body is not JSON'); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return error('invalid_json_object', 400, 'request body must be a JSON object');
-    const unknown = Object.keys(body).filter(k => !['key', 'name', 'media_type', 'data_base64', 'sanitized'].includes(k));
+    const unknown = Object.keys(body).filter(k => !['key', 'name', 'media_type', 'data_base64', 'sanitized', 'replace'].includes(k));
     if (unknown.length) return error('unknown_artifact_field', 400, 'unsupported field(s): ' + unknown.slice(0, 4).join(', '));
+    if (body.replace !== undefined && typeof body.replace !== 'boolean') return error('invalid_replace', 400, 'replace must be true or false');
     if (typeof body.name !== 'string' || !NAME.test(body.name)) return error('invalid_artifact_name', 400, 'name check failed: use 1-64 of A-Z a-z 0-9 _ . - starting with a letter or digit');
     if (body.sanitized !== true) return error('sanitized_attestation_required', 400, 'sanitized check failed: pass --sanitized after reviewing pixels and metadata');
     if (body.media_type !== 'image/png') return error('unsupported_media_type', 415, 'type check failed: only image/png is accepted');
@@ -187,25 +189,36 @@ export class IntakeRelations {
     if (String.fromCharCode(...bytes.subarray(12, 16)) !== 'IHDR') return error('invalid_png', 400, 'type check failed: PNG header chunk (IHDR) missing');
     // sha256 of the PNG bytes, so `sha256sum file.png` matches.
     const sha256 = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(b => b.toString(16).padStart(2, '0')).join('');
-    const name = body.name, dataBase64 = body.data_base64, size = bytes.byteLength;
+    const name = body.name, dataBase64 = body.data_base64, size = bytes.byteLength, replace = body.replace === true;
     this.ensureTable();
     return this.hooks.transaction(() => {
       const intake = this.intake(intakeId);
       if (!intake) return error('intake_not_found', 404, `intake ${intakeId} does not exist in this project`);
       if (!this.canUpload(actor, intake)) return error('forbidden', 403, 'caller is neither an operator, a project writer nor the session bound to this intake');
-      const existing = this.db.one<{ sha256: string }>('SELECT sha256 FROM intake_artifacts WHERE intake_id=? AND name=?', intake.id, name);
-      if (existing) return existing.sha256 === sha256
-        ? json({ intake_id: intake.id, name, media_type: 'image/png', bytes: size, sha256, duplicate: true })
-        : error('artifact_name_conflict', 409, `artifact name ${name} already holds different content`);
+      const existing = this.db.one<{ sha256: string; bytes: number }>('SELECT sha256, bytes FROM intake_artifacts WHERE intake_id=? AND name=?', intake.id, name);
+      if (existing && existing.sha256 === sha256)
+        return json({ intake_id: intake.id, name, media_type: 'image/png', bytes: size, sha256, duplicate: true });
+      if (existing && !replace)
+        return error('artifact_name_conflict', 409, `artifact name ${name} already holds different content`);
+      const priorBytes = existing ? existing.bytes : 0;
       const totals = this.db.one<{ n: number; total: number }>('SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS total FROM intake_artifacts WHERE intake_id=?', intake.id)!;
-      if (totals.n >= ARTIFACT_MAX_PER_INTAKE) return error('artifact_limit', 409, `count check failed: at most ${ARTIFACT_MAX_PER_INTAKE} artifacts per intake`);
-      if (totals.total + size > ARTIFACT_MAX_TOTAL_BYTES) return error('artifact_limit', 409, `total size check failed: at most ${ARTIFACT_MAX_TOTAL_BYTES} bytes per intake`);
+      if (!existing && totals.n >= ARTIFACT_MAX_PER_INTAKE) return error('artifact_limit', 409, `count check failed: at most ${ARTIFACT_MAX_PER_INTAKE} artifacts per intake`);
+      if (totals.total - priorBytes + size > ARTIFACT_MAX_TOTAL_BYTES) return error('artifact_limit', 409, `total size check failed: at most ${ARTIFACT_MAX_TOTAL_BYTES} bytes per intake`);
       const project = this.db.one<{ total: number }>('SELECT COALESCE(SUM(bytes),0) AS total FROM intake_artifacts')!;
-      if (project.total + size > ARTIFACT_MAX_PROJECT_BYTES) return error('artifact_limit', 409, `project size check failed: at most ${ARTIFACT_MAX_PROJECT_BYTES} bytes of artifacts per project`);
+      if (project.total - priorBytes + size > ARTIFACT_MAX_PROJECT_BYTES) return error('artifact_limit', 409, `project size check failed: at most ${ARTIFACT_MAX_PROJECT_BYTES} bytes of artifacts per project`);
       const at = Date.now();
+      if (existing) {
+        this.db.run('UPDATE intake_artifacts SET media_type=?, bytes=?, sha256=?, data_base64=?, actor_id=?, created_at=? WHERE intake_id=? AND name=?',
+          'image/png', size, sha256, dataBase64, actor!.id, at, intake.id, name);
+        this.hooks.append(intake.id, `artifact-replace:${intake.id}:${name}:${sha256.slice(0, 12)}:${at}`, actor!.id, 'artifact_replaced',
+          { name, media_type: 'image/png', bytes: size, sha256 }, at);
+        return json({ intake_id: intake.id, name, media_type: 'image/png', bytes: size, sha256, replaced: true });
+      }
       this.db.run('INSERT INTO intake_artifacts(intake_id,name,media_type,bytes,sha256,data_base64,actor_id,created_at) VALUES(?,?,?,?,?,?,?,?)',
         intake.id, name, 'image/png', size, sha256, dataBase64, actor!.id, at);
-      this.hooks.append(intake.id, 'artifact:' + intake.id + ':' + name, actor!.id, 'artifact_added', { name, media_type: 'image/png', bytes: size, sha256 }, at);
+      const baseKey = 'artifact:' + intake.id + ':' + name;
+      const eventKey = this.db.one('SELECT 1 FROM intake_events WHERE event_key=?', baseKey) ? `${baseKey}:${sha256.slice(0, 12)}:${at}` : baseKey;
+      this.hooks.append(intake.id, eventKey, actor!.id, 'artifact_added', { name, media_type: 'image/png', bytes: size, sha256 }, at);
       return json({ intake_id: intake.id, name, media_type: 'image/png', bytes: size, sha256 }, 201);
     });
   }
@@ -229,5 +242,24 @@ export class IntakeRelations {
     if (!this.hooks.canRead(actor, intake)) return error('forbidden', 403, 'caller cannot read this intake');
     const row = this.hasTable() ? this.db.one<JsonRecord>('SELECT name, media_type, bytes, sha256, data_base64 FROM intake_artifacts WHERE intake_id=? AND name=?', intake.id, name) : undefined;
     return row ? json({ intake_id: intake.id, ...row }) : error('artifact_not_found', 404, `no artifact named ${name} on this intake`);
+  }
+
+  private removeArtifact(request: Request, intakeId: string, name: string): Response {
+    const actor = actorFrom(request), target = this.intake(intakeId);
+    if (!target) return error('intake_not_found', 404, `intake ${intakeId} does not exist in this project`);
+    if (!this.canUpload(actor, target)) return error('forbidden', 403, 'caller is neither an operator, a project writer nor the session bound to this intake');
+    if (!NAME.test(name)) return error('invalid_artifact_name', 400, 'name check failed: use 1-64 of A-Z a-z 0-9 _ . - starting with a letter or digit');
+    return this.hooks.transaction(() => {
+      const intake = this.intake(intakeId);
+      if (!intake) return error('intake_not_found', 404, `intake ${intakeId} does not exist in this project`);
+      if (!this.canUpload(actor, intake)) return error('forbidden', 403, 'caller is neither an operator, a project writer nor the session bound to this intake');
+      const existing = this.hasTable() ? this.db.one<{ sha256: string; bytes: number }>('SELECT sha256, bytes FROM intake_artifacts WHERE intake_id=? AND name=?', intake.id, name) : undefined;
+      if (!existing) return error('artifact_not_found', 404, `no artifact named ${name} on this intake`);
+      this.db.run('DELETE FROM intake_artifacts WHERE intake_id=? AND name=?', intake.id, name);
+      const at = Date.now();
+      this.hooks.append(intake.id, `artifact-delete:${intake.id}:${name}:${at}`, actor!.id, 'artifact_deleted',
+        { name, sha256: existing.sha256, bytes: existing.bytes }, at);
+      return json({ intake_id: intake.id, name, deleted: true });
+    });
   }
 }

@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import worker from '../src/worker';
 import { ProjectDO } from '../src/project-do';
-import { ARTIFACT_MAX_BYTES } from '../src/intake-relations';
+import { ARTIFACT_MAX_BYTES, ARTIFACT_MAX_PER_INTAKE } from '../src/intake-relations';
 
 const token = 'synthetic-intake-relations-token-000000000';
 
@@ -60,8 +60,8 @@ function fixture() {
   return { call, create, objects, env, routes };
 }
 
-function png(size: number): string {
-  const bytes = Buffer.alloc(size, 7);
+function png(size: number, fill = 7): string {
+  const bytes = Buffer.alloc(size, fill);
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]).copy(bytes);
   return bytes.toString('base64');
 }
@@ -194,4 +194,69 @@ test('only operators, project writers or the bound session may upload; readers m
   // The project object refuses a depend that did not come through the router's prerequisite resolution.
   const unresolved = await call(`/api/intakes/${id}/depend`, 'POST', admin, { key: 'raw', on: 'whatever' });
   assert.equal(unresolved.body.error, 'prerequisite_unresolved');
+});
+
+test('16-limit regression: an intake accepts at least 64 artifacts and enforces the raised cap', async () => {
+  assert.ok(ARTIFACT_MAX_PER_INTAKE >= 64);
+  const f = fixture();
+  const id = await f.create('org/design-review', 'cap64');
+  for (let i = 0; i < ARTIFACT_MAX_PER_INTAKE; i++) {
+    const up = await f.call(`/api/intake/tasks/${id}/artifacts`, 'POST', {
+      name: `shot-${String(i).padStart(2, '0')}`,
+      media_type: 'image/png',
+      data_base64: png(64, i + 1),
+      sanitized: true,
+    });
+    assert.equal(up.status, 201, `expected 201 for artifact ${i}, got ${up.status}: ${JSON.stringify(up.body)}`);
+  }
+  const listed = await f.call(`/api/intake/tasks/${id}/artifacts`);
+  assert.equal(listed.status, 200);
+  assert.equal(listed.body.artifacts.length, ARTIFACT_MAX_PER_INTAKE);
+  const shown = await f.call('/api/intake/tasks/' + id);
+  assert.equal(shown.body.intake.artifacts.length, ARTIFACT_MAX_PER_INTAKE);
+
+  const over = await f.call(`/api/intake/tasks/${id}/artifacts`, 'POST', {
+    name: 'shot-over',
+    media_type: 'image/png',
+    data_base64: png(64, 99),
+    sanitized: true,
+  });
+  assert.equal(over.status, 409);
+  assert.equal(over.body.error, 'artifact_limit');
+});
+
+test('bound session can replace and delete artifacts on its intake; strangers get 403', async () => {
+  const objects = new ProjectDO(context(), { CONTROL: { idFromName: (n: string) => n, get: () => ({ fetch: async () => Response.json({ registered: true }) }) } } as any);
+  const admin = { id: 'human:admin', kind: 'operator', scopes: ['operator:admin'] };
+  const call = async (path: string, method: string, actor: unknown, body?: unknown) => {
+    const response = await objects.fetch(new Request('https://p.test' + path, { method, headers: { 'Content-Type': 'application/json', 'x-hub2-actor': JSON.stringify(actor) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) }));
+    return { status: response.status, body: await response.json() as any };
+  };
+  const created = await call('/api/intakes?project=org/a', 'POST', admin, { key: 'rep', title: 'T', text: 'X', acceptance_criteria: ['Y'] });
+  const id = created.body.intake.id;
+  const session = { id: 'session:s1', kind: 'agent', resource_id: id, scopes: ['intake:read', 'intake:append'] };
+  const stranger = { id: 'session:s2', kind: 'agent', resource_id: 'another', scopes: ['intake:read', 'intake:append'] };
+  const v1 = png(128, 1);
+  const v2 = png(256, 2);
+
+  assert.equal((await call(`/api/intakes/${id}/artifacts`, 'POST', session, { name: 'shot', media_type: 'image/png', data_base64: v1, sanitized: true })).status, 201);
+  assert.equal((await call(`/api/intakes/${id}/artifacts`, 'POST', stranger, { name: 'shot', media_type: 'image/png', data_base64: v2, sanitized: true, replace: true })).status, 403);
+  assert.equal((await call(`/api/intakes/${id}/artifacts/shot`, 'DELETE', stranger)).status, 403);
+
+  const replaced = await call(`/api/intakes/${id}/artifacts`, 'POST', session, { name: 'shot', media_type: 'image/png', data_base64: v2, sanitized: true, replace: true });
+  assert.equal(replaced.status, 200, JSON.stringify(replaced.body));
+  assert.equal(replaced.body.replaced, true);
+  assert.equal(replaced.body.bytes, 256);
+
+  const dl = await call(`/api/intakes/${id}/artifacts/shot`, 'GET', session);
+  assert.equal(dl.status, 200);
+  assert.equal(dl.body.data_base64, v2);
+
+  const del = await call(`/api/intakes/${id}/artifacts/shot`, 'DELETE', session);
+  assert.equal(del.status, 200, JSON.stringify(del.body));
+  assert.equal(del.body.deleted, true);
+  assert.equal((await call(`/api/intakes/${id}/artifacts/shot`, 'GET', session)).status, 404);
+  assert.equal((await call(`/api/intakes/${id}/artifacts/shot`, 'DELETE', session)).status, 404);
+  assert.equal((await call(`/api/intakes/${id}/artifacts`, 'POST', session, { name: 'shot', media_type: 'image/png', data_base64: v1, sanitized: true })).status, 201);
 });

@@ -95,11 +95,13 @@ def add_commands(sub):
     sub.add_parser('jobs', help='List this client’s most recent 100 jobs')
     job = sub.add_parser('job', help='Get a job’s status, redacted report and artifacts')
     job.add_argument('id')
-    upload = sub.add_parser('task-artifact', help='Attach a reviewed, sanitized PNG (max 6 MiB) to an intake')
+    upload = sub.add_parser('task-artifact', help='Attach, replace, or delete a reviewed, sanitized PNG (max 6 MiB) on an intake')
     upload.add_argument('id')
     upload.add_argument('--name', required=True)
-    upload.add_argument('--file', required=True)
-    upload.add_argument('--sanitized', action='store_true', required=True, help='Confirm pixels and metadata contain no secrets')
+    upload.add_argument('--file', help='Path to the PNG file to attach or replace')
+    upload.add_argument('--sanitized', action='store_true', help='Confirm pixels and metadata contain no secrets')
+    upload.add_argument('--replace', action='store_true', help='Replace an existing artifact with the same name')
+    upload.add_argument('--delete', action='store_true', help='Delete an existing artifact with this name')
     download = sub.add_parser('artifact', help='Download an intake PNG to a new private file')
     download.add_argument('id')
     download.add_argument('name')
@@ -269,9 +271,19 @@ def intake_artifact(args):
         raise ArtifactCheckError('name', 'use 1-64 of A-Z a-z 0-9 _ . - starting with a letter or digit')
     path = intake.BASE + '/tasks/' + quote(task_id, safe='') + '/artifacts'
     if args.cmd == 'task-artifact':
+        if getattr(args, 'delete', False):
+            if args.file or getattr(args, 'replace', False):
+                raise ArtifactCheckError('input', '--delete cannot be combined with --file or --replace')
+            return intake.request('DELETE', path + '/' + quote(args.name, safe=''))
+        if not args.file:
+            raise ArtifactCheckError('input', '--file is required unless --delete is passed')
+        if not args.sanitized:
+            raise ArtifactCheckError('input', 'pass --sanitized after reviewing pixels and metadata')
         data = read_png(args.file)
         payload = {'key': 'artifact-' + args.name, 'name': args.name, 'media_type': 'image/png',
                    'data_base64': base64.b64encode(data).decode('ascii'), 'sanitized': args.sanitized}
+        if getattr(args, 'replace', False):
+            payload['replace'] = True
         return intake.request('POST', path, payload, max_request=len(payload['data_base64']) + 4096)
     result = intake.request('GET', path + '/' + quote(args.name, safe=''))
     try:
