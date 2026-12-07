@@ -64,40 +64,92 @@ def output_activity_ms(task_id, operation_id, epoch, workspace):
         return None
 
 
-def newest_process_start_ms(cgroup, root='/sys/fs/cgroup', proc='/proc'):
-    """Start time (epoch ms) of the youngest live process in a cgroup v2 path
-    such as the native workload scope (all nested cgroups included); None
-    when unknown. A tool call the engine runs (tests, build, `gh run watch`,
-    `sleep`) is a process spawned after the engine streamed its tool_use, so
-    a process younger than the last output write means an open tool call
-    (intake 85929613), however little CPU it uses."""
+# Processes started this long after the workload's first process are tool
+# work (commands, builds, waits, background jobs); earlier ones are the engine
+# and its launch-time helpers (MCP servers).
+LAUNCH_GRACE_MS = 60_000
+
+
+def _raise(error):
+    raise error
+
+
+def spawned_tool_process(cgroup, root='/sys/fs/cgroup', proc='/proc'):
+    """True when the workload cgroup v2 tree (all nested cgroups) holds a live
+    process started after the launch grace: an open or parallel tool call or
+    background job (tests, build, `gh run watch`, `sleep`), however little CPU
+    or output it produces (intake 85929613). False when only launch-time
+    processes remain; None when unknown (never proves silence)."""
     if not isinstance(cgroup, str) or not cgroup.startswith('/') or '..' in cgroup.split('/'):
         return None
     path = cgroup if cgroup.startswith(root + '/') else root + cgroup
     try:
         ticks = os.sysconf('SC_CLK_TCK')
-        with open(os.path.join(proc, 'stat'), encoding='ascii') as handle:
-            boot = next(int(line.split()[1]) for line in handle if line.startswith('btime '))
         pids = []
-        for directory, _, files in os.walk(path, followlinks=False):
-            if 'cgroup.procs' in files:
-                with open(os.path.join(directory, 'cgroup.procs'), encoding='ascii') as handle:
-                    pids.extend(int(line) for line in handle if line.strip())
-        newest = None
+        for directory, _, files in os.walk(path, onerror=_raise, followlinks=False):
+            with open(os.path.join(directory, 'cgroup.procs'), encoding='ascii') as handle:
+                pids.extend(int(line) for line in handle if line.strip())
+        starts = []
         for pid in pids:
             try:
                 with open(os.path.join(proc, str(pid), 'stat'), encoding='ascii', errors='replace') as handle:
                     fields = handle.read().rsplit(')', 1)[1].split()
-            except OSError:
-                continue
+            except FileNotFoundError:
+                continue  # exited between listing and reading
             # fields[0] is state (field 3); starttime is field 22.
             if fields[0] in ('Z', 'X'):
                 continue
-            started = boot * 1000 + int(fields[19]) * 1000 // ticks
-            newest = started if newest is None else max(newest, started)
-        return newest
-    except (OSError, ValueError, StopIteration):
+            starts.append(int(fields[19]) * 1000 // ticks)
+        if not starts:
+            return None
+        return max(starts) - min(starts) > LAUNCH_GRACE_MS
+    except (OSError, ValueError, IndexError):
         return None
+
+
+OPEN_TOOL_TAIL_BYTES = 1_048_576
+
+
+def open_stream_tool_call(task_id, operation_id, epoch, workspace):
+    """True when the attempt's streaming stdout tail has a started tool call
+    with no result yet (claude/agy stream-json tool_use without tool_result,
+    codex item.started without item.completed): an MCP or in-process call that
+    spawns no process is still work. False when none; None when unknown."""
+    try:
+        path = Path(workspace).resolve(strict=True) / Path(*output_parts(task_id, operation_id, epoch)) / 'stdout.log'
+        info = os.lstat(path)
+        if _is_link(info) or not stat.S_ISREG(info.st_mode):
+            return None
+        with open(path, 'rb') as handle:
+            handle.seek(max(0, info.st_size - OPEN_TOOL_TAIL_BYTES))
+            data = handle.read(OPEN_TOOL_TAIL_BYTES)
+    except Exception:
+        return None
+    started, finished = [], set()
+    for raw in data.splitlines():
+        try:
+            event = json.loads(raw)
+        except Exception:
+            continue  # partial first line of the tail or non-JSON noise
+        if not isinstance(event, dict):
+            continue
+        kind = event.get('type')
+        if kind in ('item.started', 'item.completed') and isinstance(event.get('item'), dict):
+            item_id = event['item'].get('id')
+            if isinstance(item_id, str):
+                (started.append(item_id) if kind == 'item.started' else finished.add(item_id))
+            continue
+        content = (event.get('message') or {}).get('content') if isinstance(event.get('message'), dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get('type') in ('tool_use', 'server_tool_use', 'mcp_tool_use') and isinstance(block.get('id'), str):
+                started.append(block['id'])
+            elif isinstance(block.get('tool_use_id'), str):
+                finished.add(block['tool_use_id'])
+    return any(item not in finished for item in started)
 
 
 def _dirfd_supported():

@@ -302,47 +302,83 @@ class NativeProgressTest(unittest.TestCase):
         _, bridge = self.bridge()
         row = {'session_id': 's1', 'operation_id': 'op-1:0', 'epoch': 3, 'workspace': '/nonexistent'}
         status = {'reported_state_event_ms': 4_000, 'containment_cgroup': '/x.scope'}
-        # Youngest workload process predates the last output write: no open tool call.
-        with mock.patch.object(output, 'output_activity_ms', return_value=50_000), \
-                mock.patch.object(output, 'newest_process_start_ms', return_value=50_000 - agent.TOOL_START_SLACK_MS - 1):
-            self.assertEqual(bridge._native_progress(row, status, 1_000), 50_000)
-        # A process started after the tool_use line (e.g. `gh run watch`, 0 CPU) is work now.
-        with mock.patch.object(output, 'output_activity_ms', return_value=50_000), \
-                mock.patch.object(output, 'newest_process_start_ms', return_value=50_100), \
-                mock.patch.object(agent.time, 'time', return_value=9_000_000):
-            self.assertEqual(bridge._native_progress(row, status, 1_000), 9_000_000_000)
-        with mock.patch.object(output, 'output_activity_ms', return_value=None), \
-                mock.patch.object(output, 'newest_process_start_ms', return_value=50_100):
-            self.assertIsNone(bridge._native_progress(row, status, 1_000))
-        # Unknown process accounting means silence cannot be proven.
-        with mock.patch.object(output, 'output_activity_ms', return_value=5_000), \
-                mock.patch.object(output, 'newest_process_start_ms', return_value=None):
-            self.assertIsNone(bridge._native_progress(row, status, 1_000))
+        def run(out, tool, spawned, now=9_000_000):
+            with mock.patch.object(output, 'output_activity_ms', return_value=out), \
+                    mock.patch.object(output, 'open_stream_tool_call', return_value=tool), \
+                    mock.patch.object(output, 'spawned_tool_process', return_value=spawned), \
+                    mock.patch.object(agent.time, 'time', return_value=now):
+                return bridge._native_progress(row, status, 1_000)
+        # No open tool and only launch-time processes: last output write.
+        self.assertEqual(run(50_000, False, False), 50_000)
+        # Unanswered stream tool call (MCP/in-process) or spawned tool/background process: work now.
+        self.assertEqual(run(50_000, True, False), 9_000_000_000)
+        self.assertEqual(run(50_000, False, True), 9_000_000_000)
+        # Unknown output, stream or process accounting never proves silence.
+        self.assertIsNone(run(None, False, False))
+        self.assertIsNone(run(50_000, None, False))
+        self.assertIsNone(run(50_000, False, None))
         # Empty signal set never raises.
         with mock.patch.object(output, 'output_activity_ms', return_value=0), \
-                mock.patch.object(output, 'newest_process_start_ms', return_value=-10_000):
+                mock.patch.object(output, 'open_stream_tool_call', return_value=False), \
+                mock.patch.object(output, 'spawned_tool_process', return_value=False):
             self.assertIsNone(bridge._native_progress(row, {'containment_cgroup': '/x.scope'}, None))
 
-    def test_newest_process_start_reads_cgroup_tree_and_skips_zombies(self):
-        base = Path(tempfile.mkdtemp(dir=Path(__file__).resolve().parents[3] / '.local' / 'tmp'))
+    def fake_tree(self):
         import shutil
-        self.addCleanup(shutil.rmtree, base)
+        base = Path(tempfile.mkdtemp(dir=Path(__file__).resolve().parents[3] / '.local' / 'tmp'))
+        self.addCleanup(shutil.rmtree, base, True)
         cg, proc = base / 'cg', base / 'proc'
         (cg / 'w.scope' / 'child').mkdir(parents=True)
-        (cg / 'w.scope' / 'cgroup.procs').write_text('10\n')
-        (cg / 'w.scope' / 'child' / 'cgroup.procs').write_text('11\n12\n13\n')
-        (proc / '10').mkdir(parents=True)
-        (proc / '11').mkdir()
-        (proc / '12').mkdir()
-        (proc / 'stat').write_text('cpu 1 2 3\nbtime 1000\n')
-        tail = lambda state, start: f'{state} ' + ' '.join(['0'] * 18) + f' {start} 0 0\n'
-        (proc / '10' / 'stat').write_text('10 (node) ' + tail('S', 100))
-        (proc / '11' / 'stat').write_text('11 (bash (x)) ' + tail('S', 500))
-        (proc / '12' / 'stat').write_text('12 (gone) ' + tail('Z', 900))
+        proc.mkdir()
         hz = os.sysconf('SC_CLK_TCK')
-        got = output.newest_process_start_ms('/w.scope', root=str(cg), proc=str(proc))
-        self.assertEqual(got, 1_000_000 + 500 * 1000 // hz)
-        self.assertIsNone(output.newest_process_start_ms('/a/../etc', root=str(cg), proc=str(proc)))
-        self.assertIsNone(output.newest_process_start_ms(None))
-        self.assertIsNone(output.newest_process_start_ms('/missing.scope', root=str(cg), proc=str(proc)))
+        def add(pid, where, state, start_ms):
+            with open(cg / 'w.scope' / where / 'cgroup.procs', 'a') as handle:
+                handle.write(f'{pid}\n')
+            (proc / str(pid)).mkdir()
+            tail = f'{state} ' + ' '.join(['0'] * 18) + f' {start_ms * hz // 1000} 0 0\n'
+            (proc / str(pid) / 'stat').write_text(f'{pid} (a (b)) ' + tail)
+        (cg / 'w.scope' / 'cgroup.procs').write_text('')
+        (cg / 'w.scope' / 'child' / 'cgroup.procs').write_text('')
+        return cg, proc, add
+
+    def test_spawned_tool_process_counts_any_post_launch_process_in_the_tree(self):
+        cg, proc, add = self.fake_tree()
+        check = lambda: output.spawned_tool_process('/w.scope', root=str(cg), proc=str(proc))
+        add(10, '.', 'S', 100_000)          # wrapper
+        add(11, 'child', 'S', 100_500)      # engine
+        add(12, 'child', 'S', 110_000)      # MCP server at launch
+        self.assertIs(check(), False)
+        add(13, 'child', 'Z', 900_000)      # finished tool (zombie) is not open
+        self.assertIs(check(), False)
+        add(14, 'child', 'S', 700_000)      # parallel build started long ago, still running
+        self.assertIs(check(), True)
+        self.assertIsNone(output.spawned_tool_process('/a/../etc', root=str(cg), proc=str(proc)))
+        self.assertIsNone(output.spawned_tool_process(None))
+        self.assertIsNone(output.spawned_tool_process('/missing.scope', root=str(cg), proc=str(proc)))
+
+    def test_unreadable_nested_cgroup_is_unknown_not_silence(self):
+        cg, proc, add = self.fake_tree()
+        add(10, '.', 'S', 100_000)
+        (cg / 'w.scope' / 'child' / 'cgroup.procs').unlink()
+        self.assertIsNone(output.spawned_tool_process('/w.scope', root=str(cg), proc=str(proc)))
+
+    def test_open_stream_tool_call_tracks_unanswered_tool_use_and_codex_items(self):
+        import shutil
+        base = Path(tempfile.mkdtemp(dir=Path(__file__).resolve().parents[3] / '.local' / 'tmp'))
+        self.addCleanup(shutil.rmtree, base, True)
+        out = base.joinpath(*output.output_parts('hub2-s1', 'op-1:0', 3))
+        out.mkdir(parents=True)
+        check = lambda: output.open_stream_tool_call('hub2-s1', 'op-1:0', 3, str(base))
+        self.assertIsNone(check())
+        use = lambda i: json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': i, 'name': 'Bash'}]}})
+        result = lambda i: json.dumps({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': i}]}})
+        (out / 'stdout.log').write_text('partial-line}\n' + use('a') + '\n' + use('b') + '\n' + result('b') + '\n')
+        self.assertIs(check(), True)   # parallel call a still running after b answered
+        (out / 'stdout.log').write_text(use('a') + '\n' + result('a') + '\n' + result('older') + '\n')
+        self.assertIs(check(), False)
+        (out / 'stdout.log').write_text(json.dumps({'type': 'item.started', 'item': {'id': 'item_1'}}) + '\n')
+        self.assertIs(check(), True)
+        (out / 'stdout.log').write_text(json.dumps({'type': 'item.started', 'item': {'id': 'item_1'}}) + '\n'
+                                        + json.dumps({'type': 'item.completed', 'item': {'id': 'item_1'}}) + '\n')
+        self.assertIs(check(), False)
 
