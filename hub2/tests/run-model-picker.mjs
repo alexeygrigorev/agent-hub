@@ -19,3 +19,4 @@ await import('./alert-evidence.test.ts');
 await import('./workspace-routing.test.ts');
 
 await import('./workspace-advertisement.test.ts');
+await import('./launch-quarantine.test.ts');

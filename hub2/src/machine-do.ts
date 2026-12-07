@@ -4,7 +4,7 @@ import {MachineNativeCommands,NATIVE_COMMAND_SCHEMA} from './machine-native-comm
 import {boundWorkspace,mergeWorkspaceBinding,WORKSPACE_BINDING_FIELD,WORKSPACE_REPAIR_FIELD,WORKSPACE_RECOVERY_TURN_FIELD} from './workspace-binding';
 import {MachineNativeInventory, NATIVE_INVENTORY_SCHEMA, validNativeAbsenceEvidence, nativeAbsenceObservation, type Meta, type NativeAbsenceEvidence} from './machine-native-inventory';
 import { nativeReturncode } from './native-exit';
-import { ENGINE_PREFLIGHT_FAILURES, isFastStartRefusal, NO_PROGRESS_REASON, nativeSilent } from './task-completion';
+import { ENGINE_PREFLIGHT_FAILURES, FAST_START_FAILURE_MS, isFastStartRefusal, NO_PROGRESS_REASON, nativeSilent } from './task-completion';
 import { normalizeStartPickerEvidence } from './start-picker-evidence';
 import { MeteredDb, initializeSchema, schemaMigrationCeiling } from './db';
 import { SqlReceiptMeter, SQL_PROBE_HEADER, wrapSqlNamespaces } from './sql-receipt';
@@ -189,6 +189,8 @@ const HOST_FAILURE_DETAILS:Readonly<Record<string,string>> = {
   "provider_fable_smoke_failed": "Launch preparation was refused.",
   "provider_sdk_install_refused": "Launch preparation was refused."
 };
+type EngineHealthEntry={reason:string;detail?:string;session_id:string;failed_at:number;gated?:boolean;until?:number;engine?:string;mode?:'interactive'|'headless';count?:number};
+const LAUNCH_QUARANTINE_BASE_MS=15*60_000,LAUNCH_QUARANTINE_MAX_MS=4*60*60_000;
 const HOST_EVENT_REASONS=new Set([...Object.keys(HOST_FAILURE_DETAILS),HOST_LAUNCH_QUEUED_REASON,"host_launch_refused","native_process_absent","launch_timeout_no_native","stop_confirmed","native_exit","stop_unconfirmed","host_inventory_lost","host_operation_failed","native_mail_outcome_uncertain","connected","dead","idle","host_no_response","host_inventory_stale","native_inventory_absent","legacy_launch_unobserved","machine_not_enrolled"]);
 function closedHostReason(value:unknown):string {
   return typeof value==='string' && HOST_EVENT_REASONS.has(value) ? value : 'host_operation_failed';
@@ -778,21 +780,47 @@ export class MachineDO {
     console.error('[hub2] ENGINE_UNHEALTHY',JSON.stringify({machine_id:machine?.machine_id??null,engine,reason,...(cleanDetail?{detail:cleanDetail}:{}),session_id:sessionId,failed_at:now,gated:true}));
   }
 
-  private async clearEngineUnhealthy(engine:string,now:number,sessionId:string):Promise<void>{
+  private async clearEngineUnhealthy(engine:string,now:number,sessionId:string,interactive=false):Promise<void>{
     const health=await this.engineHealth(now);
     const current=health[engine];
-    if(!current||now<=current.failed_at)return;
-    delete health[engine];
+    const scopedKey=`${engine}#${interactive?'interactive':'headless'}`;
+    const scoped=health[scopedKey];
+    // A completed session proves its own mode works; it never restores the other mode.
+    const lifted=[...(current&&now>current.failed_at?[engine]:[]),...(scoped&&now>scoped.failed_at?[scopedKey]:[])];
+    if(!lifted.length)return;
+    for(const key of lifted)delete health[key];
     if(typeof this.ctx.storage.put==='function')await this.ctx.storage.put('engine_health',health);
     const machine=this.db.one<MachineRow>('SELECT * FROM machines LIMIT 1');
-    console.info('[hub2] ENGINE_HEALTH_RESTORED',JSON.stringify({machine_id:machine?.machine_id??null,engine,session_id:sessionId,previous_reason:current.reason,restored_by:'session_complete'}));
+    console.info('[hub2] ENGINE_HEALTH_RESTORED',JSON.stringify({machine_id:machine?.machine_id??null,engine,session_id:sessionId,previous_reason:(current??scoped)?.reason,restored_by:'session_complete'}));
   }
 
-  private async engineHealth(now:number):Promise<Record<string,{reason:string;detail?:string;session_id:string;failed_at:number;gated?:boolean;until?:number}>>{
+  private async engineHealth(now:number):Promise<Record<string,EngineHealthEntry>>{
     // SQL-only storage (no KV) has recorded no engine health.
     if(typeof this.ctx.storage.get!=='function')return {};
-    const stored=await this.ctx.storage.get<Record<string,{reason:string;detail?:string;session_id:string;failed_at:number;gated?:boolean;until?:number}>>('engine_health')??{};
+    const stored=await this.ctx.storage.get<Record<string,EngineHealthEntry>>('engine_health')??{};
     return Object.fromEntries(Object.entries(stored).filter(([,entry])=>entry?.gated===true||(Number.isSafeInteger(entry?.until)&&entry.until!>now)));
+  }
+
+  /** A launch that failed on this machine for this engine and mode (interactive
+   * or headless) without a typed preflight cause: the host is not proven able to
+   * start that kind of work, so the picker stops placing it there. Scoped by
+   * mode (headless starts on the same host may still be healthy) and time-boxed
+   * with exponential backoff; the next placement after expiry is the canary. A
+   * completed session of the same mode (clearEngineUnhealthy) lifts it. */
+  private async markLaunchQuarantine(engine:string,interactive:boolean,reason:string,sessionId:string,now:number,detail?:string):Promise<void>{
+    if(typeof this.ctx.storage.get!=='function'||typeof this.ctx.storage.put!=='function')return;
+    const mode=interactive?'interactive':'headless',key=`${engine}#${mode}`;
+    const stored=await this.ctx.storage.get<Record<string,EngineHealthEntry>>('engine_health')??{};
+    const previous=stored[key];
+    const recent=previous&&Number.isSafeInteger(previous.failed_at)&&now-previous.failed_at<=2*LAUNCH_QUARANTINE_MAX_MS;
+    const count=Math.min(10,(recent&&Number.isSafeInteger(previous.count)?previous.count!:0)+1);
+    const until=now+Math.min(LAUNCH_QUARANTINE_MAX_MS,LAUNCH_QUARANTINE_BASE_MS*2**(count-1));
+    const cleanDetail=typeof detail==='string'&&detail.trim()?detail.trim().slice(0,300):undefined;
+    const health=await this.engineHealth(now);
+    health[key]={engine,mode,reason,...(cleanDetail?{detail:cleanDetail}:{}),session_id:sessionId,failed_at:now,until,count};
+    await this.ctx.storage.put('engine_health',health);
+    const machine=this.db.one<MachineRow>('SELECT * FROM machines LIMIT 1');
+    console.error('[hub2] LAUNCH_QUARANTINED',JSON.stringify({machine_id:machine?.machine_id??null,engine,mode,reason,session_id:sessionId,until,count}));
   }
 
   private async routingView(passive=false):Promise<Response>{
@@ -817,8 +845,8 @@ export class MachineDO {
     const currentCapabilities=visibleCapabilities.filter(cap=>cap!==MANAGED_CLAUDE_CAPABILITY
       ||connected&&this.managedClaudeAvailable(machine.machine_id));
     const presence=connected?undefined:await this.hostPresence();
-    const unhealthy=Object.entries(await this.engineHealth(Date.now())).map(([engine,entry])=>({
-      engine,reason:entry.reason,...(entry.detail?{detail:entry.detail}:{}),
+    const unhealthy=Object.entries(await this.engineHealth(Date.now())).map(([key,entry])=>({
+      engine:entry.engine??key,...(entry.mode?{mode:entry.mode}:{}),reason:entry.reason,...(entry.detail?{detail:entry.detail}:{}),
       session_id:entry.session_id,failed_at:entry.failed_at,gated:entry.gated===true,
       ...(entry.until!==undefined?{until:entry.until}:{}),
     }));
@@ -1541,8 +1569,13 @@ export class MachineDO {
       &&launch.engine!=='shell'&&isFastStartRefusal(Number(body.exit_code),row.created_at,now))
       // The launcher refused within seconds (exit 75/127): route around this engine here too.
       await this.markEngineUnhealthy(launch.engine,'native_exit_'+String(body.exit_code),row.id,now,failureDetail);
+    else if(state==='failed'&&!typedFailure&&!payload.stop_requested&&nativeDeadline?.exceeded!==true&&typeof launch.engine==='string'
+      &&launch.engine!=='shell'&&(launchFailed||(launch.interactive===true&&Number(body.exit_code)!==0&&Number.isFinite(row.created_at)&&now-row.created_at<=FAST_START_FAILURE_MS)))
+      // Untyped launch failure or fast nonzero exit of an interactive pane (intake 2699b8d7: DESKTOP-FP4OP26 interactive exit 1 after ~40 s
+      // was re-picked): quarantine this engine and mode here until it backs off and a canary passes.
+      await this.markLaunchQuarantine(launch.engine,launch.interactive===true,launchFailed?'launch_failed':'native_exit_'+String(body.exit_code),row.id,now,failureDetail);
     else if(state==='completed-awaiting-review'&&!payload.stop_requested&&typeof launch.engine==='string')
-      await this.clearEngineUnhealthy(launch.engine,now,row.id);
+      await this.clearEngineUnhealthy(launch.engine,now,row.id,launch.interactive===true);
     this.db.transaction(this.ctx, () => {
       const {[WORKSPACE_REPAIR_FIELD]:_repair,...completedLaunch}=launch;
       this.db.run('UPDATE sessions SET state=?, evidence_json=?, evidence_digest=?, exit_code=?, updated_at=?,native_id=?,launch_json=? WHERE id=? AND state=?',
@@ -2884,6 +2917,12 @@ export class MachineDO {
     if(applied)await this.flushOne(`reaped:${session.operation_id}:${session.epoch}`);
     if(applied)console.error('[hub2] SESSION_LAUNCH_TIMEOUT',JSON.stringify({session_id:session.id,machine_id:session.machine_id,
       intake_id:session.intake_id,epoch:session.epoch,reason,previous_attention:previousAttention}));
+    if(applied&&reason==='launch_timeout_no_native'){
+      // The host claimed the offer but never produced a native (intake 2699b8d7, e6d11685): stop re-picking this engine and mode here.
+      const spec=this.parse(session.launch_json) as JsonRecord|null;
+      if(typeof spec?.engine==='string'&&spec.engine!=='shell')
+        await this.markLaunchQuarantine(spec.engine,spec.interactive===true,reason,session.id,now);
+    }
     return applied;
   }
 

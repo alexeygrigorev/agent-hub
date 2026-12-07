@@ -57,11 +57,11 @@ async function startClaimed(f:ReturnType<typeof fixture>,sessionId:string,native
  return reserved.epoch as number;
 }
 
-async function startOffered(f:ReturnType<typeof fixture>,sessionId:string){
+async function startOffered(f:ReturnType<typeof fixture>,sessionId:string,interactive=false){
  const beat=await f.call('/api/heartbeat','POST',{labels:[],engines:['codex'],capabilities:['headless'],native_sessions:[]});assert.equal(beat.status,200);
  const reservation=await f.call('/_internal/reserve','POST',{operation_id:'op-'+sessionId,dispatch_id:'dispatch-'+sessionId,attempt:0,
   session_id:sessionId,project_id:'project-test',intake_id:'intake-'+sessionId,machine_id:'h1',request_digest:'digest-'+sessionId,
-  title:'test session',acceptance_criteria:['test'],account_id:'codex',launch:{workspace:'relay',engine:'codex',model:'gpt-6.1-sol',prompt:'test work',interactive:false,timeout_seconds:1800}});
+  title:'test session',acceptance_criteria:['test'],account_id:'codex',launch:{workspace:'relay',engine:'codex',model:'gpt-6.1-sol',prompt:'test work',interactive,timeout_seconds:1800}});
  assert.equal(reservation.status,201);const reserved=await reservation.json() as any;
  assert.equal((await f.call('/_internal/activate','POST',{operation_id:'op-'+sessionId,session_id:sessionId,epoch:reserved.epoch})).status,201);
  return reserved.epoch as number;
@@ -2306,6 +2306,36 @@ test('a launcher exit 75 within seconds marks the engine unhealthy on the machin
     assert.ok(errors.some(line=>line.includes('ENGINE_UNHEALTHY')&&line.includes(reason)),errors.join('\n'));
    }else assert.equal(view.unhealthy_engines,undefined,JSON.stringify(view.unhealthy_engines));
   }
+ }finally{console.error=original;}
+});
+
+test('intake 2699b8d7: a fast nonzero exit of an interactive pane quarantines that engine and mode, not headless',async()=>{
+ const errors:string[]=[],original=console.error;
+ console.error=(...args:unknown[])=>{errors.push(args.map(String).join(' '));};
+ try{
+  const f=fixture();
+  const fail=async(session:string,interactive:boolean,n:number)=>{
+   const epoch=await startOffered(f,session,interactive);
+   const socket={readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:'c-'+session}),send:()=>{}};
+   f.sockets.push(socket);
+   const binding={version:1,requested_workspace:'relay',resolved_workspace:'/owned/enrolled/relay'};
+   await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'offer_ack',session_id:session,epoch,workspace_binding:binding}));
+   const native='11111111-2222-4333-8444-5555555555'+String(n).padStart(2,'0');
+   assert.equal((await f.call('/api/sessions/'+session+'/started','POST',{operation_id:'op-'+session,epoch,native_id:native})).status,201);
+   const admission=f.database.prepare('SELECT observed_at FROM launch_admissions WHERE operation_id=?').get('op-'+session) as any;
+   assert.equal((await f.call('/api/sessions/'+session+'/finish','POST',{operation_id:'op-'+session,epoch,native_id:native,exit_code:1,native_exit_confirmed:true,evidence:{
+    source:'aplexer_status',native_identity:{id:native,tag:'task-hub2-'+session,workspace:binding.resolved_workspace},
+    containment_empty:true,native_exit:{code:1,exited_at_ms:Date.now()},native_deadline:{deadline_ms:admission.observed_at+1800_000,exceeded:false}}})).status,201);
+   return (await (await f.call('/_internal/routing')).json() as any).unhealthy_engines;
+  };
+  assert.equal(await fail('lq-headless',false,1),undefined,'an ordinary headless task exit stays unquarantined');
+  const first=await fail('lq-interactive-1',true,2);
+  assert.deepEqual(first?.map((row:any)=>[row.engine,row.mode,row.reason,row.session_id,row.gated]),[['codex','interactive','native_exit_1','lq-interactive-1',false]]);
+  assert.ok(first[0].until>Date.now()&&first[0].until<=Date.now()+16*60_000,'first hold is the 15 minute base');
+  const second=await fail('lq-interactive-2',true,3);
+  assert.equal(second.length,1);
+  assert.ok(second[0].until>Date.now()+25*60_000,'a repeat failure backs off to 30 minutes');
+  assert.ok(errors.some(line=>line.includes('LAUNCH_QUARANTINED')&&line.includes('interactive')),errors.join('\n'));
  }finally{console.error=original;}
 });
 

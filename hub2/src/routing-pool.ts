@@ -9,7 +9,7 @@ import {modelConstraintsAllow,normalizeModelConstraint,type ModelConstraint} fro
 
 export type Candidate = { id: string; engine: string; model: string; effort?: string; account_id: string; weight: number; capabilities: string[]; enabled: boolean };
 export type AccountView = { credential_status?: string; account?: { min_remaining?: number; enabled?: boolean | number } | null; quota?: { remaining?: number; captured_at?: number; valid_until?: number } | null; fresh?: boolean; hosts?: string[]; credential_usable?: boolean };
-export type UnhealthyEngineEntry = { engine: string; reason: string; detail?: string; session_id?: string; failed_at?: number; gated?: boolean; until?: number };
+export type UnhealthyEngineEntry = { engine: string; mode?: 'interactive' | 'headless'; reason: string; detail?: string; session_id?: string; failed_at?: number; gated?: boolean; until?: number };
 export type MachineView = { machine_id?: string; engines?: string[]; capabilities?: string[]; connected?: boolean; last_seen?: number; os?: string;
   unhealthy_engines?: UnhealthyEngineEntry[] };
 export type PickedRoute = {
@@ -305,7 +305,7 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   const isUnhealthyEntryActive = (entry: UnhealthyEngineEntry | undefined): boolean =>
     !!entry && (entry.gated === true || (Number.isFinite(Number(entry.until)) && Number(entry.until) > snapshot.observed_at));
   const unhealthyOn = (id: string, engine: string) => (machines.get(id)?.unhealthy_engines || [])
-    .some(entry => entry?.engine === engine && isUnhealthyEntryActive(entry)
+    .some(entry => entry?.engine === engine && (entry.mode === undefined || entry.mode === mode) && isUnhealthyEntryActive(entry)
       && !(managedCentral && entry?.reason === 'engine_auth_expired'));
   const authExpiredOn = (id: string, engine: string): boolean => !managedCentral && (
     (machines.get(id)?.unhealthy_engines || []).some(entry =>
