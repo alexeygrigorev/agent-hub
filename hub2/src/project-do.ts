@@ -23,7 +23,7 @@ import { nativeReturncode } from './native-exit';
 import { HOST_INVENTORY_LOST_MS } from './session-liveness';
 import { PROJECT_WORK_SCHEMA, ProjectWork, type ProjectWorkHooks } from './project-work';
 import {
-  BLOCKED_WAIT_MS, COMPLETION_ACTOR, ENGINE_PREFLIGHT_FAILURES, isFastStartRefusal, RETRY_ACTOR, VERIFICATION_ACTOR, DEVELOPER_ALERT_RECIPIENT, HARD_BLOCKERS, DEADLINE_REASON, OOM_REASON, MAX_DEADLINE_CONTINUATIONS, continuationLimit, urgentContinuationLimit, isUrgentPriority, shouldSwitchRoute, shouldEarlyRecover, SILENT_NO_PROGRESS_MS, NO_PROGRESS_REASON, WATCHDOG_RECHECK_MS, LAUNCH_EXPIRED_UNCONFIRMED_REASON, NATIVE_EXIT_124_REASON, MAX_AUTO_CONTINUATIONS, MAX_AUTO_RETRIES, MAX_CONTINUATION_TRIES, MAX_DELIVERY_TRIES, MAX_RETRY_START_TRIES, MAX_VERIFICATION_ATTEMPTS, MAX_VERIFICATION_START_TRIES,
+  BLOCKED_WAIT_MS, COMPLETION_ACTOR, ENGINE_PREFLIGHT_FAILURES, isFastStartRefusal, RETRY_ACTOR, VERIFICATION_ACTOR, DEVELOPER_ALERT_RECIPIENT, HARD_BLOCKERS, DEADLINE_REASON, OOM_REASON, MAX_DEADLINE_CONTINUATIONS, continuationLimit, urgentContinuationLimit, isUrgentPriority, parseIntakePriority, DEFAULT_INTAKE_PRIORITY, shouldSwitchRoute, shouldEarlyRecover, SILENT_NO_PROGRESS_MS, NO_PROGRESS_REASON, WATCHDOG_RECHECK_MS, LAUNCH_EXPIRED_UNCONFIRMED_REASON, NATIVE_EXIT_124_REASON, MAX_AUTO_CONTINUATIONS, MAX_AUTO_RETRIES, MAX_CONTINUATION_TRIES, MAX_DELIVERY_TRIES, MAX_RETRY_START_TRIES, MAX_VERIFICATION_ATTEMPTS, MAX_VERIFICATION_START_TRIES,
   LAUNCH_SPEC_LIMIT, basePrompt, completionClaim, continuationBudget, continuationPrompt, deliveryBody, exitCause, promptWithContract, retryDelay, retryPrompt, stripCompletion, taskBlocker, unwrapEvidence, verificationPrompt, verificationVerdict, verdictProblem, verifierNoVerdictCause,
   type CompletionClaim, type CompletionRecord, type ContinuationSnapshot, type TaskBlocker, type VerificationAction, type VerificationVerdict,
 } from './task-completion';
@@ -276,6 +276,8 @@ export class ProjectDO {
     }
     if (body.code_task !== undefined && typeof body.code_task !== 'boolean') return error('invalid_code_task',400);
     if (body.ui !== undefined && typeof body.ui !== 'boolean') return error('invalid_ui_flag', 400);
+    const priority = body.priority === undefined ? DEFAULT_INTAKE_PRIORITY : parseIntakePriority(body.priority);
+    if (priority === null) return error('invalid_priority', 400);
     const pathsNorm = normalizePathList(body.paths, 'paths');
     if (pathsNorm.error) return error('invalid_paths', 400, pathsNorm.error);
     const changedNorm = normalizePathList(body.changed_files, 'changed_files');
@@ -305,6 +307,7 @@ export class ProjectDO {
       ...(changedNorm.paths?.length ? { changed_files: changedNorm.paths } : {}),
       ...(body.parent_intake_id !== undefined ? { parent_intake_id: body.parent_intake_id } : {}),
       ...(body.model_constraints !== undefined ? { model_constraints: body.model_constraints } : {}),
+      ...(priority !== DEFAULT_INTAKE_PRIORITY ? { priority } : {}),
     };
     const digest = await sha256Hex(JSON.stringify(normalized));
     const prior = this.idempotent('intake:create', key, digest);
@@ -331,7 +334,7 @@ export class ProjectDO {
         && !this.canProject(actor, project, 'intake:write') ? actor.resource_id : null);
     this.transaction(() => {
       this.db.run(`INSERT INTO intakes(id, project, title, text, acceptance_criteria_json, status, assigned_machine_id, assigned_actor_id, session_id, final_evidence_json, created_at, updated_at, owner_actor_id, route_registered, route_next_action_at,original_title,original_text,source_json,priority,parent_intake_id)
-        VALUES (?, ?, ?, ?, ?, 'open', NULL, ?, NULL, NULL, ?, ?, ?, 0, ?,?,?,?,?,?)`, id, project, normalized.title, normalized.text, JSON.stringify(normalized.acceptance_criteria), actor?.id || 'operator', now, now, actor?.id || 'operator', now,normalized.title,normalized.text,JSON.stringify({type:'user',code_task:normalized.code_task,...(uiCheck.ui||body.ui!==undefined?{ui_task:uiCheck.ui}:{}),...(body.ui!==undefined?{ui_explicit:body.ui}:{}),...(uiCheck.reasons.length?{ui_reasons:uiCheck.reasons}:{}),...(normalized.model_constraints?{model_constraints:normalized.model_constraints}:{})}),2,parentIntakeId);
+        VALUES (?, ?, ?, ?, ?, 'open', NULL, ?, NULL, NULL, ?, ?, ?, 0, ?,?,?,?,?,?)`, id, project, normalized.title, normalized.text, JSON.stringify(normalized.acceptance_criteria), actor?.id || 'operator', now, now, actor?.id || 'operator', now,normalized.title,normalized.text,JSON.stringify({type:'user',code_task:normalized.code_task,...(uiCheck.ui||body.ui!==undefined?{ui_task:uiCheck.ui}:{}),...(body.ui!==undefined?{ui_explicit:body.ui}:{}),...(uiCheck.reasons.length?{ui_reasons:uiCheck.reasons}:{}),...(normalized.model_constraints?{model_constraints:normalized.model_constraints}:{})}),priority,parentIntakeId);
       this.appendEvent(id, `intake:${id}:created`, actor?.id || 'operator', 'created', { title: normalized.title, acceptance_criteria: normalized.acceptance_criteria, ...(ensuredDesign.added ? { design_ac_added: true, ui_reasons: uiCheck.reasons } : {}) }, now);
       this.db.run('INSERT INTO idempotency(scope, request_key, request_digest, response_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
         'intake:create', key, digest, JSON.stringify({ id }), now, now + 180 * 24 * 60 * 60_000);
@@ -789,6 +792,7 @@ export class ProjectDO {
 
   private async editIntake(request:Request,intakeId:string):Promise<Response>{
     const actor=actorFrom(request),body=await bodyObject(request,16384),key=this.idempotencyKey(request,body);normalizeCriteria(body);
+    if(body.priority!==undefined){const priority=parseIntakePriority(body.priority);if(priority===null)return error('invalid_intake_edit',400);body.priority=priority;}
     if(!key)return error('idempotency_key_required',400);
     const editable=['title','text','acceptance_criteria','status','priority','note','project','code_task','ui','paths','changed_files','parent_intake_id','model_constraints',...INTAKE_CONTEXT_FIELDS],allowed=['key','expected_updated_at','force','archive_reason',...editable];
     if(!editable.some(k=>body[k]!==undefined)||Object.keys(body).some(k=>!allowed.includes(k)))return error('unknown_intake_field',400);
