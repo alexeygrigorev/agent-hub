@@ -211,6 +211,22 @@ class MergeEvidenceTests(unittest.TestCase):
         self.assertEqual(branch, "main")
         self.assertIn("could not be determined", error or "")
 
+    def test_live_remote_head_beats_a_non_default_pr_base(self):
+        # The B1 scenario: a PR to a non-default branch must not resolve the
+        # default to its own base; the gate then flags the mismatch.
+        from agent_hub_host.merge_evidence import default_branch
+
+        def runner(argv, **kwargs):
+            if argv == ["git", "symbolic-ref", "refs/remotes/origin/HEAD"]:
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            if argv[:3] == ["git", "rev-parse", "--verify"]:
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            if argv == ["git", "ls-remote", "--symref", "origin", "HEAD"]:
+                return subprocess.CompletedProcess(argv, 0, "ref: refs/heads/main\tHEAD\nabc123\tHEAD\n", "")
+            raise AssertionError(argv)
+
+        self.assertEqual(default_branch("/repo", runner, "release"), ("main", None))
+
 
 if __name__ == "__main__":
     unittest.main()

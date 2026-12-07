@@ -69,20 +69,21 @@ def _symref_target(stdout: str) -> Optional[str]:
 def default_branch(cwd: str, runner: Callable, pr_base: Optional[str] = None) -> tuple:
     """Resolve the default branch of origin (e.g. main, master, or a custom name).
 
-    Order: local ``refs/remotes/origin/HEAD`` → the PR base → a locally known
+    Order: local ``refs/remotes/origin/HEAD`` → a locally known
     ``origin/main`` or ``origin/master`` → live ``ls-remote --symref`` →
-    live ``--heads`` probes → ``'main'``. Local sources come before any
-    network so offline checkouts and fixture repositories resolve without
-    one; the final fallback keeps old callers working and is reported so Hub
-    fails closed instead of checking the wrong branch.
+    live ``--heads`` probes → the PR base → ``'main'``. Local sources come
+    before any network so offline checkouts and fixture repositories resolve
+    without one; the PR base is only a last resort because trusting it before
+    the live probes would make the gate tautological (``base_ref ==
+    default_branch`` by construction) for work merged to a non-default branch.
+    The final fallback keeps old callers working and is reported so Hub fails
+    closed instead of checking the wrong branch.
     """
     proc = _run(runner, ['git', 'symbolic-ref', 'refs/remotes/origin/HEAD'], cwd)
     if proc is not None and proc.returncode == 0:
         ref = (proc.stdout or '').strip()
         if ref.startswith(ORIGIN_HEAD) and BRANCH.fullmatch(ref[len(ORIGIN_HEAD):]):
             return ref[len(ORIGIN_HEAD):], None
-    if isinstance(pr_base, str) and BRANCH.fullmatch(pr_base):
-        return pr_base, None
     for candidate in ('main', 'master'):
         proc = _run(runner, ['git', 'rev-parse', '--verify', f'refs/remotes/origin/{candidate}'], cwd)
         if proc is not None and proc.returncode == 0:
@@ -94,6 +95,8 @@ def default_branch(cwd: str, runner: Callable, pr_base: Optional[str] = None) ->
         proc = _run(runner, ['git', 'ls-remote', '--heads', 'origin', f'refs/heads/{candidate}'], cwd, 120)
         if proc is not None and proc.returncode == 0 and (proc.stdout or '').strip():
             return candidate, None
+    if isinstance(pr_base, str) and BRANCH.fullmatch(pr_base):
+        return pr_base, None
     return 'main', 'default branch of origin could not be determined'
 
 

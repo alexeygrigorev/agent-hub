@@ -55,6 +55,9 @@ test('custom default: ancestry problems name that branch', () => {
 
 test('invalid default_branch is rejected', () => {
   assert.equal(mergeEvidenceError(pr({ base_ref: 'main', default_branch: 'evil;rm' })), 'default_branch must be a branch name');
+  const bad = mergeGate(true, pr({ base_ref: 'main', default_branch: 'evil;rm' }), 'org/app');
+  assert.equal(bad.ok, false);
+  assert.ok(bad.problems.some(p => p.includes('default branch is unknown')), bad.problems.join('|'));
 });
 
 test('direct pushes to master and custom defaults pass; problems name the branch', () => {

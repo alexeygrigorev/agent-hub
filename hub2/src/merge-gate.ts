@@ -165,6 +165,7 @@ export function mergeGate(required: boolean, value: unknown, expectedRepository?
   else if (typeof e.repository === 'string' && !e.pr_url.toLowerCase().startsWith(`https://github.com/${e.repository.toLowerCase()}/pull/`))
     problems.push(`the pull request ${e.pr_url} is not in ${e.repository}`);
   const def = evidenceDefaultBranch(e);
+  if (e.default_branch !== undefined && !def) problems.push('the repository default branch is unknown');
   if (def ? e.base_ref !== def : (e.base_ref !== 'main' && e.base_ref !== 'master'))
     problems.push(def ? `the pull request base is not ${def}` : 'the pull request base is not main or master');
   if (typeof e.merged_at !== 'string' || !e.merged_at.trim() || !Number.isFinite(Date.parse(e.merged_at))) problems.push('the pull request is not merged');
