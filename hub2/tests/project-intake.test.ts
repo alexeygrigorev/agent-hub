@@ -473,6 +473,48 @@ test('pre-claim host launch refusal fails clearly and is not silently re-offered
  assert.equal((f.sql.prepare('SELECT COUNT(*) AS n FROM dispatch_sagas WHERE intake_id=?').get(own.id) as any).n,2);
 });
 
+test('intake 7051a7c4: controlled host_gh_auth_unavailable refusal is auto-requeued, not parked as launch_failed',async()=>{
+ const routes=[
+  {id:'gh-sol',engine:'codex',model:'gh-sol-model',effort:'medium',account_id:'codex',weight:1e6,capabilities:[],enabled:true},
+  {id:'gh-terra',engine:'codex',model:'gh-terra-model',effort:'medium',account_id:'codex',weight:1,capabilities:[],enabled:true},
+ ];
+ const random=Math.random;Math.random=()=>0;
+ try{
+ const f=fixture({modelCandidates:routes}),own=await intake(f,'gh-gate-refused');
+ // Unpinned engine start: the picker chooses, so recovery may fall back.
+ const start={key:'gh-refused-first',workspace:'/tmp/synthetic-gh-refused',engine:'codex',effort:'medium'};
+ assert.equal((await f.call('/api/intakes/'+own.id+'/start','POST',start)).status,201);
+ const saga=f.sql.prepare('SELECT * FROM dispatch_sagas WHERE intake_id=?').get(own.id) as any;
+ assert.equal(JSON.parse(saga.routing_json).completion_contract,true);
+ assert.equal(JSON.parse(saga.routing_json).policy_id,'gh-sol');
+ f.sql.prepare("UPDATE dispatch_sagas SET state='offered' WHERE operation_id=?").run(saga.operation_id);
+ const response=await f.call('/_internal/reaped','POST',{operation_id:saga.operation_id,attempt_operation_id:saga.attempt_operation_id,
+  session_id:saga.session_id,machine_id:saga.machine_id,epoch:saga.epoch,native_id:null,reason:'host_launch_refused',
+  failure_reason:'host_gh_auth_unavailable',launch_failed:true,observed_at:Date.now()});
+ assert.equal(response.status,200);
+ const receipt=await body(response);
+ assert.equal(receipt.failed,true);assert.equal(receipt.failure_reason,'host_gh_auth_unavailable');
+ const failed=f.sql.prepare('SELECT * FROM intakes WHERE id=?').get(own.id) as any,proof=JSON.parse(failed.final_evidence_json);
+ assert.equal(failed.status,'failed');
+ assert.equal(proof.launch_failed,true);assert.equal(proof.native_id_absent,true);
+ assert.equal(proof.failure_reason,'host_gh_auth_unavailable');
+ assert.equal(proof.completion,undefined,'a host-gate refusal must not park completion.controlled on a controlled intake');
+ assert.equal(typeof proof.auto_retry?.next_action_at,'number');
+ const history=await body(await f.call('/api/intakes/'+own.id+'/history'));
+ assert(history.events.some((event:any)=>event.kind==='engine_preflight_failed'&&event.body.reason==='host_gh_auth_unavailable'));
+ // The failed-intake retry pass picks the intake up once its backoff is due.
+ f.sql.prepare('UPDATE dispatch_sagas SET updated_at=updated_at-61000 WHERE intake_id=?').run(own.id);
+ f.sql.prepare("UPDATE intakes SET final_evidence_json=json_set(final_evidence_json,'$.auto_retry.next_action_at',json_extract(final_evidence_json,'$.auto_retry.next_action_at')-61000),updated_at=updated_at-61000 WHERE id=?").run(own.id);
+ await f.project.alarm();
+ assert.equal((f.sql.prepare('SELECT COUNT(*) AS n FROM dispatch_sagas WHERE intake_id=?').get(own.id) as any).n,2);
+ const retryEvents=(await body(await f.call('/api/intakes/'+own.id+'/history'))).events.filter((event:any)=>event.kind==='task_retry_started');
+ assert.equal(retryEvents.length,1);assert.equal(retryEvents[0].body.attempt,1);
+ const retry=f.sql.prepare('SELECT * FROM dispatch_sagas WHERE intake_id=? AND session_id!=?').get(own.id,saga.session_id) as any;
+ assert.deepEqual(JSON.parse(retry.routing_json).exclude_policy_ids,['gh-sol']);
+ assert.equal(JSON.parse(retry.launch_spec_json).engine,'codex');
+ }finally{Math.random=random;}
+});
+
 test('unconfirmed custody composes real Machine and Project until qualified STOP releases once',async()=>{
  const database=new DatabaseSync(':memory:'),sockets:any[]=[];
  const context:any={storage:{sql:{exec(query:string,...args:any[]){const s=database.prepare(query);return{toArray:()=>s.columns().length?s.all(...args):(s.run(...args),[])};}},

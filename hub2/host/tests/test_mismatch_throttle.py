@@ -2,8 +2,9 @@
 
 Sessions 0be0c42d and 41f44e5e logged an ERROR every few seconds without ever
 reconciling (deleted-worktree workspace suffix). live_sessions now counts
-consecutive mismatches per session, keeps reporting the observation, but drops
-to a throttled warning after 5 so the loop is bounded; a success clears it.
+consecutive mismatches per session, reports the observation for the first 5,
+then stops re-reporting and drops to a throttled warning so the loop is
+bounded; a success clears it.
 """
 import logging
 import os
@@ -51,7 +52,8 @@ class MismatchThrottleTests(unittest.TestCase):
         logger.addHandler(handler)
         try:
             with mock.patch.object(self.bridge, "resolve_launch_native",
-                                   side_effect=RuntimeError("native_identity_mismatch")):
+                                   side_effect=RuntimeError("native_identity_mismatch")), \
+                 mock.patch.object(self.bridge, "_report_native_observation") as report:
                 for _ in range(8):
                     self.assertEqual(self.bridge.live_sessions(), [])
             errors = [r for r in records if r.levelno >= logging.ERROR]
@@ -62,6 +64,10 @@ class MismatchThrottleTests(unittest.TestCase):
             self.assertEqual(len(warnings), 1)
             self.assertIn("throttling", warnings[0].getMessage())
             self.assertEqual(self.bridge._mismatch_counts.get("session-1"), 8)
+            # The observation is reported only for the first 5 sweeps; past
+            # the bound nothing re-sends it, so the loop cannot spin loudly
+            # forever waiting on a deleted worktree.
+            self.assertEqual(report.call_count, 5)
             # A reconciled (successful) observation clears the count.
             with mock.patch.object(self.bridge, "resolve_launch_native",
                                    return_value=("11111111-2222-4333-8444-555555555555",

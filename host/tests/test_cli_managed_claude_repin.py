@@ -117,6 +117,11 @@ class World:
         self.helper_outputs = []
         self.commands = []
         self.helper_hook = None
+        # Managed launch gate (intake 7051a7c4): check_service_ready probes
+        # the candidate's worker_env() gate before activation. This world pins
+        # no live service, so the probe is answered synthetically; a test may
+        # set gate_rc nonzero to refuse activation and exercise rollback.
+        self.gate_rc = 0
 
     def release_manifest(self, version, files):
         return {'schema_version': 1, 'protocol_version': 1, 'host_version': version, 'python_requires': '>=3.11',
@@ -238,6 +243,13 @@ class World:
     def run(self, args, **kwargs):
         if args[3:5] == ['-c', updater.REPIN_BOOT]:
             return self.run_helper(args, **kwargs)
+        if args[:2] == ['systemctl', '--user']:
+            # The managed launch gate reads the running daemon's environment;
+            # this world pins no live service, so there is no daemon env.
+            return subprocess.CompletedProcess(args, 0, stdout=b'0\n')
+        if (len(args) == 4 and args[0].endswith('/bin/python') and args[1:3] == ['-I', '-c']
+                and args[3] == updater.MANAGED_LAUNCH_GATE_PROBE):
+            return subprocess.CompletedProcess(args, self.gate_rc)
         assert args[-3:] == ['request', 'GET', STATUS_PATH]
         status = {'machine_id': MACHINE, 'connected': True, 'host_version': Path(args[0]).parents[1].name,
                   'protocol_version': 1, 'version_mismatch': False}

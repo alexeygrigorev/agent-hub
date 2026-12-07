@@ -1821,7 +1821,21 @@ class Bridge:
             return result
         if kind == 'capture':
             if not row['native_id']:
-                native_id,_status=self.resolve_launch_native(row)
+                try:
+                    native_id,_status=self.resolve_launch_native(row)
+                except RuntimeError as identity_error:
+                    if not (type(identity_error) is RuntimeError and identity_error.args == ('native_identity_mismatch',)):
+                        raise
+                    # A native whose worktree was deleted can never qualify a
+                    # capture: finish with a closed result instead of retrying
+                    # forever. A foreign identity on a live workspace raises.
+                    if self._workspace_is_available(row['workspace']):
+                        raise
+                    result=self.capture_failure(command,'capture_failed')
+                    with db:
+                        self.begin_command(identity,digest)
+                        self.finish_command(identity,command,result)
+                    return result
                 if not native_id:
                     raise ValueError('command_fence_conflict')
                 current=db.execute('SELECT * FROM launches WHERE session_id=?',(command['session_id'],)).fetchone()
@@ -1869,6 +1883,25 @@ class Bridge:
                 raise
             diagnostic['native_control_error'] = 'timeout'
             result = unconfirmed_stop()
+            with db:
+                self.begin_command(identity, digest)
+                self.finish_command(identity, command, result)
+            return result
+        except RuntimeError as identity_error:
+            if not (type(identity_error) is RuntimeError and identity_error.args == ('native_identity_mismatch',)):
+                raise
+            # Intake 7051a7c4: a native whose worktree was deleted can never
+            # qualify, so raising here retries the same command forever.
+            # Finish it with a closed, bounded result instead: stops stay
+            # unconfirmed (the server reaps), while a send reports the fenced
+            # identity and never claims delivery. A foreign identity on a
+            # live workspace still raises: that guard stands.
+            if self._workspace_is_available(row['workspace']):
+                raise
+            if kind == 'stop':
+                result = unconfirmed_stop()
+            else:
+                result = {'error': 'native_identity_mismatch', 'reason': 'native_identity_mismatch', **diagnostic}
             with db:
                 self.begin_command(identity, digest)
                 self.finish_command(identity, command, result)
@@ -2350,10 +2383,15 @@ class Bridge:
                             last_warn[row['session_id']]=now_ms
                             logging.getLogger(__name__).warning(
                                 "resolve_launch_native still mismatched session_id=%s %d times; throttling further reports",row['session_id'],count)
+                        # Beyond the bound, stop re-reporting the same
+                        # observation every sweep: the report channel is
+                        # once-per-attempt-per-socket, so re-sending cannot
+                        # reconcile a deleted worktree. The loop ends when the
+                        # session is reconciled or its commands complete.
                     else:
                         logging.getLogger(__name__).exception(
                             "resolve_launch_native failed session_id=%s; marking launch observation failed", row['session_id'])
-                    self._report_native_observation(row)
+                        self._report_native_observation(row)
                     continue
                 else:
                     counts=getattr(self,'_mismatch_counts',None)

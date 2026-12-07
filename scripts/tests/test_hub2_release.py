@@ -321,6 +321,9 @@ with patch('subprocess.run', return_value=SimpleNamespace(returncode=7)) as run:
                                        for name, data in self.files.items()}}
         self.calls = []
         self.downloads = []
+        self.gate_rc = 0
+        self.gate_calls = []
+        self.gate_env = None
         self.config = Path(self.temporary.name) / '.config/agent-hub/v2.json'
         self.config.parent.mkdir(parents=True)
         self.config.write_text(json.dumps({'machine_id': MACHINE, 'token': 'synthetic-enrollment-token'}))
@@ -375,7 +378,20 @@ with patch('subprocess.run', return_value=SimpleNamespace(returncode=7)) as run:
             raise AssertionError('install test reached an external command: ' + args[0])
         self.calls.append(args)
 
-    def status_command(self, args, *, stdout, stderr, timeout):
+    def status_command(self, args, *, stdout, stderr, timeout, check=None, env=None):
+        argv = [str(value) for value in args]
+        if (len(argv) == 4 and argv[0].endswith('/bin/python') and argv[1:3] == ['-I', '-c']
+                and argv[3] == updater.MANAGED_LAUNCH_GATE_PROBE):
+            # Managed launch gate probe: recorded separately so existing
+            # readiness assertions on updater.command/CLI calls stay exact.
+            self.gate_calls.append(argv)
+            self.assertEqual(stdout, subprocess.DEVNULL)
+            self.assertEqual(stderr, subprocess.DEVNULL)
+            self.assertEqual(timeout, 90)
+            self.gate_env = env
+            return subprocess.CompletedProcess(argv, self.gate_rc)
+        if argv[:4] == ['systemctl', '--user', 'show', updater.UNITS[0]]:
+            return subprocess.CompletedProcess(argv, 0, stdout=b'0\n')
         self.calls.append(args)
         self.assertEqual(args, [str(self.root / 'releases' / SHA / 'bin/python'), '-I', '-m', 'agent_hub_host.cli', '--config', str(self.config),
                                 'request', 'GET', STATUS_PATH])
@@ -1134,7 +1150,11 @@ with patch('subprocess.run', return_value=SimpleNamespace(returncode=7)) as run:
         default_files, default_manifest = self.files, self.manifest
         self.files, self.manifest = files, manifest
         # The readiness probe runs against whichever release is activating.
-        def tolerant_probe(args, *, stdout, stderr, timeout):
+        def tolerant_probe(args, *, stdout, stderr, timeout, check=None, env=None):
+            if args[0] == 'systemctl':
+                return subprocess.CompletedProcess(args, 0, stdout=b'0\n')
+            if args[1:3] == ['-I', '-c']:
+                return subprocess.CompletedProcess(args, 0)
             version = Path(args[0]).parents[1].name
             return subprocess.CompletedProcess(args, 0, stdout=json.dumps(dict(self.status, host_version=version)).encode())
         self.status_command = tolerant_probe
@@ -2131,6 +2151,78 @@ with api['update_lock'](Path(sys.argv[2])):
                     self.assertEqual(sum('is-active' in args for args in self.calls), 6)
                     self.assertEqual(self.calls[-1][-1], STATUS_PATH)
 
+    def test_managed_launch_gate_parses_daemon_environ(self):
+        self.assertEqual(updater.parse_proc_environ(b'PATH=/usr/bin:/bin\0HOME=/home/synthetic\0EMPTY=\0'),
+                         {'PATH': '/usr/bin:/bin', 'HOME': '/home/synthetic', 'EMPTY': ''})
+        self.assertEqual(updater.parse_proc_environ(b'NOEQUALS\0=bad\09 BAD=1\0A=1\0A=2\0'), {'A': '2'})
+        self.assertEqual(updater.parse_proc_environ(b'BAD-\xff=1\0OK=yes\ntwo\0'), {'OK': 'yes\ntwo'})
+
+    def test_daemon_process_environ_reads_service_main_pid(self):
+        seen = []
+        synthetic = b'PATH=/usr/bin:/bin\0GH_TOKEN=s3cret\0'
+        real_open = open
+
+        def fake_run(argv, *, stdout, stderr, timeout):
+            seen.append([str(value) for value in argv])
+            return subprocess.CompletedProcess(argv, 0, stdout=b'4242\n')
+
+        def fake_open(path, *args, **kwargs):
+            if str(path) == '/proc/4242/environ':
+                return io.BytesIO(synthetic)
+            return real_open(path, *args, **kwargs)
+
+        with patch.object(updater.subprocess, 'run', fake_run), \
+             patch('builtins.open', fake_open):
+            environ = updater.daemon_process_environ()
+        self.assertEqual(seen, [['systemctl', '--user', 'show', updater.UNITS[0], '-p', 'MainPID', '--value']])
+        self.assertEqual(environ, {'PATH': '/usr/bin:/bin', 'GH_TOKEN': 's3cret'})
+
+    def test_daemon_process_environ_absent_or_broken_service_returns_none(self):
+        with patch.object(updater.subprocess, 'run',
+                          return_value=subprocess.CompletedProcess([], 0, stdout=b'0\n')):
+            self.assertIsNone(updater.daemon_process_environ())
+        with patch.object(updater.subprocess, 'run', side_effect=OSError('synthetic systemctl failure')):
+            self.assertIsNone(updater.daemon_process_environ())
+
+    def test_check_service_ready_gates_activation_on_managed_launches(self):
+        # Intake 7051a7c4: release 901a78e3 activated while its GitHub gate
+        # refused every managed start in the daemon environment. Readiness
+        # now evaluates the candidate's worker_env() gate in the running
+        # daemon's environment; install() rolls back on this failure.
+        self.install(install_service=True, restart=False)
+        daemon_env = {'PATH': '/usr/bin:/bin', 'HOME': str(Path(self.temporary.name))}
+        with patch.object(updater, 'command', self.command), patch.object(updater.time, 'sleep'), \
+             patch.object(Path, 'home', return_value=Path(self.temporary.name)), \
+             patch.object(updater.subprocess, 'run', self.status_command), \
+             patch.object(updater, 'daemon_process_environ', return_value=dict(daemon_env)):
+            self.gate_rc = 0
+            self.gate_calls.clear()
+            updater.check_service_ready(self.root / 'current')
+            self.assertEqual(len(self.gate_calls), 1)
+            self.assertTrue(self.gate_calls[0][0].endswith('/bin/python'))
+            self.assertEqual(self.gate_env, daemon_env)
+            self.gate_rc = 1
+            with self.assertRaisesRegex(RuntimeError, 'managed launch gate not ready'):
+                updater.check_service_ready(self.root / 'current')
+            self.assertEqual(len(self.gate_calls), 2)
+
+    def test_managed_launch_gate_failure_during_activate_rolls_back(self):
+        old = self.old_release()
+        self.gate_rc = 1
+        with patch.object(updater, 'daemon_process_environ', return_value={'PATH': '/usr/bin:/bin'}):
+            with self.assertRaisesRegex(RuntimeError, 'managed launch gate not ready'):
+                self.install(install_service=True)
+        self.assertEqual((self.root / 'current').resolve(), old)
+        self.assertFalse((self.root / 'releases' / SHA).exists())
+        self.assertTrue(any(args[2:] == ['restart', updater.UNITS[0]] for args in self.calls))
+
+    def test_managed_launch_gate_probe_failure_fails_closed(self):
+        target = self.root / 'releases' / SHA
+        with patch.object(updater, 'daemon_process_environ', return_value={'PATH': '/usr/bin'}), \
+             patch.object(updater.subprocess, 'run', side_effect=OSError('synthetic probe spawn failure')):
+            with self.assertRaisesRegex(RuntimeError, 'managed launch gate probe failed'):
+                updater.check_managed_launch_gate(target)
+
     def test_explicit_install_fails_during_backoff_but_normal_update_defers(self):
         old = self.old_release()
         (self.root / 'failed-releases.json').write_text(json.dumps({SHA: {'retry_at': 4102444800}}))
@@ -2311,7 +2403,10 @@ import json, os, shutil, sys
 from pathlib import Path
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
-if name == 'python' and args[:3] != ['-I', '-m', 'agent_hub_host.cli']:
+event = None
+if name == 'python' and args[:2] == ['-I', '-c'] and len(args) == 3 and args[2] == {updater.MANAGED_LAUNCH_GATE_PROBE!r}:
+    event = 'managed-gate'
+elif name == 'python' and args[:3] != ['-I', '-m', 'agent_hub_host.cli']:
     os.execv(sys.executable, [sys.executable, *args])  # only the host CLI module is stubbed
 config = Path(os.environ['INSTALL_TEST_CONFIG'])
 if name == 'curl':
@@ -2327,6 +2422,8 @@ elif name == 'python' and args[:3] == ['-I', '-m', 'agent_hub_host.cli']:
     assert args == ['--config', str(config), 'request', 'GET', {STATUS_PATH!r}]
     assert os.environ['HUB2_TOKEN'] == 'synthetic-override-token'
     event = 'routing'
+elif event == 'managed-gate':
+    pass
 else:
     assert name == 'loginctl'
     event = name
@@ -2341,6 +2438,8 @@ elif event in ('start', 'routing', 'enable'):
     assert config.is_file()
     if event == 'routing':
         print({json.dumps(self.status)!r})
+elif event == 'show':
+    print('0')
 """)
                 stub.chmod(0o700)
                 for name in ('curl', 'loginctl', 'systemctl'):
@@ -2376,7 +2475,7 @@ elif event in ('start', 'routing', 'enable'):
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(events, ['stage', 'enroll', 'loginctl', 'start', *(['is-active'] * 6),
-                                              'routing', 'is-active', 'enable', 'enable'])
+                                              'routing', 'is-active', 'show', 'managed-gate', 'enable', 'enable'])
                     self.assertEqual(commands[3], ['start', '--user', 'start', updater.UNITS[0]])
                     self.assertEqual(commands[-1], ['enable', '--user', 'enable', '--now', updater.UNITS[2]])
 
@@ -3308,7 +3407,7 @@ class FixtureDiscoveryContractTests(unittest.TestCase):
     every named test stays collected with working addCleanup/assertions,
     and the collected counts stay at the exactly audited numbers."""
 
-    EXPECTED_TEST_COUNTS = {'ReleaseTests': 102, 'HostDropinAlignmentTests': 18}
+    EXPECTED_TEST_COUNTS = {'ReleaseTests': 108, 'HostDropinAlignmentTests': 18}
 
     def test_guarded_classes_remain_unittest_test_cases(self):
         for name in self.EXPECTED_TEST_COUNTS:

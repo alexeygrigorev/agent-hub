@@ -128,6 +128,71 @@ def read_release_receipt(target):
     return installed
 
 
+MANAGED_LAUNCH_GATE_PROBE = (
+    'from agent_hub_host import github_auth;'
+    'github_auth.worker_env();'
+    'print("managed-launch-gate-ok")'
+)
+PROC_ENVIRON_LIMIT = 1024 * 1024
+
+
+def parse_proc_environ(data):
+    """Split NUL-separated KEY=VALUE records; skip malformed entries."""
+    environ = {}
+    for record in bytes(data).split(b'\0'):
+        if not record or b'=' not in record:
+            continue
+        name, _, value = record.partition(b'=')
+        try:
+            key, text = name.decode('ascii'), value.decode('utf-8')
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
+            environ[key] = text
+    return environ
+
+
+def daemon_process_environ():
+    """Effective environment of the running host daemon, else None.
+
+    The updater's own environment can differ from the daemon's (a minimal
+    service PATH hid `gh` on hetzner-aplexer in intake 7051a7c4), so the
+    managed launch gate must be evaluated in the daemon's environment.
+    """
+    try:
+        identity = subprocess.run(['systemctl', '--user', 'show', UNITS[0], '-p', 'MainPID', '--value'],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
+        pid = int((identity.stdout or b'').decode('ascii', 'ignore').strip())
+        if pid <= 0:
+            return None
+        with open('/proc/%d/environ' % pid, 'rb') as stream:
+            return parse_proc_environ(stream.read(PROC_ENVIRON_LIMIT + 1))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def check_managed_launch_gate(target):
+    """Refuse activation when the candidate cannot start managed workers.
+
+    Intake 7051a7c4: release 901a78e3 activated while its unconditional
+    GitHub gate refused every managed start in the daemon environment. The
+    same worker_env() check native_launch.py runs at dispatch is evaluated
+    here in the running daemon's effective environment before the release
+    is (kept) activated; install() rolls back automatically on failure.
+    """
+    python = target / 'bin/python'
+    daemon_env = daemon_process_environ()
+    probe_env = daemon_env if daemon_env else dict(os.environ)
+    try:
+        result = subprocess.run([str(python), '-I', '-c', MANAGED_LAUNCH_GATE_PROBE],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=90, check=False, env=probe_env)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise RuntimeError('host managed launch gate probe failed') from None
+    if result.returncode:
+        raise RuntimeError('host managed launch gate not ready; refusing activation')
+
+
 def check_service_ready(target):
     target = target.resolve(strict=True)
     installed = read_release_receipt(target)
@@ -164,6 +229,9 @@ def check_service_ready(target):
             or status['protocol_version'] != installed['protocol_version']):
         raise RuntimeError('host daemon connection not verified')
     command(active)
+    # A release whose managed launch gate fails in the daemon environment
+    # must not be (kept) activated: install() rolls back on this failure.
+    check_managed_launch_gate(target)
 
 
 def artifact_matches(data, record):

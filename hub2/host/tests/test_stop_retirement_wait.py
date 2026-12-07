@@ -77,6 +77,54 @@ class StopRetirementWaitTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'native_identity_mismatch'):self.stop()
         self.assertEqual(self.journal.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0],0)
 
+    def test_stop_identity_mismatch_finishes_bounded_unconfirmed(self):
+        # Intake 7051a7c4: a deleted worktree (or otherwise fenced identity)
+        # can never qualify, so raising here retried the same stop forever.
+        # The command now finishes closed and unconfirmed instead.
+        with self.journal.db:
+            self.journal.db.execute("UPDATE launches SET workspace=? WHERE session_id='session'", (str(self.root / 'gone'),))
+        self.bridge.resolve_launch_native=Mock(side_effect=RuntimeError('native_identity_mismatch'))
+        result=self.stop()
+        self.assertFalse(result['stopped'])
+        self.assertEqual(result['reason'],'stop_unconfirmed')
+        self.assertEqual(result['native_control_error'],'identity_mismatch')
+        self.bridge.native.assert_not_called()
+        ack=json.loads(self.journal.db.execute('SELECT payload FROM outbox').fetchone()[0])
+        self.assertEqual(ack['result'],result)
+        # The finished command replays its receipt instead of running again.
+        again=self.bridge.command({'id':'stop-command','session_id':'session','epoch':1,'kind':'stop','deadline_ms':102000})
+        self.assertEqual(again,result)
+        self.bridge.native.assert_not_called()
+
+    def test_unbounded_stop_identity_mismatch_finishes_without_retry(self):
+        with self.journal.db:
+            self.journal.db.execute("UPDATE launches SET workspace=? WHERE session_id='session'", (str(self.root / 'gone'),))
+        self.bridge.resolve_launch_native=Mock(side_effect=RuntimeError('native_identity_mismatch'))
+        result=self.bridge.command({'id':'stop-unbounded','session_id':'session','epoch':1,'kind':'stop'})
+        self.assertFalse(result['stopped'])
+        self.assertEqual(result['reason'],'stop_unconfirmed')
+        self.bridge.native.assert_not_called()
+
+    def test_send_identity_mismatch_reports_fenced_identity(self):
+        with self.journal.db:
+            self.journal.db.execute("UPDATE launches SET workspace=? WHERE session_id='session'", (str(self.root / 'gone'),))
+        self.bridge.resolve_launch_native=Mock(side_effect=RuntimeError('native_identity_mismatch'))
+        result=self.bridge.command({'id':'send-fenced','session_id':'session','epoch':1,'kind':'send','text':'hi'})
+        self.assertEqual(result['error'],'native_identity_mismatch')
+        self.assertEqual(result['reason'],'native_identity_mismatch')
+        # The finished command replays instead of resending forever.
+        again=self.bridge.command({'id':'send-fenced','session_id':'session','epoch':1,'kind':'send','text':'hi'})
+        self.assertEqual(again,result)
+
+    def test_stop_identity_mismatch_on_live_workspace_still_raises(self):
+        # A foreign identity on a live workspace keeps the guard: the
+        # command must not complete, kill, or confirm anything.
+        self.bridge.resolve_launch_native=Mock(side_effect=RuntimeError('native_identity_mismatch'))
+        with self.assertRaisesRegex(RuntimeError,'native_identity_mismatch'):
+            self.stop()
+        self.bridge.native.assert_not_called()
+        self.assertFalse(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
+
     def test_lookup_identity_mismatch_is_not_retried_or_confirmed(self):
         for field in ['id','tag','workspace']:
             with self.subTest(field=field):

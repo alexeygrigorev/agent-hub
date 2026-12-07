@@ -1703,6 +1703,7 @@ export class ProjectDO {
     const intake=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',saga.intake_id);
     if(!intake||intake.session_id!==saga.session_id||intake.assigned_machine_id!==saga.machine_id)return error('stopped_intake_binding_mismatch',409);
     const now=Date.now(),eventKey=`stopped:${saga.attempt_operation_id}:${saga.epoch}`;
+    const hostGateRefusal=launchRefused&&body.failure_reason==='host_gh_auth_unavailable';
     if (launchRefused && body.failure_reason === 'disk_below_floor') {
       const nextAttempt = saga.attempt + 1;
       const retryAt = now + 30_000;
@@ -1732,8 +1733,13 @@ export class ProjectDO {
       // A claimed task stays finished even if its process is reaped; an
       // exited (dead/idle) unclaimed session is continued, a lost or
       // operator-stopped one is only reported.
+      // Intake 7051a7c4: a host release whose GitHub gate refuses every managed
+      // start (host_gh_auth_unavailable) must not terminally fail controlled
+      // intakes either: like finishInternal, leave them uncontrolled so the
+      // failed-intake retry pass re-queues them with backoff instead of
+      // parking completion.controlled=1 in failed/launch_failed.
       let status='failed',completion:CompletionRecord|undefined;
-      if(this.completionControlled(current)){
+      if(this.completionControlled(current)&&!hostGateRefusal){
         const claim=launchFailed?undefined:this.findCompletionClaim(intake,saga);
         if(claim)status='completed-awaiting-review';
         const launchFailureDetail=launchRefused&&typeof body.failure_reason==='string'
@@ -1747,6 +1753,7 @@ export class ProjectDO {
           operation_id:saga.operation_id,attempt_operation_id:saga.attempt_operation_id,
           session_id:saga.session_id,machine_id:saga.machine_id,epoch:saga.epoch,reason:body.reason,
           native_id:body.native_id??null,observed_at:body.observed_at,...(completion?{completion}:{...(status==='failed'?{auto_retry:this.failedRetryMarker(intake.id,now)}:{})})}),now,intake.id);
+      if(hostGateRefusal)this.engineUnhealthyAlert(intake.id,saga,'host_gh_auth_unavailable',now);
       this.appendEvent(intake.id,eventKey,`machine:${saga.machine_id}`,launchFailed?'session_launch_failed':lost?'session_lost':reaped?'session_reaped':'session_stopped',
         {session_id:saga.session_id,machine_id:saga.machine_id,epoch:saga.epoch,reason:body.reason,native_id:body.native_id??null,
           ...(launchRefused?{failure_reason:body.failure_reason}:{})},now);
