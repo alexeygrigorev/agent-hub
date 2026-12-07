@@ -454,6 +454,10 @@ class ActualLaunchDeadlineTests(unittest.TestCase):
                          PROVIDER_CAPABILITIES={'zai':{}},FIRST_ACTION_PROVIDERS=set(),
                          aplexer_prompt=lambda text:text,private_file=lambda path:None,
                          resolve_windows_program=lambda program:program,
+                         # GitHub placement gate (intake f18603d5): launch()
+                         # provisions worker identity up front; this deadline
+                         # harness pins it provisioned.
+                         github_auth=types.SimpleNamespace(worker_env=lambda **kw:{}),
                          spawn_environment=lambda central:dict(self.f.env),
                          UUID_RE=re.compile(r'^[0-9a-f-]{36}$'),
                          same_workspace=lambda left,right:left==right,

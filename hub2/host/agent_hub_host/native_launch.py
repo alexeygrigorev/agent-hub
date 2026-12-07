@@ -21,6 +21,7 @@ from pathlib import Path
 from .client import private_file
 from . import provider_home
 from . import claude_goal
+from . import github_auth
 from . import resource_admission
 from .provider_home import clean_provider_environment, native_environment, session_binding
 
@@ -1546,6 +1547,11 @@ class NativeLauncher:
         if not isinstance(route, dict) or route.get("provider") not in PROVIDER_CAPABILITIES:
             raise RuntimeError("native_launch_route_missing")
         provider = route["provider"]
+        # GitHub identity is provisioned at placement, before anything is
+        # written or spawned: without a usable `gh`/git identity the start
+        # refuses loudly (host_gh_auth_unavailable) instead of failing mid-task
+        # on the first push or gh command.
+        github_env = github_auth.worker_env(runner=self.runner)
         codex_wrapper = None
         if provider == 'codex' and sys.platform != 'win32':
             # Resolve and verify before anything is written or spawned. The
@@ -1625,6 +1631,10 @@ class NativeLauncher:
             raise RuntimeError("native_runtime_deadline_unverified")
         child_env = {"TMPDIR": str(workspace / ".local" / "tmp" / task_id),
                      "APLEXER_RETAIN_RETIRED_OUTPUT": "1"}
+        # Host-provisioned GitHub identity reaches every worker, including
+        # central-home routes where the host login is not visible. Never
+        # overwritten below: trusted-home paths use disjoint variable names.
+        child_env.update(github_env)
         if specification.get("provider_home"):
             # Recheck only the current session binding. Quota and credential
             # health choose/fallback routes; they do not block the start.

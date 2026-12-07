@@ -321,9 +321,13 @@ class Tests(unittest.TestCase):
             def __init__(self,**kw):pass
             def shutdown(self,**kw):pass
         calls=[]
-        ns={'__package__':'agent_hub_host','logging':types.SimpleNamespace(basicConfig=lambda **kw:None,INFO=1),
+        ns={'__package__':'agent_hub_host','logging':types.SimpleNamespace(basicConfig=lambda **kw:None,INFO=1,
+            getLogger=lambda name:types.SimpleNamespace(info=lambda *args:None,error=lambda *args:None,warning=lambda *args:None)),
             '_NATIVE_INVENTORY_START_LOCK':threading.Lock(),
             'credential_delivery':types.SimpleNamespace(start=lambda x:None,stop=lambda x:calls.append('credential_stop')),
+            # GitHub placement gate (intake f18603d5): serve() probes the host
+            # GitHub identity at startup; this harness pins it ready.
+            'github_auth':types.SimpleNamespace(bootstrap_status=lambda:(True,'host_login')),
             'ThreadPoolExecutor':Pool,'threading':types.SimpleNamespace(Thread=Thread,Event=threading.Event,BoundedSemaphore=threading.BoundedSemaphore)}
         exec(compile(ast.Module(body=[serve],type_ignores=[]),'<actual-serve>','exec'),ns)
         host=types.SimpleNamespace(_alert_observer_spec={'opt':'in'},_serve=lambda *args:calls.append('ws'))

@@ -16,6 +16,10 @@
 #   HUB2_PYTHON                base Python >= 3.11 used to create the venv
 #   HUB2_RETIRE_LEGACY=0       keep the legacy supervisor tasks untouched
 #   HUB2_PAIRING_CODE          first enrollment only (with HUB2_WORKSPACE_ROOT)
+#   GH_TOKEN / GITHUB_TOKEN    GitHub identity for managed workers: persisted for
+#                              the AgentHub2Host task user so every placed worker
+#                              inherits it (`gh auth status` and git push work
+#                              with no login in the session). Values never logged.
 #
 # It only ever stops processes whose command line is this Hub2 venv's `serve`,
 # the legacy session-host supervisor/controller loop, or aplexer *shell*
@@ -403,6 +407,16 @@ if ($env:HUB2_CREDENTIAL_MODE) {
   if ($LASTEXITCODE -ne 0) { throw 'credential mode change failed' }
 }
 Write-Step ("credential_mode=" + (& $VenvPython @HostCli credential-mode | ConvertFrom-Json).credential_mode)
+foreach ($name in @('GH_TOKEN', 'GITHUB_TOKEN')) {
+  # Operator-provided GitHub identity for managed workers (bootstrap
+  # provisioning): persisted as the task user's environment so the AgentHub2Host
+  # logon task and every placed worker inherit it. The value is never logged.
+  $tokenValue = [Environment]::GetEnvironmentVariable($name, 'Process')
+  if ($tokenValue) {
+    [Environment]::SetEnvironmentVariable($name, $tokenValue, 'User')
+    Write-Step ("github_auth=provisioned var=" + $name)
+  }
+}
 
 @{ aplexer = $script:Aplexer; host_version = $version } | ConvertTo-Json | Set-Content -LiteralPath $Settings -Encoding UTF8
 $q = { param($s) "'" + ($s -replace "'", "''") + "'" }

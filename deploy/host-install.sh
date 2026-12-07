@@ -22,6 +22,22 @@ else
             --engine codex --engine claude --engine go --engine zai --engine antigravity
     fi
 fi
+# GitHub identity for managed workers: an operator-provided GH_TOKEN or
+# GITHUB_TOKEN in this installer's environment is stored in the service
+# EnvironmentFile (mode 600, never echoed) so every worker placed on this
+# host inherits it automatically. Existing hosts pick it up on restart.
+if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
+    HOST_ENV="$HOME/.config/agent-hub/host.env"
+    mkdir -p "$(dirname "$HOST_ENV")"
+    : >> "$HOST_ENV"
+    chmod 600 "$HOST_ENV"
+    STRIPPED="$WORK/host.env.stripped"
+    grep -v -e '^GH_TOKEN=' -e '^GITHUB_TOKEN=' "$HOST_ENV" > "$STRIPPED" || true
+    cat "$STRIPPED" > "$HOST_ENV"
+    if [ -n "${GH_TOKEN:-}" ]; then printf 'GH_TOKEN=%s\n' "$GH_TOKEN" >> "$HOST_ENV"; fi
+    if [ -n "${GITHUB_TOKEN:-}" ]; then printf 'GITHUB_TOKEN=%s\n' "$GITHUB_TOKEN" >> "$HOST_ENV"; fi
+    chmod 600 "$HOST_ENV"
+fi
 # There is one CLI, `hub`; host administration is `hub host ...`. An existing
 # `hub` is left untouched. Only the hub2 links this maintained installer could
 # have created (exact maintained ROOT, current/venv entry layout) are retired;

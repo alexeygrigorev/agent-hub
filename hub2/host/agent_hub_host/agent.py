@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from .client import ApiError, private_file, save_config
-from . import native_launch, launch_reaper, credential_delivery, resource_admission, exiting_reaper
+from . import native_launch, launch_reaper, credential_delivery, github_auth, resource_admission, exiting_reaper
 from .implement_workspace import prepare_workspace, _identity_and_ref
 from .advertisement import Advertisement, INVENTORY_OVERFLOW_TAG
 from .repository_identity import QUALIFIED_WORKSPACE, REPOSITORY_IDENTITY_CAPABILITY
@@ -246,6 +246,7 @@ HOST_FAILURE_DETAILS = {'access_lifetime_insufficient': 'Provider credential pre
  'host_identity_required': 'Host identity is required.',
  'host_launch_queue_full': 'Physical RAM headroom is below the launch admission floor.',
  'disk_below_floor': 'Disk free space is below the configured admission floor.',
+ 'host_gh_auth_unavailable': 'GitHub CLI authentication is unavailable: the host has no GitHub token or login for managed workers.',
  'host_not_approved': 'Provider credential preparation was refused.',
  'host_operation_failed': 'Host operation failed.',
  'implement_worktree_branch_ambiguous': 'Launch preparation was refused.',
@@ -2677,6 +2678,20 @@ class Bridge:
 
     def serve(self, machine_id, labels):
         logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
+        try:
+            github_ok, github_source = github_auth.bootstrap_status()
+            if github_ok:
+                logging.getLogger(__name__).info('GitHub auth ready source=%s', github_source)
+            else:
+                logging.getLogger(__name__).error(
+                    'ALERT hub2-host: host_gh_auth_unavailable (github): no GH_TOKEN/GITHUB_TOKEN '
+                    'in the daemon environment and `gh auth status` fails; managed starts refuse '
+                    'until the host is provisioned (finding=%s)', github_source)
+                print('ALERT hub2-host: host_gh_auth_unavailable (github): managed starts will '
+                      'refuse until GH_TOKEN/GITHUB_TOKEN is provisioned or `gh auth login` succeeds',
+                      file=sys.stderr, flush=True)
+        except Exception:
+            logging.getLogger(__name__).warning('GitHub auth bootstrap probe failed')
         with _NATIVE_INVENTORY_START_LOCK:
             previous_stop = getattr(self, '_native_inventory_stop', None)
             if previous_stop is not None:

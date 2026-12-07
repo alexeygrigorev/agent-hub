@@ -37,3 +37,19 @@ def _claude_workspace_trust_step(request, monkeypatch):
     from agent_hub_host import native_launch
     monkeypatch.setattr(native_launch.NativeLauncher, 'accept_claude_workspace_trust',
                         lambda self, native_id, workspace, **kwargs: False)
+
+
+@pytest.fixture(autouse=True)
+def _github_auth_worker_env(request, monkeypatch):
+    """GitHub placement gate (intake f18603d5) is stubbed for launch tests.
+
+    `NativeLauncher.launch` provisions GitHub identity into every worker via
+    `github_auth.worker_env` (real `gh auth status` probe). Launch fakes
+    predate that step and do not model gh; stub the seam to no-op so launch
+    mechanics tests stay hermetic. `GithubAuth*` tests exercise the real seam
+    (rebinding the module attribute they saved at import)."""
+    cls = getattr(request.node, 'cls', None)
+    if cls is not None and cls.__name__.startswith('GithubAuth'):
+        return
+    from agent_hub_host import github_auth
+    monkeypatch.setattr(github_auth, 'worker_env', lambda *args, **kwargs: {})

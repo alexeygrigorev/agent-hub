@@ -63,6 +63,24 @@ that account's approved hosts. Otherwise the account refuses with
 `host_not_approved`, Hub tries another allowed route, and serve.log records
 `LAUNCH REFUSED session=... reason=host_not_approved`.
 
+## GitHub credentials for managed workers (intake f18603d5)
+
+A newly placed managed worker must run `gh auth status` and push to its
+assigned repository with no human login in that session. The host injects its
+GitHub identity into every placed worker at placement time and refuses the
+start loudly with `host_gh_auth_unavailable` when no usable identity exists
+(the session fails at start, never mid-task on the first push or gh command).
+
+- Provide one token, once, in the daemon environment: `GH_TOKEN` (or
+  `GITHUB_TOKEN`) in `~/.config/agent-hub/host.env` (the Linux service reads it
+  via `EnvironmentFile`) or in the installing user's environment on Windows.
+  Both installers persist a `GH_TOKEN`/`GITHUB_TOKEN` found in their own
+  environment; existing hosts pick it up on restart. The value is never logged.
+- Without a token the host falls back to its own `gh auth login` state
+  (e.g. the Hetzner host login). Fresh hosts with neither refuse every managed
+  start until provisioned; serve.log records the startup verdict as
+  `GitHub auth ready source=...` or `ALERT hub2-host: host_gh_auth_unavailable`.
+
 A running host that has been disconnected for more than 15 minutes raises
 `HOST_DISCONNECTED alert=dev@dtcdev.click`. The evidence is HTTP heartbeats
 without a socket, or live sessions. `hub routing-machines` shows the
