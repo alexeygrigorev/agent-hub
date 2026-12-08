@@ -33,10 +33,12 @@ WORKSPACE_LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 WORKSPACE_ABSOLUTE = re.compile(r'(?:/|[A-Za-z]:[\\/])')
 RECENT_OCCURRENCES = 20
 # `show` wants the newest occurrences but the server pages oldest first from a
-# due-time cursor, so it seeks: the last hour, day, 30 days, then everything.
-# A window is widened only while it holds fewer than RECENT_OCCURRENCES rows,
-# which keeps every step far below the page cap.
-RECENT_WINDOWS_MS = (3600_000, 86400_000, 30 * 86400_000, None)
+# due-time cursor (`due_at > after`). It reads the last hour first (a running
+# schedule answers there) and otherwise bisects the cursor with single-page
+# probes, so the cost stays logarithmic however long the history is.
+RECENT_WINDOW_MS = 3600_000
+BISECT_FLOOR_MS = 60_000  # the server's minimum spacing between occurrences
+BISECT_MAX_PROBES = 48
 
 
 def _project_query(args, **extra) -> str:
@@ -116,14 +118,36 @@ def _create_payload(args) -> dict:
 
 
 def _recent_occurrences(args):
-    items, nxt = [], None
-    now_ms = int(time.time() * 1000)
-    for window in RECENT_WINDOWS_MS:
-        start = None if window is None else max(0, now_ms - window)
-        items, nxt = _pages(
-            args, lambda after: _path(args, '/occurrences', limit=PAGE_LIMIT, after=after), False, start=start)
-        if len(items) >= RECENT_OCCURRENCES:
+    """Newest RECENT_OCCURRENCES occurrences, oldest first, plus a cursor when the tail is incomplete."""
+    def page_path(after):
+        return _path(args, '/occurrences', limit=PAGE_LIMIT, after=after)
+
+    def probe(after):
+        page = session_control.request('GET', page_path(after))
+        page = page if isinstance(page, dict) else {}
+        return page.get('items') or [], page.get('next')
+
+    hi = max(0, int(time.time() * 1000) - RECENT_WINDOW_MS)
+    items, nxt = _pages(args, page_path, False, start=hi)
+    if len(items) >= RECENT_OCCURRENCES:
+        return items[-RECENT_OCCURRENCES:], nxt
+    older, more = probe(None)
+    if more in (None, ''):
+        return older[-RECENT_OCCURRENCES:], None  # the whole history fits one page
+    # Invariant: more than a page of rows lies after `lo`, fewer than RECENT_OCCURRENCES after `hi`.
+    lo = 0
+    for _ in range(BISECT_MAX_PROBES):
+        if hi - lo <= BISECT_FLOOR_MS:
             break
+        mid = (lo + hi) // 2
+        rows, more = probe(mid)
+        if more not in (None, ''):
+            lo = mid
+        elif len(rows) >= RECENT_OCCURRENCES:
+            return rows[-RECENT_OCCURRENCES:], None
+        else:
+            hi = mid
+    items, nxt = _pages(args, page_path, False, start=lo)
     return items[-RECENT_OCCURRENCES:], nxt
 
 

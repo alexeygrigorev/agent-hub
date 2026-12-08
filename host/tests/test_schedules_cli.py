@@ -231,7 +231,7 @@ class ScheduleCliPayloads(unittest.TestCase):
             self.assertEqual(calls[-1], expected, argv)
 
         out, err = self._run(['schedule', 'show', self.SID, '--project', 'alexeygrigorev/agent-hub'], request)
-        self.assertEqual(calls[-5], ('GET', self.SID_PATH + self.P, None))
+        self.assertEqual(calls[-3], ('GET', self.SID_PATH + self.P, None))
         self.assertEqual(calls[-1], ('GET', self.SID_PATH + '/occurrences' + self.P + '&limit=50', None))
         shown = json.loads(out)
         self.assertEqual(shown['schedule']['id'], self.SID)
@@ -276,12 +276,35 @@ class ScheduleCliPayloads(unittest.TestCase):
         with patch.object(schedules.time, 'time', return_value=now_ms / 1000):
             out, err = self._run(['schedule', 'show', self.SID, '--project', 'p/q'], request)
         self.assertEqual([o['id'] for o in json.loads(out)['occurrences']], [f'o{n}' for n in range(5)])
-        self.assertEqual(len(calls), 5)  # schedule + hour, day, 30 days, everything
+        self.assertEqual(len(calls), 3)  # schedule + the last hour + the whole (one-page) history
         self.assertNotIn('after=', calls[-1])
 
+        # Dense, then idle: every 5 minutes for 30 days, paused two days ago (8640 rows, none recent).
+        calls.clear()
+        end = now_ms - 2 * 86400000
+        history[:] = [{'id': f'd{n}', 'due_at': end - (8640 - n) * 300000, 'state': 'completed', 'result_json': None}
+                      for n in range(8640)]
+        with patch.object(schedules.time, 'time', return_value=now_ms / 1000):
+            out, err = self._run(['schedule', 'show', self.SID, '--project', 'p/q'], request)
+        shown = json.loads(out)
+        self.assertEqual([o['id'] for o in shown['occurrences']], [f'd{n}' for n in range(8620, 8640)])
+        self.assertNotIn('occurrences_truncated_after', shown)
+        self.assertLess(len(calls), 40)
+
+        # Dense right up to the last hour boundary: every minute, paused 61 minutes ago.
+        calls.clear()
+        end = now_ms - 61 * 60000
+        history[:] = [{'id': f'm{n}', 'due_at': end - (5000 - n) * 60000, 'state': 'completed', 'result_json': None}
+                      for n in range(5000)]
+        with patch.object(schedules.time, 'time', return_value=now_ms / 1000):
+            out, err = self._run(['schedule', 'show', self.SID, '--project', 'p/q'], request)
+        self.assertEqual([o['id'] for o in json.loads(out)['occurrences']], [f'm{n}' for n in range(4980, 5000)])
+        self.assertLess(len(calls), 40)
+
         out, err = self._run(['schedule', 'runs', self.SID, '--project', 'p/q', '--json'], request)
-        self.assertEqual(len(json.loads(out)['items']), 5)
-        self.assertIsNone(json.loads(out)['next'])
+        listed = json.loads(out)
+        self.assertEqual(len(listed['items']), schedules.MAX_PAGES * 50)  # runs stops at the page cap...
+        self.assertEqual(listed['next'], listed['items'][-1]['due_at'])  # ...and hands back the cursor
 
     def test_list_stops_at_the_page_cap_and_reports_the_cursor(self):
         from agent_hub_host import schedules
