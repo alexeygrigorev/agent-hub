@@ -237,6 +237,29 @@ def native_start_failure_class(stderr, returncode=None):
     return 'start_exit_nonzero' if returncode else 'start_output_oversized'
 
 
+def local_profile_readiness(route, runner=None):
+    """True unless a named local profile route's profile is absent from aplexer's config.
+
+    aplexer reports `--profile <missing>` only as a startup-containment
+    timeout after the native dispatch (intake cfd5d97a), so the launch
+    became an uncertain no-native timeout instead of a typed refusal.
+    """
+    profile = route.get('profile') if isinstance(route, dict) else None
+    if os.name == 'nt' or not isinstance(profile, str) or profile in ('hub-shared-go', CODEX_WRAPPER_PROFILE):
+        return True
+    if runner is not subprocess.run and 'APLEXER_CONFIG' not in os.environ:
+        return True
+    config_path = Path(os.environ.get('APLEXER_CONFIG') or (Path.home() / '.config' / 'aplexer' / 'config.toml'))
+    if not config_path.is_file():
+        return 'APLEXER_CONFIG' not in os.environ
+    try:
+        import tomllib
+        parsed = tomllib.loads(config_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    return isinstance((parsed.get('profiles') or {}).get(profile), dict)
+
+
 def aplexer_sibling_binary(provider, aplexer):
     """Return an engine binary shipped next to the aplexer executable, if any.
 
@@ -1443,26 +1466,7 @@ class NativeLauncher:
         return True
 
     def local_profile_readiness(self, route):
-        """True unless a named local profile route's profile is absent from aplexer's config.
-
-        aplexer reports `--profile <missing>` only as a startup-containment
-        timeout after the native dispatch (intake cfd5d97a), so the launch
-        became an uncertain no-native timeout instead of a typed refusal.
-        """
-        profile = route.get('profile') if isinstance(route, dict) else None
-        if os.name == 'nt' or not isinstance(profile, str) or profile in ('hub-shared-go', CODEX_WRAPPER_PROFILE):
-            return True
-        if self.runner is not subprocess.run and 'APLEXER_CONFIG' not in os.environ:
-            return True
-        config_path = Path(os.environ.get('APLEXER_CONFIG') or (Path.home() / '.config' / 'aplexer' / 'config.toml'))
-        if not config_path.is_file():
-            return 'APLEXER_CONFIG' not in os.environ
-        try:
-            import tomllib
-            parsed = tomllib.loads(config_path.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            return False
-        return isinstance((parsed.get('profiles') or {}).get(profile), dict)
+        return local_profile_readiness(route, getattr(self, 'runner', None))
 
     def _profile_advertisable(self, engine, route):
         now = time.monotonic()
@@ -1669,7 +1673,8 @@ class NativeLauncher:
                 raise RuntimeError('codex_launch_wrapper_unavailable')
             if provider == 'go' and not self.go_profile_readiness(route):
                 raise RuntimeError('engine_binary_unavailable')
-            if provider not in ('go', 'shell') and not self.local_profile_readiness(route):
+            profile_ready = getattr(self, 'local_profile_readiness', None)
+            if provider not in ('go', 'shell') and profile_ready is not None and not profile_ready(route):
                 # Before dispatch: a typed refusal Hub repicks from (intake cfd5d97a).
                 raise RuntimeError('engine_binary_unavailable reason=profile_missing')
             child = self.profile_command(task_id, specification, route, goal)
