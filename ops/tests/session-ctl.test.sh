@@ -164,7 +164,10 @@ class ManagedOps(unittest.TestCase):
  def test_model_less_interactive_binding_and_useful_brief(self):
   self.ctl();r=self.record();self.assertTrue(r['brief_sent']);self.assertEqual(r['binding']['machine'],'fixture-machine');self.assertNotEqual(r['binding']['resolved'],r['requested'])
   start=next(a for a in self.calls() if a[:2]==['sessions','start'])
-  for banned in ('--engine','--model','--profile','--force','--reason','--with-goal','--headless','--intake-worktree'):self.assertNotIn(banned,start)
+  for banned in ('--profile','--force','--with-goal','--headless','--intake-worktree'):self.assertNotIn(banned,start)
+  # t2669u: the on-call coordinator names its model on every start; Hub's general pool put it on claude/opus (8 Dec 2026).
+  self.assertEqual(start[start.index('--engine')+1],'go');self.assertEqual(start[start.index('--model')+1],'opencode-go/muse-spark-1.3-contributor');self.assertIn('--reason',start)
+  self.assertEqual(start[start.index('--intake-task-id')+1],'99204fc9-818d-4c2c-8613-4d02d0caa674')
   self.assertIn('--interactive',start);self.assertIn('--intake-task-id',start)
   bodies=json.loads((self.fake/'effects.json').read_text());self.assertIn('Run the oncall check now:',next(iter(bodies.values())));self.assertNotIn('/loop',next(iter(bodies.values())))
   self.assertEqual((self.state()/'managed/current.json').stat().st_mode&0o777,0o600);self.assert_no_native_mutations()
@@ -273,7 +276,7 @@ class ManagedOps(unittest.TestCase):
   self.assertIn('acknowledged owner retirement',out);self.assertEqual(self.count('start'),0)
   self.assertFalse(any(c[0] in ('kill','forget') for c in self.calls('a')))
  def test_local_engine_overrides_cannot_pin_new_managed_route(self):
-  self.ctl(extra={'ENGINE':'claude','ENGINE_SELECTED':'1','ONCALL_ENGINE':'opencode'});start=next(a for a in self.calls() if a[:2]==['sessions','start']);self.assertNotIn('--engine',start);self.assert_no_native_mutations()
+  self.ctl(extra={'ENGINE':'claude','ENGINE_SELECTED':'1','ONCALL_ENGINE':'opencode'});start=next(a for a in self.calls() if a[:2]==['sessions','start']);self.assertEqual(start[start.index('--engine')+1],'go');self.assertEqual(start.count('--engine'),1);self.assertNotIn('claude',start);self.assertNotIn('opencode',start);self.assert_no_native_mutations()
  def test_default_machine_is_explicit_not_fleet_guess(self):
   env=self.env.pop('OPS_HUB_MACHINE');self.addCleanup(lambda:self.env.update(OPS_HUB_MACHINE=env));self.ctl();self.assertEqual(self.record()['target_machine'],'hetzner-aplexer')
  def test_skills_sync_retains_actual_owned_file_git_fast_forward(self):

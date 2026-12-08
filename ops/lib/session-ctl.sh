@@ -9,7 +9,7 @@ set -uo pipefail
 ROLE="${1:-}"; CMD="${2:-status}"
 case "$ROLE" in
   orchestrator) TAG=orchestrator-main; REPORTS="$HOME/tmp/agent-reports/orchestrator"; RUNDIR="$HOME/git/agent-hub-wt-orchestrator-run"; SUB=ops/orchestrator; INTAKE=67847fde-a00a-4689-8460-fbad45599f99 ;;
-  oncall)       TAG=oncall-engineer;   REPORTS="$HOME/tmp/agent-reports/oncall";        RUNDIR="$HOME/git/agent-hub-wt-oncall-run";       SUB=ops/oncall;        INTAKE=67847fde-a00a-4689-8460-fbad45599f99 ;;
+  oncall)       TAG=oncall-engineer;   REPORTS="$HOME/tmp/agent-reports/oncall";        RUNDIR="$HOME/git/agent-hub-wt-oncall-run";       SUB=ops/oncall;        INTAKE=99204fc9-818d-4c2c-8613-4d02d0caa674 ;;  # Hub2 standing role intake (67847fde was legacy Hub and does not resolve in Hub2)
   *) echo "usage: $0 <orchestrator|oncall> <start|ensure|check|status|restart|handoff-restart|skills-sync|reconcile-only>" >&2; exit 64 ;;
 esac
 INTAKE="${OPS_INTAKE:-$INTAKE}"  # explicit owner-selected intake; default remains the existing role contract
@@ -819,7 +819,13 @@ try:
         r=load()
         if r['submitted'] is False:
             r['submitted']=True;save(r) # durable attempt BEFORE any possible start
-            try:call(['sessions','start','--repo',project,'--workspace',requested,'--name',name,'--machine',r['target_machine'],'--interactive','--purpose','implement','--intake-task-id',intake,'--key',r['key'],'--no-wait'])
+            # The on-call coordinator names its model on every start (Alexey t2669u): the Hub
+            # picker otherwise draws from the general pool and placed it on claude/opus on
+            # 8 Dec 2026. An unavailable route holds the start; it never widens the choice.
+            route=[]
+            if role=='oncall':
+                route=['--engine','go','--model','opencode-go/muse-spark-1.3-contributor','--reason','on-call coordinator model rule (t2669u)'] # fixed: no environment override
+            try:call(['sessions','start','--repo',project,'--workspace',requested,'--name',name,'--machine',r['target_machine'],'--interactive','--purpose','implement','--intake-task-id',intake,'--key',r['key'],*route,'--no-wait'])
             except Unknown:pass # read-only keyed reconciliation, never submit again
         while True:
             s=view(r)
