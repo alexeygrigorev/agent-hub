@@ -127,6 +127,7 @@ if args[:2]==['sessions','capture']:
  print(json.dumps({'command_wait':{'state':'acked','ack':{'outcome':'delivered','capture':(root/'screen.txt').read_text()}}}));sys.exit(0)
 if args[:2]==['sessions','stop']:
  if os.environ.get('FAKE_STOP_FAIL')=='1':sys.exit(1)
+ if '--reason' not in args or not option('--reason').strip():sys.exit(1) # Hub2 409 stop_reason_required for a recently active session
  s=load();s['state']='stopped';s['stop_confirmed']=True;save(s);print(json.dumps({'stop_wait':s}));sys.exit(0)
 sys.exit(99)
 '''

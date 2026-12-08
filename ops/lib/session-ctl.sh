@@ -861,7 +861,9 @@ try:
         if r['retired']:sys.exit(0)
         s=view(r);require(r.get('binding') is not None or s.get('native_id') is None)
         r['stop_requested']=True;save(r)
-        result=call(['sessions','stop',r['id'],'--key',r['key']+'-stop','--wait','--timeout',str(max(0.01,deadline-time.monotonic()))],60)
+        # Hub2 refuses to stop a session with activity in the last 10 minutes unless a reason is
+        # given (409 stop_reason_required); a role recovery stop always states one.
+        result=call(['sessions','stop',r['id'],'--key',r['key']+'-stop','--reason','ops role recovery: '+name+' restart by session-ctl','--wait','--timeout',str(max(0.01,deadline-time.monotonic()))],60)
         stopped=result.get('stop_wait') or {};require(stopped.get('id')==r['id'] and (stopped.get('state')=='stopped' or stopped.get('stop_confirmed') is True))
         after=view(r);require((after.get('state')=='stopped' or after.get('stop_confirmed') is True) and after.get('state') in ('stopped','failed'))
         r['retired']=True;r['stopped_native']=after.get('native_id');save(r)
