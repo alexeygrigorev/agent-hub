@@ -16,7 +16,7 @@ import { pickCommittedModelRoute, type PickedRoute, type PickDiagnostics } from 
 const START_REASON_REFUSAL='Deep tier and high or max effort need a reason. The default is to fix the cause, not to restart on a heavier route. Repeat with --reason "<why>"; the reason is stored on the session and shown in hub sessions show.';
 import {buildStartPickerEvidence, normalizeStartPickerEvidence} from './start-picker-evidence';
 import { isOrchestratorLaunch, sessionPurpose } from './session-purpose';
-import {inheritedModelConstraints,normalizeModelConstraint,type InheritedModelConstraint} from './intake-model-constraints';
+import {inheritedModelConstraints,normalizeModelConstraint,remoteAncestors,type InheritedModelConstraint,type Parent as ConstraintAncestor} from './intake-model-constraints';
 import { codeTask, directMainAllowed, mergeEvidenceShapeError, mergeGateAll, mergeGaps, readOnlyBrief } from './merge-gate';
 import { designReviewEvidenceShapeError, detectUiTask, ensureDesignAc, evaluateDesignGate, extractChangedFilesFromEvents, normalizePathList, type DesignGateEvent } from './design-gate';
 import { nativeReturncode } from './native-exit';
@@ -211,6 +211,11 @@ export class ProjectDO {
       const relation = url.pathname.match(/^\/api\/intakes\/([^/]+)\/(depend|links|artifacts)(?:\/([^/]+))?$/);
       if (relation) return await this.relations.fetch(request, decodeURIComponent(relation[1]), relation[2], relation[3] && decodeURIComponent(relation[3]))
         ?? error('method_not_allowed', 405, `${request.method} is not supported on /${relation[2]}`);
+      const ancestor = url.pathname.match(/^\/_internal\/model-constraint-ancestor\/([^/]+)$/);
+      if (ancestor && request.method === 'GET') {
+        const row = this.db.one<ConstraintAncestor>('SELECT id,parent_intake_id,source_json FROM intakes WHERE id=?', decodeURIComponent(ancestor[1]));
+        return row ? json(row) : error('intake_not_found', 404);
+      }
       const prerequisites = url.pathname.match(/^\/_internal\/prerequisites\/([^/]+)$/);
       if (prerequisites && request.method === 'GET') return this.relations.internalPrerequisites(decodeURIComponent(prerequisites[1]));
       const match = url.pathname.match(/^\/api\/intakes\/([^/]+)(?:\/(start|history|append|amend|events|context|audit|discard|finished|merge-evidence|merge-state|reevaluate|stats|promote))?$/);
@@ -1027,8 +1032,27 @@ export class ProjectDO {
     return saga?this.startResponse(saga,['offered','claimed','running'].includes(saga.state)?201:202):error('dispatch_state_unavailable',503);
   }
 
-  private modelConstraintSnapshot(intakeId:string):InheritedModelConstraint[]{
-    return inheritedModelConstraints(intakeId,id=>this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',id));
+  /** `remote` holds ancestors prefetched from other projects (remoteModelAncestors); local rows always win. */
+  private modelConstraintSnapshot(intakeId:string,remote?:ReadonlyMap<string,ConstraintAncestor>):InheritedModelConstraint[]{
+    return inheritedModelConstraints(intakeId,id=>this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',id)??remote?.get(id));
+  }
+
+  /** A parent intake may live in another project (cross-project worker children); read it from its owner project. */
+  private async remoteModelAncestors(intakeId:string):Promise<Map<string,ConstraintAncestor>>{
+    return remoteAncestors(intakeId,id=>this.db.one<IntakeRow>('SELECT id,parent_intake_id,source_json FROM intakes WHERE id=?',id),async id=>{
+      const resolved=await this.env.CONTROL.get(this.env.CONTROL.idFromName('global')).fetch(new Request('https://control.internal/api/routes/intake/'+encodeURIComponent(id),
+        {headers:{'x-hub2-actor':JSON.stringify({id:'service:model-constraints',kind:'operator',scopes:['routing:read']})}}));
+      if(resolved.status===404)return undefined;
+      if(!resolved.ok)throw new HttpError('intake_model_constraints_ancestor_unavailable',503);
+      const {route}=await resolved.json() as {route?:{id?:string;owner?:string}};
+      if(route?.id!==id||typeof route.owner!=='string'||!route.owner)return undefined;
+      const response=await this.env.PROJECTS.get(this.env.PROJECTS.idFromName(route.owner))
+        .fetch(new Request('https://project.hub2.internal/_internal/model-constraint-ancestor/'+encodeURIComponent(id)));
+      if(response.status===404)return undefined;
+      if(!response.ok)throw new HttpError('intake_model_constraints_ancestor_unavailable',503);
+      const row=await response.json() as ConstraintAncestor;
+      return row&&row.id===id?{id:row.id,parent_intake_id:row.parent_intake_id??null,source_json:row.source_json??null}:undefined;
+    });
   }
 
   private async serializeRouting<T>(action:()=>Promise<T>):Promise<T>{
@@ -1200,7 +1224,8 @@ export class ProjectDO {
     const operationId = `${operationHash.slice(0,8)}-${operationHash.slice(8,12)}-5${operationHash.slice(13,16)}-a${operationHash.slice(17,20)}-${operationHash.slice(20,32)}`;
     const sessionHash = await sha256Hex(JSON.stringify(['hub2-start-session-v1',intake.project,intakeId,key]));
     const sessionId = `${sessionHash.slice(0,8)}-${sessionHash.slice(8,12)}-5${sessionHash.slice(13,16)}-a${sessionHash.slice(17,20)}-${sessionHash.slice(20,32)}`;
-    const modelConstraints=this.modelConstraintSnapshot(intakeId);
+    const constraintAncestors=await this.remoteModelAncestors(intakeId);
+    const modelConstraints=this.modelConstraintSnapshot(intakeId,constraintAncestors);
     // An explicit owner/operator model choice is a pin; Hub's own recovery starts
     // carry engine/model only to repeat a route and re-assert a pin via model_pin.
     const modelPin=typeof modelInput==='string'&&(!fallbackStart||body.model_pin===true);
@@ -1393,7 +1418,7 @@ export class ProjectDO {
     try {
       this.transaction(() => {
         const current = this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?', intakeId);
-        if(JSON.stringify(this.modelConstraintSnapshot(intakeId))!==JSON.stringify(modelConstraints))
+        if(JSON.stringify(this.modelConstraintSnapshot(intakeId,constraintAncestors))!==JSON.stringify(modelConstraints))
           throw new HttpError('intake_model_constraints_changed',409);
         if (current && continuationOf !== undefined && current.session_id !== continuationOf)
           throw new HttpError('intake_already_assigned', 409, 'continuation superseded');
@@ -1831,7 +1856,8 @@ export class ProjectDO {
       return await fail('managed_credential_auth_failed');
     if(saga.attempt>=1)return await fail('model_attempts_exhausted');
     if(!route||route.override_reason!==null)return await fail('explicit_route_auth_failed');
-    const modelConstraints=this.modelConstraintSnapshot(intake.id);
+    const constraintAncestors=await this.remoteModelAncestors(intake.id);
+    const modelConstraints=this.modelConstraintSnapshot(intake.id,constraintAncestors);
     let next:PickedRoute;
     let diagnostics:PickDiagnostics;
     try{
@@ -1859,7 +1885,7 @@ export class ProjectDO {
       ...((route as JsonRecord).completion_contract_omitted==='launch_budget'?{completion_contract_omitted:'launch_budget'}:{})};
     const applied=this.transaction(()=>{
       if(!this.fallbackCurrent(saga,intake))return false;
-      if(JSON.stringify(this.modelConstraintSnapshot(intake.id))!==JSON.stringify(modelConstraints))return false;
+      if(JSON.stringify(this.modelConstraintSnapshot(intake.id,constraintAncestors))!==JSON.stringify(modelConstraints))return false;
       this.db.run(`UPDATE dispatch_sagas SET state='pending_machine',attempt=?,attempt_operation_id=?,machine_id=?,account_id=?,
         launch_spec_json=?,routing_json=?,next_action_at=?,last_reason='provider_auth_fallback',updated_at=?
         WHERE operation_id=? AND state=? AND attempt_operation_id=? AND epoch=? AND native_id IS NULL`,

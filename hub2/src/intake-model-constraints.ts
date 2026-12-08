@@ -6,7 +6,7 @@ export type ModelConstraint = {
   efforts?: string[];
 };
 export type InheritedModelConstraint = {intake_id:string; constraint:ModelConstraint};
-type Parent = {id:string; parent_intake_id?:string|null; source_json?:string|null};
+export type Parent = {id:string; parent_intake_id?:string|null; source_json?:string|null};
 const EFFORTS = new Set(['low','medium','high','max','unspecified']);
 
 function invalid():never {throw new HttpError('invalid_model_constraints',400);}
@@ -42,6 +42,28 @@ export function normalizeModelConstraint(value:unknown):ModelConstraint|null {
   }
   if(!Object.keys(result).length)return invalid();
   return result;
+}
+
+/**
+ * Ancestors that live in another project's object (a cross-project worker files a child intake
+ * whose implicit parent is the worker's own intake) are absent from the local table. Fetch them
+ * once, before any transaction, so the synchronous walk below can see the whole chain; an ancestor
+ * that no project holds stays absent and still refuses with intake_model_constraints_ancestor_missing.
+ */
+export async function remoteAncestors(id:string, local:(id:string)=>Parent|undefined,
+  remote:(id:string)=>Promise<Parent|undefined>):Promise<Map<string,Parent>> {
+  const found=new Map<string,Parent>(),seen=new Set<string>();
+  while(id&&!seen.has(id)&&seen.size<32){
+    seen.add(id);
+    let row=local(id);
+    if(!row){
+      row=await remote(id);
+      if(!row||row.id!==id)break;
+      found.set(id,row);
+    }
+    id=row.parent_intake_id??'';
+  }
+  return found;
 }
 
 /** Every ancestor remains an independent restriction: children cannot widen it. */
