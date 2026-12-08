@@ -49,7 +49,7 @@ const router = {
       if (path === '/api/oncall-alerts/offers' && request.method === 'GET') {
         return control.fetch(await forwardRequest(request, CONTROL + '/_oncall/offers'));
       }
-      if (path === '/api/oncall-alerts/health' && request.method === 'GET') {
+      if (path === '/api/oncall-alerts/health' && (request.method === 'GET' || request.method === 'POST')) {
         return control.fetch(await forwardRequest(request, CONTROL + '/_oncall/health'));
       }
       const oncallDelivery = path.match(/^\/api\/oncall-alerts\/([0-9a-f-]{36})\/(ack|nack)$/i);

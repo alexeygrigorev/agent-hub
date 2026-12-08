@@ -125,6 +125,8 @@ const ONCALL_QUEUE_LIMIT = 5000;
 const ONCALL_BACKLOG_ALERT_PENDING = 50;
 const ONCALL_BACKLOG_ALERT_AGE_MS = 10 * 60_000;
 const ONCALL_POLLER_STALE_MS = 5 * 60_000;
+const ONCALL_INBOX_STALE_SEC = 1800;
+const ONCALL_WATCHDOG_FAIL_THRESHOLD = 3;
 const ONCALL_SAVED_RETENTION_MS = 30 * 24 * 3_600_000;
 
 type PairingRow = { id: string; machine_id: string; alias: string; code_hash: string; scopes_json: string; expires_at: number; used_at: number | null };
@@ -185,6 +187,7 @@ export class ControlDO {
       if (url.pathname === '/_oncall/ingest' && request.method === 'POST') return await this.ingestOncall(request);
       if (url.pathname === '/_oncall/offers' && request.method === 'GET') return await this.oncallOffers(request);
       if (url.pathname === '/_oncall/health' && request.method === 'GET') return await this.oncallHealth(request);
+      if (url.pathname === '/_oncall/health' && request.method === 'POST') return await this.reportOncallHostHealth(request);
       const oncallDelivery = url.pathname.match(/^\/_oncall\/deliveries\/([0-9a-f-]{36})\/(ack|nack)$/i);
       if (oncallDelivery && request.method === 'POST')
         return await this.finishOncallDelivery(request, oncallDelivery[1], oncallDelivery[2] as 'ack' | 'nack');
@@ -1035,9 +1038,31 @@ export class ControlDO {
     console.error('[hub2] ONCALL_BACKLOG alert=dev@dtcdev.click', JSON.stringify({ ...backlog, limit: ONCALL_QUEUE_LIMIT }));
   }
 
-  /** Drain health for an external watchdog (Dapier): queue age and the host
-   * poller's last poll. Counts and ages only, never mail content. Either the
-   * ingest or the poll credential may read it. */
+  /** Store the latest Hetzner host poller counts and ages (never mail content). */
+  private async reportOncallHostHealth(request: Request): Promise<Response> {
+    if (!(await this.oncallAuthorized(request, 'poll_token_hash'))) return error('unauthorized', 401);
+    const body = await bodyObject(request, 4096);
+    const nonNegInt = (v: unknown): number | null =>
+      typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 1_000_000_000 ? v : null;
+    const inboxCount = nonNegInt(body.inbox_unprocessed_count);
+    const oldestAgeSec = nonNegInt(body.oldest_unprocessed_age_sec);
+    const watchdogFails = nonNegInt(body.watchdog_consecutive_failures);
+    if (inboxCount === null || oldestAgeSec === null || watchdogFails === null) {
+      return error('invalid_oncall_host_health', 400);
+    }
+    const now = Date.now();
+    await this.ctx.storage.put('oncall_host_health', {
+      inbox_unprocessed_count: inboxCount,
+      oldest_unprocessed_age_sec: oldestAgeSec,
+      watchdog_consecutive_failures: watchdogFails,
+      reported_at: now,
+    });
+    return json({ ok: true, reported_at: now });
+  }
+
+  /** Drain health for an external watchdog (Dapier): queue age, host poller's
+   * last poll, and host inbox/ops-watchdog metrics. Counts and ages only,
+   * never mail content. Either the ingest or the poll credential may read it. */
   private async oncallHealth(request: Request): Promise<Response> {
     if (!(await this.oncallAuthorized(request, 'ingest_token_hash')) &&
         !(await this.oncallAuthorized(request, 'poll_token_hash'))) return error('unauthorized', 401);
@@ -1047,13 +1072,43 @@ export class ControlDO {
     const lastPoll = typeof last === 'number' ? last : null;
     const oldestPendingMs = oldest === null ? 0 : now - oldest;
     const pollAgeMs = lastPoll === null ? null : now - lastPoll;
+    const rawHost = await this.ctx.storage.get('oncall_host_health');
+    const host = rawHost && typeof rawHost === 'object' && !Array.isArray(rawHost)
+      ? rawHost as Record<string, unknown>
+      : null;
+    const reportedAt = host && typeof host.reported_at === 'number' ? host.reported_at : null;
+    const hostReportAgeMs = reportedAt === null ? null : Math.max(0, now - reportedAt);
+    const oldestUnprocessedAgeSec = host && typeof host.oldest_unprocessed_age_sec === 'number'
+      ? host.oldest_unprocessed_age_sec : null;
+    const inboxUnprocessedCount = host && typeof host.inbox_unprocessed_count === 'number'
+      ? host.inbox_unprocessed_count : null;
+    const watchdogConsecutiveFailures = host && typeof host.watchdog_consecutive_failures === 'number'
+      ? host.watchdog_consecutive_failures : null;
     const problems: string[] = [];
     if (oldest !== null && oldestPendingMs >= ONCALL_BACKLOG_ALERT_AGE_MS) problems.push('backlog_stale');
     if (pollAgeMs === null || pollAgeMs >= ONCALL_POLLER_STALE_MS) problems.push('poller_stale');
+    if (oldestUnprocessedAgeSec !== null && oldestUnprocessedAgeSec > ONCALL_INBOX_STALE_SEC) {
+      problems.push('oldest_unprocessed_over_30m');
+    }
+    if (watchdogConsecutiveFailures !== null && watchdogConsecutiveFailures >= ONCALL_WATCHDOG_FAIL_THRESHOLD) {
+      problems.push('watchdog_failing');
+    }
+    if (hostReportAgeMs !== null && hostReportAgeMs >= ONCALL_POLLER_STALE_MS) {
+      problems.push('host_report_stale');
+    }
     return json({
       healthy: problems.length === 0, problems, pending, oldest_pending_ms: oldestPendingMs,
       last_poll_at: lastPoll, poll_age_ms: pollAgeMs,
-      thresholds: { backlog_age_ms: ONCALL_BACKLOG_ALERT_AGE_MS, poller_stale_ms: ONCALL_POLLER_STALE_MS },
+      oldest_unprocessed_age_sec: oldestUnprocessedAgeSec,
+      inbox_unprocessed_count: inboxUnprocessedCount,
+      watchdog_consecutive_failures: watchdogConsecutiveFailures,
+      host_report_age_ms: hostReportAgeMs,
+      thresholds: {
+        backlog_age_ms: ONCALL_BACKLOG_ALERT_AGE_MS,
+        poller_stale_ms: ONCALL_POLLER_STALE_MS,
+        inbox_age_sec: ONCALL_INBOX_STALE_SEC,
+        watchdog_consecutive_failures: ONCALL_WATCHDOG_FAIL_THRESHOLD,
+      },
     });
   }
 

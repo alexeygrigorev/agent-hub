@@ -225,6 +225,22 @@ test('drain health reports backlog age and a stale poller heartbeat without mail
     assert.deepEqual(never.problems, ['poller_stale']);
     assert.equal(never.last_poll_at, null);
     assert.equal(never.pending, 0);
+    assert.equal(never.oldest_unprocessed_age_sec, null);
+    assert.equal(never.inbox_unprocessed_count, null);
+    assert.equal(never.watchdog_consecutive_failures, null);
+    assert.equal(never.host_report_age_ms, null);
+
+    // Host report POST requires poll_token and strictly non-negative integers.
+    assert.equal((await single.fetch('/api/oncall-alerts/health', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokens.ingest_token}` },
+      body: JSON.stringify({ inbox_unprocessed_count: 0, oldest_unprocessed_age_sec: 0, watchdog_consecutive_failures: 0 }),
+    })).status, 401);
+    assert.equal((await single.fetch('/api/oncall-alerts/health', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokens.poll_token}` },
+      body: JSON.stringify({ inbox_unprocessed_count: -1, oldest_unprocessed_age_sec: 0, watchdog_consecutive_failures: 0 }),
+    })).status, 400);
 
     assert.equal((await single.fetch('/api/oncall-alerts/offers', {
       headers: { Authorization: `Bearer ${tokens.poll_token}` },
@@ -232,6 +248,40 @@ test('drain health reports backlog age and a stale poller heartbeat without mail
     const fresh = await json(await health(tokens.poll_token));
     assert.equal(fresh.healthy, true);
     assert.deepEqual(fresh.problems, []);
+    assert.equal(fresh.host_report_age_ms, null);
+
+    assert.equal((await single.fetch('/api/oncall-alerts/health', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokens.poll_token}` },
+      body: JSON.stringify({
+        inbox_unprocessed_count: 0,
+        oldest_unprocessed_age_sec: 0,
+        watchdog_consecutive_failures: 0,
+        extra_ignored: 'never stored',
+      }),
+    })).status, 200);
+    const withEmptyHost = await json(await health(tokens.ingest_token));
+    assert.equal(withEmptyHost.healthy, true);
+    assert.equal(withEmptyHost.inbox_unprocessed_count, 0);
+    assert.equal(withEmptyHost.oldest_unprocessed_age_sec, 0);
+    assert.equal(withEmptyHost.watchdog_consecutive_failures, 0);
+    assert.ok(typeof withEmptyHost.host_report_age_ms === 'number' && withEmptyHost.host_report_age_ms >= 0);
+
+    assert.equal((await single.fetch('/api/oncall-alerts/health', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokens.poll_token}` },
+      body: JSON.stringify({
+        inbox_unprocessed_count: 2,
+        oldest_unprocessed_age_sec: 1900,
+        watchdog_consecutive_failures: 3,
+      }),
+    })).status, 200);
+    const degradedHost = await json(await health(tokens.poll_token));
+    assert.equal(degradedHost.healthy, false);
+    assert.deepEqual(degradedHost.problems, ['oldest_unprocessed_over_30m', 'watchdog_failing']);
+    assert.equal(degradedHost.inbox_unprocessed_count, 2);
+    assert.equal(degradedHost.oldest_unprocessed_age_sec, 1900);
+    assert.equal(degradedHost.watchdog_consecutive_failures, 3);
 
     assert.equal((await single.fetch('/webhooks/oncall', {
       method: 'POST',
@@ -243,12 +293,20 @@ test('drain health reports backlog age and a stale poller heartbeat without mail
     const response = await health(tokens.ingest_token);
     const raw = await response.text();
     assert.ok(!raw.includes('secret'));
+    assert.ok(!raw.includes('never stored'));
     const stale = JSON.parse(raw);
     assert.equal(stale.healthy, false);
-    assert.deepEqual(stale.problems, ['backlog_stale', 'poller_stale']);
+    assert.deepEqual(stale.problems, [
+      'backlog_stale',
+      'poller_stale',
+      'oldest_unprocessed_over_30m',
+      'watchdog_failing',
+      'host_report_stale',
+    ]);
     assert.equal(stale.pending, 1);
     assert.ok(stale.oldest_pending_ms >= 10 * 60_000);
     assert.ok(stale.poll_age_ms >= 10 * 60_000);
+    assert.ok(stale.host_report_age_ms >= 10 * 60_000);
   } finally {
     Date.now = realNow;
     await single.dispose();

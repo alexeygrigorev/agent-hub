@@ -8,8 +8,10 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+import time
 import urllib.request
 from typing import Any, Callable, Optional
 
@@ -275,6 +277,53 @@ def _queue_developer_notice(record: dict[str, Any], runner: CommandRunner) -> No
         print("oncall poller: developer notice was not queued", file=sys.stderr, flush=True)
 
 
+def collect_host_health(
+    home: Optional[Path] = None,
+    now: Optional[float] = None,
+) -> dict[str, int]:
+    """Collect counts and ages only for oncall inbox and ops-watchdog state."""
+    base = home if home is not None else Path.home()
+    now_s = time.time() if now is None else now
+    inbox_dir = base / "tmp" / "agent-reports" / "oncall" / "inbox"
+    count = 0
+    oldest_mtime: Optional[float] = None
+    if inbox_dir.is_dir():
+        try:
+            entries = list(inbox_dir.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if entry.name.startswith(".") or not entry.name.endswith(".md"):
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            count += 1
+            if oldest_mtime is None or st.st_mtime < oldest_mtime:
+                oldest_mtime = st.st_mtime
+    oldest_age_sec = max(0, int(now_s - oldest_mtime)) if oldest_mtime is not None else 0
+
+    failures = 0
+    failures_path = base / "tmp" / "agent-reports" / "oncall" / "state" / "restart_failures"
+    try:
+        raw = failures_path.read_text(encoding="utf-8", errors="replace").strip()
+        if raw:
+            parsed = int(raw)
+            if parsed >= 0:
+                failures = parsed
+    except (OSError, ValueError):
+        failures = 0
+
+    return {
+        "inbox_unprocessed_count": count,
+        "oldest_unprocessed_age_sec": oldest_age_sec,
+        "watchdog_consecutive_failures": failures,
+    }
+
+
 def poll_once(
     journal_dir: str,
     *,
@@ -282,6 +331,7 @@ def poll_once(
     helper_runner: Optional[Callable[[str, str, str], bool]] = None,
     exclude_delivery_keys: frozenset[str] = frozenset(),
     dev_work_starter: Optional[Callable[..., Optional[dict[str, Any]]]] = None,
+    host_health_collector: Optional[Callable[[], dict[str, int]]] = None,
 ) -> dict[str, Any]:
     """Claim a bounded batch, save to both role inboxes, then acknowledge."""
     config = _load_config(journal_dir)
@@ -290,6 +340,7 @@ def poll_once(
     request = request or _request
     helper_runner = helper_runner or _run_helper
     dev_work_starter = dev_work_starter or start_dev_work
+    host_health_collector = host_health_collector or collect_host_health
     token = config["poll_token"]
     offers = request("GET", "/api/oncall-alerts/offers", None, token).get("offers", [])
     if not isinstance(offers, list):
@@ -361,6 +412,12 @@ def poll_once(
         except Exception:
             # Inbox markers make the next lease replay safe after a lost ACK.
             errors += 1
+    try:
+        host_health = host_health_collector()
+        request("POST", "/api/oncall-alerts/health", host_health, token)
+    except Exception as error:
+        print(f"oncall poller: host health report failed: {type(error).__name__}",
+              file=sys.stderr, flush=True)
     return {"disabled": False, "offers": min(len(offers), 10), "saved": saved, "errors": errors}
 
 

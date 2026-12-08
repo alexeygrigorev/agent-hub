@@ -58,9 +58,11 @@ class OncallAlertsTests(unittest.TestCase):
             ("oncall", "oncall-send"), ("orchestrator", "orch-send"),
         ])
         self.assertTrue(all(f"[hub-oncall-alert:{delivery_id}]" in body for _, _, body in helpers))
-        self.assertEqual([method for method, *_ in calls], ["GET", "POST"])
-        self.assertTrue(calls[-1][1].endswith("/ack"))
-        self.assertEqual(calls[-1][3], self.token)
+        self.assertEqual([method for method, *_ in calls], ["GET", "POST", "POST"])
+        self.assertTrue(calls[1][1].endswith("/ack"))
+        self.assertEqual(calls[1][3], self.token)
+        self.assertEqual(calls[2][1], "/api/oncall-alerts/health")
+        self.assertEqual(calls[2][3], self.token)
 
     def test_helper_exit_two_means_saved_inbox_even_when_session_is_down(self):
         home = self.root / "home"
@@ -105,7 +107,7 @@ class OncallAlertsTests(unittest.TestCase):
                 "delivery_id": delivery_id,
                 "lease_token": lease_token,
                 "payload": {"message_id": f" {message_id} "},
-            }]}, {"saved": True}])
+            }]}, {"saved": True}, {"ok": True}])
             helper = Mock()
             result = oncall_alerts.poll_once(
                 str(self.journal), request=request, helper_runner=helper,
@@ -114,9 +116,10 @@ class OncallAlertsTests(unittest.TestCase):
         self.assertEqual(result, {"disabled": False, "offers": 1, "saved": 0, "errors": 0})
         render.assert_not_called()
         helper.assert_not_called()
-        request.assert_called_with(
+        self.assertEqual(request.call_args_list[1].args, (
             "POST", f"/api/oncall-alerts/{delivery_id}/ack", {"lease_token": lease_token}, self.token,
-        )
+        ))
+        self.assertEqual(request.call_args_list[2].args[:2], ("POST", "/api/oncall-alerts/health"))
 
     def _principal_offer(self, drill=False):
         return {
@@ -144,7 +147,8 @@ class OncallAlertsTests(unittest.TestCase):
         self.assertEqual(result["errors"], 0)
         starter.assert_called_once()
         self.assertEqual(order, ["/api/oncall-alerts/offers", "start", "helper", "helper",
-                                 f"/api/oncall-alerts/{offer['delivery_id']}/ack"])
+                                 f"/api/oncall-alerts/{offer['delivery_id']}/ack",
+                                 "/api/oncall-alerts/health"])
 
     def test_principal_mail_without_a_started_session_is_nacked_for_retry(self):
         offer = self._principal_offer()
@@ -155,8 +159,11 @@ class OncallAlertsTests(unittest.TestCase):
                                          dev_work_starter=Mock(return_value=None))
         self.assertEqual(result, {"disabled": False, "offers": 1, "saved": 0, "errors": 1})
         helper.assert_not_called()
-        request.assert_called_with("POST", f"/api/oncall-alerts/{offer['delivery_id']}/nack",
-                                   {"lease_token": offer["lease_token"]}, self.token)
+        self.assertEqual(request.call_args_list[1].args, (
+            "POST", f"/api/oncall-alerts/{offer['delivery_id']}/nack",
+            {"lease_token": offer["lease_token"]}, self.token,
+        ))
+        self.assertEqual(request.call_args_list[2].args[:2], ("POST", "/api/oncall-alerts/health"))
 
     def test_routine_mail_never_starts_a_work_session(self):
         offer = self._principal_offer()
@@ -255,7 +262,78 @@ class OncallAlertsTests(unittest.TestCase):
         self.assertEqual(result["saved"], 0)
         self.assertEqual(result["errors"], 1)
         self.assertEqual(attempted, [("oncall", "oncall-send"), ("orchestrator", "orch-send")])
-        self.assertEqual(calls[-1][1], "/api/oncall-alerts/12345678-1234-1234-1234-123456789abc/nack")
+        self.assertEqual(calls[1][1], "/api/oncall-alerts/12345678-1234-1234-1234-123456789abc/nack")
+        self.assertEqual(calls[2][1], "/api/oncall-alerts/health")
+
+    def test_collect_host_health_empty_inbox_ignores_processed_and_dotfiles(self):
+        home = self.root / "home-empty"
+        inbox = home / "tmp/agent-reports/oncall/inbox"
+        processed = inbox / "processed"
+        processed.mkdir(parents=True)
+        (processed / "old.md").write_text("old mail content", encoding="utf-8")
+        (inbox / ".hidden.tmp").write_text("temp", encoding="utf-8")
+        (inbox / ".hidden.md").write_text("temp md", encoding="utf-8")
+        (inbox / "subdir.md").mkdir()
+        health = oncall_alerts.collect_host_health(home=home, now=1_700_000_000.0)
+        self.assertEqual(health, {
+            "inbox_unprocessed_count": 0,
+            "oldest_unprocessed_age_sec": 0,
+            "watchdog_consecutive_failures": 0,
+        })
+
+    def test_collect_host_health_aged_items_and_failure_counter(self):
+        home = self.root / "home-aged"
+        inbox = home / "tmp/agent-reports/oncall/inbox"
+        state = home / "tmp/agent-reports/oncall/state"
+        inbox.mkdir(parents=True)
+        state.mkdir(parents=True)
+        older = inbox / "20261208-alert-1.md"
+        newer = inbox / "20261208-alert-2.md"
+        older.write_text("SECRET MAIL BODY 1", encoding="utf-8")
+        newer.write_text("SECRET MAIL BODY 2", encoding="utf-8")
+        now = 1_700_005_000.0
+        os.utime(older, (now - 2400, now - 2400))
+        os.utime(newer, (now - 60, now - 60))
+        (state / "restart_failures").write_text("4\n", encoding="utf-8")
+
+        health = oncall_alerts.collect_host_health(home=home, now=now)
+        self.assertEqual(health, {
+            "inbox_unprocessed_count": 2,
+            "oldest_unprocessed_age_sec": 2400,
+            "watchdog_consecutive_failures": 4,
+        })
+
+        (state / "restart_failures").write_text("not-a-number", encoding="utf-8")
+        health_bad = oncall_alerts.collect_host_health(home=home, now=now)
+        self.assertEqual(health_bad["watchdog_consecutive_failures"], 0)
+
+    def test_poll_once_reports_host_health_counts_only_even_when_offers_empty(self):
+        calls = []
+
+        def request(method, path, payload, token):
+            calls.append((method, path, payload, token))
+            if method == "GET":
+                return {"offers": []}
+            return {"ok": True}
+
+        result = oncall_alerts.poll_once(
+            str(self.journal),
+            request=request,
+            host_health_collector=lambda: {
+                "inbox_unprocessed_count": 3,
+                "oldest_unprocessed_age_sec": 1950,
+                "watchdog_consecutive_failures": 2,
+            },
+        )
+        self.assertEqual(result, {"disabled": False, "offers": 0, "saved": 0, "errors": 0})
+        self.assertEqual(calls, [
+            ("GET", "/api/oncall-alerts/offers", None, self.token),
+            ("POST", "/api/oncall-alerts/health", {
+                "inbox_unprocessed_count": 3,
+                "oldest_unprocessed_age_sec": 1950,
+                "watchdog_consecutive_failures": 2,
+            }, self.token),
+        ])
 
 
 if __name__ == "__main__":
