@@ -87,12 +87,20 @@ if name=='git':
  sys.exit(0)
 if name in ('gh','systemctl','systemd-run'):sys.exit(96)
 if name!='hub':sys.exit(98)
+if args[:2]==['intake','list']:
+ if not os.environ.get('FAKE_INTAKES'):sys.exit(1)
+ st=option('--status');print(json.dumps({'items':[{'id':'i-'+st,'project':option('--project'),'title':'t '+st,'status':st,'text':'private body'}],'next':None}));sys.exit(0)
+if args and args[0]=='quota':
+ q=os.environ.get('FAKE_QUOTA')
+ if not q:sys.exit(1)
+ print(q);sys.exit(0)
 if args[:2]==['sessions','start']:
  if os.environ.get('FAKE_START_REJECT')=='1':sys.exit(1)
- key=option('--key');project=option('--repo');intake=option('--intake-task-id');workspace=option('--workspace')
+ key=option('--key');project=option('--repo');intake=option('--intake-task-id');workspace=option('--cwd')
  digest=hashlib.sha256(json.dumps({'intake_id':intake,'project_id':project},sort_keys=True).encode()).hexdigest()
- resolved=workspace+'/.local/hub-worktrees/'+digest
- if os.environ.get('FAKE_WORKSPACE_MODE')=='plain':resolved=workspace
+ # An explicit --cwd runs exactly there (Hub exact_cwd); nested is the older Hub shape.
+ resolved=workspace
+ if os.environ.get('FAKE_WORKSPACE_MODE')=='nested':resolved=workspace+'/.local/hub-worktrees/'+digest
  if os.environ.get('FAKE_WORKSPACE_MODE')=='retained':resolved='/retained/original/checkout/.local/hub-worktrees/'+digest
  s=dict(id=stable('hub2-start-session-v1',project,intake,key),operation_id=stable('hub2-start-operation-v1',project,intake,key),project_id=project,intake_id=intake,machine_id=option('--machine'),epoch=7,native_id='12345678-1234-4123-a123-123456789012',managed=True,state='running',requested_workspace=workspace,workspace=resolved)
  save(s)
@@ -162,16 +170,56 @@ class ManagedOps(unittest.TestCase):
  def record(self,role='oncall'):return json.loads((self.state(role)/'managed/current.json').read_text())
  def assert_no_native_mutations(self):
   self.assertFalse(any(a[0] in ('start','send','kill','forget','engines') for a in self.calls('a')))
- def test_model_less_interactive_binding_and_useful_brief(self):
-  self.ctl();r=self.record();self.assertTrue(r['brief_sent']);self.assertEqual(r['binding']['machine'],'fixture-machine');self.assertNotEqual(r['binding']['resolved'],r['requested'])
-  start=next(a for a in self.calls() if a[:2]==['sessions','start'])
-  for banned in ('--profile','--force','--with-goal','--headless','--intake-worktree'):self.assertNotIn(banned,start)
-  # t2669u: the on-call coordinator names its model on every start; Hub's general pool put it on claude/opus (8 Dec 2026).
-  self.assertEqual(start[start.index('--engine')+1],'go');self.assertEqual(start[start.index('--model')+1],'opencode-go/muse-spark-1.3-contributor');self.assertIn('--reason',start)
-  self.assertEqual(start[start.index('--intake-task-id')+1],'99204fc9-818d-4c2c-8613-4d02d0caa674')
+ def start_args(self):return next(a for a in self.calls() if a[:2]==['sessions','start'])
+ def opt(self,argv,flag):return argv[argv.index(flag)+1]
+ def test_pinned_go_muse_exact_cwd_interactive_binding_and_useful_brief(self):
+  # intake ee09a602: the general picker pool placed oncall on claude/opus and
+  # Hub nested a worktree under ops/oncall; the start now pins both.
+  self.ctl();r=self.record();self.assertTrue(r['brief_sent']);self.assertEqual(r['binding']['machine'],'fixture-machine')
+  self.assertEqual(r['binding']['resolved'],r['requested']);self.assertTrue(r['requested'].endswith('/git/agent-hub-wt-oncall-run/ops/oncall'))
+  start=self.start_args()
+  for banned in ('--workspace','--profile','--force','--with-goal','--headless','--intake-worktree','--effort'):self.assertNotIn(banned,start)
+  self.assertEqual(self.opt(start,'--cwd'),r['requested'])
+  self.assertEqual((self.opt(start,'--engine'),self.opt(start,'--model')),('go','opencode-go/muse-spark-1.3-contributor'))
+  self.assertIn('go-muse',self.opt(start,'--reason'));self.assertEqual(r['route']['policy'],'go-muse')
+  self.assertEqual(self.opt(start,'--intake-task-id'),'99204fc9-818d-4c2c-8613-4d02d0caa674')
   self.assertIn('--interactive',start);self.assertIn('--intake-task-id',start)
   bodies=json.loads((self.fake/'effects.json').read_text());self.assertIn('Run the oncall check now:',next(iter(bodies.values())));self.assertNotIn('/loop',next(iter(bodies.values())))
   self.assertEqual((self.state()/'managed/current.json').stat().st_mode&0o777,0o600);self.assert_no_native_mutations()
+ def test_route_falls_back_by_hub_quota_and_never_claude_argon_astra_or_high(self):
+  pools=lambda go,gem,zai:json.dumps({'pools':[{'provider':'go','harness':['opencode'],'state':'fresh','remaining_percent':go,'limit_reached':go==0},
+   {'provider':'gemini','harness':['antigravity'],'state':'fresh','remaining_percent':gem,'limit_reached':gem==0},
+   {'provider':'zai','harness':['zcodex'],'state':'fresh','remaining_percent':zai,'limit_reached':zai==0},
+   {'provider':'anthropic','harness':['claude'],'state':'fresh','remaining_percent':90,'limit_reached':False}]})
+  for quota,engine,model,effort in ((pools(50,50,50),'go','opencode-go/muse-spark-1.3-contributor',None),
+                                    (pools(0,50,50),'antigravity','gemini-4-hydrogen-medium','medium'),
+                                    (pools(0,0,50),'zcodex','glm-5.4','medium')):
+   with self.subTest(engine=engine):
+    shutil.rmtree(self.home/'tmp',ignore_errors=True);(self.fake/'hub.jsonl').unlink(missing_ok=True)
+    self.ctl(extra={'FAKE_QUOTA':quota});start=self.start_args()
+    self.assertEqual((self.opt(start,'--engine'),self.opt(start,'--model')),(engine,model))
+    self.assertEqual(self.opt(start,'--effort') if '--effort' in start else None,effort)
+    joined=' '.join(self.opt(start,f) for f in ('--engine','--model','--reason')+(('--effort',) if '--effort' in start else ())).lower()
+    for bad in ('claude','opus','argon','astra','high','max'):self.assertNotIn(bad,joined.replace(' (non-claude, non-astra, no high effort)',''))
+  # Claude preference is overridden; no allowlisted quota holds the start without any submission.
+  shutil.rmtree(self.home/'tmp',ignore_errors=True);(self.fake/'hub.jsonl').unlink(missing_ok=True)
+  out=self.ctl(success=False,extra={'FAKE_QUOTA':pools(0,0,0),'ONCALL_ENGINE':'claude'})
+  self.assertIn('a new start is held',out);self.assertEqual(self.count('start'),0);self.assertFalse(self.record()['submitted'])
+  self.ctl(extra={'FAKE_QUOTA':pools(50,0,0),'ONCALL_ENGINE':'claude'});self.assertEqual(self.opt(self.start_args(),'--engine'),'go');self.assertEqual(self.count('start'),1)
+  self.assert_no_native_mutations()
+ def test_watchdog_pending_hub_start_is_not_a_failure(self):
+  self.ctl();p=self.fake/'session.json';s=json.loads(p.read_text());s['state']='starting';p.write_text(json.dumps(s))
+  out=self.ctl('check');self.assertIn('managed start pending in Hub',out);self.assertNotIn('recovery FAILED',out)
+  self.assertFalse((self.home/'tmp/agent-reports/oncall/inbox').exists() and any(x.name.startswith('watchdog-') for x in (self.home/'tmp/agent-reports/oncall/inbox').iterdir()))
+  (self.state()/'last_start').write_text(str(int(time.time())-7200))
+  out=self.ctl('check',success=False);self.assertIn('still pending after',out);self.assertEqual(self.count('start'),1)
+ def test_watchdog_publishes_open_intake_snapshot_for_oncall_dedup(self):
+  self.ctl();self.ctl('check',extra={'FAKE_INTAKES':'1'})
+  snap=self.state()/'open-intakes.json';doc=json.loads(snap.read_text());self.assertEqual(snap.stat().st_mode&0o777,0o600)
+  self.assertEqual({x['status'] for x in doc['items']},{'open','queued','running','needs_attention','failed','completed-awaiting-review'})
+  self.assertNotIn('text',doc['items'][0]);self.assertEqual(doc['items'][0]['project'],'alexeygrigorev/agent-hub')
+  snap.unlink();out=self.ctl('check');self.assertIn('open-intake snapshot skipped',out);self.assertFalse(snap.exists())
+  self.assertEqual([x.name for x in self.state().iterdir() if x.name.startswith('.open-intakes')],[])
  def test_lost_start_response_reconciles_original_id_without_duplicate(self):
   self.ctl(extra={'FAKE_START_LOST':'1'});r=self.record();self.ctl();self.assertEqual(self.count('start'),1);self.assertEqual(self.record()['key'],r['key']);self.assert_no_native_mutations()
  def test_unknown_start_and_reconcile_only_never_resubmit(self):
@@ -277,7 +325,9 @@ class ManagedOps(unittest.TestCase):
   self.assertIn('acknowledged owner retirement',out);self.assertEqual(self.count('start'),0)
   self.assertFalse(any(c[0] in ('kill','forget') for c in self.calls('a')))
  def test_local_engine_overrides_cannot_pin_new_managed_route(self):
-  self.ctl(extra={'ENGINE':'claude','ENGINE_SELECTED':'1','ONCALL_ENGINE':'opencode'});start=next(a for a in self.calls() if a[:2]==['sessions','start']);self.assertEqual(start[start.index('--engine')+1],'go');self.assertEqual(start.count('--engine'),1);self.assertNotIn('claude',start);self.assertNotIn('opencode',start);self.assert_no_native_mutations()
+  self.ctl(extra={'ENGINE':'claude','ENGINE_SELECTED':'1','ONCALL_ENGINE':'opencode'});start=self.start_args();self.assertEqual(self.opt(start,'--engine'),'go');self.assertNotIn('claude',self.opt(start,'--model'));self.assert_no_native_mutations()
+  shutil.rmtree(self.home/'tmp',ignore_errors=True);(self.fake/'hub.jsonl').unlink(missing_ok=True)
+  self.ctl(role='orchestrator',extra={'ENGINE':'claude','ORCH_FALLBACK_ENGINE':'claude'});self.assertEqual(self.opt(self.start_args(),'--engine'),'antigravity')
  def test_default_machine_is_explicit_not_fleet_guess(self):
   env=self.env.pop('OPS_HUB_MACHINE');self.addCleanup(lambda:self.env.update(OPS_HUB_MACHINE=env));self.ctl();self.assertEqual(self.record()['target_machine'],'hetzner-aplexer')
  def test_skills_sync_retains_actual_owned_file_git_fast_forward(self):
@@ -312,9 +362,9 @@ class ManagedOps(unittest.TestCase):
  def test_first_binding_rejects_wrong_actual_intake_digest(self):
   self.ctl(success=False,extra={'FAKE_FOREIGN':'digest'})
   self.assertIsNone(self.record()['binding']);self.assertEqual(self.count('send'),0);self.assert_no_native_mutations()
- def test_unredirected_requested_workspace_is_valid(self):
-  self.ctl(extra={'FAKE_WORKSPACE_MODE':'plain'});r=self.record()
-  self.assertEqual(r['binding']['resolved'],r['requested']);self.assertTrue(r['brief_sent'])
+ def test_nested_hub_worktree_from_older_hub_is_still_valid(self):
+  self.ctl(extra={'FAKE_WORKSPACE_MODE':'nested'});r=self.record()
+  self.assertNotEqual(r['binding']['resolved'],r['requested']);self.assertTrue(r['brief_sent'])
  def test_authenticated_retained_prefix_with_actual_intake_digest_is_valid(self):
   self.ctl(extra={'FAKE_WORKSPACE_MODE':'retained'});r=self.record()
   digest=__import__('hashlib').sha256(json.dumps({'intake_id':r['intake'],'project_id':r['project']},sort_keys=True).encode()).hexdigest()

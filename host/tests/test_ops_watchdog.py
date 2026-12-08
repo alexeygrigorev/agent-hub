@@ -76,10 +76,10 @@ elif name=='hub':
         h=hashlib.sha256(json.dumps([prefix,project,intake,key],separators=(',',':')).encode()).hexdigest()
         return h[:8]+'-'+h[8:12]+'-5'+h[13:16]+'-a'+h[17:20]+'-'+h[20:32]
     if args[:2]==['sessions','start']:
-        project=option('--repo');intake=option('--intake-task-id');key=option('--key');requested=option('--workspace')
+        project=option('--repo');intake=option('--intake-task-id');key=option('--key');requested=option('--cwd')
         digest=hashlib.sha256(json.dumps({'intake_id':intake,'project_id':project},sort_keys=True).encode()).hexdigest()
         native=stable('fixture-native',project,intake,key)
-        s['managed']=dict(id=stable('hub2-start-session-v1',project,intake,key),operation_id=stable('hub2-start-operation-v1',project,intake,key),project_id=project,intake_id=intake,machine_id=option('--machine'),epoch=7,native_id=native,managed=True,state='running',requested_workspace=requested,workspace=requested+'/.local/hub-worktrees/'+digest)
+        s['managed']=dict(id=stable('hub2-start-session-v1',project,intake,key),operation_id=stable('hub2-start-operation-v1',project,intake,key),project_id=project,intake_id=intake,machine_id=option('--machine'),epoch=7,native_id=native,managed=True,state='running',requested_workspace=requested,workspace=requested)
         if s.get('start_error'):s['managed'].update(state='failed',native_id=None)
         if s.get('detach_child'):
             import subprocess
@@ -360,12 +360,16 @@ class OpsWatchdogTest(unittest.TestCase):
         self.assertEqual(len(self.data['effects']), 1)
 
     def test_falls_back_to_fresh_hub_routed_engine_without_claude(self):
-        self.data['quota'] = {'pools': [{'provider': 'go', 'remaining_percent': 80}]}
+        # Only Go has fresh Hub quota: the pinned route falls back to go-muse.
+        self.data['quota'] = {'pools': [{'provider': 'go', 'harness': ['opencode'], 'state': 'fresh', 'remaining_percent': 80},
+                                        {'provider': 'gemini', 'harness': ['antigravity'], 'state': 'fresh', 'remaining_percent': 0, 'limit_reached': True},
+                                        {'provider': 'anthropic', 'harness': ['claude'], 'state': 'fresh', 'remaining_percent': 90}]}
         result = self.run_ctl('start')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         start = self.starts()[-1]
         self.assertIn('--machine fixture-machine', start)
-        for override in ('--engine', '--model', '--profile', '--reason', '--force'):
+        self.assertIn('--engine go --model opencode-go/muse-spark-1.3-contributor --reason ', start)
+        for override in ('--profile', '--force', 'claude ', 'opus'):
             self.assertNotIn(override, start)
         self.assertNotIn('a start', self.calls())
         self.assertNotIn('a engines', self.calls())
@@ -377,7 +381,8 @@ class OpsWatchdogTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('recovery path 1 started on hub', result.stdout)
         self.assertEqual(len(self.starts()), 1)
-        self.assertNotIn('hub quota', self.calls())
+        # Unavailable quota proves nothing: keep the role preference, still pinned.
+        self.assertIn('--engine antigravity --model gemini-4-hydrogen-medium --effort medium', self.starts()[0])
         self.assertNotIn('a start', self.calls())
 
     def test_dead_worker_recovers_when_hub_returns_release_bootstrap_stub(self):
@@ -516,7 +521,11 @@ class OpsWatchdogTest(unittest.TestCase):
         self.assertIn('recovery path 2 started on hub', result.stdout)
         self.assertEqual(len(self.starts()), 2)
         self.assertIn('hub sessions stop', self.calls())
-        self.assertTrue(all('--engine' not in start for start in self.starts()))
+        # Every recovery pins an allowlisted non-Claude route (intake ee09a602);
+        # path 2 prefers the fallback engine.
+        engines = [start.split('--engine ')[1].split()[0] for start in self.starts()]
+        self.assertTrue(set(engines) <= {'go', 'antigravity', 'zcodex'}, engines)
+        self.assertTrue(all('--cwd ' in start and '--workspace' not in start and 'opus' not in start for start in self.starts()))
         self.assertEqual((self.state / 'restart_failures').read_text().strip(), '1')
 
     def test_on_time_tick_in_history_proves_even_after_a_later_tick(self):
@@ -626,7 +635,11 @@ class OpsWatchdogTest(unittest.TestCase):
         self.assertIn('automatic recovery failed 2 consecutive times', needs.read_text())
         self.assertIn('--recovery-failures 2', self.calls())
         self.assertEqual(len(self.starts()), 3)
-        self.assertTrue(all('--engine' not in start for start in self.starts()))
+        # Every recovery pins an allowlisted non-Claude route (intake ee09a602);
+        # path 2 prefers the fallback engine.
+        engines = [start.split('--engine ')[1].split()[0] for start in self.starts()]
+        self.assertTrue(set(engines) <= {'go', 'antigravity', 'zcodex'}, engines)
+        self.assertTrue(all('--cwd ' in start and '--workspace' not in start and 'opus' not in start for start in self.starts()))
         self.assertNotIn('a start', self.calls())
 
     def test_session_dying_inside_proof_window_fails_proof_immediately(self):
