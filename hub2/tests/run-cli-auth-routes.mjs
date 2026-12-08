@@ -56,7 +56,7 @@ const wrappedEntry = { fetch(r, env) {
 } };
 const fixture = await createFixture({ root, entry: wrappedEntry,
   classes: { CONTROL: SeedControl, PROJECTS: ProjectDO, MACHINES: SeedMachine, ACCOUNTS: AccountDO, MAILBOXES: MailboxDO },
-  env: { HUB2_RELEASE_MODE: 'active', HUB_ADMINS: 'cli@example.test' },
+  env: { HUB2_RELEASE_MODE: 'active', HUB_ADMINS: 'cli@example.test', HUB2_CREDENTIAL_KEY: '7'.repeat(64) },
 });
 const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
 const call = (path, method = 'GET', body, extraHeaders = {}) => fixture.fetch(path, { method, headers: { ...headers, ...extraHeaders }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
@@ -124,6 +124,99 @@ try {
   } finally {
     machineFetchOverride = null;
     await call('/api/model-policy', 'PUT', { candidates });
+  }
+
+  // Intake ed68e4d2: a stale/expired central codex credential must not cause /api/quota
+  // to report auth_expired while a connected host advertises healthy local codex credentials;
+  // a genuinely expired host Codex login (engine_auth_expired) must still report auth_expired.
+  const expiredCodexJwt = [
+    Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url'),
+    Buffer.from(JSON.stringify({ exp: 1000 })).toString('base64url'),
+    'sig',
+  ].join('.');
+  assert.equal((await call('/api/accounts/codex/api/account', 'PATCH', { provider: 'codex', enabled: true })).status, 200);
+  assert.equal((await call('/api/accounts/codex/api/account/credentials', 'PUT', {
+    provider: 'codex',
+    expected_generation: 0,
+    files: { '.codex/auth.json': JSON.stringify({ tokens: { access_token: expiredCodexJwt, refresh_token: 'synthetic-stale-refresh' }, last_refresh: '2026-11-11T00:00:00.000Z' }) },
+  })).status, 200);
+  assert.equal((await call('/api/accounts/codex/api/account/quota', 'PUT', { remaining: 99, captured_at: now, valid_until: now + 60000, source: 'synthetic' })).status, 200);
+  try {
+    // 1. Without any host advertising local codex credentials, expired central credential still reports credential_expired.
+    machineFetchOverride = async id => Response.json({
+      machine_id: id.name,
+      connected: true,
+      engines: ['codex'],
+      capabilities: ['headless'],
+      unhealthy_engines: [],
+    });
+    pools = (await (await call('/api/quota?view=fleet&provider=codex&engine=codex&account=codex')).json()).pools;
+    assert.equal(pools.length, 1);
+    assert.equal(pools[0].state, 'auth_expired');
+    assert.equal(pools[0].remaining_percent, null);
+    assert.equal(pools[0].credential_usable, false);
+    assert.equal(pools[0].decision_reason, 'credential_expired');
+
+    // 2. With a connected host advertising healthy local codex credentials, quota reports fresh (not auth_expired).
+    machineFetchOverride = async id => Response.json({
+      machine_id: id.name,
+      connected: true,
+      engines: ['codex'],
+      capabilities: ['headless', 'credentials:local:headless:codex:codex'],
+      unhealthy_engines: [],
+    });
+    pools = (await (await call('/api/quota?view=fleet&provider=codex&engine=codex&account=codex')).json()).pools;
+    assert.equal(pools.length, 1);
+    assert.equal(pools[0].state, 'fresh');
+    assert.equal(pools[0].remaining_percent, 99);
+    assert.equal(pools[0].decision_reason, undefined);
+    assert.equal(pools[0].credential_usable, undefined);
+
+    // 3. When all connected local-credential hosts report codex engine_auth_expired (gated), quota detects and reports auth_expired.
+    machineFetchOverride = async id => Response.json({
+      machine_id: id.name,
+      connected: true,
+      engines: ['codex'],
+      capabilities: ['headless', 'credentials:local:headless:codex:codex'],
+      unhealthy_engines: [{ engine: 'codex', reason: 'engine_auth_expired', gated: true }],
+    });
+    pools = (await (await call('/api/quota?view=fleet&provider=codex&engine=codex&account=codex')).json()).pools;
+    assert.equal(pools.length, 1);
+    assert.equal(pools[0].state, 'auth_expired');
+    assert.equal(pools[0].remaining_percent, null);
+    assert.equal(pools[0].credential_usable, false);
+    assert.equal(pools[0].decision_reason, 'engine_auth_expired');
+
+    // 4. When all connected local-credential hosts report codex engine_auth_expired (active until), quota also reports auth_expired.
+    machineFetchOverride = async id => Response.json({
+      machine_id: id.name,
+      connected: true,
+      engines: ['codex'],
+      capabilities: ['headless', 'credentials:local:interactive:codex:codex'],
+      unhealthy_engines: [{ engine: 'codex', reason: 'engine_auth_expired', until: now + 60000 }],
+    });
+    pools = (await (await call('/api/quota?view=fleet&provider=codex&engine=codex&account=codex')).json()).pools;
+    assert.equal(pools.length, 1);
+    assert.equal(pools[0].state, 'auth_expired');
+    assert.equal(pools[0].remaining_percent, null);
+    assert.equal(pools[0].credential_usable, false);
+    assert.equal(pools[0].decision_reason, 'engine_auth_expired');
+
+    // 5. When one host is expired and another host has healthy local codex credentials, fleet quota remains fresh.
+    machineFetchOverride = async id => Response.json({
+      machine_id: id.name,
+      connected: true,
+      engines: ['codex'],
+      capabilities: ['headless', 'credentials:local:headless:codex:codex'],
+      unhealthy_engines: id.name === 'a-empty' ? [{ engine: 'codex', reason: 'engine_auth_expired', gated: true }] : [],
+    });
+    pools = (await (await call('/api/quota?view=fleet&provider=codex&engine=codex&account=codex')).json()).pools;
+    assert.equal(pools.length, 1);
+    assert.equal(pools[0].state, 'fresh');
+    assert.equal(pools[0].remaining_percent, 99);
+    assert.equal(pools[0].decision_reason, undefined);
+  } finally {
+    machineFetchOverride = null;
   }
 
   // Empty first host must still return a cursor to the populated second host.
