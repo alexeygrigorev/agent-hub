@@ -8,7 +8,7 @@ import {NodeSqlStorage,NodeDurableStorage} from '../node/sqlite-storage.ts';
 import {ProjectDO} from '../src/project-do';
 import {ControlDO} from '../src/control-do';
 import {MachineDO} from '../src/machine-do';
-import {CONTRACT_MARKER,CONTINUATION_MARKER,MAX_AUTO_CONTINUATIONS,MAX_DEADLINE_CONTINUATIONS,MAX_VERIFICATION_ATTEMPTS,basePrompt,completionClaim,completionContract,continuationPrompt,taskBlocker,verificationPrompt} from '../src/task-completion';
+import {CONTRACT_MARKER,CONTINUATION_MARKER,MAX_AUTO_CONTINUATIONS,MAX_CREDENTIAL_RELAUNCHES,engineAuthRejected,MAX_DEADLINE_CONTINUATIONS,MAX_VERIFICATION_ATTEMPTS,basePrompt,completionClaim,completionContract,continuationPrompt,taskBlocker,verificationPrompt} from '../src/task-completion';
 
 const admin={id:'human:completion-owner',kind:'operator',scopes:['operator:admin']};
 const candidates=[
@@ -2096,5 +2096,88 @@ test('briefs over 8 KiB are accepted on intake create and start, pointing at liv
     const launch=JSON.parse(launchRaw);
     assert(launch.prompt.includes('hub intake show '+id),'pointer brief must direct session to hub intake show');
     assert(launch.prompt.includes('hub sessions finish'),'completion contract must be preserved');
+  }finally{f.close();}
+});
+
+// Intake 1b3372a2: a launch during a central Claude credential rotation (host
+// not yet acked the new generation) exits 1 within seconds with the engine
+// answering authentication_failed / 401. Hub burned all recovery sessions in
+// about a minute and reported "native_exit_1; it left no note".
+const authRejectedTail='...-4420-82aa-2d3636a50b0b","timestamp":"2026-12-08T12:37:40.526Z","error":"authentication_failed","request_id":"req_x","is_api_error_message":true,"api_error_status":401,"api_error_origin":"first_party"}\n'
+  +'{"duration_api_ms":0,"stop_reason":"stop_sequence","is_error":true,"num_turns":1,"subtype":"success","api_error_status":401,"api_error_origin":"first_party","result":"Failed to authenticate"}';
+async function finishAuthRejected(f:F,binding:any,tail=authRejectedTail){
+  const r=await f.call('/_internal/finish','POST',{...binding,exit_code:1,native_exit_confirmed:true,
+    evidence:{result:'exit',native_deadline:{exceeded:false},host_diagnostic:{exit_code:1,output_tail:tail}}});
+  assert.equal(r.status,200,JSON.stringify(await r.clone().json()));
+}
+const dueContinuation=(f:F,id:string)=>f.db().run("UPDATE intakes SET final_evidence_json=json_set(final_evidence_json,'$.completion.continuation.next_action_at',0) WHERE id=? AND json_extract(final_evidence_json,'$.completion.continuation.state')='pending'",id);
+
+test('1b3372a2: engineAuthRejected reads only the engine answer, never escaped tool output',()=>{
+  assert.equal(engineAuthRejected({host_diagnostic:{output_tail:authRejectedTail}}),true);
+  assert.equal(engineAuthRejected({host_diagnostic:{output_tail:'{"type":"user","content":"grep shows \\"error\\":\\"authentication_failed\\" and \\"api_error_status\\":401"}'}}),false);
+  assert.equal(engineAuthRejected({host_diagnostic:{output_tail:'{"api_error_status":4010}'}}),false);
+  assert.equal(engineAuthRejected({host_diagnostic:{truncated:true,exit_code:1}}),false);
+  assert.equal(engineAuthRejected(undefined),false);
+});
+
+test('1b3372a2: a launch during a credential rotation is relaunched on the same route without spending recovery sessions',async()=>{
+  const f=fixture();
+  try{
+    const id=await createIntake(f,'1b3372a2-rotation');
+    assert.equal((await start(f,id,'first',{engine:'claude',model:'sonnet',effort:'medium',override_reason:'reproduce rotation'})).status,201);
+    const first=await run(f,id);
+    const before=Date.now();
+    await finishAuthRejected(f,first);
+    const record=completion(f,id);
+    assert.equal(record.reason,'engine_auth_rejected','names the real reason, not native_exit_1');
+    assert.match(record.cause,/authentication_failed, HTTP 401/);
+    assert.doesNotMatch(record.cause,/native_exit_1/);
+    assert.equal(JSON.parse(intakeRow(f,id).final_evidence_json).failure_reason,'engine_auth_rejected');
+    assert.equal(record.continuation.state,'pending');
+    assert(record.continuation.next_action_at>=before+60_000,'waits for the host to ack the new credential generation');
+    assert.equal(events(f,id).filter(e=>e.kind==='developer_alert_raised').length,0,'no silent-exit alert for a credential sync gap');
+    await f.project.alarm();
+    assert.equal(sagas(f,id).length,1,'no relaunch before the credential sync window');
+    dueContinuation(f,id);await f.project.alarm();
+    assert.equal(sagas(f,id).length,2);
+    const relaunch=activeSaga(f,id),route=JSON.parse(relaunch.routing_json),launch=JSON.parse(relaunch.launch_spec_json);
+    assert.equal(route.policy_id,'sonnet-route','same route: the engine was healthy');
+    assert.equal(relaunch.machine_id,first.machine_id);
+    assert.equal(route.override_reason,'hub_credential_rotation_relaunch');
+    assert.equal(launch.engine,'claude');
+    // The credential is synced now: the relaunched session works and then needs
+    // ordinary recovery; it still has the whole recovery budget.
+    for(let attempt=1;attempt<=MAX_AUTO_CONTINUATIONS;attempt++){
+      const binding=await run(f,id);
+      await workerAppend(f,id,{key:'note-'+attempt,note:'attempt '+attempt+' progress'});
+      await finish(f,binding,1);
+      if(attempt<MAX_AUTO_CONTINUATIONS)assert.equal(completion(f,id).depth,attempt-1,'the credential relaunch is not a recovery session');
+      await f.project.alarm();
+    }
+    assert.equal(sagas(f,id).length,2+MAX_AUTO_CONTINUATIONS,'full recovery budget after the credential relaunch');
+    const relaunched=events(f,id).filter(e=>e.kind==='task_continuation_started');
+    assert.equal(relaunched[0].body.credential_relaunch,true);
+  }finally{f.close();}
+});
+
+test('1b3372a2: a persistent 401 escalates after bounded credential relaunches with the real cause',async()=>{
+  const f=fixture();
+  try{
+    const id=await createIntake(f,'1b3372a2-persistent');
+    assert.equal((await start(f,id,'first',{engine:'claude',model:'sonnet',effort:'medium',override_reason:'reproduce rotation'})).status,201);
+    for(let attempt=0;attempt<=MAX_CREDENTIAL_RELAUNCHES;attempt++){
+      const binding=await run(f,id);
+      await finishAuthRejected(f,binding);
+      dueContinuation(f,id);await f.project.alarm();
+    }
+    assert.equal(sagas(f,id).length,1+MAX_CREDENTIAL_RELAUNCHES,'bounded: never loops on a dead credential');
+    const view=await json(await f.call('/api/intakes/'+id));
+    assert.equal(view.intake.status,'failed');
+    assert.match(view.task.current_state,/engine_auth_rejected/);
+    assert.match(view.task.current_state,/authentication_failed, HTTP 401/);
+    assert.match(view.task.current_state,/0 of \d+ recovery sessions used/,'no recovery session was spent');
+    assert.doesNotMatch(view.task.current_state,/native_exit_1/);
+    await f.project.alarm();
+    assert.equal(sagas(f,id).length,1+MAX_CREDENTIAL_RELAUNCHES);
   }finally{f.close();}
 });
