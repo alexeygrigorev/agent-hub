@@ -787,7 +787,9 @@ def deliver(r,body,key):
     except (OSError,subprocess.TimeoutExpired):raise Unknown() from None
     require(p.returncode==0 and len(p.stdout)<=65536)
     result=json.loads(p.stdout);receipt=result.get('command_wait') or {}
-    require(receipt.get('state')=='acked' and (receipt.get('ack') or {}).get('outcome')=='delivered')
+    # Hub2 acks a delivered prompt as {'delivery':'native_acknowledged'} (host wake_send);
+    # the older {'outcome':'delivered'} shape stays accepted. Same rule as hub2/public/index.html.
+    ack=receipt.get('ack') or {};require(receipt.get('state')=='acked' and type(ack) is dict and (ack.get('outcome')=='delivered' or ack.get('delivery')=='native_acknowledged'))
     view(r)
 try:
     trusted_parents()
@@ -846,7 +848,7 @@ try:
     elif action=='capture':
         r=load();s=view(r);require(s.get('state')=='running' and r.get('binding') is not None and r['binding']['native']==arguments[0])
         result=call(['sessions','capture',r['id'],'--screen','--max-bytes','16384','--timeout','20'],25)
-        receipt=result.get('command_wait') or {};ack=receipt.get('ack') or {};require(receipt.get('state')=='acked' and ack.get('outcome')=='delivered')
+        receipt=result.get('command_wait') or {};ack=receipt.get('ack') or {};require(receipt.get('state')=='acked' and type(ack) is dict and ack.get('outcome') in (None,'delivered')) # Hub2 capture acks carry the text only
         text=ack.get('capture');require(type(text) is str and len(text.encode())<=16384);print(text)
     elif action=='stop':
         r=load()

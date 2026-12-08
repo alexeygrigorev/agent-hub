@@ -119,8 +119,11 @@ if args[:2]==['sessions','show']:
 if args[:2]==['sessions','send']:
  body=sys.stdin.read();key=option('--key');effects=root/'effects.json';v=json.loads(effects.read_text()) if effects.exists() else {};v.setdefault(key,body);effects.write_text(json.dumps(v))
  if os.environ.get('FAKE_SEND_FAIL')=='1':sys.exit(124)
+ if os.environ.get('FAKE_ACK')=='hub2':print(json.dumps({'command_wait':{'state':'acked','ack':{'delivery':'native_acknowledged'}}}));sys.exit(0)
+ if os.environ.get('FAKE_ACK')=='held':print(json.dumps({'command_wait':{'state':'acked','ack':{'delivery':'composer_held'}}}));sys.exit(0)
  print(json.dumps({'command_wait':{'state':'acked','ack':{'outcome':'delivered'}}}));sys.exit(0)
 if args[:2]==['sessions','capture']:
+ if os.environ.get('FAKE_ACK')=='hub2':print(json.dumps({'command_wait':{'state':'acked','ack':{'output':(root/'screen.txt').read_text(),'capture':(root/'screen.txt').read_text()}}}));sys.exit(0)
  print(json.dumps({'command_wait':{'state':'acked','ack':{'outcome':'delivered','capture':(root/'screen.txt').read_text()}}}));sys.exit(0)
 if args[:2]==['sessions','stop']:
  if os.environ.get('FAKE_STOP_FAIL')=='1':sys.exit(1)
@@ -180,9 +183,10 @@ class ManagedOps(unittest.TestCase):
  def test_hub2_attempt_operation_id_binds_and_delivers_brief(self):
   # 8 Dec 2026 (dapier intake 695e560a): Hub2 returned operation_id '<operation>:0' for a
   # running managed on-call session, the exact match refused it and every watchdog run failed.
-  self.ctl(extra={'FAKE_OPERATION_ATTEMPT':'0'});r=self.record();self.assertTrue(r['brief_sent']);self.assertIsNotNone(r['binding'])
-  self.ctl('check',extra={'FAKE_OPERATION_ATTEMPT':'0'});self.ctl('reconcile-only',extra={'FAKE_OPERATION_ATTEMPT':'12'})
-  self.assertEqual(self.count('start'),1);self.assertEqual(self.count('send'),1);self.assert_no_native_mutations()
+  self.ctl(success=False,extra={'FAKE_OPERATION_ATTEMPT':'0','FAKE_ACK':'held'});self.assertFalse(self.record()['brief_sent'])
+  live={'FAKE_OPERATION_ATTEMPT':'0','FAKE_ACK':'hub2'};self.ctl(extra=live);r=self.record();self.assertTrue(r['brief_sent']);self.assertIsNotNone(r['binding'])
+  out=self.ctl('check',extra=live);self.assertIn('OK session=',out);self.ctl('reconcile-only',extra={'FAKE_OPERATION_ATTEMPT':'12'})
+  self.assertEqual(self.count('start'),1);self.assertEqual(self.count('send'),2);self.assertGreaterEqual(self.count('capture'),1);self.assert_no_native_mutations()
  def test_all_foreign_binding_fields_hold_without_send_stop_or_new_start(self):
   self.ctl();initial=(self.count('start'),self.count('send'),self.count('stop'))
   for field in ('intake','native','machine','epoch','operation','operation-suffix','operation-prefix','requested','resolved','mode','project','project-missing','digest'):
