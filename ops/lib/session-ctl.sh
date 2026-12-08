@@ -745,7 +745,11 @@ def call(argv,timeout=20):
 def view(r):
     result=call(['sessions','show',r['id']]);s=result.get('session',result)
     require(type(s) is dict and s.get('id')==r['id'] and s.get('intake_id')==intake and s.get('project_id')==r['project'])
-    require(s.get('operation_id')==r['operation'] and s.get('requested_workspace')==requested)
+    # Hub2 session rows carry the attempt operation id '<operation>:<attempt>'
+    # (hub2 machine-do sessions.operation_id); accept only this record's own
+    # operation with an optional decimal attempt suffix.
+    operation=s.get('operation_id');require(type(operation) is str and re.fullmatch(re.escape(r['operation'])+r'(:(0|[1-9][0-9]{0,3}))?',operation))
+    require(s.get('requested_workspace')==requested)
     require(s.get('managed') is True and type(s.get('epoch')) is int and s['epoch']>=1)
     machine=s.get('machine_id');require(machine==r.get('target_machine'));require(type(machine) is str and re.fullmatch(r'[A-Za-z0-9_.-]{1,80}',machine))
     resolved=s.get('workspace');require(type(resolved) is str and len(resolved)<=1024 and resolved.startswith('/') and not any(ord(c)<32 for c in resolved))

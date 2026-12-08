@@ -106,6 +106,9 @@ if args[:2]==['sessions','show']:
  if case=='machine':s['machine_id']='foreign-machine'
  if case=='epoch':s['epoch']+=1
  if case=='operation':s['operation_id']='ffffffff-1234-4123-a123-123456789012'
+ if case=='operation-suffix':s['operation_id']+=':x'
+ if case=='operation-prefix':s['operation_id']='0'+s['operation_id']+':0'
+ if os.environ.get('FAKE_OPERATION_ATTEMPT'):s['operation_id']+=':'+os.environ['FAKE_OPERATION_ATTEMPT']
  if case=='requested':s['requested_workspace']='/foreign'
  if case=='resolved':s['workspace']='/foreign/.local/hub-worktrees/'+'b'*64
  if case=='mode':s['managed']=False
@@ -174,9 +177,15 @@ class ManagedOps(unittest.TestCase):
  def test_lost_brief_ack_reuses_exact_send_key_and_effect(self):
   self.ctl(success=False,extra={'FAKE_SEND_FAIL':'1'});self.ctl();self.assertEqual(self.count('start'),1)
   sends=[a for a in self.calls() if a[:2]==['sessions','send']];self.assertEqual(len(sends),2);self.assertEqual(sends[0],sends[1]);self.assertEqual(len(json.loads((self.fake/'effects.json').read_text())),1)
+ def test_hub2_attempt_operation_id_binds_and_delivers_brief(self):
+  # 8 Dec 2026 (dapier intake 695e560a): Hub2 returned operation_id '<operation>:0' for a
+  # running managed on-call session, the exact match refused it and every watchdog run failed.
+  self.ctl(extra={'FAKE_OPERATION_ATTEMPT':'0'});r=self.record();self.assertTrue(r['brief_sent']);self.assertIsNotNone(r['binding'])
+  self.ctl('check',extra={'FAKE_OPERATION_ATTEMPT':'0'});self.ctl('reconcile-only',extra={'FAKE_OPERATION_ATTEMPT':'12'})
+  self.assertEqual(self.count('start'),1);self.assertEqual(self.count('send'),1);self.assert_no_native_mutations()
  def test_all_foreign_binding_fields_hold_without_send_stop_or_new_start(self):
   self.ctl();initial=(self.count('start'),self.count('send'),self.count('stop'))
-  for field in ('intake','native','machine','epoch','operation','requested','resolved','mode','project','project-missing','digest'):
+  for field in ('intake','native','machine','epoch','operation','operation-suffix','operation-prefix','requested','resolved','mode','project','project-missing','digest'):
    with self.subTest(field=field):self.ctl('reconcile-only',success=False,extra={'FAKE_FOREIGN':field})
   self.assertEqual((self.count('start'),self.count('send'),self.count('stop')),initial)
  def test_foreign_prebinding_does_not_claim_or_deliver(self):
