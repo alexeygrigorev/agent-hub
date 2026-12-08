@@ -189,7 +189,8 @@ class ScheduleCliPayloads(unittest.TestCase):
         for argv, needle, code in [
             (base + ['--kind', 'prompt', '--cron', '* * * * *'], '--kind prompt needs --prompt', 1),
             (base + ['--kind', 'prompt', '--cron', '* * * * *', '--prompt', 'x'], '--kind prompt needs --recipient', 1),
-            (base + ['--kind', 'wake', '--every', '1h', '--prompt', 'x', '--engine', 'codex'], 'apply to --kind root|writer', 1),
+            (base + ['--kind', 'wake', '--every', '1h', '--prompt', 'x', '--engine', 'codex'],
+             '--engine/--tier/--workspace/--purpose apply to --kind root|writer', 1),
             (base + ['--cron', '* * * * *', '--prompt', 'x'], 'put the prompt on the intake', 1),
             (base + ['--cron', '* * * * *', '--recipient', 'session:abc'], '--recipient applies to', 1),
             (base + ['--cron', '* * * * *'], '--kind root needs --workspace', 1),
@@ -230,8 +231,8 @@ class ScheduleCliPayloads(unittest.TestCase):
             self.assertEqual(calls[-1], expected, argv)
 
         out, err = self._run(['schedule', 'show', self.SID, '--project', 'alexeygrigorev/agent-hub'], request)
-        self.assertEqual(calls[-2:], [('GET', self.SID_PATH + self.P, None),
-                                      ('GET', self.SID_PATH + '/occurrences' + self.P + '&limit=50', None)])
+        self.assertEqual(calls[-5], ('GET', self.SID_PATH + self.P, None))
+        self.assertEqual(calls[-1], ('GET', self.SID_PATH + '/occurrences' + self.P + '&limit=50', None))
         shown = json.loads(out)
         self.assertEqual(shown['schedule']['id'], self.SID)
         self.assertEqual(shown['occurrences'][0]['id'], 'o1')
@@ -244,25 +245,42 @@ class ScheduleCliPayloads(unittest.TestCase):
             ['schedule', 'runs', self.SID, '--project', 'p/q', '--after', self.SID], request)
         self.assertEqual(code, 2)
 
-    def test_show_keeps_the_most_recent_occurrences_and_runs_follows_pages(self):
+    def test_show_seeks_the_most_recent_occurrences_and_runs_follows_pages(self):
+        from agent_hub_host import schedules
         calls = []
-        first = [{'id': f'o{n}', 'due_at': 1000 + n, 'state': 'completed', 'result_json': None} for n in range(50)]
-        second = [{'id': f'o{n}', 'due_at': 1000 + n, 'state': 'pending', 'result_json': None} for n in range(50, 55)]
+        now_ms = 1796800000000
+        # One occurrence a minute for 3000 minutes: far more than the page cap can walk from the start.
+        history = [{'id': f'o{n}', 'due_at': now_ms - (3000 - n) * 60000, 'state': 'completed', 'result_json': None}
+                   for n in range(3000)]
 
         def request(method, path, payload=None):
             calls.append(path)
             if '/occurrences' not in path:
                 return {'schedule': {'id': self.SID}}
-            return {'items': second, 'next': None} if 'after=1049' in path else {'items': first, 'next': 1049}
+            query = dict(pair.split('=') for pair in path.split('?', 1)[1].split('&'))
+            after, limit = int(query.get('after', 0)), int(query['limit'])
+            rows = [row for row in history if row['due_at'] > after]
+            return {'items': rows[:limit], 'next': rows[limit - 1]['due_at'] if len(rows) > limit else None}
 
-        out, err = self._run(['schedule', 'show', self.SID, '--project', 'p/q'], request)
+        with patch.object(schedules.time, 'time', return_value=now_ms / 1000):
+            out, err = self._run(['schedule', 'show', self.SID, '--project', 'p/q'], request)
         shown = json.loads(out)
-        self.assertEqual([o['id'] for o in shown['occurrences']], [f'o{n}' for n in range(35, 55)])
+        self.assertEqual([o['id'] for o in shown['occurrences']], [f'o{n}' for n in range(2980, 3000)])
         self.assertNotIn('occurrences_truncated_after', shown)
-        self.assertEqual(calls[-1], self.SID_PATH + '/occurrences?project=p%2Fq&limit=50&after=1049')
+        self.assertEqual(calls[1], self.SID_PATH + f'/occurrences?project=p%2Fq&limit=50&after={now_ms - 3600000}')
+        self.assertEqual(len(calls), 3)  # schedule + the last hour in two pages
+
+        calls.clear()
+        sparse = history[:5]
+        history[:] = sparse
+        with patch.object(schedules.time, 'time', return_value=now_ms / 1000):
+            out, err = self._run(['schedule', 'show', self.SID, '--project', 'p/q'], request)
+        self.assertEqual([o['id'] for o in json.loads(out)['occurrences']], [f'o{n}' for n in range(5)])
+        self.assertEqual(len(calls), 5)  # schedule + hour, day, 30 days, everything
+        self.assertNotIn('after=', calls[-1])
 
         out, err = self._run(['schedule', 'runs', self.SID, '--project', 'p/q', '--json'], request)
-        self.assertEqual(len(json.loads(out)['items']), 55)
+        self.assertEqual(len(json.loads(out)['items']), 5)
         self.assertIsNone(json.loads(out)['next'])
 
     def test_list_stops_at_the_page_cap_and_reports_the_cursor(self):
