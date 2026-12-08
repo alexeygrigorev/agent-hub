@@ -502,6 +502,64 @@ select_engine() {
   ENGINE_SELECTED=1
 }
 
+# Hub-managed starts pin their route instead of letting the Hub picker draw from
+# the general pool (which placed the standing oncall on claude/opus, intake
+# ee09a602). Same preference as select_engine (ENGINE, FALLBACK_ENGINE, then the
+# role default order, minus ENGINE_EXCLUDE), but mapped to exact Hub policies and
+# decided by Hub quota alone, so the managed path never probes or launches a
+# native aplexer engine. Grok has no Hub policy (and never codes), so it is not
+# a managed route. Prints "<engine> <model> <effort|-> <policy>".
+managed_route() {
+  local quota quota_ok=1
+  quota=$(HUB_CONFIG_FILE="${HUB_CONFIG_FILE:-$HOME/.config/agent-hub/cli.json}" T=30 t hub quota --json 2>/dev/null) || quota_ok=0
+  printf '%s' "$quota" | python3 -c '
+import json, math, sys
+preferred, fallback, excluded, role, quota_ok = sys.argv[1:6]
+# local engine name -> (Hub quota provider, Hub engine, model, effort, policy id)
+routes = {
+    "opencode": ("go", "go", "opencode-go/muse-spark-1.3-contributor", "-", "go-muse"),
+    "antigravity": ("gemini", "antigravity", "gemini-4-hydrogen-medium", "medium", "antigravity-hydrogen-medium"),
+    "zcodex": ("zai", "zcodex", "glm-5.4", "medium", "glm-flash-zcodex"),
+}
+aliases = {"gemini": "antigravity", "go": "opencode"}
+norm = lambda v: aliases.get(v.strip().lower(), v.strip().lower())
+default = ("opencode", "antigravity", "zcodex") if role == "oncall" else ("antigravity", "opencode", "zcodex")
+order = []
+for c in (preferred, fallback, *default):
+    c = norm(c)
+    if c in routes and c not in order and c != norm(excluded):
+        order.append(c)
+if not order:
+    order = [c for c in default if c in routes]
+quota = None
+if quota_ok == "1":
+    try:
+        quota = json.loads(sys.stdin.read())
+    except Exception:
+        quota = None
+pools = quota.get("pools") if isinstance(quota, dict) and "error" not in quota else None
+def emit(c):
+    _, engine, model, effort, policy = routes[c]
+    print(engine, model, effort, policy); sys.exit(0)
+if not isinstance(pools, list):
+    # Hub quota unavailable proves nothing about exhaustion: keep the preference.
+    emit(order[0])
+def headroom(pool):
+    if pool.get("state") != "fresh" or pool.get("routing") == "disabled" or pool.get("limit_reached") is True:
+        return False
+    remaining = pool.get("remaining_percent")
+    if remaining is None and (pool.get("burn_status") == "unmetered" or pool.get("source") == "unmetered-engine"):
+        return True
+    return not isinstance(remaining, bool) and isinstance(remaining, (int, float)) and math.isfinite(remaining) and remaining > 0
+for c in order:
+    provider = routes[c][0]
+    for pool in pools:
+        if isinstance(pool, dict) and str(pool.get("provider", "")).lower() == provider and headroom(pool):
+            emit(c)
+sys.exit(1)
+' "$ENGINE" "$FALLBACK_ENGINE" "$ENGINE_EXCLUDE" "$ROLE" "$quota_ok"
+}
+
 usage_limit_screen() {
   local captured
   captured=$(screen "$1") || return 1
@@ -529,16 +587,23 @@ start() {
   local current prompt
   prompt="Run the $ROLE check now: follow $RUNDIR/$SUB/hourly-check.md, starting with step 0 (skills sync, handoff, inbox). Hub scheduled prompts continue the recurring work for this role."
   [ "$ROLE" = orchestrator ] && prompt="Run the orchestrator tick now: follow $BRIEF (durable brief) and $RUNDIR/$SUB/CLAUDE.md; append one line to $TICKS. Hub scheduled prompts continue the recurring work for this role."
+  local route
+  # Only a new submission uses the route; an unsubmitted ledger without one is held.
+  if route=$(managed_route); then
+    log "Hub-managed route pinned: $route"
+  else
+    route=""; log "no allowlisted non-Claude Hub route has quota headroom; a new start is held"
+  fi
   if [ -e "$STATE/managed/current.json" ] || [ -L "$STATE/managed/current.json" ]; then
     # A prior possible submission is reconciled only by its original exact ID;
     # start never repeats that POST or renews the generation's progress clock.
-    printf '%s' "$prompt" | managed start
+    printf '%s' "$prompt" | OPS_MANAGED_ROUTE="$route" managed start
     return $?
   fi
   current=$(find_session) || { log "legacy session census unconfirmed; no start"; return 1; }
   [ -z "$current" ] || { log "already running legacy session: $current; owner handoff required for adoption"; return 0; }
   prep_worktree || return 1
-  printf '%s' "$prompt" | managed start || { log "Hub startup/delivery unconfirmed; request retained"; return 1; }
+  printf '%s' "$prompt" | OPS_MANAGED_ROUTE="$route" managed start || { log "Hub startup/delivery unconfirmed; request retained"; return 1; }
   echo "$prompt" > "$STATE/loop_command"
   log "Hub-managed startup brief delivered; Hub schedules provide recurring work"
 }
@@ -629,8 +694,41 @@ check_proof() {
   return 1
 }
 
+# Fix-on-failure dedup for oncall (intake ee09a602 AC5): a Hub2 worker token has
+# intake:read only for its own/parent intakes, so `hub intake list` returns 403
+# inside the session. The watchdog runs with the operator's Hub login and
+# publishes the unfinished intakes of OPS_INTAKE_PROJECTS here; the session reads
+# the file before filing a new fix intake. Best effort: never changes a check.
+intake_snapshot() {
+  [ "$ROLE" = oncall ] && [ "${OPS_INTAKE_SNAPSHOT:-1}" = 1 ] || return 0
+  local out="$STATE/open-intakes.json" tmp project status
+  if [ -f "$out" ] && [ $(( $(date +%s) - $(stat -c %Y "$out" 2>/dev/null || echo 0) )) -lt "${INTAKE_SNAPSHOT_AGE:-600}" ]; then return 0; fi
+  tmp=$(mktemp "$STATE/.open-intakes.XXXXXX") || return 0
+  for project in ${OPS_INTAKE_PROJECTS:-alexeygrigorev/agent-hub}; do
+    for status in open queued running needs_attention failed completed-awaiting-review; do
+      T=30 t hub intake list --project "$project" --status "$status" --all >>"$tmp" 2>/dev/null \
+        || { log "open-intake snapshot skipped ($project $status unavailable)"; rm -f "$tmp"; return 0; }
+      printf '\n' >>"$tmp"
+    done
+  done
+  python3 - "$tmp" <<'PY_SNAPSHOT' || { log "open-intake snapshot skipped (malformed list)"; rm -f "$tmp"; return 0; }
+import json,sys,time
+path=sys.argv[1];raw=open(path).read();decoder=json.JSONDecoder();items=[];i=0
+while True:
+    while i<len(raw) and raw[i].isspace():i+=1
+    if i>=len(raw):break
+    page,i=decoder.raw_decode(raw,i)
+    for row in page['items']:
+        items.append({k:row.get(k) for k in ('id','project','title','status','priority','session_id','updated_at')})
+doc={'generated_at':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),'source':'ops-watchdog hub intake list','items':items}
+open(path,'w').write(json.dumps(doc,indent=1)+'\n')
+PY_SNAPSHOT
+  chmod 600 "$tmp" && mv -f "$tmp" "$out"
+}
+
 check() {
   mkdir -p "$HOME/tmp/agent-reports/orchestrator" "$HOME/tmp/agent-reports/oncall/inbox"
+  intake_snapshot
   local id
   if [ -e "$STATE/managed/current.json" ] || [ -L "$STATE/managed/current.json" ]; then
     # Finish only the original keyed brief after transient binding/ACK loss;
@@ -640,6 +738,13 @@ check() {
     if [ "$managed_status" = 10 ]; then
       log "owned terminal Hub session; qualified STOP required before replacement"
       recover 1 "owned terminal Hub session"; return
+    fi
+    if [ "$managed_status" = 11 ]; then
+      local ls_ts; ls_ts=$(cat "$STATE/last_start" 2>/dev/null || echo 0); [[ "$ls_ts" =~ ^[0-9]+$ ]] || ls_ts=0
+      if [ $(( $(date +%s) - ls_ts )) -lt "$PROOF_WINDOW" ]; then
+        log "managed start pending in Hub ($(( $(date +%s) - ls_ts ))s since start); not a failure"; return 0
+      fi
+      log "managed start still pending after ${PROOF_WINDOW}s"; restart_failed start_pending; return 1
     fi
     [ "$managed_status" = 0 ] || { log "managed reconciliation unconfirmed"; restart_failed census_failed; return 1; }
   fi
@@ -818,14 +923,20 @@ try:
             finally:os.close(parent)
         r=load()
         if r['submitted'] is False:
+            # Pinned non-Claude route (session-ctl managed_route): the general
+            # picker pool may draw claude/opus, Argon, Astra or high effort.
+            route=os.environ.get('OPS_MANAGED_ROUTE','').split()
+            require(len(route)==4)
+            engine,model,effort,policy=route
+            require(engine in ('go','antigravity','zcodex') and effort in ('-','low','medium'))
+            require(re.fullmatch(r'[A-Za-z0-9_./-]{1,128}',model) and not re.search(r'opus|sonnet|fable|haiku|claude|argon|astra|high|max',model,re.I))
+            r['route']={'engine':engine,'model':model,'effort':None if effort=='-' else effort,'policy':policy}
             r['submitted']=True;save(r) # durable attempt BEFORE any possible start
-            # The on-call coordinator names its model on every start (Alexey t2669u): the Hub
-            # picker otherwise draws from the general pool and placed it on claude/opus on
-            # 8 Dec 2026. An unavailable route holds the start; it never widens the choice.
-            route=[]
-            if role=='oncall':
-                route=['--engine','go','--model','opencode-go/muse-spark-1.3-contributor','--reason','on-call coordinator model rule (t2669u)'] # fixed: no environment override
-            try:call(['sessions','start','--repo',project,'--workspace',requested,'--name',name,'--machine',r['target_machine'],'--interactive','--purpose','implement','--intake-task-id',intake,'--key',r['key'],*route,'--no-wait'])
+            # --cwd is the exact directory: Hub must not nest an intake worktree
+            # under ops/<role>, where CLAUDE.md and .claude/skills live.
+            argv=['sessions','start','--repo',project,'--cwd',requested,'--name',name,'--machine',r['target_machine'],'--interactive','--purpose','implement','--intake-task-id',intake,'--key',r['key'],
+                  '--engine',engine,'--model',model,*(['--effort',effort] if effort!='-' else []),'--reason','ops-watchdog '+role+' pinned route '+policy+' (non-Claude, non-Astra, no high effort)','--no-wait']
+            try:call(argv)
             except Unknown:pass # read-only keyed reconciliation, never submit again
         while True:
             s=view(r)
@@ -843,6 +954,10 @@ try:
             # Typed control result only: a terminal row is NOT retirement proof.
             # The watchdog must still obtain a fresh owned qualified Hub STOP.
             sys.exit(10)
+        if action=='resume' and s.get('state') in ('queued','offered','starting'):
+            # Hub has not launched it yet: not a reconciliation failure (the
+            # watchdog bounds how long a start may stay pending).
+            print(s.get('state'));sys.exit(11)
         require(s.get('state')=='running' and r.get('binding') is not None)
         if action=='resume' and not r['brief_sent']:
             deliver(r,brief(r),r['key']+'-brief');r['brief_sent']=True;save(r)
