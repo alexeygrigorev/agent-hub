@@ -23,7 +23,7 @@ import { nativeReturncode } from './native-exit';
 import { HOST_INVENTORY_LOST_MS } from './session-liveness';
 import { PROJECT_WORK_SCHEMA, ProjectWork, type ProjectWorkHooks } from './project-work';
 import {
-  BLOCKED_WAIT_MS, COMPLETION_ACTOR, ENGINE_PREFLIGHT_FAILURES, isFastStartRefusal, RETRY_ACTOR, VERIFICATION_ACTOR, DEVELOPER_ALERT_RECIPIENT, HARD_BLOCKERS, DEADLINE_REASON, OOM_REASON, MAX_DEADLINE_CONTINUATIONS, continuationLimit, urgentContinuationLimit, isUrgentPriority, parseIntakePriority, DEFAULT_INTAKE_PRIORITY, shouldSwitchRoute, shouldEarlyRecover, SILENT_NO_PROGRESS_MS, NO_PROGRESS_REASON, WATCHDOG_RECHECK_MS, LAUNCH_EXPIRED_UNCONFIRMED_REASON, NATIVE_EXIT_124_REASON, MAX_AUTO_CONTINUATIONS, MAX_AUTO_RETRIES, MAX_CONTINUATION_TRIES, MAX_DELIVERY_TRIES, MAX_RETRY_START_TRIES, MAX_VERIFICATION_ATTEMPTS, MAX_VERIFICATION_START_TRIES,
+  BLOCKED_WAIT_MS, COMPLETION_ACTOR, ENGINE_PREFLIGHT_FAILURES, ENGINE_AUTH_REJECTED_REASON, MAX_CREDENTIAL_RELAUNCHES, CREDENTIAL_RELAUNCH_OVERRIDE, credentialRelaunchDelay, engineAuthRejected, isFastStartRefusal, RETRY_ACTOR, VERIFICATION_ACTOR, DEVELOPER_ALERT_RECIPIENT, HARD_BLOCKERS, DEADLINE_REASON, OOM_REASON, MAX_DEADLINE_CONTINUATIONS, continuationLimit, urgentContinuationLimit, isUrgentPriority, parseIntakePriority, DEFAULT_INTAKE_PRIORITY, shouldSwitchRoute, shouldEarlyRecover, SILENT_NO_PROGRESS_MS, NO_PROGRESS_REASON, WATCHDOG_RECHECK_MS, LAUNCH_EXPIRED_UNCONFIRMED_REASON, NATIVE_EXIT_124_REASON, MAX_AUTO_CONTINUATIONS, MAX_AUTO_RETRIES, MAX_CONTINUATION_TRIES, MAX_DELIVERY_TRIES, MAX_RETRY_START_TRIES, MAX_VERIFICATION_ATTEMPTS, MAX_VERIFICATION_START_TRIES,
   LAUNCH_SPEC_LIMIT, basePrompt, completionClaim, continuationBudget, continuationPrompt, deliveryBody, exitCause, fitPromptToLaunchBudget, promptWithContract, retryDelay, retryPrompt, stripCompletion, taskBlocker, unwrapEvidence, verificationPrompt, verificationVerdict, verdictProblem, verifierNoVerdictCause,
   type CompletionClaim, type CompletionRecord, type ContinuationSnapshot, type TaskBlocker, type VerificationAction, type VerificationVerdict,
 } from './task-completion';
@@ -2069,6 +2069,12 @@ export class ProjectDO {
     // intake is re-queued automatically with backoff instead of sitting in
     // failed/launch_failed for a manual restart.
     const hostGateUnavailable = body.failure_reason === 'host_gh_auth_unavailable';
+    // Intake 1b3372a2: the engine started but its API answered
+    // authentication_failed / 401 (a launch during a credential rotation). Name
+    // it instead of native_exit_<n>; the completion loop relaunches the same
+    // route after the credential sync without spending a recovery session.
+    const authRejected = !preflight && !hostGateUnavailable && !launchFailed && !stopRequested && !deadlineExceeded && !oomKilled
+      && body.exit_code !== 0 && engineAuthRejected(evidence);
     const duplicate=this.transaction(() => {
       const currentSaga=this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE operation_id=?',saga.operation_id);
       if(currentSaga?.state==='complete'&&currentSaga.native_id!==null&&(!reconcileLost||!lostAttempt(currentSaga))){replay();return true;}
@@ -2114,7 +2120,7 @@ export class ProjectDO {
           const claim=launchFailed?undefined:this.findCompletionClaim(current,saga);
           status=claim?'completed-awaiting-review':'failed';
           completion=this.completionOutcome(current,saga,claim,typedExit??(launchFailed?'launch_failed':stopRequested?'stop_requested'
-            :preflight??(body.exit_code===0?'exit_without_completion_claim':'native_exit_'+String(body.exit_code))),(!launchFailed||typedExit!==undefined)&&(!stopRequested||watchdogStop),true,now);
+            :preflight??(authRejected?ENGINE_AUTH_REJECTED_REASON:body.exit_code===0?'exit_without_completion_claim':'native_exit_'+String(body.exit_code))),(!launchFailed||typedExit!==undefined)&&(!stopRequested||watchdogStop),true,now);
         }
       }
       // An uncontrolled failed exit is Hub's own retry candidate: schedule its
@@ -2124,7 +2130,7 @@ export class ProjectDO {
       // completion to judge.
       const retryable=(status==='failed'&&!completion&&currentLaunch?.start_canary!==true)||(status==='failed'&&hostGateUnavailable&&currentLaunch?.start_canary!==true);
       this.db.run('UPDATE intakes SET status=?, final_evidence_json=?, updated_at=? WHERE id=?', status, JSON.stringify({ ...stripCompletion(evidence), native_id: body.native_id, exit_code: body.exit_code,native_exit_confirmed:true,
-        stop_requested:stopRequested,...(launchFailed?{launch_failed:true}:{}),...(preflight?{failure_reason:preflight}:{}),...(!preflight&&hostGateUnavailable?{failure_reason:'host_gh_auth_unavailable'}:{}),...(completion?{completion}:{...(retryable?{auto_retry:this.failedRetryMarker(intake.id,now)}:{})}) }), now, intake.id);
+        stop_requested:stopRequested,...(launchFailed?{launch_failed:true}:{}),...(preflight?{failure_reason:preflight}:{}),...(!preflight&&hostGateUnavailable?{failure_reason:'host_gh_auth_unavailable'}:{}),...(authRejected?{failure_reason:ENGINE_AUTH_REJECTED_REASON}:{}),...(completion?{completion}:{...(retryable?{auto_retry:this.failedRetryMarker(intake.id,now)}:{})}) }), now, intake.id);
       if(preflight)this.engineUnhealthyAlert(intake.id,saga,preflight,now);
       else if(hostGateUnavailable)this.engineUnhealthyAlert(intake.id,saga,'host_gh_auth_unavailable',now);
       else if(!launchFailed&&!stopRequested&&!deadlineExceeded&&isFastStartRefusal(body.exit_code,saga.created_at,now))
@@ -2282,11 +2288,32 @@ export class ProjectDO {
     return {cause:exitCause(reason,blocker,note),...(blocker?{blocker}:{}),...(blockerEvent?{blockerEvent}:{})};
   }
 
-  /** Consecutive Hub-started continuations since the last requester start. */
+  /** Hub's own starts, newest first, flagged when they relaunched an attempt the
+   * engine refused with authentication_failed (intake 1b3372a2). */
+  private hubStarts(intakeId:string,limit:number):Array<{actor_id:string;credential:boolean}>{
+    return this.db.all<{actor_id:string;override_reason:string|null}>(`SELECT actor_id,json_extract(body_json,'$.routing_decision.override_reason') AS override_reason
+      FROM intake_events WHERE task_id=? AND kind='session_start_requested' ORDER BY seq DESC LIMIT ?`,intakeId,limit)
+      .map(row=>({actor_id:row.actor_id,credential:row.actor_id===COMPLETION_ACTOR&&row.override_reason===CREDENTIAL_RELAUNCH_OVERRIDE}));
+  }
+
+  /** Consecutive Hub-started continuations since the last requester start. A
+   * credential relaunch is not a recovery session: it neither counts nor ends
+   * the run (intake 1b3372a2). */
   private continuationDepth(intakeId:string):number{
     let depth=0;
-    for(const row of this.db.all<{actor_id:string}>("SELECT actor_id FROM intake_events WHERE task_id=? AND kind='session_start_requested' ORDER BY seq DESC LIMIT ?",intakeId,MAX_DEADLINE_CONTINUATIONS+1)){
+    for(const row of this.hubStarts(intakeId,(MAX_DEADLINE_CONTINUATIONS+1)*(MAX_CREDENTIAL_RELAUNCHES+1))){
+      if(row.credential)continue;
       if(row.actor_id!==COMPLETION_ACTOR)break;
+      depth++;
+    }
+    return depth;
+  }
+
+  /** Consecutive credential relaunches since the last other start. */
+  private credentialRelaunchDepth(intakeId:string):number{
+    let depth=0;
+    for(const row of this.hubStarts(intakeId,MAX_CREDENTIAL_RELAUNCHES+1)){
+      if(!row.credential)break;
       depth++;
     }
     return depth;
@@ -2314,7 +2341,13 @@ export class ProjectDO {
     // Urgent intakes get a higher bound (fresh deadlines each attempt); deadline,
     // exit-124 and silent ends always consume that bound with a switched route.
     const limit = urgentContinuationLimit(reason, intake.priority);
-    if(!claim&&continuable&&!contractOmitted&&!hard&&depth<limit)
+    // Intake 1b3372a2: an authentication_failed / 401 end is a credential sync
+    // gap, not task failure. Relaunch the same route once the host had time to
+    // ack the new generation (bounded, backed off), outside the recovery budget.
+    const credentialRelaunches=!claim&&continuable&&!contractOmitted&&!hard&&reason===ENGINE_AUTH_REJECTED_REASON?this.credentialRelaunchDepth(intake.id):undefined;
+    if(credentialRelaunches!==undefined&&credentialRelaunches<MAX_CREDENTIAL_RELAUNCHES)
+      record.continuation={state:'pending',key:'continue:'+saga.operation_id,tries:0,next_action_at:now+credentialRelaunchDelay(credentialRelaunches)};
+    else if(!claim&&continuable&&!contractOmitted&&!hard&&depth<limit&&reason!==ENGINE_AUTH_REJECTED_REASON)
       record.continuation={state:'pending',key:'continue:'+saga.operation_id,tries:0,next_action_at:blocker?.cause==='waiting'?now+BLOCKED_WAIT_MS:now};
     else if(deliver)record.delivery={state:'pending',key:'terminal:'+saga.operation_id,tries:0,next_action_at:now};
     // Fail loudly (intake 42b42c9b): a session that ended on its own with no completion
@@ -2627,7 +2660,10 @@ export class ProjectDO {
     if(!previousSaga||!saga||!launch||intake.session_id!==record.session_id)outcome={state:'superseded',reason:'attempt_replaced'};
     else{
       const route=this.parse(saga.routing_json) as JsonRecord|null;
-      const timeout=Number(launch.timeout_seconds)||1800,depth=record.depth+1;
+      // A credential relaunch (intake 1b3372a2) keeps the route, the machine and
+      // the recovery count: the engine was healthy, its credential was mid-sync.
+      const credentialRelaunch=record.reason===ENGINE_AUTH_REJECTED_REASON;
+      const timeout=Number(launch.timeout_seconds)||1800,depth=credentialRelaunch?Math.max(1,record.depth):record.depth+1;
       // Repick immediately for an engine start fault, or after a repeated
       // unclaimed native crash. Preserve the checkout and the bounded budget,
       // and carry exclusions so a later crash cannot select a broken route again.
@@ -2648,7 +2684,7 @@ export class ProjectDO {
       const mustSwitch=shouldSwitchRoute(record.reason,silentNoOutput)&&isUrgentPriority(intake.priority);
       // An explicit model pin is never repicked: same pin (same host) or an accurate refusal.
       const pinned=!!route?.model_pin;
-      const repick=!pinned&&(ENGINE_PREFLIGHT_FAILURES.has(record.reason)||startRefused||repeatedCrash||mustSwitch)&&launch.managed_credential_label===undefined&&typeof route?.policy_id==='string';
+      const repick=!credentialRelaunch&&!pinned&&(ENGINE_PREFLIGHT_FAILURES.has(record.reason)||startRefused||repeatedCrash||mustSwitch)&&launch.managed_credential_label===undefined&&typeof route?.policy_id==='string';
       const excluded=Array.isArray(route?.exclude_policy_ids)?route.exclude_policy_ids.filter((id):id is string=>typeof id==='string'):[];
       if(repick&&!excluded.includes(String(route!.policy_id)))excluded.push(String(route!.policy_id));
       // Policy exclusion switches engine/model; the picker may still move
@@ -2659,7 +2695,7 @@ export class ProjectDO {
         ...(pinned?{model_pin:true}:{}),
         interactive:launch.interactive===true,with_goal:launch.with_goal===true,
         ...(launch.orchestrator===true?{orchestrator:true}:{}),
-        purpose:launch.purpose??'implement',override_reason:mustSwitch?'hub_deadline_silent_failover':'hub_completion_continuation',continuation_of:record.session_id,
+        purpose:launch.purpose??'implement',override_reason:credentialRelaunch?CREDENTIAL_RELAUNCH_OVERRIDE:mustSwitch?'hub_deadline_silent_failover':'hub_completion_continuation',continuation_of:record.session_id,
         ...(launch.managed_credential_label!==undefined?{managed_credential_label:launch.managed_credential_label}:{}),
         ...(Array.isArray(route?.required_capabilities)?{required_capabilities:route!.required_capabilities}:{}),
         // A session killed at its deadline gets a fresh full deadline on the
@@ -2689,7 +2725,7 @@ export class ProjectDO {
     if(outcome.state==='started'){
       // The start transaction replaced the intake's terminal record; the event keeps it.
       this.transaction(()=>this.appendEvent(intake.id,action.key,COMPLETION_ACTOR,'task_continuation_started',
-        {previous_session_id:record.session_id,session_id:outcome.session_id??null,depth:record.depth+1,reason:record.reason,snapshot_seq:action.snapshot_seq??null},Date.now()));
+        {previous_session_id:record.session_id,session_id:outcome.session_id??null,depth:record.reason===ENGINE_AUTH_REJECTED_REASON?record.depth:record.depth+1,reason:record.reason,snapshot_seq:action.snapshot_seq??null,...(record.reason===ENGINE_AUTH_REJECTED_REASON?{credential_relaunch:true}:{})},Date.now()));
       return;
     }
     const tries=action.tries+1,exhausted=outcome.state==='refused'||(outcome.state==='retry'&&tries>=MAX_CONTINUATION_TRIES);

@@ -474,6 +474,36 @@ export const ENGINE_PREFLIGHT_FAILURES: ReadonlySet<string> = new Set([
   'engine_binary_unavailable',
   'codex_launch_wrapper_unavailable',
 ]);
+/** The engine started but its API refused the managed credential: Claude
+ * stream-json `"error":"authentication_failed"` / `"api_error_status":401`.
+ * A launch during a central credential rotation (the host has not yet acked
+ * the new generation) ends this way within seconds. That is not task work and
+ * not an engine fault: Hub waits for the credential sync and relaunches the same
+ * route without spending the intake's recovery sessions (intake 1b3372a2). */
+export const ENGINE_AUTH_REJECTED_REASON = 'engine_auth_rejected';
+/** Consecutive credential relaunches before Hub escalates a persistent 401. */
+export const MAX_CREDENTIAL_RELAUNCHES = 3;
+/** override_reason of a credential relaunch start; such starts are not counted
+ * as recovery sessions. */
+export const CREDENTIAL_RELAUNCH_OVERRIDE = 'hub_credential_rotation_relaunch';
+/** Wait for the host to sync and ack the new credential generation: 1, 2, 4 min. */
+export function credentialRelaunchDelay(priorRelaunches: number): number {
+  return 60_000 * 2 ** Math.max(0, priorRelaunches);
+}
+// Only a structural JSON field counts: an escaped occurrence (\"error\") is a
+// string inside tool output (e.g. a session reading this code), never the
+// engine's own answer.
+const AUTH_REJECTED_PATTERNS = [/(?<!\\)"error"\s*:\s*"authentication_failed"/, /(?<!\\)"api_error_status"\s*:\s*401(?![0-9])/];
+/** True when a nonzero exit's host diagnostic shows the engine API answering
+ * authentication_failed / HTTP 401. */
+export function engineAuthRejected(evidence: unknown): boolean {
+  if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) return false;
+  const diagnostic = (evidence as Record<string, unknown>).host_diagnostic;
+  if (!diagnostic || typeof diagnostic !== 'object' || Array.isArray(diagnostic)) return false;
+  const tail = (diagnostic as Record<string, unknown>).output_tail;
+  if (typeof tail !== 'string' || !tail) return false;
+  return tail.split('\n').slice(-64).some(line => AUTH_REJECTED_PATTERNS.some(pattern => pattern.test(line)));
+}
 /** How long a preflight-failed engine stays out of the picker on its machine. */
 export const ENGINE_UNHEALTHY_MS = 30 * 60_000;
 /** A launcher refusal this soon after the start means the engine never did real work. */
@@ -495,6 +525,7 @@ const REASON_TEXT: Record<string, string> = {
   engine_auth_expired: 'the engine login expired before starting; Hub repicks another engine',
   engine_binary_unavailable: 'the engine binary or managed launcher is unavailable on the host; Hub repicks another engine',
   codex_launch_wrapper_unavailable: 'the Codex launch wrapper is unavailable on the host; Hub repicks another engine',
+  [ENGINE_AUTH_REJECTED_REASON]: 'the engine API rejected the managed credential (authentication_failed, HTTP 401), as during a credential rotation before the host synced the new generation',
 };
 
 /** One human-readable cause for an unfinished exit: the session's blocker
