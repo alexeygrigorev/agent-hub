@@ -217,24 +217,21 @@ def resolve_interactive_shell_command(environ=None):
 # Closed classes of `a start` refusals, matched on aplexer's own stderr. The
 # text itself never leaves the host (it can carry paths and argv).
 NATIVE_START_FAILURES = (
-    ('startup_containment_unconfirmed', ('systemd scope', 'startup containment', 'containment cleanup')),
-    ('memory_limit_refused', ('memory limit', 'memorymax', 'memory_max')),
-    ('workspace_refused', ('workspace',)),
-    ('tag_conflict', ('tag already', 'already exists')),
-    ('worker_startup_failed', ('worker startup failed', 'startup failed')),
-    ('daemon_unavailable', ('daemon', 'connection refused', 'control.sock')),
+    ('startup_containment_unconfirmed', ('limits fail closed', 'startup containment')),
+    ('worker_startup_failed', ('worker startup failed',)),
+    ('start_failed', ('startup failed',)),
 )
 
 
 def native_start_failure_class(stderr, returncode=None):
     """One closed token naming why `a start` refused; never echoes the text."""
+    if returncode == 0:
+        return 'start_output_oversized'
     text = (stderr or '')[-8192:].lower() if isinstance(stderr, str) else ''
     for name, needles in NATIVE_START_FAILURES:
         if any(needle in text for needle in needles):
             return name
-    if returncode is not None and not isinstance(returncode, int):
-        return 'start_output_invalid'
-    return 'start_exit_nonzero' if returncode else 'start_output_oversized'
+    return 'start_exit_nonzero'
 
 
 def local_profile_readiness(route, runner=None):
