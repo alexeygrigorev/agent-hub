@@ -100,7 +100,7 @@ HUB2_UNSUPPORTED_HINTS = {
     '/api/bus/': 'messaging moved to the Hub2 mailbox /api/messages; use `hub msg send --to human:me|session:<id>|agent:<name>` (web Inbox) or `hub sessions send <id>` to type into a bound session',
     '/api/webhooks': 'webhooks retired with Hub1',
     '/api/prompts': 'prompt library retired with Hub1',
-    '/api/session-schedules': 'Hub1 session prompt schedules are retired; `hub schedules` cannot work on Hub2. Use `hub schedule list --project <owner/name>` to list Hub2 schedules and `hub schedule create --project <owner/name> --intake-id <id> --kind prompt --cron ... --prompt ...` for a recurring prompt',
+    '/api/session-schedules': 'Hub1 session prompt schedules are retired; `hub schedules` cannot work on Hub2. Use `hub schedule list --project <owner/name>` to list Hub2 schedules and `hub schedule create --project <owner/name> --intake-id <id> --kind prompt --cron ... --recipient session:<id> --prompt ...` for a recurring prompt',
     '/api/fleet/routing/host-release': 'Hub2 hosts follow the published /cli/host-release.json; use `hub host-release --machine <id> --sha <sha>` to see its rollout',
     '/api/fleet/routing/launcher-release': 'launcher pins were Hub1-only; Hub2 launchers ship inside the published host release',
 }
@@ -115,7 +115,7 @@ HUB2_SESSION_PING_HINT = (
     'existed only on the retired Hub1 server, so Hub2 holds no ping for any session, Hub-managed or '
     'aplexer-native, and nothing is set or cleared. Use `hub sessions wake <session> --at <ISO|now> --prompt ...` '
     'for a one-off wake of a Hub session, or `hub schedule create --project <owner/name> --intake-id <id> '
-    '--kind prompt --every <interval> --prompt ...` for a recurring prompt')
+    '--kind prompt --every <interval> --recipient session:<id> --prompt ...` for a recurring prompt')
 
 
 def ensure_hub2_supported(method, path):

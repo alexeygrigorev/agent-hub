@@ -13,6 +13,7 @@ it never starts sessions directly.
 import argparse
 import datetime
 import json
+import re
 import urllib.parse
 
 from . import session_control
@@ -22,7 +23,14 @@ PAGE_LIMIT = 50
 MAX_PAGES = 20
 KINDS = ('root', 'writer', 'prompt', 'wake')
 MESSAGE_KINDS = ('prompt', 'wake')
-START_OPTIONS = (('engine', 'engine'), ('tier', 'tier'), ('workspace', 'workspace'), ('task_kind', 'task_kind'))
+PURPOSES = ('fix', 'implement', 'review', 'think', 'orchestrate')
+START_OPTIONS = (('engine', 'engine'), ('tier', 'tier'), ('workspace', 'workspace'), ('purpose', 'purpose'))
+# The scheduled start runs without the worker's defaults, so the server refuses a
+# launch whose workspace is not an absolute path or a registered label
+# (invalid_workspace) and the occurrence would retry forever without a session.
+WORKSPACE_LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+WORKSPACE_ABSOLUTE = re.compile(r'(?:/|[A-Za-z]:[\\/])')
+RECENT_OCCURRENCES = 20
 
 
 def _project_query(args, **extra) -> str:
@@ -53,7 +61,7 @@ def _limit(args, default: int = PAGE_LIMIT) -> int:
 def _create_payload(args) -> dict:
     kind = args.kind
     payload = {'key': args.key, 'intake_id': args.intake_id, 'kind': kind}
-    if args.every:
+    if args.every is not None:
         seconds = session_control.duration_seconds(args.every)
         if seconds < 60 or seconds > 365 * 86400:
             raise session_control.SessionInputError('--every must be between 1m and 365d')
@@ -76,10 +84,11 @@ def _create_payload(args) -> dict:
         if start:
             raise session_control.SessionInputError(
                 f'--engine/--tier/--workspace/--task-kind apply to --kind root|writer, not {kind}')
-        body = {'body': text}
-        if args.recipient:
-            body['recipient'] = args.recipient
-        payload['payload'] = body
+        if not args.recipient:
+            raise session_control.SessionInputError(
+                f'--kind {kind} needs --recipient (e.g. session:<hub session id>, agent:<name> or human:me): '
+                'without one the tick only delivers while the parent intake has a session')
+        payload['payload'] = {'body': text, 'recipient': args.recipient}
     else:
         if text is not None:
             raise session_control.SessionInputError(
@@ -87,33 +96,60 @@ def _create_payload(args) -> dict:
                 'put the prompt on the intake (--prompt applies to --kind prompt|wake)')
         if args.recipient:
             raise session_control.SessionInputError('--recipient applies to --kind prompt|wake')
-        payload['payload'] = {'start': start} if start else {}
+        workspace = start.get('workspace')
+        if not workspace:
+            raise session_control.SessionInputError(
+                f'--kind {kind} needs --workspace (an absolute path or a registered workspace label): '
+                'without it every tick is refused with invalid_workspace and no session starts')
+        if len(workspace) > 1024 or '\0' in workspace or not (
+                WORKSPACE_ABSOLUTE.match(workspace) or WORKSPACE_LABEL.fullmatch(workspace)):
+            raise session_control.SessionInputError(
+                '--workspace must be an absolute path or a workspace label (letters, digits, . _ -), not owner/name')
+        payload['payload'] = {'start': start}
     return payload
+
+
+def _pages(args, path_for, single_page: bool):
+    """Follow the server's `next` cursor; one page only when the caller asked for a page size."""
+    after = getattr(args, 'after', None)
+    items, nxt = [], None
+    for _ in range(MAX_PAGES):
+        page = session_control.request('GET', path_for(after))
+        page = page if isinstance(page, dict) else {}
+        items.extend(page.get('items') or [])
+        nxt = page.get('next')
+        if nxt in (None, '') or single_page:
+            break
+        after = nxt
+    return items, nxt
 
 
 def execute(args: argparse.Namespace):
     cmd = getattr(args, 'schedules_cmd', None)
     if cmd == 'create':
-        return session_control.request('POST', '/api/schedules' + _project_query(args), _create_payload(args))
+        result = session_control.request('POST', '/api/schedules' + _project_query(args), _create_payload(args))
+        prior = result.get('schedule') if isinstance(result, dict) and result.get('duplicate') else None
+        if isinstance(prior, dict) and prior.get('state') == 'cancelled':
+            # A cancelled schedule keeps its key for good (the id is derived from it),
+            # so an identical create replays the cancelled row instead of creating one.
+            raise session_control.SessionInputError(
+                f"--key {args.key} belongs to your cancelled schedule {prior.get('id')}; nothing was created. "
+                'A cancelled schedule cannot be revived: create it under a new --key')
+        return result
     if cmd == 'list':
+        explicit = getattr(args, 'limit', None) is not None
         limit = _limit(args)
-        after = getattr(args, 'after', None)
-        items = []
-        nxt = None
-        for _ in range(MAX_PAGES):
-            page = session_control.request('GET', '/api/schedules' + _project_query(args, limit=limit, after=after))
-            page = page if isinstance(page, dict) else {}
-            items.extend(page.get('items') or [])
-            nxt = page.get('next')
-            if not nxt or getattr(args, 'limit', None) is not None:
-                break
-            after = nxt
+        items, nxt = _pages(
+            args, lambda after: '/api/schedules' + _project_query(args, limit=limit, after=after), explicit)
         return {'project': args.project, 'items': items, 'next': nxt}
     if cmd == 'show':
         result = session_control.request('GET', _path(args))
         result = dict(result) if isinstance(result, dict) else {'schedule': result}
-        occurrences = session_control.request('GET', _path(args, '/occurrences', limit=20))
-        result['occurrences'] = (occurrences or {}).get('items', []) if isinstance(occurrences, dict) else []
+        # Occurrences page oldest first; walk to the end and keep the newest ones.
+        items, nxt = _pages(args, lambda after: _path(args, '/occurrences', limit=PAGE_LIMIT, after=after), False)
+        result['occurrences'] = items[-RECENT_OCCURRENCES:]
+        if nxt not in (None, ''):
+            result['occurrences_truncated_after'] = nxt
         return result
     if cmd in ('pause', 'resume'):
         return session_control.request('POST', _path(args, '/' + cmd), {})
@@ -127,7 +163,10 @@ def execute(args: argparse.Namespace):
             'not_supported_on_hub2; Hub2 has no manual tick: a schedule fires only from its cron or interval '
             '(see `hub schedule show <id> --project <owner/name>` for next_due)')
     if cmd == 'runs':
-        return session_control.request('GET', _path(args, '/occurrences', limit=_limit(args, 25), after=getattr(args, 'after', None)))
+        explicit = getattr(args, 'limit', None) is not None
+        limit = _limit(args)
+        items, nxt = _pages(args, lambda after: _path(args, '/occurrences', limit=limit, after=after), explicit)
+        return {'items': items, 'next': nxt}
     raise session_control.SessionInputError('unknown schedule subcommand')
 
 
@@ -204,10 +243,13 @@ ERROR_HINTS = {
     'project_not_found_or_forbidden': '--project must be a registered repo this credential may read (`hub repos show <owner/name>`)',
     'invalid_schedule': 'check --key, --intake-id (an intake of that project), --kind, --tz and exactly one of --cron (five fields) or --every (min 1m)',
     'schedule_not_found': 'no schedule with this id in that project; ids come from `hub schedule list --project <owner/name>`',
-    'schedule_key_conflict': 'this --key already names a different schedule of yours; choose another key or cancel the old one',
+    'schedule_key_conflict': 'this --key already names a different schedule of yours, and a key is never freed, even by cancelling; choose another --key',
+    'schedule_effect_forbidden': 'this credential may not start sessions (root/writer) or send messages (prompt/wake) for that intake',
+    'invalid_page': '--limit must be 1-50 and --after a cursor printed by the previous page',
+    'project_inactive': 'the project is not active in the Hub registry (`hub repos show <owner/name>`)',
     'schedule_cancelled': 'a cancelled schedule cannot be paused or resumed; create a new one',
     'schedule_never_due': 'the cron expression never fires',
-    'forbidden': 'needs operator authority or schedule scope on the parent intake',
+    'forbidden': 'listing needs an operator credential; show/pause/resume/delete need the schedule owner or an operator; create needs schedule scope on the parent intake',
 }
 
 
@@ -254,11 +296,11 @@ def add_parser(sub) -> None:
     prompt_src = create.add_mutually_exclusive_group()
     prompt_src.add_argument('--prompt-file', help='prompt/wake: UTF-8 message file, - for stdin (max 7000 bytes)')
     prompt_src.add_argument('--prompt', help='prompt/wake: inline message text')
-    create.add_argument('--recipient', help='prompt/wake: recipient address (default: the parent intake session)')
+    create.add_argument('--recipient', help='prompt/wake (required): recipient address, e.g. session:<hub session id>, agent:<name>, human:me')
     create.add_argument('--engine', help='root/writer: pinned engine for launched sessions (requires operator policy)')
     create.add_argument('--tier', help='root/writer: tier for launched sessions')
-    create.add_argument('--task-kind', choices=['implement', 'review', 'ask', 'goal'], default=None, help='root/writer: task kind for launched sessions')
-    create.add_argument('--workspace', help='root/writer: workspace for launched sessions')
+    create.add_argument('--purpose', choices=PURPOSES, default=None, help='root/writer: purpose of launched sessions (default implement)')
+    create.add_argument('--workspace', help='root/writer (required): absolute path or registered workspace label the sessions start in')
     create.add_argument('--json', action='store_true')
 
     listing = commands.add_parser('list', help='List the schedules of one project')
@@ -266,7 +308,7 @@ def add_parser(sub) -> None:
     listing.add_argument('--limit', type=int, default=None, help='Return one page of at most this many (1-50); default: all pages')
     listing.add_argument('--after', default=None, help='Continue after this schedule id (the `next` cursor)')
 
-    show = commands.add_parser('show', help='Show one schedule with its first 20 occurrences')
+    show = commands.add_parser('show', help='Show one schedule with its 20 most recent occurrences')
     _add_common(show)
 
     pause = commands.add_parser('pause', help='Pause a schedule (no backfill on resume)')
@@ -284,5 +326,5 @@ def add_parser(sub) -> None:
 
     runs = commands.add_parser('runs', help='Occurrence history: due time, state, intake, session')
     _add_common(runs)
-    runs.add_argument('--limit', type=int, default=None, help='Page size (1-50, default 25)')
-    runs.add_argument('--after', default=None, help='Continue after this due time (the `next` cursor)')
+    runs.add_argument('--limit', type=int, default=None, help='Return one page of at most this many, oldest first (1-50); default: all pages')
+    runs.add_argument('--after', type=int, default=None, help='Continue after this due time in epoch ms (the `next` cursor)')
