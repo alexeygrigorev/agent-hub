@@ -456,6 +456,9 @@ test('an operator stop and a launch failure are reported, not continued; a dead 
     assert.match(timedOutCause,/the host reported: native_start_refused: Launch preparation was refused\. \(reason=startup_containment_unconfirmed exit_code=1\)/);
     assert.doesNotMatch(timedOutCause,/left no note/,'intake cfd5d97a AC2: a no-native timeout names the host reason');
     assert.match(String((await json(await f.call('/api/intakes/'+timedOut))).task.current_state ?? ''),/reason=startup_containment_unconfirmed/);
+    const timedOutEvidence=JSON.parse(String((intakeRow(f,timedOut) as any).final_evidence_json));
+    assert.equal(timedOutEvidence.failure_reason,undefined,'a host report never changes the timeout retry route');
+    assert.equal(timedOutEvidence.host_report_reason,'native_start_refused');
 
     const detachedAlert=events(f,detached).find(e=>e.kind==='developer_alert_raised');
     assert(detachedAlert);

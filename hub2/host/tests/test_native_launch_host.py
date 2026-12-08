@@ -2231,8 +2231,10 @@ class GoBinaryAndPreflightTests(unittest.TestCase):
                   'aplexer-workload-x.scope to appear; containment cleanup unproven')
         self.assertEqual(nl.native_start_failure_class(stderr, 1), 'startup_containment_unconfirmed')
         self.assertEqual(nl.native_start_failure_class('a: startup failed: worker startup failed: boom', 1), 'worker_startup_failed')
+        self.assertEqual(nl.native_start_failure_class('a: startup failed: bad --cwd', 1), 'start_failed')
+        self.assertEqual(nl.native_start_failure_class('warning: workspace /x is busy', 2), 'start_exit_nonzero')
         self.assertEqual(nl.native_start_failure_class('', 2), 'start_exit_nonzero')
-        self.assertEqual(nl.native_start_failure_class(None, 0), 'start_output_oversized')
+        self.assertEqual(nl.native_start_failure_class(stderr, 0), 'start_output_oversized')
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             def runner(argv, **options):

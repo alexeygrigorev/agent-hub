@@ -1695,7 +1695,9 @@ export class ProjectDO {
     const launchTimedOut=['launch_timeout_no_native','host_no_response'].includes(String(body.reason));
     const launchRefused=body.reason==='host_launch_refused';
     // A launch timeout may carry the host's typed refusal for that exact
-    // attempt (intake cfd5d97a); it explains the failure, never changes it.
+    // attempt (intake cfd5d97a); it explains the failure, never changes it:
+    // it is kept as host_report_reason, not failure_reason, so the failed-
+    // intake retry pass routes a timeout exactly as before.
     const timeoutCause=launchTimedOut&&typeof body.failure_reason==='string'&&/^[a-z_]{1,80}$/.test(body.failure_reason)
       ?{failureReason:body.failure_reason,detail:typeof body.detail==='string'&&body.detail.trim()?`${body.failure_reason}: ${body.detail.trim().slice(0,256)}`:undefined}:undefined;
     const launchFailed=launchTimedOut||launchRefused;
@@ -1778,7 +1780,7 @@ export class ProjectDO {
           launchRefused&&typeof body.failure_reason==='string'?{failureReason:body.failure_reason,detail:launchFailureDetail}:timeoutCause);
       }
       this.db.run("UPDATE intakes SET status=?,final_evidence_json=?,updated_at=? WHERE id=?",status,
-        JSON.stringify({...(launchFailed?{launch_failed:true,native_id_absent:true}:lost?{lost:true,inventory_observed_at:body.inventory_observed_at,...(nativeAbsent?{native_outcome:'unconfirmed',native_inventory_absence:body.native_inventory_absence}:{})}:{stopped:true}),...(launchRefused?{failure_reason:body.failure_reason}:timeoutCause?{failure_reason:timeoutCause.failureReason}:{}),reaped:nativeAbsent?false:reaped,
+        JSON.stringify({...(launchFailed?{launch_failed:true,native_id_absent:true}:lost?{lost:true,inventory_observed_at:body.inventory_observed_at,...(nativeAbsent?{native_outcome:'unconfirmed',native_inventory_absence:body.native_inventory_absence}:{})}:{stopped:true}),...(launchRefused?{failure_reason:body.failure_reason}:timeoutCause?{host_report_reason:timeoutCause.failureReason}:{}),reaped:nativeAbsent?false:reaped,
           operation_id:saga.operation_id,attempt_operation_id:saga.attempt_operation_id,
           session_id:saga.session_id,machine_id:saga.machine_id,epoch:saga.epoch,reason:body.reason,
           native_id:body.native_id??null,observed_at:body.observed_at,...(completion?{completion}:{...(status==='failed'?{auto_retry:this.failedRetryMarker(intake.id,now)}:{})})}),now,intake.id);
