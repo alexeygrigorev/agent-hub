@@ -2455,7 +2455,12 @@ export class MachineDO {
 
     body = {...body, reason:closedHostReason(body.reason)};
     const hostLaunchEvent=(body.stage==='host_launch'||body.stage==null)&&message===null;
-    const hostLaunchDiagnostic=body.stage==='host_launch'&&message===null;
+    // An uncertain launch (native dispatch started, no identity) keeps the
+    // host's typed reason for the later launch timeout (intake cfd5d97a), so
+    // the intake names the real host cause instead of «it left no note».
+    const uncertainLaunchDiagnostic=body.stage==='host_launch_uncertain'&&message===null&&operation===row.operation_id
+      &&(body.epoch===undefined||body.epoch===row.epoch)&&row.native_id===null;
+    const hostLaunchDiagnostic=(body.stage==='host_launch'&&message===null)||uncertainLaunchDiagnostic;
     // A launch diagnostic is useful only for the exact currently-owned
     // attempt. Operation IDs fence legacy hosts that omit epoch; if epoch is
     // supplied, it must also match. Command and mailbox errors keep their
@@ -2467,8 +2472,8 @@ export class MachineDO {
       if(previous===null||isJsonRecord(previous)){
         const evidence=isJsonRecord(previous)?{...previous}:{};
         const detail=body.detail === undefined ? undefined : hostDetail(body.reason,body.detail);
-        const diagnostic={operation_id:row.operation_id,attempt:row.attempt,epoch:row.epoch,reason:body.reason,stage:'host_launch',
-          ...(detail?{detail}:{})};
+        const diagnostic={operation_id:row.operation_id,attempt:row.attempt,epoch:row.epoch,reason:body.reason,
+          stage:uncertainLaunchDiagnostic?'host_launch_uncertain':'host_launch',...(detail?{detail}:{})};
         if(JSON.stringify(evidence[HOST_START_DIAGNOSTIC_KEY])!==JSON.stringify(diagnostic)){
           evidence[HOST_START_DIAGNOSTIC_KEY]=diagnostic;
           this.db.run('UPDATE sessions SET evidence_json=? WHERE id=? AND operation_id=? AND attempt=? AND epoch=? AND evidence_digest IS NULL',
@@ -2908,9 +2913,11 @@ export class MachineDO {
   private async recordLaunchTimeout(session:SessionRow,observedAt:number):Promise<boolean>{
     const now=Date.now(),reason=session.state==='claimed'?'launch_timeout_no_native':'host_no_response';
     const previousAttention=this.db.one<{reason:string}>('SELECT reason FROM attention WHERE session_id=?',session.id)?.reason??null;
+    const hostCause=this.uncertainLaunchCause(session);
     const payload={operation_id:session.dispatch_id,attempt_operation_id:session.operation_id,session_id:session.id,
       intake_id:session.intake_id,machine_id:session.machine_id,epoch:session.epoch,native_id:null,
-      reason,launch_failed:true,observed_at:observedAt};
+      reason,launch_failed:true,observed_at:observedAt,
+      ...(hostCause?{failure_reason:hostCause.reason,...(hostCause.detail?{detail:hostCause.detail}:{})}:{})};
     const applied=this.db.transaction(this.ctx,()=>{
       const current=this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=?',session.id);
       if(!current||current.epoch!==session.epoch||current.operation_id!==session.operation_id
@@ -3266,6 +3273,17 @@ export class MachineDO {
     if(!isJsonRecord(evidence)||!(HOST_START_DIAGNOSTIC_KEY in evidence))return evidence;
     const projected={...evidence};delete projected[HOST_START_DIAGNOSTIC_KEY];
     return Object.keys(projected).length?projected:null;
+  }
+
+  /** The host's own typed reason for an exact uncertain launch attempt, if it sent one. */
+  private uncertainLaunchCause(row:SessionRow):{reason:string;detail?:string}|null{
+    if(row.evidence_digest!==null)return null;
+    const evidence=this.parse(row.evidence_json);
+    const diagnostic=isJsonRecord(evidence)?evidence[HOST_START_DIAGNOSTIC_KEY]:null;
+    if(!isJsonRecord(diagnostic)||diagnostic.stage!=='host_launch_uncertain'||diagnostic.operation_id!==row.operation_id
+      ||diagnostic.attempt!==row.attempt||diagnostic.epoch!==row.epoch||typeof diagnostic.reason!=='string'
+      ||!Object.hasOwn(HOST_FAILURE_DETAILS,diagnostic.reason))return null;
+    return {reason:diagnostic.reason,detail:hostDetail(diagnostic.reason,diagnostic.detail)};
   }
 
   private hostStartDiagnostic(row:SessionRow,reason:string):JsonRecord|null{

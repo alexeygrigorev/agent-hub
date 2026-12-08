@@ -442,6 +442,21 @@ test('an operator stop and a launch failure are reported, not continued; a dead 
     assert.equal((await f.call('/_internal/reaped','POST',{operation_id:detachedSaga.operation_id,attempt_operation_id:detachedSaga.attempt_operation_id,session_id:detachedSaga.session_id,machine_id:detachedSaga.machine_id,
       epoch:detachedSaga.epoch,native_id:null,launch_failed:true,failure_reason:'detached_worktree_requires_git_repository',
       detail:'Detached git worktree requires a git repository.',observed_at:Date.now(),reason:'host_launch_refused'})).status,200);
+    const timedOut=await createIntake(f,'timed-out-launch');
+    assert.equal((await start(f,timedOut,'first')).status,201);
+    const timedOutSaga=sagas(f,timedOut)[0];
+    f.db().run("UPDATE dispatch_sagas SET state='claimed' WHERE operation_id=?",timedOutSaga.operation_id);
+    assert.equal((await f.call('/_internal/reaped','POST',{operation_id:timedOutSaga.operation_id,attempt_operation_id:timedOutSaga.attempt_operation_id,session_id:timedOutSaga.session_id,
+      machine_id:timedOutSaga.machine_id,epoch:timedOutSaga.epoch,native_id:null,launch_failed:true,failure_reason:'native_start_refused',
+      detail:'Launch preparation was refused. (reason=startup_containment_unconfirmed exit_code=1)',observed_at:Date.now(),reason:'launch_timeout_no_native'})).status,200);
+    const timedOutAlert=events(f,timedOut).find(e=>e.kind==='developer_alert_raised');
+    assert(timedOutAlert);
+    assert.equal(timedOutAlert.body.failure_reason,'native_start_refused');
+    const timedOutCause=String(timedOutAlert.body.cause ?? '');
+    assert.match(timedOutCause,/the host reported: native_start_refused: Launch preparation was refused\. \(reason=startup_containment_unconfirmed exit_code=1\)/);
+    assert.doesNotMatch(timedOutCause,/left no note/,'intake cfd5d97a AC2: a no-native timeout names the host reason');
+    assert.match(String((await json(await f.call('/api/intakes/'+timedOut))).task.current_state ?? ''),/reason=startup_containment_unconfirmed/);
+
     const detachedAlert=events(f,detached).find(e=>e.kind==='developer_alert_raised');
     assert(detachedAlert);
     assert.equal(detachedAlert.body.failure_reason,'detached_worktree_requires_git_repository');

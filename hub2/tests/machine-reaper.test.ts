@@ -544,6 +544,31 @@ test('live reaper fails an expired claimed no-native launch without slot account
  assert.equal(f.database.prepare('PRAGMA table_info(machine_capabilities)').all().some((row:any)=>row.name==='resources_json'),false);
 });
 
+test('an uncertain host launch refusal names its typed reason on the later launch timeout (intake cfd5d97a)',async()=>{
+ const f=fixture(),sessionId='uncertain-launch-refused',epoch=await startClaimed(f,sessionId,null);
+ const socket={readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:'socket'}),send:()=>{}};
+ f.sockets.push(socket);
+ await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'host.error',session_id:sessionId,operation_id:'op-'+sessionId,
+  stage:'host_launch_uncertain',reason:'native_start_refused',
+  detail:'Launch preparation was refused. (reason=startup_containment_unconfirmed exit_code=1)'}));
+ assert.equal((f.database.prepare('SELECT state FROM sessions WHERE id=?').get(sessionId) as any).state,'claimed','uncertain diagnostics never settle the attempt');
+ f.database.prepare('UPDATE sessions SET created_at=?,updated_at=? WHERE id=?').run(Date.now()-10*60_000,Date.now()-10*60_000,sessionId);
+ const live=await f.call('/_internal/reap','POST',{dry_run:false});assert.equal(live.status,200);
+ assert.equal((f.database.prepare('SELECT state FROM sessions WHERE id=?').get(sessionId) as any).state,'failed');
+ const receipt=f.events.at(-1)?.body;
+ assert.equal(receipt?.reason,'launch_timeout_no_native');assert.equal(receipt?.epoch,epoch);
+ assert.equal(receipt?.failure_reason,'native_start_refused');
+ assert.equal(receipt?.detail,'Launch preparation was refused. (reason=startup_containment_unconfirmed exit_code=1)');
+});
+
+test('a launch timeout without a host diagnostic carries no invented cause',async()=>{
+ const f=fixture(),sessionId='timeout-without-diagnostic';await startClaimed(f,sessionId,null);
+ f.database.prepare('UPDATE sessions SET created_at=?,updated_at=? WHERE id=?').run(Date.now()-10*60_000,Date.now()-10*60_000,sessionId);
+ assert.equal((await f.call('/_internal/reap','POST',{dry_run:false})).status,200);
+ const receipt=f.events.at(-1)?.body;
+ assert.equal(receipt?.reason,'launch_timeout_no_native');assert.equal(receipt?.failure_reason,undefined);assert.equal(receipt?.detail,undefined);
+});
+
 test('stale host snapshots still time out a claimed launch without a native identity visibly',async()=>{
  const f=fixture();await startClaimed(f,'orphan-on-stale-host',null);
  f.database.prepare('UPDATE sessions SET created_at=?,updated_at=? WHERE id=?').run(Date.now()-10*60_000,Date.now()-10*60_000,'orphan-on-stale-host');

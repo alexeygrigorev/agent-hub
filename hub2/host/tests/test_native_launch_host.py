@@ -1283,9 +1283,9 @@ class HeadlessStreamOutputTests(unittest.TestCase):
                                              *(['--setting-sources', 'user'] if provider == 'claude' else []),
                                              *(['--effort', effort] if want_effort else [])])
                     self.assertEqual(child[:3], ['synthetic-aplexer', 'task', 'run'])
-                    selector = '--profile' if provider == 'antigravity' else '--engine'
-                    self.assertEqual(child[child.index(selector) + 1],
-                                     'hub-hub-antigravity' if provider == 'antigravity' else 'claude')
+                    # Antigravity runs the native engine, not the Hub1 profile (intake cfd5d97a).
+                    self.assertNotIn('--profile', child)
+                    self.assertEqual(child[child.index('--engine') + 1], provider)
 
     def test_interactive_provider_argv_keeps_exact_original_bytes(self):
         for effort in (None, 'medium'):
@@ -2189,6 +2189,71 @@ class GoBinaryAndPreflightTests(unittest.TestCase):
                         'workspace': str(root), 'engine': 'go', 'model': nl.OPENCODE_MODEL,
                         'prompt': 'do work', 'interactive': False, 'timeout_seconds': 90,
                     })
+
+    def test_local_antigravity_defaults_to_native_engine_not_hub1_profile(self):
+        # Intake cfd5d97a: Hub2 never re-provisions the Hub1 managed profile.
+        self.assertEqual(nl.LOCAL_ROUTES['antigravity'], {'provider': 'antigravity', 'engine': 'antigravity'})
+        adapter = nl.NativeLauncher({'private_provider_homes': False}, aplexer='synthetic-aplexer')
+        self.assertNotIn('profile', adapter.config['routes']['antigravity'])
+
+    def test_missing_local_profile_withdraws_headless_and_refuses_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / 'config.toml'
+            config.write_text('[profiles.hub-hub-claude]\nengine = "claude"\n')
+            dispatched = []
+            adapter = nl.NativeLauncher({'private_provider_homes': False,
+                                         'routes': {'antigravity': {'provider': 'antigravity', 'profile': 'hub-hub-antigravity'}}},
+                                        aplexer='synthetic-aplexer', runner=lambda *a, **k: dispatched.append(a))
+            from agent_hub_host import github_auth
+            with mock.patch.dict(os.environ, {'APLEXER_CONFIG': str(config)}), \
+                 mock.patch.object(github_auth, 'worker_env', return_value={}), \
+                 mock.patch.object(nl, 'resolve_engine_binary', return_value='/usr/local/bin/agy'):
+                self.assertFalse(adapter.local_profile_readiness(adapter.config['routes']['antigravity']))
+                self.assertEqual(adapter.capabilities().get('antigravity'), {'interactive', 'effort'})
+                with self.assertRaisesRegex(RuntimeError, '^engine_binary_unavailable reason=profile_missing$'):
+                    adapter.launch('task-agy-profile-missing', {
+                        'workspace': str(root), 'engine': 'antigravity', 'model': 'gemini-4-neon-medium',
+                        'prompt': 'do work', 'interactive': False, 'timeout_seconds': 90,
+                    })
+                self.assertEqual(dispatched, [])
+                config.write_text('[profiles.hub-hub-antigravity]\nengine = "antigravity"\n')
+                adapter._profile_ready_cache.clear()
+                self.assertTrue(adapter.local_profile_readiness(adapter.config['routes']['antigravity']))
+                self.assertIn('headless', adapter.capabilities().get('antigravity'))
+
+    def test_profile_refusal_and_start_failure_keep_typed_host_facts(self):
+        from agent_hub_host.agent import closed_host_failure
+        self.assertEqual(closed_host_failure(RuntimeError('engine_binary_unavailable reason=profile_missing')),
+                         ('engine_binary_unavailable',
+                          'Engine binary or managed launcher is unavailable on this host. (reason=profile_missing)'))
+        stderr = ('a: startup failed: worker startup failed: limits fail closed: timed out waiting for systemd scope '
+                  'aplexer-workload-x.scope to appear; containment cleanup unproven')
+        self.assertEqual(nl.native_start_failure_class(stderr, 1), 'startup_containment_unconfirmed')
+        self.assertEqual(nl.native_start_failure_class('a: startup failed: worker startup failed: boom', 1), 'worker_startup_failed')
+        self.assertEqual(nl.native_start_failure_class('', 2), 'start_exit_nonzero')
+        self.assertEqual(nl.native_start_failure_class(None, 0), 'start_output_oversized')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def runner(argv, **options):
+                return subprocess.CompletedProcess(argv, 1, '', stderr + ' /home/secret/path')
+            adapter = nl.NativeLauncher({'private_provider_homes': True, 'routes': {'claude': {'provider': 'claude'}}},
+                                        aplexer='synthetic-aplexer', runner=runner)
+            from agent_hub_host import github_auth, zai_diagnostic_selector
+            with mock.patch.object(nl, 'resolve_engine_binary', return_value='/usr/local/bin/claude'), \
+                 mock.patch.object(github_auth, 'worker_env', return_value={}), \
+                 mock.patch.object(zai_diagnostic_selector, 'prepare', return_value=None), \
+                 mock.patch.object(adapter, 'record_evidence', create=True):
+                with self.assertRaises(RuntimeError) as raised:
+                    adapter.launch('task-start-refused', {
+                        'workspace': str(root), 'engine': 'claude', 'model': 'sonnet',
+                        'prompt': 'do work', 'interactive': False, 'timeout_seconds': 90,
+                    })
+            self.assertEqual(str(raised.exception), 'native_start_refused reason=startup_containment_unconfirmed exit_code=1')
+            reason, detail = closed_host_failure(raised.exception)
+            self.assertEqual(reason, 'native_start_refused')
+            self.assertEqual(detail, 'Launch preparation was refused. (reason=startup_containment_unconfirmed exit_code=1)')
+            self.assertNotIn('/home/secret', detail)
 
     def test_non_local_launch_refuses_missing_binary_and_uses_resolved_path(self):
         with tempfile.TemporaryDirectory() as tmp:
