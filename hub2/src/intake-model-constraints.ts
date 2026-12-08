@@ -6,7 +6,7 @@ export type ModelConstraint = {
   efforts?: string[];
 };
 export type InheritedModelConstraint = {intake_id:string; constraint:ModelConstraint};
-type Parent = {id:string; parent_intake_id?:string|null; source_json?:string|null};
+export type ModelConstraintParent = {id:string; parent_intake_id?:string|null; source_json?:string|null};
 const EFFORTS = new Set(['low','medium','high','max','unspecified']);
 
 function invalid():never {throw new HttpError('invalid_model_constraints',400);}
@@ -44,22 +44,43 @@ export function normalizeModelConstraint(value:unknown):ModelConstraint|null {
   return result;
 }
 
+function parseConstraint(row:ModelConstraintParent):ModelConstraint|null {
+  try{
+    const source:unknown=JSON.parse(row.source_json||'{}');
+    if(!record(source))throw new Error('invalid_source');
+    if(!Object.hasOwn(source,'model_constraints'))return null;
+    return normalizeModelConstraint(source.model_constraints);
+  }catch{throw new HttpError('intake_model_constraints_invalid',503);}
+}
+
 /** Every ancestor remains an independent restriction: children cannot widen it. */
-export function inheritedModelConstraints(id:string, read:(id:string)=>Parent|undefined):InheritedModelConstraint[] {
+export function inheritedModelConstraints(id:string, read:(id:string)=>ModelConstraintParent|undefined):InheritedModelConstraint[] {
   const seen=new Set<string>(),result:InheritedModelConstraint[]=[];
   while(id){
     if(seen.has(id)||seen.size>=32)throw new HttpError('intake_model_constraints_ancestry_invalid',409);
     seen.add(id);
     const row=read(id);
     if(!row||row.id!==id)throw new HttpError('intake_model_constraints_ancestor_missing',409);
-    try{
-      const source:unknown=JSON.parse(row.source_json||'{}');
-      if(!record(source))throw new Error('invalid_source');
-      if(Object.hasOwn(source,'model_constraints')){
-        const constraint=normalizeModelConstraint(source.model_constraints);
-        if(constraint)result.push({intake_id:id,constraint});
-      }
-    }catch{throw new HttpError('intake_model_constraints_invalid',503);}
+    const constraint=parseConstraint(row);
+    if(constraint)result.push({intake_id:id,constraint});
+    id=row.parent_intake_id??'';
+  }
+  return result;
+}
+
+/** Async ancestry walk for cross-project parents resolved through ControlDO/ProjectDO. */
+export async function inheritedModelConstraintsAsync(
+  id:string,
+  read:(id:string)=>Promise<ModelConstraintParent|undefined>|ModelConstraintParent|undefined,
+):Promise<InheritedModelConstraint[]> {
+  const seen=new Set<string>(),result:InheritedModelConstraint[]=[];
+  while(id){
+    if(seen.has(id)||seen.size>=32)throw new HttpError('intake_model_constraints_ancestry_invalid',409);
+    seen.add(id);
+    const row=await read(id);
+    if(!row||row.id!==id)throw new HttpError('intake_model_constraints_ancestor_missing',409);
+    const constraint=parseConstraint(row);
+    if(constraint)result.push({intake_id:id,constraint});
     id=row.parent_intake_id??'';
   }
   return result;

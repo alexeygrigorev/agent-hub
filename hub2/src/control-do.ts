@@ -196,6 +196,13 @@ export class ControlDO {
       if (url.pathname === '/_mailboxes' && request.method === 'POST') return this.delegatedMailboxes(request);
       if (url.pathname === '/_recipient' && request.method === 'POST') return await this.recipient(request);
       if (url.pathname.startsWith('/api/routes/') && request.method === 'GET') return this.lookupRoute(request);
+      const internalIntakeRoute = url.pathname.match(/^\/_internal\/routes\/intake\/([^/]+)$/);
+      if (internalIntakeRoute && request.method === 'GET') {
+        const id = decodeURIComponent(internalIntakeRoute[1]);
+        if (!boundedString(id, 180)) return error('invalid_route_id', 400);
+        const row = this.db.one<{ id: string; owner: string }>('SELECT id, owner FROM object_routes WHERE kind=? AND id=?', 'intake', id);
+        return row ? json({ id: row.id, owner: row.owner }) : error('route_not_found', 404);
+      }
       if (url.pathname === '/api/directory' && request.method === 'GET') return this.directory(request);
       if (url.pathname === '/api/named-agents') return await this.namedAgents(request);
       if (url.pathname === '/api/shell-grants') return await this.shellGrants(request);

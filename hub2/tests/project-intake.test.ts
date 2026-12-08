@@ -170,6 +170,100 @@ test('normal verifier, pinned continuation and unpinned second retry all enforce
  }finally{Math.random=random;}
 });
 
+test('cross-project child intake resolves existing parent (including failed/archived) and inherits constraints; truly missing ancestor still refuses',async()=>{
+ const makeCtx=(name:string)=>{
+  const sql=new DatabaseSync(':memory:');let alarm:any=null;const storageValues=new Map<string,unknown>();
+  const ctx:any={id:{toString:()=>name},storage:{sql:{exec(q:string,...a:any[]){const p=sql.prepare(q);const rows=p.columns().length?p.all(...a):(p.run(...a),[]);return{toArray:()=>rows};}},
+   transactionSync(fn:any){sql.exec('BEGIN');try{const r=fn();sql.exec('COMMIT');return r;}catch(e){sql.exec('ROLLBACK');throw e;}},
+   async getAlarm(){return alarm;},async setAlarm(at:number){alarm=at;},async deleteAlarm(){alarm=null;},
+   async get(k:string){return storageValues.get(k);},async put(k:string,v:unknown){storageValues.set(k,v);},async delete(k:string){return storageValues.delete(k);}},
+   blockConcurrencyWhile:(fn:any)=>Promise.resolve(fn())};
+  return {sql,ctx};
+ };
+ const requestOf=(input:string|Request,init?:RequestInit)=>input instanceof Request?input:new Request(input,init);
+ const projects=new Map<string,{sql:DatabaseSync;do:ProjectDO}>();
+ const controlState=makeCtx('control');
+ let control:ControlDO;
+ const CONTROL={idFromName:(id:any)=>id,get:()=>({fetch:async(input:string|Request,init?:RequestInit)=>{
+  const request=requestOf(input,init),path=new URL(request.url).pathname;
+  if(path==='/_routes/register'||path.startsWith('/_internal/routes/intake/')||path==='/_internal/picker/draw'||path==='/_internal/session-cap/check'||path==='/_internal/session-cap/release'){
+   return control.fetch(request);
+  }
+  if(path==='/_routing-policy')return Response.json({version:1,candidates:scopedModels});
+  if(path==='/api/directory')return Response.json({items:[{id:'h1'}],next:null});
+  return Response.json({registered:true,accepted:true});
+ }})};
+ const PROJECTS={idFromName:(id:any)=>id,get:(id:string)=>({fetch:async(input:string|Request,init?:RequestInit)=>{
+  const entry=projects.get(id);
+  if(!entry)return Response.json({error:'project_not_found'},{status:404});
+  return entry.do.fetch(requestOf(input,init));
+ }})};
+ const MACHINES={idFromName:(id:any)=>id,get:()=>({fetch:async(input:string|Request,init?:RequestInit)=>{
+  const path=new URL(requestOf(input,init).url).pathname;
+  if(path==='/_internal/routing')return Response.json({machine_id:'h1',connected:true,engines:['claude'],capabilities:['headless','interactive']});
+  return Response.json(path.endsWith('/reserve')?{state:'staged',epoch:1}:{state:'offered'});
+ }})};
+ const ACCOUNTS={idFromName:(id:any)=>id,get:()=>({fetch:async()=>Response.json({account:{enabled:true},quota:{remaining:90,captured_at:Date.now(),valid_until:Date.now()+900000},fresh:true,hosts:['h1'],credential_usable:false})})};
+ const unused={idFromName:(id:any)=>id,get:()=>({fetch:async()=>Response.json({ok:true})})};
+ const env:any={CONTROL,PROJECTS,MACHINES,ACCOUNTS,MAILBOXES:unused};
+ control=new ControlDO(controlState.ctx,env);
+ const ensureProject=(name:string)=>{
+  let entry=projects.get(name);
+  if(!entry){const st=makeCtx(name);entry={sql:st.sql,do:new ProjectDO(st.ctx,env)};projects.set(name,entry);}
+  return entry;
+ };
+ const callProject=(name:string,p:string,m='GET',b?:unknown,a:any=admin)=>
+  ensureProject(name).do.fetch(new Request('https://p.test'+p,{method:m,headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(a)},...(b===undefined?{}:{body:JSON.stringify(b)})}));
+ const random=Math.random;Math.random=()=>0;
+ try{
+  // Parent in project A (with model constraint), then marked failed (like fe7b26b8 in alexeygrigorev/bots-management).
+  const parentRes=await callProject('org/parent-repo','/api/intakes?project=org/parent-repo','POST',{
+   key:'cross-parent',title:'Parent',text:'Parent in another project',acceptance_criteria:['Done'],model_constraints:sonnetConstraint});
+  assert.equal(parentRes.status,201);
+  const parent=(await body(parentRes)).intake;
+  ensureProject('org/parent-repo').sql.prepare("UPDATE intakes SET status='failed' WHERE id=?").run(parent.id);
+
+  // Cross-project child in project B created by an orchestrator session bound to parent.
+  const orchestrator={id:'session:'+crypto.randomUUID(),kind:'agent',resource_id:parent.id,scopes:['intake:create','intake:read','session:list','repos:write','session:start']};
+  const childRes=await callProject('org/child-repo','/api/intakes?project=org/child-repo','POST',{
+   key:'cross-child-failed-parent',title:'Cross-project child',text:'Child in another project',acceptance_criteria:['Done']},orchestrator);
+  assert.equal(childRes.status,201);
+  const child=(await body(childRes)).intake;
+  assert.equal(child.parent_intake_id,parent.id);
+
+  // Starting the cross-project child succeeds and inherits the parent's model constraint!
+  const started=await callProject('org/child-repo','/api/intakes/'+child.id+'/start','POST',{key:'cross-start-1',workspace:'/owned/scope'});
+  assert.equal(started.status,201,JSON.stringify(await started.clone().json()));
+  const saga=ensureProject('org/child-repo').sql.prepare('SELECT * FROM dispatch_sagas WHERE intake_id=?').get(child.id) as any;
+  assert.equal(JSON.parse(saga.launch_spec_json).model,'sonnet');
+  assert.deepEqual(JSON.parse(saga.routing_json).model_constraint_sources,[{intake_id:parent.id,constraint:sonnetConstraint}]);
+
+  // Also works when cross-project parent is archived and has no model constraints.
+  const archivedParentRes=await callProject('org/parent-repo','/api/intakes?project=org/parent-repo','POST',{
+   key:'cross-parent-archived',title:'Archived parent',text:'Parent',acceptance_criteria:['Done']});
+  assert.equal(archivedParentRes.status,201);
+  const archivedParent=(await body(archivedParentRes)).intake;
+  assert.equal((await callProject('org/parent-repo','/api/intakes/'+archivedParent.id,'PATCH',{key:'archive-p',status:'archived',note:'done'})).status,200);
+  const orch2={id:'session:'+crypto.randomUUID(),kind:'agent',resource_id:archivedParent.id,scopes:['intake:create','intake:read','session:list','repos:write']};
+  const child2Res=await callProject('org/child-repo','/api/intakes?project=org/child-repo','POST',{
+   key:'cross-child-archived-parent',title:'Child of archived',text:'Work',acceptance_criteria:['Done']},orch2);
+  assert.equal(child2Res.status,201);
+  const child2=(await body(child2Res)).intake;
+  const started2=await callProject('org/child-repo','/api/intakes/'+child2.id+'/start','POST',{key:'cross-start-2',workspace:'/owned/scope'});
+  assert.equal(started2.status,201,JSON.stringify(await started2.clone().json()));
+
+  // Truly missing ancestor still gives a clear 409 intake_model_constraints_ancestor_missing refusal.
+  const orphanRes=await callProject('org/child-repo','/api/intakes?project=org/child-repo','POST',{
+   key:'orphan-child',title:'Orphan',text:'Missing parent',acceptance_criteria:['Done']});
+  assert.equal(orphanRes.status,201);
+  const orphan=(await body(orphanRes)).intake;
+  ensureProject('org/child-repo').sql.prepare('UPDATE intakes SET parent_intake_id=? WHERE id=?').run(crypto.randomUUID(),orphan.id);
+  const refused=await callProject('org/child-repo','/api/intakes/'+orphan.id+'/start','POST',{key:'orphan-start',workspace:'/owned/scope'});
+  assert.equal(refused.status,409);
+  assert.equal((await body(refused)).error,'intake_model_constraints_ancestor_missing');
+ }finally{Math.random=random;}
+});
+
 test('real Machine claim carries repo label binding through normal, aborted and legacy terminal paths',async()=>{
  for(const outcome of ['normal','aborted','legacy']){
   const database=new DatabaseSync(':memory:'),sockets:any[]=[];

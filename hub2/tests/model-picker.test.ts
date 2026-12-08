@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { pickModelRoute, pickModelRouteDetailed, weightedChoice, buildRoutingPool } from '../src/model-picker.ts';
 import type { RoutingSnapshot } from '../src/routing-pool.ts';
 import {eligibleCandidates} from '../src/routing-pool.ts';
-import {inheritedModelConstraints,normalizeModelConstraint,modelConstraintsAllow} from '../src/intake-model-constraints.ts';
+import {inheritedModelConstraints,inheritedModelConstraintsAsync,normalizeModelConstraint,modelConstraintsAllow} from '../src/intake-model-constraints.ts';
 
 test('semantic intake restrictions precede every advisory fallback and explicit hint',()=>{
  const sonnet={id:'renamed-sonnet-row',engine:'claude',model:'sonnet',effort:'medium',account_id:'claude',weight:1,capabilities:[],enabled:true};
@@ -38,6 +38,18 @@ test('intake constraint schema is closed, bounded and canonical; corrupt ancestr
  assert.throws(()=>inheritedModelConstraints('missing',()=>undefined),/ancestor_missing/);
  assert.throws(()=>inheritedModelConstraints('loop',()=>({id:'loop',parent_intake_id:'loop'})),/ancestry_invalid/);
  assert.throws(()=>inheritedModelConstraints('bad',()=>({id:'bad',source_json:'{"model_constraints":{"weight":0}}'})),/constraints_invalid/);
+});
+
+test('async intake constraint walk resolves cross-project ancestors and fails on missing or cyclic ancestry',async()=>{
+ const root={id:'root',source_json:JSON.stringify({model_constraints:{models_by_engine:{claude:['sonnet']}}})};
+ const child={id:'child',parent_intake_id:'root',source_json:JSON.stringify({model_constraints:{models_by_engine:{claude:['opus','sonnet']}}})};
+ const rows=new Map([['root',root],['child',child]]);
+ const inherited=await inheritedModelConstraintsAsync('child',async id=>rows.get(id));
+ assert.equal(inherited.length,2);
+ assert.equal(modelConstraintsAllow({engine:'claude',model:'opus'},inherited.map(row=>row.constraint)),false);
+ assert.equal(modelConstraintsAllow({engine:'claude',model:'sonnet'},inherited.map(row=>row.constraint)),true);
+ await assert.rejects(()=>inheritedModelConstraintsAsync('missing',async()=>undefined),/ancestor_missing/);
+ await assert.rejects(()=>inheritedModelConstraintsAsync('loop',async()=>({id:'loop',parent_intake_id:'loop'})),/ancestry_invalid/);
 });
 
 const candidates=[
