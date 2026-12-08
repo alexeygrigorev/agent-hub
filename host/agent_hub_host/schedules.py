@@ -14,6 +14,7 @@ import argparse
 import datetime
 import json
 import re
+import time
 import urllib.parse
 
 from . import session_control
@@ -31,6 +32,11 @@ START_OPTIONS = (('engine', 'engine'), ('tier', 'tier'), ('workspace', 'workspac
 WORKSPACE_LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 WORKSPACE_ABSOLUTE = re.compile(r'(?:/|[A-Za-z]:[\\/])')
 RECENT_OCCURRENCES = 20
+# `show` wants the newest occurrences but the server pages oldest first from a
+# due-time cursor, so it seeks: the last hour, day, 30 days, then everything.
+# A window is widened only while it holds fewer than RECENT_OCCURRENCES rows,
+# which keeps every step far below the page cap.
+RECENT_WINDOWS_MS = (3600_000, 86400_000, 30 * 86400_000, None)
 
 
 def _project_query(args, **extra) -> str:
@@ -83,10 +89,10 @@ def _create_payload(args) -> dict:
             raise session_control.SessionInputError(f'--kind {kind} needs --prompt or --prompt-file (the message each tick delivers)')
         if start:
             raise session_control.SessionInputError(
-                f'--engine/--tier/--workspace/--task-kind apply to --kind root|writer, not {kind}')
+                f'--engine/--tier/--workspace/--purpose apply to --kind root|writer, not {kind}')
         if not args.recipient:
             raise session_control.SessionInputError(
-                f'--kind {kind} needs --recipient (e.g. session:<hub session id>, agent:<name> or human:me): '
+                f'--kind {kind} needs --recipient (e.g. session:<hub session id> or agent:<name>): '
                 'without one the tick only delivers while the parent intake has a session')
         payload['payload'] = {'body': text, 'recipient': args.recipient}
     else:
@@ -109,9 +115,21 @@ def _create_payload(args) -> dict:
     return payload
 
 
-def _pages(args, path_for, single_page: bool):
+def _recent_occurrences(args):
+    items, nxt = [], None
+    now_ms = int(time.time() * 1000)
+    for window in RECENT_WINDOWS_MS:
+        start = None if window is None else max(0, now_ms - window)
+        items, nxt = _pages(
+            args, lambda after: _path(args, '/occurrences', limit=PAGE_LIMIT, after=after), False, start=start)
+        if len(items) >= RECENT_OCCURRENCES:
+            break
+    return items[-RECENT_OCCURRENCES:], nxt
+
+
+def _pages(args, path_for, single_page: bool, start='args'):
     """Follow the server's `next` cursor; one page only when the caller asked for a page size."""
-    after = getattr(args, 'after', None)
+    after = getattr(args, 'after', None) if start == 'args' else start
     items, nxt = [], None
     for _ in range(MAX_PAGES):
         page = session_control.request('GET', path_for(after))
@@ -145,9 +163,7 @@ def execute(args: argparse.Namespace):
     if cmd == 'show':
         result = session_control.request('GET', _path(args))
         result = dict(result) if isinstance(result, dict) else {'schedule': result}
-        # Occurrences page oldest first; walk to the end and keep the newest ones.
-        items, nxt = _pages(args, lambda after: _path(args, '/occurrences', limit=PAGE_LIMIT, after=after), False)
-        result['occurrences'] = items[-RECENT_OCCURRENCES:]
+        result['occurrences'], nxt = _recent_occurrences(args)
         if nxt not in (None, ''):
             result['occurrences_truncated_after'] = nxt
         return result
@@ -296,7 +312,7 @@ def add_parser(sub) -> None:
     prompt_src = create.add_mutually_exclusive_group()
     prompt_src.add_argument('--prompt-file', help='prompt/wake: UTF-8 message file, - for stdin (max 7000 bytes)')
     prompt_src.add_argument('--prompt', help='prompt/wake: inline message text')
-    create.add_argument('--recipient', help='prompt/wake (required): recipient address, e.g. session:<hub session id>, agent:<name>, human:me')
+    create.add_argument('--recipient', help='prompt/wake (required): recipient address, e.g. session:<hub session id> or agent:<name>')
     create.add_argument('--engine', help='root/writer: pinned engine for launched sessions (requires operator policy)')
     create.add_argument('--tier', help='root/writer: tier for launched sessions')
     create.add_argument('--purpose', choices=PURPOSES, default=None, help='root/writer: purpose of launched sessions (default implement)')
