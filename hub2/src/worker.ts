@@ -1353,15 +1353,24 @@ async function quotaProjection(request: Request, env: Hub2Env, actor: Actor): Pr
     if (q.has('provider') && q.get('provider') !== data.account?.provider) continue;
     if (!data.account && !data.quota) continue; // well-known account label never configured
     const centralAuthFailed = data.credential_usable === false && (data.credential_status === 'expired' || data.credential_status === 'refresh_failed');
+    const hostEngineAuthExpired = (m: typeof machineViews[number], e: string): boolean =>
+      (Array.isArray(m.unhealthy_engines) && m.unhealthy_engines.some(u => u?.engine === e && u?.reason === 'engine_auth_expired' && (u?.gated === true || Number(u.until) > now)))
+      || (e === 'claude' && Array.isArray(m.capabilities) && m.capabilities.includes('auth:expired:l:claude'));
+    const hostHasLocalCredentials = (m: typeof machineViews[number], e: string): boolean =>
+      Array.isArray(m.capabilities) && (
+        m.capabilities.includes(`credentials:local:headless:${e}:${id}`)
+        || m.capabilities.includes(`credentials:local:interactive:${e}:${id}`)
+      );
     const connectedHosts = machineViews.filter(m => m.connected === true && Array.isArray(m.engines) && engines.some(e => m.engines!.includes(e)));
     const hostAuthExpired = connectedHosts.length > 0 && connectedHosts.every(m => engines.some(e =>
-      m.engines!.includes(e) && (
-        (Array.isArray(m.unhealthy_engines) && m.unhealthy_engines.some(u => u?.engine === e && u?.reason === 'engine_auth_expired' && (u?.gated === true || Number(u.until) > now)))
-        || (e === 'claude' && Array.isArray(m.capabilities) && m.capabilities.includes('auth:expired:l:claude'))
-      )
+      m.engines!.includes(e) && hostEngineAuthExpired(m, e)
     ));
-    const authFailed = centralAuthFailed || hostAuthExpired;
-    const authReason = centralAuthFailed ? 'credential_' + data.credential_status : hostAuthExpired ? 'engine_auth_expired' : undefined;
+    const hasHealthyLocalHost = connectedHosts.some(m => engines.some(e =>
+      m.engines!.includes(e) && hostHasLocalCredentials(m, e) && !hostEngineAuthExpired(m, e)
+    ));
+    const effectiveCentralAuthFailed = centralAuthFailed && !hasHealthyLocalHost;
+    const authFailed = effectiveCentralAuthFailed || hostAuthExpired;
+    const authReason = hostAuthExpired ? 'engine_auth_expired' : effectiveCentralAuthFailed ? 'credential_' + data.credential_status : undefined;
     pools.push({
       provider: data.account?.provider || 'unknown', account: id, engines,
       routing: data.account?.enabled ? 'enabled' : 'disabled',
