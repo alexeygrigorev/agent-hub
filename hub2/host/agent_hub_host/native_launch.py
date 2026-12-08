@@ -87,7 +87,13 @@ LOCAL_ROUTES = {
     "zai": {"provider": "zai", "profile": "hub-zai-central"},
     "zcodex": {"provider": "zai", "profile": "hub-zai-central"},
     "claude": {"provider": "claude", "engine": "claude"},
-    "antigravity": {"provider": "antigravity", "profile": "hub-hub-antigravity"},
+    # Local Antigravity runs the host's own native `agy` login, like local
+    # Claude. The legacy `hub-hub-antigravity` profile wrapped a Hub1 managed
+    # bundle that Hub2 never re-provisions: a legacy `hub engines sync` against
+    # Hub2 (which serves only hub-claude) withdrew it and every start then died
+    # in aplexer's startup containment with no native (intake cfd5d97a).
+    # An explicitly configured profile route keeps the profile path.
+    "antigravity": {"provider": "antigravity", "engine": "antigravity"},
 }
 # Keep the direct adapter and maintained local ZAI profile on the same harness.
 ZAI_HARNESS_FLAGS = ('--disable', 'shell_snapshot')
@@ -206,6 +212,29 @@ def resolve_interactive_shell_command(environ=None):
     if os.access('/bin/sh', os.X_OK):
         return ['/bin/sh']
     return None
+
+
+# Closed classes of `a start` refusals, matched on aplexer's own stderr. The
+# text itself never leaves the host (it can carry paths and argv).
+NATIVE_START_FAILURES = (
+    ('startup_containment_unconfirmed', ('systemd scope', 'startup containment', 'containment cleanup')),
+    ('memory_limit_refused', ('memory limit', 'memorymax', 'memory_max')),
+    ('workspace_refused', ('workspace',)),
+    ('tag_conflict', ('tag already', 'already exists')),
+    ('worker_startup_failed', ('worker startup failed', 'startup failed')),
+    ('daemon_unavailable', ('daemon', 'connection refused', 'control.sock')),
+)
+
+
+def native_start_failure_class(stderr, returncode=None):
+    """One closed token naming why `a start` refused; never echoes the text."""
+    text = (stderr or '')[-8192:].lower() if isinstance(stderr, str) else ''
+    for name, needles in NATIVE_START_FAILURES:
+        if any(needle in text for needle in needles):
+            return name
+    if returncode is not None and not isinstance(returncode, int):
+        return 'start_output_invalid'
+    return 'start_exit_nonzero' if returncode else 'start_output_oversized'
 
 
 def aplexer_sibling_binary(provider, aplexer):
@@ -1327,6 +1356,12 @@ class NativeLauncher:
                 else:
                     supported.discard('headless')
                     available = bool(supported) and bool(binary_path)
+            elif (provider not in ('codex', 'go', 'shell') and not self.config.get('private_provider_homes', False)
+                  and isinstance(route, dict) and route.get('profile') and not self._profile_advertisable(engine, route)):
+                # Headless local starts run `a task run --profile`; without the
+                # profile they cannot start, so the picker must not route here.
+                supported.discard('headless')
+                available = bool(supported) and bool(binary_path)
             if supported and available:
                 result[engine] = set(supported)
         return result
@@ -1406,6 +1441,45 @@ class NativeLauncher:
                     if match.group(1).endswith('.pyz') and not Path(match.group(1)).is_file():
                         return False
         return True
+
+    def local_profile_readiness(self, route):
+        """True unless a named local profile route's profile is absent from aplexer's config.
+
+        aplexer reports `--profile <missing>` only as a startup-containment
+        timeout after the native dispatch (intake cfd5d97a), so the launch
+        became an uncertain no-native timeout instead of a typed refusal.
+        """
+        profile = route.get('profile') if isinstance(route, dict) else None
+        if os.name == 'nt' or not isinstance(profile, str) or profile in ('hub-shared-go', CODEX_WRAPPER_PROFILE):
+            return True
+        if self.runner is not subprocess.run and 'APLEXER_CONFIG' not in os.environ:
+            return True
+        config_path = Path(os.environ.get('APLEXER_CONFIG') or (Path.home() / '.config' / 'aplexer' / 'config.toml'))
+        if not config_path.is_file():
+            return 'APLEXER_CONFIG' not in os.environ
+        try:
+            import tomllib
+            parsed = tomllib.loads(config_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return False
+        return isinstance((parsed.get('profiles') or {}).get(profile), dict)
+
+    def _profile_advertisable(self, engine, route):
+        now = time.monotonic()
+        cache = self.__dict__.setdefault('_profile_ready_cache', {})
+        cached = cache.get(engine)
+        if cached is None or now - cached[0] > 30:
+            cached = (now, bool(self.local_profile_readiness(route)))
+            cache[engine] = cached
+        withdrawn = self.__dict__.setdefault('_profile_withdrawn', set())
+        if not cached[1] and engine not in withdrawn:
+            withdrawn.add(engine)
+            print('ALERT hub2-host: engine_binary_unavailable (%s profile missing): headless capability withdrawn'
+                  % route.get('profile'), file=sys.stderr, flush=True)
+        elif cached[1] and engine in withdrawn:
+            withdrawn.discard(engine)
+            print('RECOVERED hub2-host: %s profile present again' % route.get('profile'), file=sys.stderr, flush=True)
+        return cached[1]
 
     def _go_advertisable(self, route):
         now = time.monotonic()
@@ -1595,6 +1669,9 @@ class NativeLauncher:
                 raise RuntimeError('codex_launch_wrapper_unavailable')
             if provider == 'go' and not self.go_profile_readiness(route):
                 raise RuntimeError('engine_binary_unavailable')
+            if provider not in ('go', 'shell') and not self.local_profile_readiness(route):
+                # Before dispatch: a typed refusal Hub repicks from (intake cfd5d97a).
+                raise RuntimeError('engine_binary_unavailable reason=profile_missing')
             child = self.profile_command(task_id, specification, route, goal)
         else:
             child = adapter_argv(provider, goal, specification["model"])
@@ -1746,9 +1823,14 @@ class NativeLauncher:
         except subprocess.TimeoutExpired:
             raise RuntimeError("native_start_uncertain") from None
         except OSError:
-            raise RuntimeError("native_start_refused") from None
+            raise RuntimeError("native_start_refused reason=start_command_unavailable") from None
         if result.returncode != 0 or len(result.stdout or '') > 262144:
-            raise RuntimeError("native_start_refused")
+            # Closed facts only (never stderr text): which aplexer startup step
+            # refused, so the intake names the host cause (intake cfd5d97a).
+            code = result.returncode if isinstance(result.returncode, int) and -999999 <= result.returncode <= 999999 else None
+            raise RuntimeError("native_start_refused reason=%s%s" % (
+                native_start_failure_class(result.stderr, result.returncode),
+                '' if code is None else ' exit_code=%d' % code))
         try:
             start_json = json.loads(result.stdout)
         except ValueError:

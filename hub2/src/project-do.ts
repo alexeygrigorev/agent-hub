@@ -1694,6 +1694,10 @@ export class ProjectDO {
       return error('invalid_stopped_receipt',400);
     const launchTimedOut=['launch_timeout_no_native','host_no_response'].includes(String(body.reason));
     const launchRefused=body.reason==='host_launch_refused';
+    // A launch timeout may carry the host's typed refusal for that exact
+    // attempt (intake cfd5d97a); it explains the failure, never changes it.
+    const timeoutCause=launchTimedOut&&typeof body.failure_reason==='string'&&/^[a-z_]{1,80}$/.test(body.failure_reason)
+      ?{failureReason:body.failure_reason,detail:typeof body.detail==='string'&&body.detail.trim()?`${body.failure_reason}: ${body.detail.trim().slice(0,256)}`:undefined}:undefined;
     const launchFailed=launchTimedOut||launchRefused;
     const lost=['host_inventory_stale','native_inventory_absent'].includes(String(body.reason));
     const nativeAbsent=body.reason==='native_inventory_absent';
@@ -1771,17 +1775,17 @@ export class ProjectDO {
           ?`${body.failure_reason}${typeof body.detail==='string'&&body.detail.trim()?`: ${body.detail.trim()}`:''}`:undefined;
         completion=this.completionOutcome(intake,saga,claim,launchFailed?'launch_failed':'session_'+String(body.reason),
           !launchFailed&&!lost&&['dead','idle'].includes(String(body.reason)),true,now,
-          launchRefused&&typeof body.failure_reason==='string'?{failureReason:body.failure_reason,detail:launchFailureDetail}:undefined);
+          launchRefused&&typeof body.failure_reason==='string'?{failureReason:body.failure_reason,detail:launchFailureDetail}:timeoutCause);
       }
       this.db.run("UPDATE intakes SET status=?,final_evidence_json=?,updated_at=? WHERE id=?",status,
-        JSON.stringify({...(launchFailed?{launch_failed:true,native_id_absent:true}:lost?{lost:true,inventory_observed_at:body.inventory_observed_at,...(nativeAbsent?{native_outcome:'unconfirmed',native_inventory_absence:body.native_inventory_absence}:{})}:{stopped:true}),...(launchRefused?{failure_reason:body.failure_reason}:{}),reaped:nativeAbsent?false:reaped,
+        JSON.stringify({...(launchFailed?{launch_failed:true,native_id_absent:true}:lost?{lost:true,inventory_observed_at:body.inventory_observed_at,...(nativeAbsent?{native_outcome:'unconfirmed',native_inventory_absence:body.native_inventory_absence}:{})}:{stopped:true}),...(launchRefused?{failure_reason:body.failure_reason}:timeoutCause?{failure_reason:timeoutCause.failureReason}:{}),reaped:nativeAbsent?false:reaped,
           operation_id:saga.operation_id,attempt_operation_id:saga.attempt_operation_id,
           session_id:saga.session_id,machine_id:saga.machine_id,epoch:saga.epoch,reason:body.reason,
           native_id:body.native_id??null,observed_at:body.observed_at,...(completion?{completion}:{...(status==='failed'?{auto_retry:this.failedRetryMarker(intake.id,now)}:{})})}),now,intake.id);
       if(hostGateRefusal)this.engineUnhealthyAlert(intake.id,saga,'host_gh_auth_unavailable',now);
       this.appendEvent(intake.id,eventKey,`machine:${saga.machine_id}`,launchFailed?'session_launch_failed':lost?'session_lost':reaped?'session_reaped':'session_stopped',
         {session_id:saga.session_id,machine_id:saga.machine_id,epoch:saga.epoch,reason:body.reason,native_id:body.native_id??null,
-          ...(launchRefused?{failure_reason:body.failure_reason}:{})},now);
+          ...(launchRefused?{failure_reason:body.failure_reason}:timeoutCause?{failure_reason:timeoutCause.failureReason,...(timeoutCause.detail?{detail:timeoutCause.detail}:{})}:{})},now);
       return true;
     });
     if(!applied)return error('stale_stopped_receipt',409);
@@ -2273,7 +2277,7 @@ export class ProjectDO {
 
   /** Why this attempt ended unfinished: a current blocker record (not superseded
    * by later progress notes or evidence), else the newest note. */
-  private unfinishedCause(intake:IntakeRow,saga:SagaRow,reason:string):{cause:string;blocker?:TaskBlocker;blockerEvent?:{seq:number;at:number}}{
+  private unfinishedCause(intake:IntakeRow,saga:SagaRow,reason:string,hostReport?:string):{cause:string;blocker?:TaskBlocker;blockerEvent?:{seq:number;at:number}}{
     const rows=this.appendRowsSinceStart(intake,saga);
     let blocker:TaskBlocker|undefined,blockerEvent:{seq:number;at:number}|undefined;
     for(const row of rows){
@@ -2285,7 +2289,7 @@ export class ProjectDO {
       if(hasNote||hasProgressEvidence)break;
     }
     const note=rows.find(row=>typeof row.body.note==='string'&&row.body.note.trim())?.body.note as string|undefined;
-    return {cause:exitCause(reason,blocker,note),...(blocker?{blocker}:{}),...(blockerEvent?{blockerEvent}:{})};
+    return {cause:exitCause(reason,blocker,note,hostReport),...(blocker?{blocker}:{}),...(blockerEvent?{blockerEvent}:{})};
   }
 
   /** Hub's own starts, newest first, flagged when they relaunched an attempt the
@@ -2324,10 +2328,8 @@ export class ProjectDO {
   private completionOutcome(intake:IntakeRow,saga:SagaRow,claim:CompletionClaim|undefined,reason:string,continuable:boolean,deliver:boolean,now:number,launchFailure?:{failureReason:string;detail?:string}):CompletionRecord{
     const depth=this.continuationDepth(intake.id);
     const contractOmitted=(this.parse(saga.routing_json) as JsonRecord|null)?.completion_contract_omitted==='launch_budget';
-    const baseUnfinished=claim?undefined:this.unfinishedCause(intake,saga,reason);
-    const unfinished=baseUnfinished&&launchFailure
-      ?{...baseUnfinished,cause:launchFailure.detail?`${baseUnfinished.cause} (${launchFailure.detail})`:`${baseUnfinished.cause} (${launchFailure.failureReason})`,failureReason:launchFailure.failureReason}
-      :baseUnfinished;
+    const baseUnfinished=claim?undefined:this.unfinishedCause(intake,saga,reason,launchFailure?(launchFailure.detail??launchFailure.failureReason):undefined);
+    const unfinished=baseUnfinished&&launchFailure?{...baseUnfinished,failureReason:launchFailure.failureReason}:baseUnfinished;
     // Only a session that ended on its own is judged by its blocker; an operator
     // stop, a lost host or a failed launch keeps its own reason and alert policy.
     const blocker=unfinished?.blocker,hard=continuable&&!!blocker&&HARD_BLOCKERS.includes(blocker.cause);

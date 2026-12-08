@@ -530,10 +530,14 @@ const REASON_TEXT: Record<string, string> = {
 
 /** One human-readable cause for an unfinished exit: the session's blocker
  * record, else its newest note, else the exit reason itself. */
-export function exitCause(reason: string, blocker?: TaskBlocker, lastNote?: string): string {
+export function exitCause(reason: string, blocker?: TaskBlocker, lastNote?: string, hostReport?: string): string {
   if (blocker) return clip(`blocked (${blocker.cause}): ${blocker.detail}${blocker.next_step ? ` Next: ${blocker.next_step}` : ''}`, 1000);
   const base = REASON_TEXT[reason] ?? reason;
   const note = lastNote ? oneLine(lastNote) : '';
+  // A launch that never produced a native process cannot leave a note; the
+  // host's typed report is the cause (intake cfd5d97a).
+  const host = hostReport ? oneLine(hostReport) : '';
+  if (host) return clip(`${base}; the host reported: ${host}${note ? `; its last note: ${note}` : ''}`, 1000);
   return clip(note ? `${base}; its last note: ${note}` : `${base}; it left no note`, 1000);
 }
 
