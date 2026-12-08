@@ -183,7 +183,7 @@ def add_parser(sub) -> None:
     add_vars_argument(render)
     render.add_argument('--json', action='store_true')
 
-    root = sub.add_parser('schedules', help='Cron prompt schedules delivered into interactive sessions via the durable queue (operator)')
+    root = sub.add_parser('schedules', help='Retired with Hub1 (not served by Hub2): use `hub schedule` (e.g. `hub schedule list --project <owner/name>`)')
     sc = root.add_subparsers(dest='schedules_cmd', required=True)
     create = sc.add_parser('create', help='Create a session schedule')
     create.add_argument('--name', required=True, help='Schedule slug (lowercase, 2-64 chars)')

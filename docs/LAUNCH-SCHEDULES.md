@@ -1,5 +1,16 @@
 # Hub cron launch schedules
 
+## Hub2 CLI (current, intake ab5aa121)
+
+The sections below the rule describe the retired Hub1 design. On Hub2 schedules live inside each project (`hub2/src/project-work.ts`, `work_schedules`) and hang off a parent intake, so every `hub schedule` command names its project; the server answers `400 project_required` without one.
+
+- `hub schedule list --project <owner/name> [--limit N --after <id>] [--json]` lists that project's schedules (all pages by default). There is no cross-project listing.
+- `hub schedule create --project <owner/name> --key <key> --intake-id <parent intake> (--cron '<five fields>' [--tz <IANA>] | --every 15m) [--kind root|writer|prompt|wake] [--overlap skip|queue|allow]`. `root`/`writer` ticks file a child intake that copies the parent's text and acceptance criteria and start it through normal admission (`--engine`, `--tier`, `--workspace`, `--task-kind` go into `payload.start`). `prompt`/`wake` ticks deliver `--prompt`/`--prompt-file` to `--recipient` (default: the parent intake's session).
+- `hub schedule show|pause|resume <id> --project …`, `hub schedule runs <id> --project …` (occurrences) and `hub schedule delete <id> --project … --yes` (the Hub2 `cancel`; permanent, history kept). Ids are the `schedule:<hash>` values `list` prints. `hub schedule tick` has no Hub2 route and says so.
+- Retired with Hub1 and refused client-side with `not_supported_on_hub2` plus the replacement: `hub schedules …` (session prompt schedules, `/api/session-schedules`) and `hub loop …` / `hub sessions ping …` (recurring pings, `/api/sessions/:id/ping*`). Use `hub schedule create --kind prompt` or a one-off `hub sessions wake`.
+
+---
+
 Intake a839dfb6: operator-configured cron schedules that launch a fresh session per tick through the normal admission path.
 
 ## Design

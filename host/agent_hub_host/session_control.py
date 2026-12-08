@@ -100,9 +100,22 @@ HUB2_UNSUPPORTED_HINTS = {
     '/api/bus/': 'messaging moved to the Hub2 mailbox /api/messages; use `hub msg send --to human:me|session:<id>|agent:<name>` (web Inbox) or `hub sessions send <id>` to type into a bound session',
     '/api/webhooks': 'webhooks retired with Hub1',
     '/api/prompts': 'prompt library retired with Hub1',
+    '/api/session-schedules': 'Hub1 session prompt schedules are retired; `hub schedules` cannot work on Hub2. Use `hub schedule list --project <owner/name>` to list Hub2 schedules and `hub schedule create --project <owner/name> --intake-id <id> --kind prompt --cron ... --prompt ...` for a recurring prompt',
     '/api/fleet/routing/host-release': 'Hub2 hosts follow the published /cli/host-release.json; use `hub host-release --machine <id> --sha <sha>` to see its rollout',
     '/api/fleet/routing/launcher-release': 'launcher pins were Hub1-only; Hub2 launchers ship inside the published host release',
 }
+
+
+# Hub1 recurring session pings (`hub loop`, `hub sessions ping`). The Hub2
+# worker has no ping routes, so the request used to come back as a bare
+# `404 (not_found)` that read like "this session does not exist" (ab5aa121).
+HUB2_SESSION_PING_ROUTE = re.compile(r'/api/sessions/[^/]+/(?:ping|ping-clear|pings)')
+HUB2_SESSION_PING_HINT = (
+    'not_supported_on_hub2; recurring session pings (`hub loop set|clear|show`, `hub sessions ping`) '
+    'existed only on the retired Hub1 server, so Hub2 holds no ping for any session, Hub-managed or '
+    'aplexer-native, and nothing is set or cleared. Use `hub sessions wake <session> --at <ISO|now> --prompt ...` '
+    'for a one-off wake of a Hub session, or `hub schedule create --project <owner/name> --intake-id <id> '
+    '--kind prompt --every <interval> --prompt ...` for a recurring prompt')
 
 
 def ensure_hub2_supported(method, path):
@@ -110,6 +123,8 @@ def ensure_hub2_supported(method, path):
     if os.environ.get('HUB_ALLOW_LEGACY_ROUTES') == '1':
         return
     clean = str(path).split('?', 1)[0].rstrip('/')
+    if HUB2_SESSION_PING_ROUTE.fullmatch(clean):
+        raise SessionInputError(HUB2_SESSION_PING_HINT)
     for prefix in HUB2_UNSUPPORTED_PREFIXES:
         base = prefix.rstrip('/')
         # A prefix written with a trailing slash (e.g. '/api/fleet/machines/')
@@ -821,14 +836,14 @@ def add_commands(sub):
     wake_src = wake.add_mutually_exclusive_group(required=True)
     wake_src.add_argument('--body-file', help='UTF-8 prompt file, or - for stdin (max 8 KiB)')
     wake_src.add_argument('--prompt', default=None, help='Inline UTF-8 prompt text (max 8 KiB)')
-    ping = commands.add_parser('ping', help='External /loop: Hub delivers a message to a live session every interval (any engine); the session or owner clears it')
+    ping = commands.add_parser('ping', help='Retired with Hub1 (Hub2 serves no recurring pings): use `hub sessions wake` or `hub schedule create --kind prompt`')
     ping_cmds = ping.add_subparsers(dest='ping_cmd', required=True)
     for name, helptext in (('create', 'Create or replace the recurring ping of a session'),
                            ('disable', 'Clear the recurring ping (the session itself may do this when its goal is reached)'),
                            ('show', 'Show the active ping, history and delivery failures')):
         node = ping_cmds.add_parser(name, help=helptext)
         add_ping_arguments(node, name, required_id=True)
-    loop = sub.add_parser('loop', help='Alias of sessions ping for the current session: set/clear/show a recurring Hub ping')
+    loop = sub.add_parser('loop', help='Retired with Hub1 (Hub2 serves no recurring pings): use `hub sessions wake` or `hub schedule create --kind prompt`')
     loop_cmds = loop.add_subparsers(dest='ping_cmd', required=True)
     for name, helptext in (('set', 'Ping this session (or the given one) every interval'),
                            ('clear', 'Clear the ping; run from inside the session when the goal is reached'),

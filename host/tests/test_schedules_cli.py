@@ -1,9 +1,9 @@
-"""hub schedule CLI: payload building and file handling (intake a839dfb6).
+"""hub schedule CLI against the Hub2 /api/schedules contract (intakes a839dfb6, ab5aa121).
 
-The CLI only manages schedule definitions and reads run history over the
-public admin API; every start decision stays server-side. These tests pin the
-exact payloads sent to /api/schedules*, prompt/AC file reading with the
-server's byte caps, and the guardrails (--yes for delete, prompt required).
+Hub2 keeps schedules per project, so every request carries ?project=; without
+it the server answers 400 project_required (the live failure of ab5aa121).
+These tests pin the exact paths and payloads, the per-kind create rules, the
+guardrails (--yes for cancel) and the bounded diagnostics.
 """
 import io
 import json
@@ -34,122 +34,173 @@ class ScheduleCliPayloads(unittest.TestCase):
         stdout, stderr, _ = self._run_with_status(argv, request)
         return stdout, stderr
 
-    def test_create_minimal_payload_uses_defaults(self):
+    P = '?project=alexeygrigorev%2Fagent-hub'
+    SID = 'schedule:0123abcd'
+    SID_PATH = '/api/schedules/schedule%3A0123abcd'
+
+    def test_list_requires_project_before_any_request(self):
         calls = []
+        out, err, code = self._run_with_status(['schedule', 'list'], lambda *a, **k: calls.append(a))
+        self.assertEqual(calls, [])
+        self.assertEqual(code, 2)
+        self.assertIn('--project', err)
+
+    def test_list_sends_project_and_follows_pages(self):
+        calls = []
+        pages = [
+            {'items': [{'id': 'schedule:a', 'kind': 'root', 'cron': '30 9 * * *', 'timezone': 'Europe/Berlin',
+                        'overlap': 'skip', 'state': 'active', 'next_due': 1796800000000, 'parent_intake_id': 'intake-1'}],
+             'next': 'schedule:a'},
+            {'items': [{'id': 'schedule:b', 'kind': 'prompt', 'cron': None, 'interval_ms': 900000, 'timezone': 'UTC',
+                        'overlap': 'queue', 'state': 'paused', 'next_due': None, 'parent_intake_id': 'intake-2'}],
+             'next': None},
+        ]
 
         def request(method, path, payload=None):
             calls.append((method, path, payload))
-            return {'id': 'sched-1', 'name': 'daily-writer', 'enabled': True}
+            return pages[len(calls) - 1]
 
-        out, err = self._run(['schedule', 'create', '--name', 'daily-writer', '--project', 'agent-hub',
-                              '--cron', '30 9 * * *', '--prompt', 'Write the daily note'], request)
-        self.assertEqual(calls[0], ('POST', '/api/schedules', {
-            'name': 'daily-writer', 'project': 'agent-hub', 'cron': '30 9 * * *', 'tz': 'UTC',
-            'prompt': 'Write the daily note'}))
-        parsed = json.loads(out)
-        self.assertEqual(parsed['name'], 'daily-writer')
+        out, err, code = self._run_with_status(['schedule', 'list', '--project', 'alexeygrigorev/agent-hub'], request)
+        self.assertEqual(code, 0)
         self.assertEqual(err, '')
+        self.assertEqual(calls, [
+            ('GET', '/api/schedules' + self.P + '&limit=50', None),
+            ('GET', '/api/schedules' + self.P + '&limit=50&after=schedule%3Aa', None),
+        ])
+        lines = out.splitlines()
+        self.assertEqual(lines[0].split(), ['id', 'kind', 'when', 'tz', 'overlap', 'state', 'next', 'due', 'parent', 'intake'])
+        self.assertIn('30 9 * * *', lines[1])
+        self.assertIn('2026-12-0', lines[1])
+        self.assertIn('every 900s', lines[2])
+        self.assertIn('paused', lines[2])
 
-    def test_create_full_payload_with_files_and_options(self):
+    def test_list_empty_names_the_project_and_json_keeps_items(self):
+        def request(method, path, payload=None):
+            return {'items': [], 'next': None}
+
+        out, err, code = self._run_with_status(['schedule', 'list', '--project', 'DataTalksClub/website'], request)
+        self.assertEqual((out.strip(), err, code), ('no schedules in project DataTalksClub/website', '', 0))
+        out, _, code = self._run_with_status(['schedule', 'list', '--project', 'DataTalksClub/website', '--json'], request)
+        self.assertEqual(json.loads(out), {'project': 'DataTalksClub/website', 'items': [], 'next': None})
+
+    def test_list_explicit_limit_returns_one_page_with_cursor(self):
+        calls = []
+
+        def request(method, path, payload=None):
+            calls.append(path)
+            return {'items': [{'id': 'schedule:a', 'kind': 'root', 'cron': '* * * * *'}], 'next': 'schedule:a'}
+
+        out, err = self._run(['schedule', 'list', '--project', 'alexeygrigorev/agent-hub', '--limit', '1'], request)
+        self.assertEqual(calls, ['/api/schedules' + self.P + '&limit=1'])
+        self.assertIn("more: --after 'schedule:a'", out)
+        out, err, code = self._run_with_status(
+            ['schedule', 'list', '--project', 'alexeygrigorev/agent-hub', '--limit', '51'], request)
+        self.assertEqual(code, 1)
+        self.assertIn('--limit must be between 1 and 50', err)
+
+    def test_create_launch_schedule_payload(self):
         calls = []
 
         def request(method, path, payload=None):
             calls.append((method, path, payload))
-            return {'id': 'sched-2', 'name': 'nightly'}
+            return {'schedule': {'id': self.SID, 'state': 'active', 'next_due': 1}}
+
+        out, err = self._run(['schedule', 'create', '--project', 'alexeygrigorev/agent-hub', '--key', 'daily-writer',
+                              '--intake-id', 'intake-1', '--cron', '30 9 * * *'], request)
+        self.assertEqual(err, '')
+        self.assertEqual(calls[0], ('POST', '/api/schedules' + self.P, {
+            'key': 'daily-writer', 'intake_id': 'intake-1', 'kind': 'root', 'cron': '30 9 * * *', 'payload': {}}))
+        self.assertEqual(json.loads(out)['schedule']['id'], self.SID)
+
+        self._run(['schedule', 'create', '--project', 'alexeygrigorev/agent-hub', '--name', 'nightly',
+                   '--intake-id', 'intake-1', '--kind', 'writer', '--cron', '0 3 * * *', '--tz', 'Europe/Berlin',
+                   '--overlap', 'queue', '--engine', 'codex', '--tier', 'daily', '--task-kind', 'review',
+                   '--workspace', 'hub-nightly'], request)
+        self.assertEqual(calls[1][2], {
+            'key': 'nightly', 'intake_id': 'intake-1', 'kind': 'writer', 'cron': '0 3 * * *',
+            'timezone': 'Europe/Berlin', 'overlap': 'queue',
+            'payload': {'start': {'engine': 'codex', 'tier': 'daily', 'workspace': 'hub-nightly', 'task_kind': 'review'}}})
+
+    def test_create_prompt_schedule_reads_message_and_interval(self):
+        calls = []
+
+        def request(method, path, payload=None):
+            calls.append((method, path, payload))
+            return {'schedule': {'id': self.SID}}
 
         with tempfile.TemporaryDirectory() as tmp:
             prompt_path = os.path.join(tmp, 'prompt.txt')
-            ac_path = os.path.join(tmp, 'ac.txt')
             with open(prompt_path, 'w', encoding='utf-8') as handle:
-                handle.write('Run the nightly check')
-            with open(ac_path, 'w', encoding='utf-8') as handle:
-                handle.write('Report exists with evidence')
-            out, err = self._run(['schedule', 'create', '--name', 'nightly', '--project', 'agent-hub',
-                                  '--cron', '0 3 * * *', '--tz', 'Europe/Berlin', '--engine', 'codex',
-                                  '--tier', 'daily', '--task-kind', 'review', '--workspace', 'hub-nightly',
-                                  '--overlap', 'queue', '--prompt-file', prompt_path,
-                                  '--acceptance-criteria-file', ac_path, '--disabled'], request)
-        self.assertEqual(calls[0], ('POST', '/api/schedules', {
-            'name': 'nightly', 'project': 'agent-hub', 'cron': '0 3 * * *', 'tz': 'Europe/Berlin',
-            'engine': 'codex', 'tier': 'daily', 'task_kind': 'review', 'workspace': 'hub-nightly',
-            'overlap': 'queue', 'prompt': 'Run the nightly check',
-            'acceptance_criteria': 'Report exists with evidence', 'enabled': False}))
+                handle.write('Check the queue')
+            self._run(['schedule', 'create', '--project', 'alexeygrigorev/agent-hub', '--key', 'ping',
+                       '--intake-id', 'intake-1', '--kind', 'prompt', '--every', '15m',
+                       '--prompt-file', prompt_path, '--recipient', 'session:abc'], request)
+        self.assertEqual(calls[0][2], {
+            'key': 'ping', 'intake_id': 'intake-1', 'kind': 'prompt', 'interval_ms': 900000,
+            'payload': {'body': 'Check the queue', 'recipient': 'session:abc'}})
 
-    def test_create_rejects_oversized_prompt_before_any_request(self):
-        calls = []
-
-        def request(method, path, payload=None):
-            calls.append((method, path, payload))
-            return {}
-
-        with tempfile.TemporaryDirectory() as tmp:
-            prompt_path = os.path.join(tmp, 'big.txt')
-            with open(prompt_path, 'w', encoding='utf-8') as handle:
-                handle.write('x' * 7001)
-            out, err = self._run(['schedule', 'create', '--name', 'big', '--project', 'p',
-                                  '--cron', '* * * * *', '--prompt-file', prompt_path], request)
-        self.assertEqual(calls, [])
-        self.assertIn('Prompt', err)
-
-    def test_create_requires_a_prompt_source(self):
-        calls = []
-
-        def request(method, path, payload=None):
-            calls.append((method, path, payload))
-            return {}
-
-        out, err = self._run(['schedule', 'create', '--name', 'no-prompt', '--project', 'p',
-                              '--cron', '* * * * *'], request)
-        self.assertEqual(calls, [])
-        self.assertNotEqual(err, '')
-
-    def test_delete_requires_yes_and_runs_reads_history(self):
-        calls = []
-
-        def request(method, path, payload=None):
-            calls.append((method, path, payload))
-            if method == 'GET':
-                return {'runs': [{'tick_at': '2026-10-31T10:00:00Z', 'outcome': 'held',
-                                  'intake_id': 't1', 'session_id': 's1', 'reason': 'placement_hold'}]}
-            return {'deleted': True}
-
-        out, err = self._run(['schedule', 'delete', 'daily-writer'], request)
-        self.assertIn('--yes', err)
-        out, err = self._run(['schedule', 'delete', 'daily-writer', '--yes'], request)
-        self.assertEqual(calls[-1], ('DELETE', '/api/schedules/daily-writer', None))
-        out, err = self._run(['schedule', 'runs', 'daily-writer', '--limit', '10'], request)
-        self.assertEqual(calls[-1], ('GET', '/api/schedules/daily-writer/runs?limit=10', None))
-        self.assertIn('placement_hold', out)
+    def test_create_rejects_mismatched_options_before_any_request(self):
+        base = ['schedule', 'create', '--project', 'p/q', '--key', 'k', '--intake-id', 'i']
+        for argv, needle, code in [
+            (base + ['--kind', 'prompt', '--cron', '* * * * *'], '--kind prompt needs --prompt', 1),
+            (base + ['--kind', 'wake', '--every', '1h', '--prompt', 'x', '--engine', 'codex'], 'apply to --kind root|writer', 1),
+            (base + ['--cron', '* * * * *', '--prompt', 'x'], 'put the prompt on the intake', 1),
+            (base + ['--cron', '* * * * *', '--recipient', 'session:abc'], '--recipient applies to', 1),
+            (base + ['--every', '30s'], '--every must be between 1m and 365d', 1),
+            (base + ['--cron', '* * * * *', '--every', '1h'], 'not allowed with', 2),
+            (base, 'one of the arguments --cron --every is required', 2),
+            (base + ['--kind', 'prompt', '--every', '1h', '--prompt', 'x' * 7001], 'Prompt', 1),
+        ]:
+            with self.subTest(argv=argv[7:]):
+                out, err, exit_code = self._run_with_status(
+                    argv, lambda *_a, **_k: self.fail('validation must fail before any HTTP request'))
+                self.assertEqual(out, '')
+                self.assertEqual(exit_code, code)
+                self.assertIn(needle, err)
+                self.assertNotIn('Traceback', err)
 
     def test_lifecycle_commands_hit_their_endpoints(self):
         calls = []
 
         def request(method, path, payload=None):
             calls.append((method, path, payload))
-            return {'id': 'sched-9', 'enabled': method != 'POST' or not path.endswith('/pause')}
+            if path.startswith(self.SID_PATH + '/occurrences'):
+                return {'items': [{'id': 'o1', 'due_at': 1796800000000, 'state': 'completed',
+                                   'result_json': '{"intake_id":"scheduled:1","session_id":"sess-1"}'}], 'next': None}
+            return {'schedule': {'id': self.SID}}
 
         for argv, expected in [
-            (['schedule', 'pause', 'daily-writer'], ('POST', '/api/schedules/daily-writer/pause', {})),
-            (['schedule', 'resume', 'daily-writer'], ('POST', '/api/schedules/daily-writer/resume', {})),
-            (['schedule', 'tick', 'daily-writer'], ('POST', '/api/schedules/daily-writer/tick', {})),
-            (['schedule', 'show', 'daily-writer'], ('GET', '/api/schedules/daily-writer', None)),
-            (['schedule', 'list'], ('GET', '/api/schedules', None)),
+            (['schedule', 'pause', self.SID], ('POST', self.SID_PATH + '/pause' + self.P, {})),
+            (['schedule', 'resume', self.SID], ('POST', self.SID_PATH + '/resume' + self.P, {})),
+            (['schedule', 'delete', self.SID, '--yes'], ('POST', self.SID_PATH + '/cancel' + self.P, {})),
         ]:
-            self._run(argv + ['--json'], request)
+            self._run(argv + ['--project', 'alexeygrigorev/agent-hub', '--json'], request)
             self.assertEqual(calls[-1], expected, argv)
 
-    def test_list_renders_table_with_paused_marker(self):
-        def request(method, path, payload=None):
-            return {'schedules': [
-                {'name': 'live', 'id': 'i1', 'project': 'p', 'cron': '* * * * *', 'tz': 'UTC',
-                 'overlap': 'skip', 'next_due_at': '2026-10-31T11:00:00Z', 'enabled': True},
-                {'name': 'stopped', 'id': 'i2', 'project': 'p', 'cron': '* * * * *', 'tz': 'UTC',
-                 'overlap': 'skip', 'next_due_at': None, 'enabled': False},
-            ]}
+        out, err = self._run(['schedule', 'show', self.SID, '--project', 'alexeygrigorev/agent-hub'], request)
+        self.assertEqual(calls[-2:], [('GET', self.SID_PATH + self.P, None),
+                                      ('GET', self.SID_PATH + '/occurrences' + self.P + '&limit=20', None)])
+        shown = json.loads(out)
+        self.assertEqual(shown['schedule']['id'], self.SID)
+        self.assertEqual(shown['occurrences'][0]['id'], 'o1')
 
-        out, err = self._run(['schedule', 'list'], request)
-        self.assertIn('2026-10-31T11:00:00Z', out)
-        self.assertIn('paused', out)
+        out, err = self._run(['schedule', 'runs', self.SID, '--project', 'alexeygrigorev/agent-hub', '--limit', '10'], request)
+        self.assertEqual(calls[-1], ('GET', self.SID_PATH + '/occurrences' + self.P + '&limit=10', None))
+        self.assertIn('completed', out)
+        self.assertIn('scheduled:1', out)
+        self.assertIn('sess-1', out)
+
+    def test_delete_requires_yes_and_tick_is_refused_without_a_request(self):
+        calls = []
+        out, err, code = self._run_with_status(
+            ['schedule', 'delete', self.SID, '--project', 'p/q'], lambda *a, **k: calls.append(a))
+        self.assertEqual(code, 1)
+        self.assertIn('--yes', err)
+        out, err, code = self._run_with_status(
+            ['schedule', 'tick', self.SID, '--project', 'p/q'], lambda *a, **k: calls.append(a))
+        self.assertEqual(code, 1)
+        self.assertIn('not_supported_on_hub2; Hub2 has no manual tick', err)
+        self.assertEqual(calls, [])
 
     def test_http_errors_render_bounded_cli_diagnostics_without_tracebacks(self):
         from agent_hub_host import session_control
@@ -161,12 +212,28 @@ class ScheduleCliPayloads(unittest.TestCase):
                 def request(*_args, **_kwargs):
                     raise session_control.SessionHTTPError(status, code=code, message=secret_body)
 
-                out, err, exit_code = self._run_with_status(['schedule', 'show', 'daily-writer'], request)
+                out, err, exit_code = self._run_with_status(['schedule', 'show', self.SID, '--project', 'p/q'], request)
                 self.assertEqual(out, '')
                 self.assertEqual(exit_code, 1)
-                self.assertIn(f'HTTP {status} ({code})', err)
+                self.assertEqual(err.strip(), f'schedule operation failed: HTTP {status} ({code})')
                 self.assertNotIn(secret_body, err)
                 self.assertNotIn('Traceback', err)
+
+    def test_known_server_codes_carry_an_actionable_hint(self):
+        from agent_hub_host import session_control
+
+        for status, code, needle in ((400, 'project_required', '--project <owner/name>'),
+                                     (404, 'project_not_found_or_forbidden', 'hub repos show'),
+                                     (400, 'invalid_schedule', '--intake-id'),
+                                     (404, 'schedule_not_found', 'hub schedule list --project')):
+            with self.subTest(code=code):
+                def request(*_args, **_kwargs):
+                    raise session_control.SessionHTTPError(status, code=code, message='x')
+
+                out, err, exit_code = self._run_with_status(['schedule', 'list', '--project', 'p/q'], request)
+                self.assertEqual(exit_code, 1)
+                self.assertIn(f'HTTP {status} ({code}); ', err)
+                self.assertIn(needle, err)
 
     def test_transport_error_does_not_echo_exception_details(self):
         from agent_hub_host import session_control
@@ -174,7 +241,7 @@ class ScheduleCliPayloads(unittest.TestCase):
         def request(*_args, **_kwargs):
             raise session_control.SessionTransportError('transport failed; credential=hidden')
 
-        out, err, exit_code = self._run_with_status(['schedule', 'show', 'daily-writer'], request)
+        out, err, exit_code = self._run_with_status(['schedule', 'show', self.SID, '--project', 'p/q'], request)
         self.assertEqual(out, '')
         self.assertEqual(exit_code, 1)
         self.assertEqual(err.strip(), 'schedule operation failed: Hub transport error')
@@ -185,14 +252,73 @@ class ScheduleCliPayloads(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             missing_path = os.path.join(tmp, 'missing-prompt.txt')
             out, err, exit_code = self._run_with_status(
-                ['schedule', 'create', '--name', 'writer', '--project', 'agent-hub',
-                 '--cron', '0 9 * * *', '--prompt-file', missing_path],
+                ['schedule', 'create', '--key', 'writer', '--project', 'agent-hub', '--intake-id', 'i',
+                 '--kind', 'prompt', '--cron', '0 9 * * *', '--prompt-file', missing_path],
                 lambda *_args, **_kwargs: self.fail('input validation must fail before making an HTTP request'))
 
         self.assertEqual(out, '')
         self.assertEqual(exit_code, 1)
         self.assertEqual(err.strip(), 'schedule operation failed: Prompt: file not found')
         self.assertNotIn('Traceback', err)
+
+
+class RetiredHub1Surfaces(unittest.TestCase):
+    """`hub schedules` and `hub loop` are Hub1-only; on Hub2 they must say so and name the replacement (ab5aa121)."""
+
+    def _cli(self, argv, env=None):
+        from agent_hub_host import cli, api
+        stdout, stderr = io.StringIO(), io.StringIO()
+        exit_code = 0
+        environ = {'HUB_ALLOW_LEGACY_ROUTES': '', 'HUB_SESSION_ID': ''}
+        environ.update(env or {})
+        with patch.object(sys, 'argv', ['hub'] + argv), patch.dict(os.environ, environ), \
+                patch.object(api, 'safe_http_json', side_effect=AssertionError('no HTTP request may be made')), \
+                redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                cli.main()
+            except SystemExit as exc:
+                exit_code = exc.code if isinstance(exc.code, int) else 1
+        return stdout.getvalue(), stderr.getvalue(), exit_code
+
+    def test_schedules_list_names_the_replacement_command(self):
+        out, err, code = self._cli(['schedules', 'list'])
+        self.assertEqual((out, code), ('', 1))
+        self.assertIn('not_supported_on_hub2', err)
+        self.assertIn('`hub schedule list --project <owner/name>`', err)
+        self.assertNotIn('this route exists only on the retired Hub1 server', err)
+        self.assertNotIn('Traceback', err)
+
+    def test_loop_and_sessions_ping_explain_hub2_has_no_pings(self):
+        native = '3a1068d2-c85c-454f-a083-8bcd9770558b'
+        for argv in (['loop', 'show'], ['loop', 'show', native], ['loop', 'clear'],
+                     ['loop', 'set', '--every', '15m', '--prompt', 'tick'],
+                     ['sessions', 'ping', 'show', native]):
+            with self.subTest(argv=argv):
+                out, err, code = self._cli(argv, {'HUB_SESSION_ID': native})
+                self.assertEqual((out, code), ('', 1))
+                self.assertIn('not_supported_on_hub2', err)
+                self.assertIn('`hub sessions wake <session>', err)
+                self.assertIn('hub schedule create', err)
+                self.assertNotIn('404', err)
+                self.assertNotIn('Traceback', err)
+
+    def test_help_marks_retired_commands(self):
+        out, err, code = self._cli(['--help'])
+        self.assertEqual(code, 0)
+        flat = ' '.join(out.split())
+        self.assertIn('Retired with Hub1 (not served by Hub2): use `hub schedule`', flat)
+        self.assertIn('Retired with Hub1 (Hub2 serves no recurring pings)', flat)
+
+    def test_other_session_routes_stay_allowed(self):
+        from agent_hub_host import session_control
+        with patch.dict(os.environ, {'HUB_ALLOW_LEGACY_ROUTES': ''}):
+            for path in ('/api/sessions/abc/wake', '/api/sessions/abc/wakes', '/api/sessions/ping',
+                         '/api/sessions/abc', '/api/schedules?project=p%2Fq'):
+                session_control.ensure_hub2_supported('GET', path)
+            with self.assertRaises(session_control.SessionInputError):
+                session_control.ensure_hub2_supported('GET', '/api/sessions/abc/pings')
+        with patch.dict(os.environ, {'HUB_ALLOW_LEGACY_ROUTES': '1'}):
+            session_control.ensure_hub2_supported('GET', '/api/sessions/abc/pings')
 
 
 if __name__ == '__main__':
