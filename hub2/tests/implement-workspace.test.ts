@@ -26,9 +26,19 @@ test('a retained intake worktree created under another enrolled checkout stays a
 
 test('checkoutWorkspace unwraps ephemeral intake worktrees to their parent checkout while keeping other bindings',()=>{
  const digest='c'.repeat(64);
+ const detached='detached-'+'1'.repeat(24);
  assert.equal(checkoutWorkspace({workspace:'repo-label'},{version:1,requested_workspace:'repo-label',resolved_workspace:'/work/repo/.local/hub-worktrees/'+digest}),'/work/repo');
  assert.equal(checkoutWorkspace({workspace:'repo-label'},{version:1,requested_workspace:'repo-label',resolved_workspace:'C:\\work\\repo\\.local\\hub-worktrees\\'+digest}),'C:\\work\\repo');
+ assert.equal(checkoutWorkspace({workspace:'repo-label'},{version:1,requested_workspace:'repo-label',resolved_workspace:'/work/repo/.local/hub-worktrees/'+detached}),'/work/repo');
+ assert.equal(checkoutWorkspace({workspace:'repo-label'},{version:1,requested_workspace:'repo-label',resolved_workspace:'C:\\work\\repo\\.local\\hub-worktrees\\'+detached}),'C:\\work\\repo');
+ // Legacy nested worktrees (intake worktree created inside a detached worktree) unwrap all the way to the parent checkout.
+ assert.equal(checkoutWorkspace({workspace:'repo-label'},{version:1,requested_workspace:'repo-label',resolved_workspace:`/work/repo/.local/hub-worktrees/${detached}/.local/hub-worktrees/${digest}`}),'/work/repo');
+ assert.equal(checkoutWorkspace({workspace:'repo-label'},{version:1,requested_workspace:'repo-label',resolved_workspace:`C:\\work\\repo\\.local\\hub-worktrees\\${detached}\\.local\\hub-worktrees\\${digest}`}),'C:\\work\\repo');
  assert.equal(checkoutWorkspace({workspace:'repo-label'},{version:1,requested_workspace:'repo-label',resolved_workspace:'/srv/accepted-worktree'}),'/srv/accepted-worktree');
+ // Absolute checkouts can bind directly to a detached worktree as well.
+ const detachedBinding={version:1,requested_workspace:'/work/repo',resolved_workspace:'/work/repo/.local/hub-worktrees/'+detached};
+ assert.deepEqual(mergeWorkspaceBinding('/work/repo',undefined,detachedBinding),detachedBinding);
+ assert.equal(checkoutWorkspace({workspace:'/work/repo'},detachedBinding),'/work/repo');
 });
 
 test('forward-slash Windows requested paths bind cleanly to backslash resolved paths and worktrees',()=>{

@@ -26,6 +26,7 @@ function fixture(routes=candidates){
   let control:ControlDO,sql:NodeSqlStorage,project:ProjectDO;
   const reservations:any[]=[],mail:any[]=[];
   let capDenials=0,mailFailures=0;
+  let preflightHandler:((workspace:string)=>{checked:boolean;ok?:boolean;reason?:string;detail?:string})|null=null;
   const unhealthyEngines:string[]=[];
   const namespace=(handle:(id:string,request:Request)=>Promise<Response>)=>({idFromName:(id:string)=>id,
     get:(id:string)=>({fetch:(input:string|Request,init?:RequestInit)=>handle(id,input instanceof Request?input:new Request(input,init))})});
@@ -42,6 +43,9 @@ function fixture(routes=candidates){
       if(path==='/_internal/routing')return Response.json({machine_id:id,connected:true,engines:['codex','claude','go'],capabilities:['headless','interactive'],
         unhealthy_engines:unhealthyEngines.map(engine=>({engine,reason:'native_exit_127',until:Date.now()+1800000}))});
       const body=await r.json() as any;
+      if(path==='/_internal/workspace-preflight'){
+        return Response.json(preflightHandler?preflightHandler(String(body.workspace??'')):{checked:false});
+      }
       if(path==='/_internal/reserve'){
         assert(new TextEncoder().encode(JSON.stringify(body.launch)).length<=12_000,'Machine launch limit');
         reservations.push(body);return Response.json({state:'staged',epoch:body.attempt+1});}
@@ -64,6 +68,7 @@ function fixture(routes=candidates){
   const db=()=>(project as any).db;
   return {call,reservations,mail,db,get project(){return project;},
     denyCapacity(n:number){capDenials=n;},failMail(n:number){mailFailures=n;},
+    setPreflight(fn:((workspace:string)=>{checked:boolean;ok?:boolean;reason?:string;detail?:string})|null){preflightHandler=fn;},
     failEngine(engine:string){unhealthyEngines.push(engine);},
     reopen(){sql.close();open();},close(){sql.close();controlSql.close();rmSync(directory,{recursive:true});}};
 }
@@ -2197,5 +2202,78 @@ test('1b3372a2: a persistent 401 escalates after bounded credential relaunches w
     assert.doesNotMatch(view.task.current_state,/native_exit_1/);
     await f.project.alarm();
     assert.equal(sagas(f,id).length,1+MAX_CREDENTIAL_RELAUNCHES);
+  }finally{f.close();}
+});
+
+test('fe80bce2: recovery and verification unwrap deleted detached and nested worktrees to the parent checkout',async()=>{
+  const f=fixture();
+  try{
+    const checkout='/home/alexey/git/dtc-d12b-package';
+    const detached=`${checkout}/.local/hub-worktrees/detached-4bc45c082b66306d3d84384d`;
+    const nested=`${detached}/.local/hub-worktrees/4bd9179b184231710c2635c59d30e4214756940ea1efc4ddc90e5d28cf07336e`;
+    // Simulate disk hygiene having removed both detached and nested worktrees; only the parent checkout exists.
+    f.setPreflight(workspace=>workspace===checkout
+      ?{checked:true,ok:true}
+      :{checked:true,ok:false,reason:'workspace_unavailable',detail:'path does not exist; Hub will not create it'});
+
+    // 1. Recovery continuation from a detached worktree unwraps to checkout and preserves intake_worktree='detached'.
+    const recId=await createIntake(f,'fe80bce2-recovery');
+    assert.equal((await start(f,recId,'first',{workspace:checkout,intake_worktree:'detached'})).status,201);
+    const recSaga=activeSaga(f,recId);
+    f.db().run('UPDATE dispatch_sagas SET routing_json=? WHERE operation_id=?',
+      JSON.stringify({...JSON.parse(recSaga.routing_json),workspace_binding:{version:1,requested_workspace:checkout,resolved_workspace:detached}}),
+      recSaga.operation_id);
+    const recBinding=await run(f,recId);
+    await finish(f,recBinding,1);
+    await f.project.alarm();
+    assert.equal(sagas(f,recId).length,2,'recovery starts instead of failing with workspace_unavailable');
+    const recNextLaunch=JSON.parse(activeSaga(f,recId).launch_spec_json);
+    assert.equal(recNextLaunch.workspace,checkout);
+    assert.equal(recNextLaunch.intake_worktree,'detached');
+
+    // 2. Verification from a legacy nested worktree unwraps all the way to the parent checkout and runs.
+    const verId=await createIntake(f,'fe80bce2-verify');
+    assert.equal((await start(f,verId,'first',{workspace:checkout})).status,201);
+    const verSaga=activeSaga(f,verId);
+    f.db().run('UPDATE dispatch_sagas SET routing_json=? WHERE operation_id=?',
+      JSON.stringify({...JSON.parse(verSaga.routing_json),workspace_binding:{version:1,requested_workspace:checkout,resolved_workspace:nested}}),
+      verSaga.operation_id);
+    const verBinding=await run(f,verId);
+    await claim(f,verId,verBinding.session_id);
+    await finishClaimed(f,verId,verBinding,0);
+    assert.equal(sagas(f,verId).length,2,'verification starts instead of failing with workspace_unavailable');
+    const verLaunch=JSON.parse(activeSaga(f,verId).launch_spec_json);
+    assert.equal(verLaunch.workspace,checkout);
+    assert.equal(verLaunch.purpose,'review');
+  }finally{f.close();}
+});
+
+test('fe80bce2 AC2: when workspace preflight truly fails, failure summary names the concrete reason',async()=>{
+  const f=fixture();
+  try{
+    const checkout='/home/alexey/git/missing-checkout';
+    // Allow initial start, then simulate the checkout disappearing before recovery/verification.
+    let rejectPreflight=false;
+    f.setPreflight(()=>rejectPreflight
+      ?{checked:true,ok:false,reason:'workspace_unavailable',detail:'path does not exist; Hub will not create it'}
+      :{checked:true,ok:true});
+
+    const id=await createIntake(f,'fe80bce2-concrete-reason');
+    assert.equal((await start(f,id,'first',{workspace:checkout})).status,201);
+    const binding=await run(f,id);
+    await claim(f,id,binding.session_id);
+    rejectPreflight=true;
+    await finish(f,binding,0);
+    await f.project.alarm();
+
+    const view=await json(await f.call('/api/intakes/'+id));
+    assert.match(view.task.current_state,/verification_start_failed: workspace_unavailable/);
+    assert.match(view.task.current_state,/Cause: workspace preflight refused: path does not exist; Hub will not create it/);
+    const alert=events(f,id).find(e=>e.kind==='developer_alert_raised'&&e.body.kind==='verification_start_failed');
+    assert(alert);
+    assert.equal(alert.body.cause,'workspace preflight refused: path does not exist; Hub will not create it');
+    const refused=events(f,id).find(e=>e.kind==='task_verification_start_refused');
+    assert(refused);
+    assert.equal(refused.body.detail,'workspace preflight refused: path does not exist; Hub will not create it');
   }finally{f.close();}
 });

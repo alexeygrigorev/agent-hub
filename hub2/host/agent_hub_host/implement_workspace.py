@@ -28,6 +28,20 @@ _LOCK_FILE = 'hub-implement-workspace.lock'
 _HUB_SESSION_LOCK_RE = re.compile(
     r'^hub-session ([0-9a-fA-F-]{8,64}) intake ([A-Za-z0-9][A-Za-z0-9._:-]{0,127}|none)$'
 )
+_HUB_WORKTREE_NAME_RE = re.compile(r'^(?:[0-9a-f]{64}|detached-[0-9a-f]{24})$')
+
+
+def unwrap_hub_worktree_path(path):
+    """Strip one or more trailing `.local/hub-worktrees/<worktree>` layers."""
+    current = Path(path)
+    while (len(current.parts) >= 4
+           and current.parts[-3:-1] == ('.local', 'hub-worktrees')
+           and _HUB_WORKTREE_NAME_RE.fullmatch(current.name)):
+        parent = current.parents[2]
+        if parent == current:
+            break
+        current = parent
+    return current
 # Version 2 records are only ever published once ownership is complete
 # (phase "owned"); earlier pre-creation records are rejected fail-closed.
 _RECORD_VERSION = 2
@@ -661,6 +675,7 @@ def _prepare_detached_worktree(root, launch_key):
 
     Never returns `root` itself or any worktree this launch did not create.
     """
+    root = unwrap_hub_worktree_path(root).resolve(strict=True)
     if _is_plain_directory(root):
         raise ValueError('detached_worktree_requires_git_repository')
     digest = hashlib.sha256(str(launch_key).encode()).hexdigest()[:24]
@@ -721,6 +736,9 @@ def prepare_workspace(workspace, purpose, intake_id, project_id, *, session_is_d
             _ensure_unlocked_worktree(root, root, session_is_dead)
             _ensure_legacy_worktree_record(root, digest, identity, ref)
             return root
+        # Never nest `.local/hub-worktrees` inside another Hub worktree
+        # (for example a detached worktree from an earlier attempt).
+        root = unwrap_hub_worktree_path(root).resolve(strict=True)
         directory = root / '.local' / 'hub-worktrees'
         if not directory.resolve().is_relative_to(root):
             raise ValueError(f'implement_worktree_path_untrusted worktree={directory}')

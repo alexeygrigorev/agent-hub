@@ -14,6 +14,26 @@ import { actorFrom, bodyObject, boundedString, error, forbiddenScope, hasScope, 
 import { advanceDispatch } from './dispatch';
 import { pickCommittedModelRoute, type PickedRoute, type PickDiagnostics } from './model-picker';
 const START_REASON_REFUSAL='Deep tier and high or max effort need a reason. The default is to fix the cause, not to restart on a heavier route. Repeat with --reason "<why>"; the reason is stored on the session and shown in hub sessions show.';
+const WORKSPACE_PREFLIGHT_REASONS = new Set(['workspace_unavailable', 'workspace_outside_allowlist', 'invalid_workspace']);
+const START_FAILURE_FALLBACK_CAUSE: Readonly<Record<string, string>> = {
+  workspace_unavailable: 'workspace preflight refused: path does not exist; Hub will not create it',
+  workspace_outside_allowlist: 'workspace preflight refused: workspace is outside enrolled roots',
+  invalid_workspace: 'workspace preflight refused: invalid workspace path',
+  repository_workspace_unavailable: 'no connected host has an enrolled checkout for this repository',
+  disk_floor_exceeded: 'host disk free space is below the configured floor',
+  host_disk_low: 'host disk free space is below the configured floor',
+  insufficient_disk: 'host disk free space is below the configured floor',
+};
+function startFailureCause(reason: string | undefined, detail: string | undefined): string | undefined {
+  const cleanDetail = typeof detail === 'string' && detail.trim() ? detail.trim() : undefined;
+  if (cleanDetail) {
+    if (reason && WORKSPACE_PREFLIGHT_REASONS.has(reason) && !cleanDetail.toLowerCase().includes('preflight')) {
+      return `workspace preflight refused: ${cleanDetail}`;
+    }
+    return cleanDetail;
+  }
+  return reason ? START_FAILURE_FALLBACK_CAUSE[reason] : undefined;
+}
 import {buildStartPickerEvidence, normalizeStartPickerEvidence} from './start-picker-evidence';
 import { isOrchestratorLaunch, sessionPurpose } from './session-purpose';
 import {inheritedModelConstraints,normalizeModelConstraint,remoteAncestors,type InheritedModelConstraint,type Parent as ConstraintAncestor} from './intake-model-constraints';
@@ -2492,15 +2512,16 @@ export class ProjectDO {
       ...(action.round?{verification_round:action.round}:{})};
     body.machine_id=origin.machine_id;
     const actor:Actor={id:VERIFICATION_ACTOR,kind:'agent',resource_id:intake.project,scopes:['session:start','intake:read','project:'+intake.project]};
-    let outcome:{state:'started'|'retry'|'refused';reason?:string;session_id?:string};
+    let outcome:{state:'started'|'retry'|'refused';reason?:string;detail?:string;session_id?:string};
     try{
       const response=await this.startIntake(new Request('https://project.internal/api/intakes/'+encodeURIComponent(intake.id)+'/start',{
         method:'POST',headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify(body)}),intake.id);
       const result=await response.json().catch(()=>({})) as JsonRecord;
+      const detail=typeof result.detail==='string'&&result.detail.trim()?result.detail.trim():undefined;
       if(response.ok)outcome={state:'started',session_id:String((result.session as JsonRecord|undefined)?.id??verifierSessionId)};
-      else outcome={state:response.status>=500||response.status===429?'retry':'refused',reason:String(result.error??response.status)};
+      else outcome={state:response.status>=500||response.status===429?'retry':'refused',reason:String(result.error??response.status),...(detail?{detail}:{})};
     }catch(caught){outcome=caught instanceof HttpError
-      ?{state:caught.status>=500||caught.status===429?'retry':'refused',reason:caught.code}
+      ?{state:caught.status>=500||caught.status===429?'retry':'refused',reason:caught.code,...(caught.detail?{detail:caught.detail}:{})}
       :{state:'retry',reason:'verification_start_uncertain'};}
     if(outcome.state==='started'){
       this.transaction(()=>this.appendEvent(intake.id,key,VERIFICATION_ACTOR,'task_verification_started',
@@ -2509,15 +2530,16 @@ export class ProjectDO {
       return;
     }
     const tries=action.tries+1,exhausted=outcome.state==='refused'||tries>=MAX_VERIFICATION_START_TRIES;
+    const cause=startFailureCause(outcome.reason??'verification_start_failed',outcome.detail);
     this.saveCompletion(intake,next=>{
       const verification=next.verification;if(!verification)return;
-      verification.tries=tries;verification.last_reason=outcome.reason??'verification_start_failed';
+      verification.tries=tries;verification.last_reason=outcome.reason??'verification_start_failed';verification.last_detail=cause??null;
       if(exhausted){
         verification.state='escalated';verification.next_action_at=null;
         next.delivery={state:'pending',key:'terminal:'+record.session_id,tries:0,next_action_at:Date.now()};
-        this.raiseDeveloperAlert(intake.id,record.session_id,'verification_start_failed',verification.last_reason,record.depth,Date.now());
+        this.raiseDeveloperAlert(intake.id,record.session_id,'verification_start_failed',verification.last_reason,record.depth,Date.now(),cause?{cause}:undefined);
       }else verification.next_action_at=Date.now()+retryDelay(tries);
-    },exhausted?{key:key+':refused',kind:'task_verification_start_refused',body:{session_id:record.session_id,attempt,reason:outcome.reason??null,tries}}:undefined);
+    },exhausted?{key:key+':refused',kind:'task_verification_start_refused',body:{session_id:record.session_id,attempt,reason:outcome.reason??null,...(cause?{detail:cause}:{}),tries}}:undefined);
   }
 
   /** Loud, durable alert to the Hub developer (never the requester's channels)
@@ -2660,7 +2682,7 @@ export class ProjectDO {
     const fixingVerification=record.verification?.state==='failed';
     const saga=fixingVerification?this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE session_id=? AND intake_id=?',record.verification!.original_session_id,intake.id):previousSaga;
     const launch=saga?this.parse(saga.launch_spec_json) as JsonRecord:undefined;
-    let outcome:{state:'started'|'superseded'|'retry'|'refused';reason?:string;session_id?:string};
+    let outcome:{state:'started'|'superseded'|'retry'|'refused';reason?:string;detail?:string;session_id?:string};
     if(!previousSaga||!saga||!launch||intake.session_id!==record.session_id)outcome={state:'superseded',reason:'attempt_replaced'};
     else{
       const route=this.parse(saga.routing_json) as JsonRecord|null;
@@ -2700,6 +2722,7 @@ export class ProjectDO {
         interactive:launch.interactive===true,with_goal:launch.with_goal===true,
         ...(launch.orchestrator===true?{orchestrator:true}:{}),
         purpose:launch.purpose??'implement',override_reason:credentialRelaunch?CREDENTIAL_RELAUNCH_OVERRIDE:mustSwitch?'hub_deadline_silent_failover':'hub_completion_continuation',continuation_of:record.session_id,
+        ...(launch.intake_worktree==='detached'?{intake_worktree:'detached'}:{}),
         ...(launch.managed_credential_label!==undefined?{managed_credential_label:launch.managed_credential_label}:{}),
         ...(Array.isArray(route?.required_capabilities)?{required_capabilities:route!.required_capabilities}:{}),
         // A session killed at its deadline gets a fresh full deadline on the
@@ -2719,11 +2742,12 @@ export class ProjectDO {
         const response=await this.startIntake(new Request('https://project.internal/api/intakes/'+encodeURIComponent(intake.id)+'/start',{method:'POST',
           headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify(body)}),intake.id);
         const result=await response.json().catch(()=>({})) as JsonRecord;
+        const detail=typeof result.detail==='string'&&result.detail.trim()?result.detail.trim():undefined;
         if(response.ok)outcome={state:'started',session_id:String((result.session as JsonRecord|undefined)?.id??'')};
         else if(result.error==='intake_already_assigned')outcome={state:'superseded',reason:'intake_already_assigned'};
-        else outcome={state:response.status>=500||response.status===429?'retry':'refused',reason:String(result.error??response.status)};
+        else outcome={state:response.status>=500||response.status===429?'retry':'refused',reason:String(result.error??response.status),...(detail?{detail}:{})};
       }catch(caught){outcome=caught instanceof HttpError
-        ?{state:caught.status>=500||caught.status===429?'retry':'refused',reason:caught.code}
+        ?{state:caught.status>=500||caught.status===429?'retry':'refused',reason:caught.code,...(caught.detail?{detail:caught.detail}:{})}
         :{state:'retry',reason:'continuation_start_uncertain'};}
     }
     if(outcome.state==='started'){
@@ -2738,13 +2762,14 @@ export class ProjectDO {
         {key:action.key+':superseded',kind:'task_continuation_superseded',body:{session_id:record.session_id,reason:outcome.reason??null}});
       return;
     }
+    const cause=startFailureCause(outcome.reason??record.reason,outcome.detail);
     this.saveCompletion(intake,next=>{
-      next.continuation={...action,tries,state:exhausted?'refused':'pending',next_action_at:exhausted?null:Date.now()+retryDelay(tries),last_reason:outcome.reason};
+      next.continuation={...action,tries,state:exhausted?'refused':'pending',next_action_at:exhausted?null:Date.now()+retryDelay(tries),last_reason:outcome.reason,last_detail:cause??null};
       if(exhausted){
         next.delivery={state:'pending',key:'terminal:'+(saga?.operation_id??record.session_id),tries:0,next_action_at:Date.now()};
-        this.raiseDeveloperAlert(intake.id,record.session_id,'recovery_start_refused',outcome.reason??record.reason,record.depth,Date.now());
+        this.raiseDeveloperAlert(intake.id,record.session_id,'recovery_start_refused',outcome.reason??record.reason,record.depth,Date.now(),cause?{cause}:undefined);
       }
-    },exhausted?{key:action.key+':refused',kind:'task_continuation_refused',body:{session_id:record.session_id,reason:outcome.reason??null,tries}}:undefined);
+    },exhausted?{key:action.key+':refused',kind:'task_continuation_refused',body:{session_id:record.session_id,reason:outcome.reason??null,...(cause?{detail:cause}:{}),tries}}:undefined);
   }
 
   private async deliverOutcome(intake:IntakeRow,record:CompletionRecord):Promise<void>{
@@ -2951,6 +2976,7 @@ export class ProjectDO {
       interactive:launch.interactive===true,with_goal:launch.with_goal===true,
       ...(launch.orchestrator===true?{orchestrator:true}:{}),
       purpose:launch.purpose??'implement',override_reason:'hub_failed_intake_retry',
+      ...(launch.intake_worktree==='detached'?{intake_worktree:'detached'}:{}),
       ...(Array.isArray(route.required_capabilities)?{required_capabilities:route.required_capabilities}:{}),
       ...(routeFallback?{exclude_policy_ids:[String(route.policy_id)]}:{}),
       ...(shell?{exclude_machine_ids:[row.saga_machine_id]}:{}),
@@ -2965,16 +2991,17 @@ export class ProjectDO {
       this.continuationSnapshot(intake,Number(fixed.snapshot_seq)),budget);
     const actor:Actor={id:RETRY_ACTOR,kind:'agent',resource_id:row.project,
       scopes:['session:start','intake:read','project:'+row.project,...(shell||launch.managed_credential_label!==undefined?['operator:admin']:[])]};
-    let outcome:{state:'started'|'superseded'|'retry'|'refused';reason?:string;session_id?:string};
+    let outcome:{state:'started'|'superseded'|'retry'|'refused';reason?:string;detail?:string;session_id?:string};
     try{
       const response=await this.startIntake(new Request('https://project.internal/api/intakes/'+encodeURIComponent(row.id)+'/start',{
         method:'POST',headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify(body)}),row.id);
       const result=await response.json().catch(()=>({})) as JsonRecord;
+      const detail=typeof result.detail==='string'&&result.detail.trim()?result.detail.trim():undefined;
       if(response.ok)outcome={state:'started',session_id:String((result.session as JsonRecord|undefined)?.id??'')};
       else if(result.error==='intake_already_assigned')outcome={state:'superseded',reason:'intake_already_assigned'};
-      else outcome={state:response.status>=500||response.status===429?'retry':'refused',reason:String(result.error??response.status)};
+      else outcome={state:response.status>=500||response.status===429?'retry':'refused',reason:String(result.error??response.status),...(detail?{detail}:{})};
     }catch(caught){outcome=caught instanceof HttpError
-      ?{state:caught.status>=500||caught.status===429?'retry':'refused',reason:caught.code}
+      ?{state:caught.status>=500||caught.status===429?'retry':'refused',reason:caught.code,...(caught.detail?{detail:caught.detail}:{})}
       :{state:'retry',reason:'retry_start_uncertain'};}
     if(outcome.state==='started'){
       this.transaction(()=>this.appendEvent(row.id,`retry:${row.saga_operation_id}:${attempt}`,RETRY_ACTOR,'task_retry_started',
@@ -2999,10 +3026,11 @@ export class ProjectDO {
       this.db.run("UPDATE intakes SET final_evidence_json=json_set(COALESCE(final_evidence_json,'{}'),'$.auto_retry',json(?)),updated_at=? WHERE id=?",
         JSON.stringify(next),Date.now(),row.id);
       if(terminal){
+        const cause=startFailureCause(outcome.reason??terminalReason,outcome.detail)??(outcome.reason??terminalReason);
         this.appendEvent(row.id,'retry-terminal:'+sagaSession,RETRY_ACTOR,'task_retry_terminal',
-          {session_id:sagaSession,state:'terminal',reason:terminalReason,last_reason:outcome.reason??null,tries},Date.now());
+          {session_id:sagaSession,state:'terminal',reason:terminalReason,last_reason:outcome.reason??null,...(cause!==(outcome.reason??terminalReason)?{detail:cause}:{}),tries},Date.now());
         this.raiseDeveloperAlert(row.id,sagaSession,outcome.state==='refused'?'retry_start_refused':'retry_start_failed',
-          outcome.reason??terminalReason,this.retryDepth(row.id),Date.now(),{cause:outcome.reason??terminalReason},row.id);
+          outcome.reason??terminalReason,this.retryDepth(row.id),Date.now(),{cause},row.id);
       }
     });
   }

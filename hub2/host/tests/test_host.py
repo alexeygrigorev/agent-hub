@@ -1842,6 +1842,15 @@ class HostTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "workspace_unavailable"):
             self.bridge.validate_launch(offer)
 
+        # Missing detached worktree and legacy nested worktree unwrap to the parent checkout.
+        detached = checkout / ".local" / "hub-worktrees" / ("detached-" + "a" * 24)
+        offer["launch"]["workspace"] = str(detached)
+        self.assertEqual(self.bridge.validate_launch(offer)["workspace"], str(checkout.resolve()))
+
+        nested = detached / ".local" / "hub-worktrees" / digest
+        offer["launch"]["workspace"] = str(nested)
+        self.assertEqual(self.bridge.validate_launch(offer)["workspace"], str(checkout.resolve()))
+
     def test_is_session_dead_checks_journal_and_api(self):
         with self.journal.db:
             self.journal.db.execute(

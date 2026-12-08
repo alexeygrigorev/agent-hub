@@ -120,7 +120,7 @@ const LAUNCH_MARGIN = 300;
 export type CompletionClaim = { summary: string; met: number };
 export type CompletionAction = {
   state: 'pending' | 'started' | 'superseded' | 'refused' | 'delivered' | 'failed' | 'skipped';
-  key: string; tries: number; next_action_at: number | null; last_reason?: string | null;
+  key: string; tries: number; next_action_at: number | null; last_reason?: string | null; last_detail?: string | null;
   session_id?: string; message_id?: string; recipient?: string;
   /** Newest intake event when Hub first acted on this continuation; every
    * retry renders the same snapshot from the append-only journal. */
@@ -140,6 +140,7 @@ export type VerificationAction = {
   merge_gate_only?: boolean;
   excluded_policy_ids: string[];
   last_reason?: string | null;
+  last_detail?: string | null;
   /** Operator re-evaluation round: verifier keys (and so session ids) never
    * collide with an earlier verification of the same original session. */
   round?: string;
@@ -565,7 +566,7 @@ export function deliveryBody(input: {
       input.blocker && HARD_BLOCKERS.includes(input.blocker.cause)
         ? `Hub does not restart a session into a ${input.blocker.cause} blocker; the Hub developer was alerted.`
         : input.continuation?.state === 'refused'
-        ? `Hub could not start a continuation (${input.continuation.last_reason ?? 'refused'}).`
+        ? `Hub could not start a continuation (${input.continuation.last_reason ?? 'refused'}${input.continuation.last_detail ? `: ${input.continuation.last_detail}` : ''}).`
         : input.depth >= continuationLimit(input.reason)
           ? `Hub already continued it ${input.depth} times automatically; it needs a decision.`
           : 'Hub does not continue this exit automatically.',

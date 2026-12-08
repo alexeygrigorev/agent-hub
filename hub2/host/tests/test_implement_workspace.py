@@ -190,7 +190,12 @@ class ImplementWorkspaceTests(unittest.TestCase):
         other = prepare_workspace(wt, 'implement', 'intake-detached', 'org/repo',
                                   intake_worktree='detached', launch_key='session-b')
         self.assertNotIn(other, {wt, self.shared.resolve()})
+        self.assertEqual(other.parent, self.shared.resolve() / '.local' / 'hub-worktrees')
         self.assertEqual(self.git(other, 'rev-parse', 'HEAD'), expected)
+        # Non-detached implement from a detached worktree also unwraps to the parent checkout (never nests).
+        named = prepare_workspace(wt, 'implement', 'intake-detached', 'org/repo')
+        self.assertEqual(named.parent, self.shared.resolve() / '.local' / 'hub-worktrees')
+        self.assertFalse((wt / '.local' / 'hub-worktrees').exists())
 
     def test_exact_cwd_runs_in_that_directory_without_nested_worktree(self):
         wt = prepare_workspace(self.shared, 'implement', 'intake-cwd', 'org/repo', exact_cwd=True)

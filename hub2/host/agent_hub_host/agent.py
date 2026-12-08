@@ -17,7 +17,7 @@ from pathlib import Path
 
 from .client import ApiError, private_file, save_config
 from . import native_launch, launch_reaper, credential_delivery, github_auth, resource_admission, exiting_reaper
-from .implement_workspace import prepare_workspace, _identity_and_ref
+from .implement_workspace import prepare_workspace, _identity_and_ref, unwrap_hub_worktree_path
 from .advertisement import Advertisement, INVENTORY_OVERFLOW_TAG
 from .repository_identity import QUALIFIED_WORKSPACE, REPOSITORY_IDENTITY_CAPABILITY
 from .repository_clone import REPOSITORY_CLONE_CAPABILITY, clone_repository
@@ -699,18 +699,22 @@ class Bridge:
                 or not isinstance(project_id, str)):
             return None
         candidate = Path(value)
-        if (not (candidate.is_absolute() or re.match(r"^[A-Za-z]:[\\/]", value))
-                or len(candidate.parts) < 4
-                or candidate.parts[-3:-1] != (".local", "hub-worktrees")
-                or not re.fullmatch(r"[0-9a-f]{64}", candidate.name)):
+        if not (candidate.is_absolute() or re.match(r"^[A-Za-z]:[\\/]", value)):
+            return None
+        unwrapped = unwrap_hub_worktree_path(candidate)
+        if unwrapped == candidate:
             return None
         try:
             _, expected_digest, _ = _identity_and_ref(intake_id, project_id)
-            parent = candidate.parents[2].resolve(strict=True)
+            parent = unwrapped.resolve(strict=True)
         except (OSError, ValueError):
             return None
-        if (candidate.name == expected_digest
-                and parent.is_dir()
+        # Keep the digest check for named intake worktrees so a foreign
+        # 64-hex worktree path cannot be redirected; detached worktrees carry
+        # per-launch hashes rather than the intake digest.
+        if re.fullmatch(r"[0-9a-f]{64}", candidate.name) and candidate.name != expected_digest:
+            return None
+        if (parent.is_dir()
                 and any(parent.is_relative_to(root) for root in self.roots)):
             return parent
         return None
