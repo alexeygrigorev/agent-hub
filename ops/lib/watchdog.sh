@@ -3,7 +3,20 @@
 set -uo pipefail
 CTL="$(dirname "$(readlink -f "$0")")/session-ctl.sh"
 rc=0
-for role in orchestrator oncall; do "$CTL" "$role" check || rc=1; done
+# OPS_WATCHDOG_ROLES (space-separated subset of "orchestrator oncall") lets a
+# host stop watching a role its owner has retired, e.g. orchestrator-main after
+# the Hub driver took over (ops/orchestrator/README.md). Unset or empty keeps
+# both roles; an unknown name fails the run instead of silently watching less.
+roles="${OPS_WATCHDOG_ROLES:-orchestrator oncall}"
+for role in $roles; do
+  case "$role" in
+    orchestrator|oncall) "$CTL" "$role" check || rc=1 ;;
+    *) echo "[$(date -u +%FT%TZ)] watchdog: unknown role '$role' in OPS_WATCHDOG_ROLES" >&2; rc=1 ;;
+  esac
+done
+for role in orchestrator oncall; do
+  case " $roles " in *" $role "*) ;; *) echo "[$(date -u +%FT%TZ)] watchdog: $role not checked (OPS_WATCHDOG_ROLES=$roles)" ;; esac
+done
 
 # Incident 504d662b AC3: ~/.local/bin vanished once and nothing noticed for
 # minutes. Run AFTER the session checks with bounded timeouts so a slow NSS or
