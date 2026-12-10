@@ -576,9 +576,14 @@ class _ManifestServer:
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 outer.paths.append(self.path)
-                body = json.dumps({"built_from_commit": outer.commit}).encode() \
-                    if self.path == "/cli/manifest.json" else b"{}"
-                self.send_response(200 if self.path == "/cli/manifest.json" else 404)
+                if self.path == "/cli/manifest.json":
+                    status, payload = 200, {"built_from_commit": outer.commit}
+                elif self.path == "/api/webhooks":
+                    status, payload = 200, {"webhooks": []}
+                else:
+                    status, payload = 404, {}
+                body = json.dumps(payload).encode()
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -617,7 +622,7 @@ def test_real_cli_typed_hub2_refusals_and_fresh_versus_stale_build_hint(plain_op
 
         def run(manifest_commit):
             server = _ManifestServer(manifest_commit)
-            return cli_for(server).run("webhooks", "list"), server
+            return cli_for(server).run("schedules", "list"), server
 
         # Fresh: the deployed manifest names this very build -> no hint. The Hub1-only route is refused
         # on the client with the typed code, never as a raw 404 or traceback, and never leaves the process.
@@ -644,6 +649,12 @@ def test_real_cli_typed_hub2_refusals_and_fresh_versus_stale_build_hint(plain_op
         assert prompts.returncode != 0 and "not_supported_on_hub2; /api/prompts" in prompts.stdout + prompts.stderr
         assert "Traceback" not in prompts.stderr
         assert set(fresh_server.paths) == {"/cli/manifest.json"}, fresh_server.paths
+
+        # The restored family must reach its Hub2 management endpoint.
+        webhooks = cli_for(fresh_server).run("webhooks", "list", "--json")
+        assert webhooks.returncode == 0, webhooks.stderr
+        assert json.loads(webhooks.stdout) == {"webhooks": []}
+        assert fresh_server.paths.count("/api/webhooks") == 1, fresh_server.paths
     finally:
         for server in manifests:
             server.close()
