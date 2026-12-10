@@ -6,7 +6,9 @@ import {HUB2_FORWARD_BODY_LIMIT} from '../src/http';
 import worker from '../src/worker';
 const candidate={id:'sol',engine:'codex',model:'gpt-6.1-sol',effort:'medium',account_id:'codex',weight:1,capabilities:[],enabled:true};
 const hydrogenCandidate={id:'antigravity-hydrogen-medium',engine:'antigravity',model:'gemini-4-hydrogen-medium',effort:'medium',account_id:'gemini',weight:1,capabilities:[],enabled:true};
-const carbonCandidate={id:'antigravity-carbon-medium',engine:'antigravity',model:'gemini-4-carbon-medium',effort:'medium',account_id:'gemini',weight:1,capabilities:['think-only'],enabled:true};
+const carbonCandidate={id:'antigravity-carbon-medium',engine:'antigravity',model:'gemini-4-carbon-medium',effort:'medium',account_id:'gemini',weight:1,capabilities:[],enabled:true};
+const legacyThinkOnlyCarbon={...carbonCandidate,capabilities:['think-only']};
+const legacyArgonCandidate={id:'antigravity-argon-medium',engine:'antigravity',model:'gemini-pro-orchestrator-argon',effort:'medium',account_id:'gemini',weight:1,capabilities:[],enabled:true};
 function fixture(){
  const database=new DatabaseSync(':memory:');
  const state:any={storage:{async setAlarm(){},async deleteAlarm(){},sql:{exec(query:string,...args:any[]){
@@ -63,11 +65,10 @@ const protocol = 'model-policy-recovery-v1';
 const recovery = (action: string, expected_version: number, candidates: unknown[] = [candidate]) =>
   ({protocol, action, expected_version, candidates});
 
-test('public policy writes require the exact Carbon identity and think-only contract', async () => {
+test('public policy writes enforce the verified Carbon identity while keeping v28 think-only restorable', async () => {
   const f = fixture();
   try {
     const malformed = [
-      {...carbonCandidate, capabilities: []},
       {...carbonCandidate, id: 'generic-route', capabilities: []},
       {...carbonCandidate, id: 'generic-carbon-alias'},
       {...carbonCandidate, model: 'gemini-4-carbon-alias'},
@@ -87,6 +88,27 @@ test('public policy writes require the exact Carbon identity and think-only cont
     const accepted = await f.publicCall('PUT', {candidates: [carbonCandidate]});
     assert.equal(accepted.status, 200);
     assert.equal((await body(accepted)).version, 1);
+    const restoredThinkOnly = await f.publicCall('PUT', {candidates: [legacyThinkOnlyCarbon], expected_version: 1});
+    assert.equal(restoredThinkOnly.status, 200);
+    assert.equal((await body(restoredThinkOnly)).version, 2);
+  } finally { f.database.close(); }
+});
+
+test('removing Argon and promoting Carbon keeps the prior v28 policy restorable for deploy rollback', async () => {
+  const f = fixture();
+  try {
+    const priorV28 = [hydrogenCandidate, legacyArgonCandidate, legacyThinkOnlyCarbon];
+    const initial = await f.publicCall('PUT', {candidates: priorV28, expected_version: 0});
+    assert.equal(initial.status, 200);
+    const desired = [hydrogenCandidate, carbonCandidate];
+    const preflight = await f.publicCall('POST', recovery('validate_recovery', 1, desired));
+    assert.equal(preflight.status, 200, JSON.stringify(await body(preflight.clone())));
+    assert.equal((await body(preflight)).changed, true);
+    const applied = await f.publicCall('POST', recovery('apply_recoverable', 1, desired));
+    assert.equal(applied.status, 200);
+    assert.equal((await body(applied)).version, 2);
+    const restored = await f.publicCall('PUT', {candidates: priorV28, expected_version: 2});
+    assert.equal(restored.status, 200);
   } finally { f.database.close(); }
 });
 

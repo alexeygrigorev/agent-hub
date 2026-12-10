@@ -4,32 +4,28 @@ import { canonicalAccountLabel } from './quota';
 import { burnFactor, burnForecast, burnReleasesExplicitOnly, burnRules } from './burn';
 import { grokDemotion, netHeadroom, pacingFor, providerPreference, resetUrgency, routeScore, type ProviderPacing, type RouteScoreFactors } from './pacing';
 export { policy };
-const HEAVY_MODEL_IDS = new Set(['sol', 'astra', 'argon', 'argon-gemini']);
+const HEAVY_MODEL_IDS = new Set(['sol', 'astra', 'antigravity-carbon-medium']);
 const FORBIDDEN_HEAVY_EFFORTS = new Set(['high', 'max', 'xhigh']);
 // These are the heavy deep-model selectors. Some deep-tier models (for
 // example Sonnet) are intentionally also eligible in daily.
-const DEEP_MODEL_IDS = new Set(['argon', 'argon-gemini', 'astra']);
-const isGeminiArgonModelName = (value: unknown) =>
-  typeof value === 'string' && value.startsWith('gemini-4-argon-');
+const DEEP_MODEL_IDS = new Set(['antigravity-carbon-medium', 'astra']);
+const isGeminiCarbonModelName = (value: unknown) =>
+  typeof value === 'string' && value.startsWith('gemini-4-carbon-');
 
-function isNativeGeminiArgonModel(model: any): boolean {
+function isNativeGeminiHeavyModel(model: any): boolean {
   if (typeof model === 'string') {
-    // OpenCode Go's contributor route is a separate daily model even though
-    // its provider model name shares the Gemini Argon prefix.
-    return isGeminiArgonModelName(model) && model !== 'gemini-4-argon-contributor';
+    return isGeminiCarbonModelName(model);
   }
-  // The OpenCode Go `gemini-4-argon-contributor` entry is a separate daily
-  // model, not the native Antigravity/Gemini Argon route.
   if (model?.provider === 'go' || model?.engine === 'opencode') return false;
-  return isGeminiArgonModelName(model?.id) || isGeminiArgonModelName(model?.model);
+  return isGeminiCarbonModelName(model?.id) || isGeminiCarbonModelName(model?.model);
 }
 
 export function isHeavyModel(model: any): boolean {
   if (typeof model === 'string') {
     const configured = policy.models.find(m => m.model === model);
-    return HEAVY_MODEL_IDS.has(model) || isNativeGeminiArgonModel(model) || Boolean(configured && HEAVY_MODEL_IDS.has(configured.id));
+    return HEAVY_MODEL_IDS.has(model) || isNativeGeminiHeavyModel(model) || Boolean(configured && HEAVY_MODEL_IDS.has(configured.id));
   }
-  return HEAVY_MODEL_IDS.has(model?.id) || isNativeGeminiArgonModel(model);
+  return HEAVY_MODEL_IDS.has(model?.id) || isNativeGeminiHeavyModel(model);
 }
 
 export function heavyModelEffortAllowed(model: any, effort: unknown): boolean {
@@ -47,9 +43,9 @@ export function heavyModelEffortAllowed(model: any, effort: unknown): boolean {
 export function isDeepModel(model: any): boolean {
   if (typeof model === 'string') {
     const configured = policy.models.find(m => m.model === model);
-    return DEEP_MODEL_IDS.has(model) || isNativeGeminiArgonModel(model) || Boolean(configured && DEEP_MODEL_IDS.has(configured.id));
+    return DEEP_MODEL_IDS.has(model) || isNativeGeminiHeavyModel(model) || Boolean(configured && DEEP_MODEL_IDS.has(configured.id));
   }
-  return DEEP_MODEL_IDS.has(model?.id) || isNativeGeminiArgonModel(model);
+  return DEEP_MODEL_IDS.has(model?.id) || isNativeGeminiHeavyModel(model);
 }
 
 export function deepModelAllowedForTier(model: any, tier: unknown, explicitlyRequested: boolean): boolean {

@@ -24,18 +24,26 @@ const CLAUDE_PICKER_MODELS = new Set(['sonnet', 'opus']);
 const CARBON_POLICY_ID = 'antigravity-carbon-medium';
 const CARBON_MODEL_ID = 'gemini-4-carbon-medium';
 
+function isCarbonModel(model: string): boolean {
+  return /^gemini-\d+(?:\.\d+)*-carbon(?:-|$)/i.test(model);
+}
+
 function isCarbonRoute(candidate: Pick<ModelPolicyRoute, 'id' | 'model'>): boolean {
   return /carbon/i.test(`${candidate.id} ${candidate.model}`);
 }
 
-/** Gemini Argon: gemini-N-argon-* ids, and gemini-pro-orchestrator-argon, the id agy serves
- *  after gemini-4-argon-* left its catalog (intake 4b6f6d3f). */
+/** Retired Gemini Argon model IDs (kept in validator only so pre-removal policy
+ *  versions remain restorable during deploy rollback; excluded from every pick). */
 function isArgonModel(model: string): boolean {
   return /^gemini-\d+(?:\.\d+)*-argon(?:-|$)/i.test(model) || /^gemini-pro-orchestrator-argon$/i.test(model);
 }
 
+function isArgonRoute(candidate: Pick<ModelPolicyRoute, 'id' | 'model'>): boolean {
+  return isArgonModel(candidate.model) || /\bargon\b/i.test(candidate.id);
+}
+
 function requiresBoundedEffort(model: string): boolean {
-  return /^gpt-\d+(?:\.\d+)*-(?:sol|astra)$/i.test(model) || isArgonModel(model);
+  return /^gpt-\d+(?:\.\d+)*-(?:sol|astra)$/i.test(model) || isArgonModel(model) || isCarbonModel(model);
 }
 
 /** Return a stable error code for a candidate that violates operator policy. */
@@ -45,17 +53,18 @@ export function modelPolicyCandidateViolation(candidate: ModelPolicyRoute): stri
   const id = candidate.id.toLowerCase();
   const account = candidate.account_id.toLowerCase();
 
-  // Carbon must stay tied to the verified model identity. Policy capabilities
-  // are operator supplied metadata, so an omitted marker or alias must not
-  // turn Carbon into an ordinary automatic route.
+  // Carbon stays tied to its verified model identity. Capabilities may be empty
+  // (ordinary/deep Antigravity route) or ['think-only'] (prior v28 policy, kept
+  // writable so deploy recovery can prove rollback restorable).
+  const carbonCapabilitiesValid = !candidate.capabilities?.length
+    || (candidate.capabilities.length === 1 && candidate.capabilities[0] === 'think-only');
   if (isCarbonRoute(candidate) && (
     candidate.id !== CARBON_POLICY_ID
     || candidate.engine !== 'antigravity'
     || candidate.model !== CARBON_MODEL_ID
     || candidate.effort !== 'medium'
     || candidate.account_id !== 'gemini'
-    || candidate.capabilities?.length !== 1
-    || candidate.capabilities[0] !== 'think-only'
+    || !carbonCapabilitiesValid
   )) return 'carbon_policy_contract_invalid';
 
   if (FORBIDDEN_ZAI_ENGINES.has(engine) || FORBIDDEN_ZAI_ACCOUNTS.has(account)
@@ -95,14 +104,16 @@ export function isPickerExcludedZaiRoute(candidate: Pick<ModelPolicyRoute, 'engi
     || account === 'zai-central' && engine !== 'zcodex';
 }
 
-/** Runtime picker eligibility: valid policy data and not an excluded Z.ai route. */
+/** Runtime picker eligibility: valid policy data, not an excluded Z.ai route, and not retired Argon. */
 export function isModelPolicyCandidateAllowed(candidate: ModelPolicyRoute): boolean {
-  return modelPolicyCandidateViolation(candidate) === null && !isPickerExcludedZaiRoute(candidate);
+  return modelPolicyCandidateViolation(candidate) === null
+    && !isPickerExcludedZaiRoute(candidate)
+    && !isArgonRoute(candidate);
 }
 
-/** Carbon identity stays think-only even if policy metadata omits its marker. */
+/** Routes carrying the think-only capability stay restricted to pinned thinking sessions. */
 export function isThinkOnlyModel(candidate: Pick<ModelPolicyRoute, 'id' | 'model' | 'capabilities'>): boolean {
-  return isCarbonRoute(candidate) || candidate.capabilities?.includes('think-only') === true;
+  return candidate.capabilities?.includes('think-only') === true;
 }
 
 /** Hydrogen replaces Gemini Flash/Argon in ordinary automatic work, without changing other engines. */
@@ -137,17 +148,17 @@ export function matchesModelIntent(candidate: Pick<ModelPolicyRoute, 'id' | 'mod
 // The adjacent test checks the catalog projection; no runtime file/config read.
 const NON_LUNA_MODEL_NAMES = new Set([
   "antigravity-carbon-medium","antigravity-hydrogen-medium","antigravity-neon-high","antigravity-neon-low",
-  "antigravity-neon-medium","antigravity-neon-xhigh","antigravity-orchestrator-neon","argon","argon-gemini",
+  "antigravity-neon-medium","antigravity-neon-xhigh","antigravity-orchestrator-neon",
   "astra","beam-free","claude-fable-5-2","deepseek-flash",
-  "deepseek-v4-pro","fable","gemini-4-argon-contributor","gemini-4-argon-medium",
-  "gemini-4-carbon-medium","gemini-4-hydrogen-medium","gemini-4-neon-high","gemini-4-neon-low","gemini-4-neon-medium","gemini-4-neon-xhigh","gemini-pro-orchestrator-argon","gemini-pro-orchestrator-neon","glm-5-2","glm-5-3",
+  "deepseek-v4-pro","fable",
+  "gemini-4-carbon-medium","gemini-4-hydrogen-medium","gemini-4-neon-high","gemini-4-neon-low","gemini-4-neon-medium","gemini-4-neon-xhigh","gemini-pro-orchestrator-neon","glm-5-2","glm-5-3",
   "glm-5-3-flash","glm-5.3-flash","glm-5.4","glm-flash","glm-flash-zcodex",
   "gpt-6-astra","gpt-6.1-sol","gpt-6.2-astra","gpt-6.2-sol","grok","grok-4-7",
   "grok-4.6","hy3","hy4-preview","kimi-k2-7-code",
   "kimi-k3","longcat-2-0","mimo-v2-5","mimo-v2-5-pro",
   "mimo-v2-6-flash","mimo-v2-6-pro","minimax-m3","minimax-m3-1-flash",
   "muse","muse-spark-1-2-contributor","opencode-go/beam-free","opencode-go/deepseek-v4-pro",
-  "opencode-go/deepseek-v4.1-flash","opencode-go/gemini-4-argon-contributor","opencode-go/glm-5.2","opencode-go/glm-5.3",
+  "opencode-go/deepseek-v4.1-flash","opencode-go/glm-5.2","opencode-go/glm-5.3",
   "opencode-go/glm-5.3-flash","opencode-go/grok-4.7","opencode-go/hy3","opencode-go/hy4-preview",
   "opencode-go/kimi-k2.7-code","opencode-go/kimi-k3","opencode-go/longcat-2.0","opencode-go/mimo-v2.5",
   "opencode-go/mimo-v2.5-pro","opencode-go/mimo-v2.6-flash","opencode-go/mimo-v2.6-pro","opencode-go/minimax-m3",
@@ -178,7 +189,7 @@ export function isDeepWorkModel(candidate: Pick<ModelPolicyRoute, 'engine' | 'mo
 
 /** Strong models a deep/complex/serious tier is restricted to (docs/ROUTING.md deep tier). */
 export function isStrongModel(candidate: Pick<ModelPolicyRoute, 'engine' | 'model'>): boolean {
-  return isDeepWorkModel(candidate) || isArgonModel(candidate.model);
+  return isDeepWorkModel(candidate) || isCarbonModel(candidate.model);
 }
 
 export type ParsedModelGeneration = { family: string; version: number[] };
