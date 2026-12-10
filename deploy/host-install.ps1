@@ -65,6 +65,63 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments, [string]$Log) {
   } finally { $ErrorActionPreference = $previous }
 }
 
+function Get-TrustedSids {
+  # The principals windows_release.py trusts to write release code: the
+  # installing user, SYSTEM and Administrators (OWNER RIGHTS follows the owner).
+  return @([Security.Principal.WindowsIdentity]::GetCurrent().User,
+           (New-Object Security.Principal.SecurityIdentifier 'S-1-5-18'),
+           (New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
+}
+
+function Test-ProtectedDirectory([string]$Path) {
+  # The release code-trust contract for everything a directory hands down
+  # (intake 2699b8d7): a real directory with a trusted owner and a protected
+  # DACL that allows nobody else. Inherited grants from %LOCALAPPDATA% or the
+  # agent-hub2 root (for example a foreign local principal's write/delete)
+  # cannot reach files created inside it.
+  $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  if (-not $item -or -not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+  $trusted = Get-TrustedSids
+  $acl = Get-Acl -LiteralPath $Path
+  if (-not $acl.AreAccessRulesProtected) { return $false }
+  $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
+  if (-not ($trusted | Where-Object { $_.Equals($owner) })) { return $false }
+  $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+  if ($rules.Count -eq 0) { return $false }
+  foreach ($rule in $rules) {
+    if ($rule.IsInherited) { return $false }
+    if ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
+        -not ($trusted | Where-Object { $_.Equals($rule.IdentityReference) })) { return $false }
+  }
+  return $true
+}
+
+function New-ProtectedDirectory([string]$Path) {
+  # Creates a NEW installer-owned directory with its protected DACL in the same
+  # CreateDirectory call; never re-ACLs an existing object. Files the installer,
+  # venv and pip create inside inherit only these trusted full-control grants.
+  if (Test-Path -LiteralPath $Path) { throw "protected directory already exists: $Path" }
+  $trusted = Get-TrustedSids
+  $security = New-Object System.Security.AccessControl.DirectorySecurity
+  $security.SetAccessRuleProtection($true, $false)
+  $security.SetOwner($trusted[0])
+  $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+  foreach ($sid in $trusted) {
+    $security.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid,
+      [Security.AccessControl.FileSystemRights]::FullControl, $inherit,
+      [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow)))
+  }
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
+  if ($PSVersionTable.PSEdition -eq 'Core') {
+    [System.IO.FileSystemAclExtensions]::Create((New-Object System.IO.DirectoryInfo $Path), $security) | Out-Null
+  } else {
+    [System.IO.Directory]::CreateDirectory($Path, $security) | Out-Null
+  }
+  # CreateDirectory silently accepts a directory that appeared meanwhile:
+  # verify the object we will use, not the request.
+  if (-not (Test-ProtectedDirectory $Path)) { throw "protected directory verification failed: $Path" }
+}
+
 function Get-Verified([string]$Name, $Record, [string]$Directory) {
   $target = Join-Path $Directory $Name
   Invoke-WebRequest -UseBasicParsing -Uri ($Base + '/cli/' + $Name) -OutFile $target
@@ -196,8 +253,13 @@ function Retire-LegacyHost {
 
 Write-Step "Hub2 host install from $Base (mode=$(if ($env:HUB2_INSTALL_MODE) { $env:HUB2_INSTALL_MODE } else { 'install' }))"
 # Retain the exact HTTPS manifest bytes used for this installation, not a
-# reserialized object or a later mutable human-CLI manifest.
-$companionManifest = Join-Path $Root ('tmp\host-release-' + [guid]::NewGuid().ToString('N') + '.json')
+# reserialized object or a later mutable human-CLI manifest. The retained
+# manifest, hub.pyz and wheels live in a new protected staging directory: the
+# companion publisher refuses (code_writer) release inputs that inherit a
+# foreign write grant from the agent-hub2 root (intake 2699b8d7).
+$Staging = Join-Path $Root ('tmp\release-' + [guid]::NewGuid().ToString('N'))
+New-ProtectedDirectory $Staging
+$companionManifest = Join-Path $Staging 'host-release.json'
 Invoke-WebRequest -UseBasicParsing -Uri ($Base + '/cli/host-release.json') -OutFile $companionManifest
 if ((Get-Item -LiteralPath $companionManifest).Length -gt 131072) { throw 'release manifest exceeds bound' }
 $companionManifestSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $companionManifest).Hash.ToLowerInvariant()
@@ -208,8 +270,7 @@ if ($env:HUB2_EXPECTED_HOST_VERSION -and $env:HUB2_EXPECTED_HOST_VERSION -ne $ve
 $artifacts = $manifest.artifacts
 $wheelName = @($artifacts.PSObject.Properties.Name | Where-Object { $_ -match '^agent_hub_host_v2-2\.0\.0\+g[0-9a-f]{40}-py3-none-any\.whl$' })
 if ($wheelName.Count -ne 1 -or $wheelName[0] -notlike "*$version*") { throw 'release wheel missing' }
-$download = Join-Path $Root ('tmp\' + $version)
-New-Item -ItemType Directory -Force -Path $download | Out-Null
+$download = $Staging
 $wheel = Get-Verified $wheelName[0] $artifacts.($wheelName[0]) $download
 Get-Verified 'websockets-16.0-py3-none-any.whl' $artifacts.'websockets-16.0-py3-none-any.whl' $download | Out-Null
 $installer = Get-Verified 'host-install.ps1' $artifacts.'host-install.ps1' $download
@@ -371,9 +432,58 @@ try {
   Remove-Item -LiteralPath $Preflight -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+function New-ProtectedVenvStage {
+  # The host venv's launcher and pyvenv.cfg are pinned code (windows_release.py
+  # _code_acl). A venv created inside an inheriting directory carries every
+  # ancestor grant, so it is rebuilt once, version-bound, in a NEW protected
+  # directory while the running daemon is untouched. Existing ACLs are never
+  # rewritten; a protected venv is reused as before.
+  if (Test-ProtectedDirectory $Venv) { return $null }
+  $stage = Join-Path $Root ('venv.stage-' + [guid]::NewGuid().ToString('N'))
+  Write-Step "staging installer-protected venv $stage (existing venv is not protected)"
+  try {
+    New-ProtectedDirectory $stage
+    New-Venv $stage
+    Install-Wheel $stage
+    $probe = (& (Join-Path $stage 'Scripts\python.exe') @HostCli version | ConvertFrom-Json)
+    if ($probe.host_version -ne $version) { throw "staged host_version $($probe.host_version) != $version" }
+    return $stage
+  } catch {
+    Write-Step "protected venv staging failed: $($_.Exception.Message); keeping existing venv"
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    return $null
+  }
+}
+
+function Use-ProtectedVenv([string]$Stage) {
+  # Same-volume renames keep the staged protected DACL. On any failure the
+  # previous venv is put back, so the daemon always has an interpreter.
+  if (-not $Stage) { return }
+  $retired = $null
+  try {
+    if (Test-Path -LiteralPath $Venv) {
+      $retired = Join-Path $Root ('venv.retired-' + [guid]::NewGuid().ToString('N'))
+      Move-Item -LiteralPath $Venv -Destination $retired
+    }
+    Move-Item -LiteralPath $Stage -Destination $Venv
+    if (-not (Test-ProtectedDirectory $Venv)) { throw 'activated venv lost its protected DACL' }
+  } catch {
+    $message = $_.Exception.Message
+    if ($retired -and (Test-Path -LiteralPath $retired)) {
+      if (Test-Path -LiteralPath $Venv) { Move-Item -LiteralPath $Venv -Destination ($Stage + '.rejected') }
+      Move-Item -LiteralPath $retired -Destination $Venv
+    }
+    Write-Step "protected venv activation failed: $message; previous venv kept"
+    return
+  }
+  Write-Step "activated installer-protected venv; previous venv retained at $retired"
+}
+
+$protectedStage = New-ProtectedVenvStage
 $serveWasRunning = @(Get-ServeProcesses).Count -gt 0
 Stop-Hub2Host
 try {
+  Use-ProtectedVenv $protectedStage
   if (-not (Test-Path -LiteralPath $VenvPython)) { New-Venv $Venv }
   Install-Wheel $Venv
   $installed = (& $VenvPython @HostCli version | ConvertFrom-Json)

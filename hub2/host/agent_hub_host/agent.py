@@ -376,6 +376,10 @@ HOST_FAILURE_FACTS = {
     'exit_code': re.compile(r'-?[0-9]{1,6}'),
     'reason': re.compile(r'[a-z][a-z_]{0,39}'),
     'status': re.compile(r'[a-z][a-z_]{0,39}'),
+    # Closed goal-delivery facts (intake 2699b8d7); Hub already accepts both
+    # keys (machine-do.ts HOST_DETAIL_FACT).
+    'step': re.compile(r'[a-z][a-z_]{0,39}'),
+    'failure': re.compile(r'[a-z][a-z_]{0,39}'),
     'error_class': re.compile(r'(?:timeout|os_error|runtime_error|value_error|key_error|unclassified)'),
     'available_mb': re.compile(r'[0-9]{1,7}'),
     'floor_mb': re.compile(r'[0-9]{1,7}'),

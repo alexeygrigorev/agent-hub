@@ -221,8 +221,9 @@ class InstallerScriptTests(unittest.TestCase):
         self.assertNotRegex(text, r'(?im)^\s*param\s*\(', 'must run under irm | iex')
         self.assertNotRegex(text, r'(?i)Stop-Process[^\n]*(codex|claude)')
         self.assertNotRegex(text, r'(?i)Unregister-ScheduledTask')
-        # Only the throwaway preflight venv is ever deleted.
-        self.assertEqual(set(re.findall(r'Remove-Item -LiteralPath (\$\w+)', text)), {'$Preflight'})
+        # Only the throwaway preflight venv and this run's own failed protected
+        # venv stage are ever deleted; a replaced venv is retained.
+        self.assertEqual(set(re.findall(r'Remove-Item -LiteralPath (\$\w+)', text)), {'$Preflight', '$stage'})
         self.assertIn("$tag -like 'hub-controller-*' -and $engine -eq 'shell'", text)
         self.assertIn('--workspace ("home=" + $workspaceRoot)', text)
 
@@ -259,6 +260,96 @@ class WindowsCompanionInstallerContracts(unittest.TestCase):
                        "Programs\\agent-hub\\releases\\", "SetEnvironmentVariable('Path'",
                        'operator_cli=updated'):
             self.assertIn(needle, source)
+
+
+class InstallerProtectedReleaseInputs(unittest.TestCase):
+    """Intake 2699b8d7: the publisher refused code_writer on DESKTOP-FP4OP26.
+
+    The venv launcher, pyvenv.cfg and the retained manifest/hub.pyz inherited a
+    foreign local principal's write/delete grant from the agent-hub2 root.
+    The installer must create its own protected staging and venv instead of
+    rewriting any existing ACL.
+    """
+    SCRIPT = Path(__file__).resolve().parents[3] / 'deploy/host-install.ps1'
+
+    def test_release_inputs_and_venv_come_from_new_protected_directories(self):
+        text = self.SCRIPT.read_text(encoding='utf-8')
+        self.assertIn("$Staging = Join-Path $Root ('tmp\\release-' + [guid]::NewGuid().ToString('N'))", text)
+        self.assertLess(text.index('New-ProtectedDirectory $Staging'), text.index('Invoke-WebRequest -UseBasicParsing -Uri ($Base + \'/cli/host-release.json\')'))
+        self.assertIn("$companionManifest = Join-Path $Staging 'host-release.json'", text)
+        self.assertIn('$download = $Staging', text)
+        self.assertIn('[System.IO.Directory]::CreateDirectory($Path, $security)', text)
+        self.assertIn('$security.SetAccessRuleProtection($true, $false)', text)
+        # Built before the daemon stops; activated only after; rollback kept.
+        self.assertLess(text.index('$protectedStage = New-ProtectedVenvStage'), text.index('\nStop-Hub2Host'))
+        self.assertLess(text.index('\nStop-Hub2Host'), text.index('Use-ProtectedVenv $protectedStage'))
+        self.assertLess(text.index('Use-ProtectedVenv $protectedStage'), text.index('try { Publish-CredentialArtifacts }'))
+        self.assertIn('Move-Item -LiteralPath $retired -Destination $Venv', text)
+        # Never an ACL write on an existing object or shared directory.
+        self.assertNotRegex(text, r'(?i)\b(Set-Acl|icacls|SetAccessControl|takeown|cacls)\b')
+
+    @unittest.skipUnless(os.name == 'nt', 'real Windows ACLs')
+    def test_installer_functions_satisfy_the_release_code_trust_contract_on_windows(self):
+        import shutil
+        import subprocess
+        import sys
+        from agent_hub_host import windows_release as release
+        engines = [exe for exe in ('powershell.exe', 'pwsh.exe') if shutil.which(exe)]
+        self.assertIn('powershell.exe', engines)
+        for engine in engines:
+            with self.subTest(engine=engine):
+                root = Path(tempfile.mkdtemp(prefix='hub2-acl-')).resolve()
+                self.addCleanup(shutil.rmtree, root, True)
+                # The DESKTOP-FP4OP26 shape: an inheritable foreign write/delete
+                # grant (BUILTIN\Users, never a trusted SID) above the install.
+                subprocess.run(['icacls', str(root), '/grant', '*S-1-5-32-545:(OI)(CI)M'],
+                               check=True, capture_output=True)
+                body = r"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:HUB2_TEST_INSTALLER, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'installer does not parse' }
+$names = 'Get-TrustedSids', 'Test-ProtectedDirectory', 'New-ProtectedDirectory'
+foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $names -contains $n.Name }, $true)) {
+  . ([ScriptBlock]::Create($f.Extent.Text))
+}
+$T = $env:HUB2_TEST_ROOT
+New-ProtectedDirectory (Join-Path $T 'stage')
+New-ProtectedDirectory (Join-Path $T 'tmp\release-x')
+[IO.File]::WriteAllBytes((Join-Path $T 'tmp\release-x\hub.pyz'), [byte[]](80, 75, 5, 6))
+New-Item -ItemType Directory -Path (Join-Path $T 'plain') | Out-Null
+[IO.File]::WriteAllBytes((Join-Path $T 'plain\hub.pyz'), [byte[]](80, 75, 5, 6))
+$refused = $false
+try { New-ProtectedDirectory (Join-Path $T 'plain') } catch { $refused = $true }
+Move-Item -LiteralPath (Join-Path $T 'stage') -Destination (Join-Path $T 'venv')
+@{ root = (Test-ProtectedDirectory $T); plain = (Test-ProtectedDirectory (Join-Path $T 'plain'));
+   venv = (Test-ProtectedDirectory (Join-Path $T 'venv')); refused_existing = $refused } | ConvertTo-Json -Compress
+"""
+                env = {**os.environ, 'HUB2_TEST_INSTALLER': str(self.SCRIPT), 'HUB2_TEST_ROOT': str(root)}
+                encoded = __import__('base64').b64encode(body.encode('utf-16-le')).decode()
+                result = subprocess.run([engine, '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+                                        env=env, capture_output=True, text=True, timeout=120)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout.strip().splitlines()[-1]),
+                                 {'root': False, 'plain': False, 'venv': True, 'refused_existing': True})
+                # The exact pinned roles: a real venv launcher and pyvenv.cfg
+                # created inside the renamed protected directory, plus a
+                # retained release input in protected staging.
+                subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(root / 'venv')],
+                               check=True, capture_output=True, timeout=300)
+                subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(root / 'plain' / 'venv')],
+                               check=True, capture_output=True, timeout=300)
+                trusted = [root / 'venv' / 'Scripts' / 'python.exe', root / 'venv' / 'pyvenv.cfg',
+                           root / 'tmp' / 'release-x' / 'hub.pyz']
+                inherited = [root / 'plain' / 'venv' / 'Scripts' / 'python.exe',
+                             root / 'plain' / 'venv' / 'pyvenv.cfg', root / 'plain' / 'hub.pyz']
+                for path in trusted:
+                    pinned = release.PinnedFile(str(path), 64 * 1024 * 1024, False)
+                    pinned.close()
+                for path in inherited:
+                    with self.assertRaises(release.Refused) as refused:
+                        release.PinnedFile(str(path), 64 * 1024 * 1024, False).close()
+                    self.assertEqual(str(refused.exception), 'code_writer')
 
 
 if __name__ == '__main__':

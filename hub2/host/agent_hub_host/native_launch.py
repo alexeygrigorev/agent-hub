@@ -733,6 +733,31 @@ def claude_workspace_trust_prompt(screen_text, workspace):
     return selected[0] if len(selected) == 1 else 'unverified'
 
 
+# One guarded `/goal` send (intake 2699b8d7). `--ready-timeout` bounds only the
+# readiness wait; aplexer's acknowledged delivery then still pastes (engine
+# floor plus up to 2 s settle), looks for the landing (2 s), may take a 10 s
+# late look, presses Enter up to three times (1.5 s each) and waits 3 s for
+# the echo (aplexer delivery_ack.rs AckPolicy), plus per-capture RPCs that are
+# slower on Windows ConPTY. A 30 s parent bound under a 25 s readiness wait
+# killed `a send` mid-delivery, possibly after the text was typed, and left a
+# bare TimeoutExpired. The parent now outlives the whole native sequence.
+GOAL_READY_TIMEOUT_SECONDS = 25
+GOAL_DELIVERY_ALLOWANCE_SECONDS = 35
+GOAL_PROOF_WINDOW_SECONDS = 30
+_GOAL_FACT_RE = re.compile(r'[a-z][a-z_]{0,39}\Z')
+
+
+def claude_goal_screen_class(screen_text, workspace):
+    """Closed classification of a pane after a failed goal send; never the text."""
+    if not isinstance(screen_text, str) or not screen_text.strip():
+        return 'screen_blank'
+    if claude_workspace_trust_prompt(screen_text, workspace) is not None:
+        return 'screen_trust_prompt'
+    if claude_ready_screen(screen_text):
+        return 'screen_ready'
+    return 'screen_unrecognized'
+
+
 def claude_ready_screen(screen_text):
     if not isinstance(screen_text, str):
         return False
@@ -1980,7 +2005,8 @@ class NativeLauncher:
             raise RuntimeError('native_goal_identity_unverified')
         read_goal = (lambda row: claude_goal.goal_store(row, claude_config_dir, expected_thread, objective_hash)) if engine == 'claude' else goal_store
         expected = objective_hash(prompt)
-        deadline = min(deadline, time.time() + 60)
+        deadline = min(deadline, time.time() + GOAL_READY_TIMEOUT_SECONDS + GOAL_DELIVERY_ALLOWANCE_SECONDS
+                       + GOAL_PROOF_WINDOW_SECONDS)
         row = self.status(start_json["id"], workspace=specification["workspace"])
         if (not row or row.get("id") != start_json["id"] or row.get("tag") != start_json.get("tag")
                 or not same_workspace(row.get("workspace"), start_json.get("workspace")) or row.get("engine") != engine
@@ -1997,24 +2023,78 @@ class NativeLauncher:
         proof = matching(read_goal(row))
         if proof:
             return proof
-        result = self.native("send", start_json["id"], "/goal " + prompt, "--enter", "--json", "--wait-ack", "0",
-                             "--resends", "0", "--ready-timeout",
-                             str(min(25, max(1, int(deadline - time.time()) - 1))),
-                             timeout=30, workspace=specification["workspace"])
-        receipt = json.loads(result.stdout)
-        delivery = receipt.get("delivery", {})
-        if (receipt.get("id") != start_json["id"] or delivery.get("engine") != engine
-                or any(delivery.get(key) is not True for key in ('ready', 'landed', 'submitted'))
-                or delivery.get("status") not in {'submitted', 'delivered_working'}
-                or type(delivery.get("sends")) is not int or delivery["sends"] != 1
-                or type(delivery.get("enter_presses")) is not int or not 1 <= delivery["enter_presses"] <= 3):
-            raise RuntimeError("native_goal_delivery_unverified")
+        remaining = deadline - time.time()
+        ready_timeout = min(GOAL_READY_TIMEOUT_SECONDS, max(1, int(remaining - GOAL_DELIVERY_ALLOWANCE_SECONDS) - 1))
+        failure = None
+        try:
+            result = self.native("send", start_json["id"], "/goal " + prompt, "--enter", "--json", "--wait-ack", "0",
+                                 "--resends", "0", "--ready-timeout", str(ready_timeout),
+                                 timeout=max(5, min(ready_timeout + GOAL_DELIVERY_ALLOWANCE_SECONDS, remaining)),
+                                 workspace=specification["workspace"], allow_failure=True)
+        except subprocess.TimeoutExpired:
+            failure = ['reason=send_timeout']
+        else:
+            failure = self._goal_delivery_failure(result, start_json["id"], engine)
+        if failure:
+            # Never resend (the text may already be in the composer or
+            # submitted): only the exact conversation's own store can still
+            # prove the one send landed. Otherwise fail with closed facts.
+            while time.time() < deadline:
+                proof = matching(read_goal(row))
+                if proof:
+                    return proof
+                time.sleep(0.5)
+            if engine == 'claude':
+                failure.append('failure=' + self._goal_screen(start_json["id"], specification["workspace"]))
+            raise RuntimeError(' '.join(["native_goal_delivery_unverified", *failure]))
         while time.time() < deadline:
             proof = matching(read_goal(row))
             if proof:
                 return proof
             time.sleep(0.5)
         raise RuntimeError("native_goal_registration_unverified")
+
+    @staticmethod
+    def _goal_delivery_failure(result, native_id, engine):
+        """None for the exact accepted receipt; else closed facts (no receipt text)."""
+        try:
+            receipt = json.loads(result.stdout)
+        except ValueError:
+            receipt = None
+        if not isinstance(receipt, dict):
+            code = result.returncode
+            facts = ['reason=send_failed' if code else 'reason=receipt_invalid']
+            if type(code) is int and -999999 <= code <= 999999 and code:
+                facts.append('exit_code=%d' % code)
+            return facts
+        delivery = receipt.get("delivery")
+        delivery = delivery if isinstance(delivery, dict) else {}
+        if (result.returncode == 0 and receipt.get("id") == native_id and delivery.get("engine") == engine
+                and all(delivery.get(key) is True for key in ('ready', 'landed', 'submitted'))
+                and delivery.get("status") in {'submitted', 'delivered_working'}
+                and type(delivery.get("sends")) is int and delivery["sends"] == 1
+                and type(delivery.get("enter_presses")) is int and 1 <= delivery["enter_presses"] <= 3):
+            return None
+        facts = ['reason=delivery_rejected']
+        status = delivery.get("status")
+        if isinstance(status, str) and _GOAL_FACT_RE.fullmatch(status):
+            facts.append('status=' + status)
+        # The first readiness/landing/submission step the receipt did not prove.
+        step = next((key for key in ('ready', 'landed', 'submitted') if delivery.get(key) is not True), None)
+        if receipt.get("id") != native_id or delivery.get("engine") != engine:
+            facts.append('step=receipt_identity')
+        elif step:
+            facts.append('step=' + ('unknown_' if delivery.get(step) is None else 'not_') + step)
+        return facts
+
+    def _goal_screen(self, native_id, workspace):
+        try:
+            result = self.native('capture', native_id, '--screen', '--plain', allow_failure=True, timeout=5)
+        except subprocess.TimeoutExpired:
+            return 'screen_unavailable'
+        if result.returncode != 0:
+            return 'screen_unavailable'
+        return claude_goal_screen_class(result.stdout, workspace)
 
     def record_evidence(self, task_id, specification, receipt, start_json):
         try:

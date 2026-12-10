@@ -82,6 +82,94 @@ class ClaudeGoalStoreTest(unittest.TestCase):
             send.assert_not_called()
         self.assertIsNone(cg.goal_store(status, self.root, self.thread, digest))
 
+    def goal_send(self, outcome, *, deadline=2.0, screen='', capture_code=0, proof_after_send=False):
+        """Drive register_goal with a scripted `a send` outcome; returns (result|error, native calls)."""
+        Path(self.workspace).mkdir(exist_ok=True)
+        start = {**self.row, 'id': 'd6cf9872-8597-48a5-be64-990cdef4db31',
+                 'tag': 'task-launch', 'engine': 'claude', 'phase': 'running'}
+        calls = []
+
+        def native(*args, **options):
+            calls.append((args, options))
+            if args[0] == 'capture':
+                return subprocess.CompletedProcess(args, capture_code, screen, '')
+            if proof_after_send:
+                self.write(self.event)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+        adapter = nl.NativeLauncher({})
+        with mock.patch.object(adapter, 'status', return_value=start), \
+             mock.patch.object(adapter, 'native', side_effect=native):
+            try:
+                result = adapter.register_goal(start, {'workspace': self.workspace}, 'finish objective',
+                                               time.time() + deadline, claude_config_dir=self.root)
+            except RuntimeError as error:
+                result = error
+        return result, calls
+
+    def receipt(self, code=0, **delivery):
+        payload = {'id': 'd6cf9872-8597-48a5-be64-990cdef4db31',
+                   'delivery': {'engine': 'claude', 'ready': True, 'landed': True, 'submitted': True,
+                                'status': 'submitted', 'sends': 1, 'enter_presses': 1, **delivery}}
+        return subprocess.CompletedProcess(['a'], code, json.dumps(payload), '')
+
+    def test_goal_send_parent_outlives_aplexer_ready_and_delivery_budget(self):
+        # Intake 2699b8d7: 25 s readiness plus aplexer's post-ready delivery
+        # cannot fit a 30 s parent; the parent must not cut `a send` short.
+        result, calls = self.goal_send(self.receipt(), deadline=600, proof_after_send=True)
+        self.assertEqual(result['objective_hash'], digest('finish objective'))
+        (args, options), = calls
+        ready = int(args[args.index('--ready-timeout') + 1])
+        self.assertEqual(ready, nl.GOAL_READY_TIMEOUT_SECONDS)
+        self.assertGreaterEqual(options['timeout'], ready + nl.GOAL_DELIVERY_ALLOWANCE_SECONDS)
+        self.assertGreaterEqual(nl.GOAL_DELIVERY_ALLOWANCE_SECONDS, 2 + 2 + 10 + 3 * 1.5 + 3 + 5)
+        self.assertEqual(args[args.index('--resends') + 1], '0')
+
+    def test_timed_out_send_is_never_replayed_and_store_proof_still_wins(self):
+        timeout = subprocess.TimeoutExpired(['a', 'send'], 60)
+        result, calls = self.goal_send(timeout, proof_after_send=True)
+        self.assertEqual(result, {'status': 'active', 'thread_id': self.thread,
+                                  'objective_hash': digest('finish objective')})
+        self.assertEqual([args[0] for args, _ in calls], ['send'])
+
+    def test_timed_out_send_without_proof_reports_closed_screen_facts_only(self):
+        from agent_hub_host import agent
+        secret = 'sk-ant-oat01-SECRETSECRET /goal finish objective'
+        cases = [('Welcome back\n' + secret + '\n? for shortcuts', 0, 'screen_ready'),
+                 ('Select login method ' + secret, 0, 'screen_unrecognized'),
+                 ('', 0, 'screen_blank'), ('ignored', 1, 'screen_unavailable'),
+                 ('Accessing workspace:\n' + self.workspace + '\nYes, I trust this folder\n❯ No, exit', 0,
+                  'screen_trust_prompt')]
+        for screen, code, expected in cases:
+            with self.subTest(expected=expected):
+                error, calls = self.goal_send(subprocess.TimeoutExpired(['a'], 60), deadline=0.5,
+                                              screen=screen, capture_code=code)
+                self.assertIsInstance(error, RuntimeError)
+                self.assertEqual(str(error), 'native_goal_delivery_unverified reason=send_timeout failure=' + expected)
+                self.assertEqual([args[0] for args, _ in calls], ['send', 'capture'])
+                reason, detail = agent.closed_host_failure(error)
+                self.assertEqual(reason, 'native_goal_delivery_unverified')
+                self.assertTrue(detail.endswith('(reason=send_timeout failure=%s)' % expected), detail)
+                self.assertNotIn('SECRET', detail)
+                self.assertNotIn('finish objective', detail)
+
+    def test_rejected_receipts_name_the_unproven_step(self):
+        cases = [(self.receipt(ready=False, landed=None, submitted=None, status='failed'),
+                  'reason=delivery_rejected status=failed step=not_ready'),
+                 (self.receipt(landed=None, submitted=None, status='submitted'),
+                  'reason=delivery_rejected status=submitted step=unknown_landed'),
+                 (self.receipt(sends=2), 'reason=delivery_rejected status=submitted'),
+                 (self.receipt(engine='codex'), 'reason=delivery_rejected status=submitted step=receipt_identity'),
+                 (self.receipt(status='Bad Status!'), 'reason=delivery_rejected'),
+                 (subprocess.CompletedProcess(['a'], 3, 'not json', ''), 'reason=send_failed exit_code=3'),
+                 (subprocess.CompletedProcess(['a'], 0, '[]', ''), 'reason=receipt_invalid')]
+        for outcome, facts in cases:
+            with self.subTest(facts=facts):
+                error, calls = self.goal_send(outcome, deadline=0.3, screen='? for shortcuts')
+                self.assertEqual(str(error), 'native_goal_delivery_unverified %s failure=screen_ready' % facts)
+                self.assertEqual(len([1 for args, _ in calls if args[0] == 'send']), 1)
+
     def test_attempt_identity_is_stable_but_never_shared_with_another_attempt(self):
         self.assertEqual(self.command, cg.conversation_argv(self.command[:-2], 'task', 'operation:0', 1))
         for task, operation, epoch in [('other', 'operation:0', 1), ('task', 'operation:1', 1), ('task', 'operation:0', 2)]:
