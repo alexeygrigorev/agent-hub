@@ -32,6 +32,10 @@ const CODEX_RESERVE = 15;
 // fail closed at or below this floor (or a higher configured account.min_remaining).
 export const GO_ORIN_ASSISTANT_RESERVE = 25;
 const MIN_HEADROOM = 5;      // % quota left below which a pool has no headroom
+// A fresh, valid observation at or below the account floor (account.min_remaining,
+// default 0). It is the quota projection's `exhausted` state and the managed
+// admission's `quota_exhausted`. Stale, unknown or invalidated observations never qualify.
+export const QUOTA_EXHAUSTED = 'quota_exhausted';
 const DEEP_BIAS = 3;         // opus/sol multiplier for tier deep/complex/serious
 const NEUTRAL_QUOTA = 50;    // unknown observations get a neutral weight, never fabricated quota
 const MIN_SHARE = 0.03;     // per eligible candidate; the remaining mass follows headroom
@@ -106,6 +110,21 @@ function currentQuota(view: AccountView | undefined, now: number): number | null
       || now - quota.captured_at! >= QUOTA_MAX_AGE_MS || quota.valid_until! <= now
       || quota.valid_until! < quota.captured_at! || quota.valid_until! > quota.captured_at! + 3600000) return null;
   return quota.remaining;
+}
+
+/** Accounts and policies a `model_quota_exhausted` refusal names; [] for any other detail. */
+export function quotaExhaustedRefusal(detail: unknown): PickDiagnostics['excluded'] {
+  try {
+    const parsed: unknown = typeof detail === 'string' ? JSON.parse(detail) : detail;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+    const { reason, excluded } = parsed as { reason?: unknown; excluded?: unknown };
+    if (reason !== QUOTA_EXHAUSTED || !Array.isArray(excluded)) return [];
+    return excluded.flatMap((row: unknown) => {
+      const entry = row && typeof row === 'object' ? row as { policy_id?: unknown; account_id?: unknown } : {};
+      return typeof entry.policy_id === 'string' && typeof entry.account_id === 'string'
+        ? [{ policy_id: entry.policy_id, account_id: entry.account_id, reason: QUOTA_EXHAUSTED }] : [];
+    });
+  } catch { return []; }
 }
 
 export function weightedChoice<T>(values: Array<{ value: T; weight: number }>, random = Math.random): T {
@@ -214,18 +233,27 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     return { account_id: id, reason: 'quota_stale', captured_at: Number.isSafeInteger(captured) && captured! >= 0 ? captured! : null };
   });
   const headroom = (candidate: Candidate): number | null => observations.get(candidate.account_id) ?? null;
-  // Hard reserves before any advisory narrowing: missing/stale/invalid/<=reserve quota never
-  // survives, and no override, explicit route or exhausted pool restores it. Other engines
-  // (including ZAI/zcodex runtimes) keep the advisory MIN_HEADROOM semantics.
+  // Hard exclusions before any advisory narrowing: missing/stale/invalid/<=reserve quota
+  // for Codex and go-orin, and a confirmed exhausted account for every other engine,
+  // never survive, and no override, explicit route or exhausted pool restores it.
+  // Positive headroom on the other engines (including ZAI/zcodex runtimes) keeps the
+  // advisory MIN_HEADROOM semantics: this adds no reserve above the account floor.
   const goOrinMin = accounts.get('go-orin')?.account?.min_remaining;
   const goOrinReserve = Math.max(
     GO_ORIN_ASSISTANT_RESERVE,
     typeof goOrinMin === 'number' && Number.isFinite(goOrinMin) ? goOrinMin : 0,
   );
+  const exhaustedFloor = (candidate: Candidate): number => {
+    const minimum = accounts.get(candidate.account_id)?.account?.min_remaining;
+    return typeof minimum === 'number' && Number.isFinite(minimum) ? minimum : 0;
+  };
   const reserveReason = (candidate: Candidate): string | null => {
     if (candidate.engine === 'codex') return (headroom(candidate) ?? -1) > CODEX_RESERVE ? null : 'codex_reserve';
     if (candidate.account_id === 'go-orin') return (headroom(candidate) ?? -1) > goOrinReserve ? null : 'assistant_reserve';
-    return null;
+    const left = headroom(candidate);
+    // reset_at is the earliest window reset, not the binding window's: only the
+    // observation's own freshness ends a confirmed zero.
+    return left !== null && left <= exhaustedFloor(candidate) ? QUOTA_EXHAUSTED : null;
   };
   const reserveDropped: PickDiagnostics['excluded'] = [];
   const live: Candidate[] = [];
@@ -234,7 +262,12 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     if (blocked) reserveDropped.push({ policy_id: candidate.id, account_id: candidate.account_id, reason: blocked });
     else live.push(candidate);
   }
-  if (!live.length) throw new HttpError('model_policy_unavailable', 503);
+  if (!live.length) {
+    // Name confirmed exhaustion so the refusal is observable and a Hub route repeat can switch.
+    if (reserveDropped.every(row => row.reason === QUOTA_EXHAUSTED))
+      throw new HttpError('model_quota_exhausted', 503, JSON.stringify({ reason: QUOTA_EXHAUSTED, excluded: reserveDropped }));
+    throw new HttpError('model_policy_unavailable', 503);
+  }
   const managedCentral=input.managed_credential_label==='hub-claude';
   const dropped: PickDiagnostics['excluded'] = [], advisories: NonNullable<PickDiagnostics['advisories']> = [];
   const centralReady = (candidate: Candidate): boolean => {

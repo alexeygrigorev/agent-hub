@@ -12,7 +12,7 @@ import { sha256Hex } from './crypto';
 import { qualifiedRepositoryWorkspace, repositoryCloneUrl } from './repository-identity';
 import { actorFrom, bodyObject, boundedString, error, forbiddenScope, hasScope, HttpError, json } from './http';
 import { advanceDispatch } from './dispatch';
-import { pickCommittedModelRoute, type PickedRoute, type PickDiagnostics } from './model-picker';
+import { pickCommittedModelRoute, quotaExhaustedRefusal, type PickedRoute, type PickDiagnostics, type PickInput } from './model-picker';
 const START_REASON_REFUSAL='Deep tier and high or max effort need a reason. The default is to fix the cause, not to restart on a heavier route. Repeat with --reason "<why>"; the reason is stored on the session and shown in hub sessions show.';
 const WORKSPACE_PREFLIGHT_REASONS = new Set(['workspace_unavailable', 'workspace_outside_allowlist', 'invalid_workspace']);
 const START_FAILURE_FALLBACK_CAUSE: Readonly<Record<string, string>> = {
@@ -1249,6 +1249,11 @@ export class ProjectDO {
     // An explicit owner/operator model choice is a pin; Hub's own recovery starts
     // carry engine/model only to repeat a route and re-assert a pin via model_pin.
     const modelPin=typeof modelInput==='string'&&(!fallbackStart||body.model_pin===true);
+    // A recovery start repeats engine/model only for continuity (intake 8146b538): when
+    // that route's account is confirmed exhausted it switches route like the existing
+    // repick. An operator pin keeps its accurate refusal and the managed contract never falls back.
+    const quotaRouteRepeat=fallbackStart&&!modelPin&&typeof modelInput==='string'&&managedLabel===undefined;
+    const quotaExhausted:PickDiagnostics['excluded']=[];
     let route: PickedRoute;
     let diagnostics:PickDiagnostics;
     if (typeof engineInput === 'string' && engineInput.toLowerCase() === 'shell') {
@@ -1332,7 +1337,7 @@ export class ProjectDO {
       diagnostics={pool:[{policy_id:route.policy_id,engine:route.engine,model:route.model,
         effort:route.effort??null,weight:1,share:1}],excluded:[]};
     } else {
-      const picked = await pickCommittedModelRoute(this.env, {
+      const pickInput:PickInput={
           ...(modelConstraints.length?{model_constraints:modelConstraints.map(row=>row.constraint)}:{}),
           ...(typeof machineInput === 'string' ? { machine_id: machineInput } : {}),
           ...(typeof engineInput === 'string' ? { engine: engineInput } : {}),
@@ -1345,8 +1350,18 @@ export class ProjectDO {
           interactive, purpose, with_goal: withGoal, required_capabilities: requiredCapabilities, workspace,
           ...(typeof cloneUrl === 'string' ? { repository_clone_url: cloneUrl } : {}),
           ...(managedLabel!==undefined?{managed_credential_label:'hub-claude' as const}:{}),
-        }, {project_id:intake.project,operation_id:operationId,attempt:0});
-      route=picked.route;diagnostics=picked.diagnostics;
+      };
+      const drawIdentity={project_id:intake.project,operation_id:operationId,attempt:0 as const};
+      try{
+        const picked=await pickCommittedModelRoute(this.env,pickInput,drawIdentity);
+        route=picked.route;diagnostics=picked.diagnostics;
+      }catch(caught){
+        if(!quotaRouteRepeat||!(caught instanceof HttpError)||caught.code!=='model_quota_exhausted')throw caught;
+        quotaExhausted.push(...quotaExhaustedRefusal(caught.detail));
+        const {machine_id:_repeatedMachine,engine:_repeatedEngine,model:_repeatedModel,effort:_repeatedEffort,...switched}=pickInput;
+        const picked=await pickCommittedModelRoute(this.env,switched,drawIdentity);
+        route=picked.route;diagnostics=picked.diagnostics;
+      }
       if(verificationOf!==undefined){
         const originalLaunch=this.parse(verificationOriginal!.launch_spec_json) as JsonRecord;
         const sameModel=String(route.engine).toLowerCase()===String(originalLaunch.engine).toLowerCase()
@@ -1456,6 +1471,10 @@ export class ProjectDO {
         this.appendEvent(intakeId, `start:${operationId}:requested`, actor?.id || 'operator', 'session_start_requested', {
           operation_id: operationId, session_id: sessionId, machine_id: machineId, account_id: accountId, routing_decision: route,...(current.status==='failed'?{retry_of_session:current.session_id}:{}),
         }, now);
+        // The repeated route was refused for confirmed exhausted quota and this
+        // start switched route; name both so the switch is visible on the intake.
+        if(quotaExhausted.length)this.appendEvent(intakeId,`quota-fallback:${operationId}`,actor?.id||'operator','model_route_quota_fallback',
+          {session_id:sessionId,reason:'quota_exhausted',excluded:quotaExhausted,next_policy_id:route.policy_id,engine:route.engine,model:route.model},now);
         this.supersedeHubFailureContext(intakeId,sessionId,current.session_id,operationId,now);
         this.db.run('INSERT INTO idempotency(scope, request_key, request_digest, response_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
           scope, key, digest, JSON.stringify({ operation_id: operationId }), now, now + 180 * 24 * 60 * 60_000);
@@ -1897,7 +1916,7 @@ export class ProjectDO {
         {project_id:intake.project,operation_id:saga.operation_id,attempt:1,previous_picker:route.picker});
       next=picked.route;diagnostics=picked.diagnostics;
     }catch(caught){
-      if(caught instanceof HttpError&&(caught.code==='model_policy_unavailable'||caught.code==='engine_auth_expired'))return await fail('all_model_routes_auth_failed');
+      if(caught instanceof HttpError&&(caught.code==='model_policy_unavailable'||caught.code==='engine_auth_expired'||caught.code==='model_quota_exhausted'))return await fail('all_model_routes_auth_failed');
       if(caught instanceof HttpError)return error(caught.code,caught.status);
       return error('model_picker_data_unavailable',503);
     }

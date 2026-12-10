@@ -882,13 +882,138 @@ test('Codex reserve: seeded draws never select an excluded Codex candidate, incl
 });
 
 
+// ---- Confirmed exhausted quota (intake 8146b538): a fresh valid observation at or below ----
+// ---- the account floor is a hard exclusion; stale/unknown never is; no reserve above it ----
+const exhaustedRefusal=(e:any)=>e.code==='model_quota_exhausted'&&e.status===503;
+const claudeOnly=reservePolicy.filter(row=>row.id==='claude-opus-medium');
+const healthyOthers={codex:80,'codex-orin':80,'shared-go':80,'zai-central':80,gemini:80};
+
+test('confirmed exhausted quota: an ordinary pick falls back to the healthy routes and names the shared account',async()=>{
+ const snap=reserveSnapshot({...healthyOthers,claude:0});
+ const result=buildRoutingPool(snap,{interactive:false});
+ assert.ok(!result.options.some(row=>row.value.engine==='claude'));
+ // One account serves several policies: every eligible policy on it goes at once.
+ const claudePolicies=eligibleCandidates(snap.policy,{interactive:false}).filter(row=>row.account_id==='claude').map(row=>row.id);
+ assert.deepEqual(result.diagnostics.excluded.filter(row=>row.account_id==='claude'),
+  claudePolicies.map(id=>({policy_id:id,account_id:'claude',reason:'quota_exhausted'})));
+ assert.ok(!result.diagnostics.advisories?.some(row=>row.account_id==='claude'),'a hard exclusion is never restored as an advisory');
+ assert.deepEqual(result.diagnostics.warnings,[]);
+ assert.ok(Math.abs(result.diagnostics.pool.reduce((sum,row)=>sum+row.share,0)-1)<1e-12);
+ for(const draw of allSeeds)assert.notEqual(weightedChoice(result.options,()=>draw).engine,'claude');
+ // Live shape: v28 never again offers the 09:59 CET weight-0.01 share-100% singleton.
+ const env=poolEnv({codex:true,claude:true,'shared-go':true},{codex:80,claude:0,'shared-go':80});
+ for(const draw of allSeeds){
+  const picked=await pickModelRouteDetailed(env,{interactive:false},()=>draw);
+  assert.notEqual(picked.route.engine,'claude');
+  assert.ok(picked.diagnostics.excluded.some(row=>row.account_id==='claude'&&row.reason==='quota_exhausted'));
+ }
+});
+
+test('confirmed exhausted quota: a pinned or singleton route is refused with an observable reason, never restored',async()=>{
+ const zero=reserveSnapshot({...healthyOthers,claude:0});
+ for(const input of [{model:'opus'},{model:'sonnet'},{engine:'claude'},{model:'opus',effort:'medium'},
+  {model:'opus',override_reason:'explicit please'},{model:'opus',machine_id:'h1'},{model:'opus',tier:'deep'},
+  {model:'opus',interactive:true},{model:'opus',interactive:true,with_goal:true},{engine:'claude',tier:'deep',interactive:true}]){
+  assert.throws(()=>buildRoutingPool(zero,{interactive:false,...input} as any),exhaustedRefusal,JSON.stringify(input));
+ }
+ // The refusal names the account and its policies.
+ assert.throws(()=>buildRoutingPool(zero,{interactive:false,model:'opus'}),(e:any)=>{
+  assert.equal(e.code,'model_quota_exhausted');
+  assert.deepEqual(JSON.parse(e.detail),{reason:'quota_exhausted',
+   excluded:[{policy_id:'claude-opus-medium',account_id:'claude',reason:'quota_exhausted'}]});
+  return true;
+ });
+ // A single-candidate degraded pool is a refusal, not a 100% pick of an exhausted account.
+ assert.throws(()=>buildRoutingPool(reserveSnapshot({claude:0},claudeOnly),{interactive:false}),exhaustedRefusal);
+ assert.throws(()=>buildRoutingPool(reserveSnapshot({claude:0},claudeOnly),{interactive:false,model:'opus'}),exhaustedRefusal);
+ // One healthy route beside it survives, and an explicit request for the exhausted engine is still refused.
+ const beside=reservePolicy.filter(row=>['claude-opus-medium','go-muse'].includes(row.id));
+ assert.deepEqual(buildRoutingPool(reserveSnapshot({claude:0,'shared-go':80},beside),{interactive:false}).options.map(row=>row.value.policy_id),['go-muse']);
+ assert.throws(()=>buildRoutingPool(reserveSnapshot({claude:0,'shared-go':80},beside),{interactive:false,engine:'claude'}),exhaustedRefusal);
+ // A repeat that narrows to the exhausted account (a continuation re-sends engine+model) is refused too.
+ assert.throws(()=>buildRoutingPool(reserveSnapshot({claude:0},[...claudeOnly,{...claudeOnly[0],id:'claude-opus-high',effort:'high'}]),
+  {interactive:false,engine:'claude',model:'opus',effort:'medium'}),exhaustedRefusal);
+ // Codex and go-orin keep their own reserve reasons and code; a mixed empty pool stays the generic refusal.
+ const codexOnly=reservePolicy.filter(row=>row.engine==='codex');
+ assert.throws(()=>buildRoutingPool(reserveSnapshot({codex:0,'codex-orin':null},codexOnly),{interactive:false}),
+  (e:any)=>e.code==='model_policy_unavailable'&&e.status===503);
+ assert.throws(()=>buildRoutingPool(reserveSnapshot({codex:0,'codex-orin':null,claude:0},[...codexOnly,...claudeOnly]),{interactive:false}),
+  (e:any)=>e.code==='model_policy_unavailable'&&e.status===503);
+ // Through the actual picker, the operator's pin gets the typed refusal instead of a 429 at the provider.
+ const env=poolEnv({claude:true,'shared-go':true},{claude:0,'shared-go':80},['claude','go'],
+  pool.filter(row=>['claude-sonnet-medium','claude-opus-medium','go-muse'].includes(row.id)));
+ await assert.rejects(()=>pickModelRouteDetailed(env,{interactive:false,model:'opus'}),exhaustedRefusal);
+ await assert.rejects(()=>pickModelRouteDetailed(env,{interactive:false,engine:'claude'}),exhaustedRefusal);
+ assert.equal((await pickModelRouteDetailed(env,{interactive:false},()=>0)).route.policy_id,'go-muse');
+});
+
+test('confirmed exhausted quota: stale, unknown or invalidated zero is never exhaustion, and positive headroom gets no new reserve',()=>{
+ const now=Date.now();
+ const notConfirmed:any[]=[undefined,{}, {fresh:true},{fresh:true,quota:null},
+  {...observed(0,now),fresh:false},
+  {fresh:true,quota:{remaining:0,captured_at:now-31*60000,valid_until:now+60000}},
+  {fresh:true,quota:{remaining:0,captured_at:now-60000,valid_until:now-1}},
+  {fresh:true,quota:{remaining:0,captured_at:now+60000,valid_until:now+900000}},
+  {fresh:true,quota:{remaining:0,captured_at:now,valid_until:now+3600001}}];
+ for(const row of notConfirmed){
+  const result=buildRoutingPool(reserveSnapshot({...healthyOthers,claude:row}),{interactive:false});
+  const claude=result.options.find(opt=>opt.value.engine==='claude');
+  assert.ok(claude,JSON.stringify(row));
+  assert.equal(claude.value.quota_remaining,null,'unknown is not a measured zero');
+  assert.ok(!result.diagnostics.excluded.some(entry=>entry.reason==='quota_exhausted'),JSON.stringify(row));
+  assert.ok(result.diagnostics.warnings?.some(entry=>entry.account_id==='claude'&&entry.reason==='quota_stale'),JSON.stringify(row));
+  // An explicit route on unknown quota stays available: it is not refused as exhausted.
+  assert.deepEqual(buildRoutingPool(reserveSnapshot({claude:row},claudeOnly),{interactive:false,model:'opus'}).options.map(opt=>opt.value.policy_id),
+   ['claude-opus-medium'],JSON.stringify(row));
+ }
+ for(const left of [0.01,0.5,4.99]){
+  const result=buildRoutingPool(reserveSnapshot({...healthyOthers,claude:left}),{interactive:false});
+  assert.ok(result.diagnostics.excluded.some(row=>row.account_id==='claude'&&row.reason==='quota_below_minimum'),String(left));
+  assert.ok(!result.diagnostics.excluded.some(row=>row.reason==='quota_exhausted'),String(left));
+  // Positive headroom keeps the advisory rule: a pin still gets its route.
+  assert.deepEqual(buildRoutingPool(reserveSnapshot({claude:left},claudeOnly),{interactive:false,model:'opus'}).options.map(opt=>opt.value.policy_id),
+   ['claude-opus-medium'],String(left));
+ }
+});
+
+test('confirmed exhausted quota: window semantics (reset_at never lifts it) and the account floor decide',()=>{
+ const now=Date.now();
+ // reset_at is the earliest window reset (the 5-hour one), not the binding weekly window's.
+ const pastReset={fresh:true,quota:{remaining:0,captured_at:now-1000,valid_until:now+299000,reset_at:now-500}};
+ const result=buildRoutingPool(reserveSnapshot({...healthyOthers,claude:pastReset}),{interactive:false});
+ assert.ok(!result.options.some(row=>row.value.engine==='claude'));
+ assert.ok(result.diagnostics.excluded.some(row=>row.account_id==='claude'&&row.reason==='quota_exhausted'));
+ // Only observation freshness ends it: the same zero one second past its validity is unknown again.
+ const expired={fresh:false,quota:{remaining:0,captured_at:now-301000,valid_until:now-1000,reset_at:now-500}};
+ assert.ok(buildRoutingPool(reserveSnapshot({...healthyOthers,claude:expired}),{interactive:false}).options.some(row=>row.value.engine==='claude'));
+ // account.min_remaining is the floor the quota projection and managed admission already use.
+ const floor=(remaining:number)=>({...observed(remaining,now),account:{enabled:true,min_remaining:3}});
+ const atFloor=buildRoutingPool(reserveSnapshot({codex:80,'shared-go':80,gemini:80,claude:floor(3)}),{interactive:false});
+ assert.ok(atFloor.diagnostics.excluded.some(row=>row.account_id==='claude'&&row.reason==='quota_exhausted'));
+ const aboveFloor=buildRoutingPool(reserveSnapshot({codex:80,'shared-go':80,gemini:80,claude:floor(3.01)}),{interactive:false});
+ assert.ok(!aboveFloor.diagnostics.excluded.some(row=>row.reason==='quota_exhausted'));
+});
+
+test('quota classification: confirmed exhaustion with healthy alternatives stays a routine observation naming the account',async()=>{
+ const result=await quotaClassificationPick({codex:80,claude:0,muse:80});
+ assert.notEqual(result.route.engine,'claude');
+ // Sol, Hydrogen and Muse stay: a wide healthy pool, so the routine exclusion is not a degradation.
+ assert.equal(result.diagnostics.pool_degraded,false);
+ assert.ok(result.diagnostics.excluded.some(row=>row.account_id==='claude'&&row.reason==='quota_exhausted'));
+ assert.deepEqual(result.decisions,{picker_excluded:['observation'],picker_quota_stale:['observation']});
+ assert.equal(result.logs.length,1);assert.equal(result.logs[0].level,'info');
+ assert.ok(!result.logs[0].args[0].includes('alert='));
+ assert.deepEqual(JSON.parse(result.logs[0].args[1]),result.diagnostics.excluded);
+});
+
+
 // These exercise production routing decisions and their observer/log seam, not
 // evidence enrollment, SMTP delivery, or a fabricated healthy coverage baseline.
-async function quotaClassificationPick(options: {codex?: number; muse?: number; expiredMuse?: boolean; staleCodex?: boolean; policy?: any[]} = {}) {
+async function quotaClassificationPick(options: {codex?: number; muse?: number; claude?: number; expiredMuse?: boolean; staleCodex?: boolean; policy?: any[]} = {}) {
  const policy = options.policy ?? JSON.parse(readFileSync(new URL('../../config/model-policy.json', import.meta.url),'utf8')).candidates
    .filter((row:any)=>['codex-luna-max','codex-sol-medium','claude-sonnet-medium','claude-opus-medium','antigravity-hydrogen-medium','go-muse'].includes(row.id));
  const env = poolEnv({codex:true,claude:true,gemini:true,'shared-go':!options.expiredMuse},
-   {claude:80,gemini:80,...(options.staleCodex?{}:{codex:options.codex??6}),'shared-go':options.muse??4},
+   {claude:options.claude??80,gemini:80,...(options.staleCodex?{}:{codex:options.codex??6}),'shared-go':options.muse??4},
    ['codex','claude','antigravity','go'],policy);
  const decisions:Record<string,string[]>={picker_excluded:[],picker_quota_stale:[]};
  env.PICKER_DIAGNOSTIC_EVIDENCE=Object.fromEntries(Object.keys(decisions).map(producer=>[producer,{
@@ -936,13 +1061,13 @@ test('quota classification: missing quota still alerts stale and excludes Codex 
  assert.notEqual(result.route.engine,'codex');assert.equal(result.diagnostics.pool_degraded,false);
 });
 
-test('quota classification: only the two exact routine reasons are non-alerting, including mixed future reasons',async()=>{
+test('quota classification: only the three exact routine reasons are non-alerting, including mixed future reasons',async()=>{
  const {pickerExclusionsNeedAlert}=await import('../src/model-picker.ts');
  const row=(reason:string)=>({policy_id:'synthetic-boundary',account_id:'synthetic',reason});
  assert.equal(pickerExclusionsNeedAlert([]),false);
- for(const reason of ['codex_reserve','quota_below_minimum']) assert.equal(pickerExclusionsNeedAlert([row(reason)]),false);
+ for(const reason of ['codex_reserve','quota_below_minimum','quota_exhausted']) assert.equal(pickerExclusionsNeedAlert([row(reason)]),false);
  for(const reason of ['credential_expired','local_credentials_missing','central_credentials_unavailable','engine_not_advertised',
-  'goal_not_advertised','future_reason','','CODEX_RESERVE','quota_below_minimum ']) {
+  'goal_not_advertised','future_reason','','CODEX_RESERVE','quota_below_minimum ','assistant_reserve','quota_exhausted ']) {
   assert.equal(pickerExclusionsNeedAlert([row(reason)]),true,reason);
   assert.equal(pickerExclusionsNeedAlert([row('codex_reserve'),row(reason),row('quota_below_minimum')]),true,reason);
  }
