@@ -555,7 +555,8 @@ const router = {
       }
       return error('not_found', 404);
     } catch (caught) {
-      if (caught instanceof HttpError) return error(caught.code, caught.status);
+      // A typed refusal keeps its detail (excluded account, host list): it is the observable reason.
+      if (caught instanceof HttpError) return error(caught.code, caught.status, caught.detail);
       console.error('[hub2] unhandled worker error:', caught);
       return error('internal_error', 500);
     }
@@ -1022,7 +1023,7 @@ async function dryRunPick(request: Request, env: Hub2Env, actor: Actor): Promise
       effort: route.effort ?? null, policy_id: route.policy_id, machine_id: route.machine_id, ...diagnostics, excluded });
   } catch (caught) {
     await observed(null);
-    if (caught instanceof HttpError) return error(caught.code, caught.status);
+    if (caught instanceof HttpError) return error(caught.code, caught.status, caught.detail);
     throw caught;
   }
 }

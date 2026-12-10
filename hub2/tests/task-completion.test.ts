@@ -26,6 +26,7 @@ function fixture(routes=candidates){
   let control:ControlDO,sql:NodeSqlStorage,project:ProjectDO;
   const reservations:any[]=[],mail:any[]=[];
   let capDenials=0,mailFailures=0;
+  const exhaustedAccounts=new Set<string>();
   let preflightHandler:((workspace:string)=>{checked:boolean;ok?:boolean;reason?:string;detail?:string})|null=null;
   const unhealthyEngines:string[]=[];
   const namespace=(handle:(id:string,request:Request)=>Promise<Response>)=>({idFromName:(id:string)=>id,
@@ -51,7 +52,7 @@ function fixture(routes=candidates){
         reservations.push(body);return Response.json({state:'staged',epoch:body.attempt+1});}
       return Response.json({state:'offered'});
     }),
-    ACCOUNTS:namespace(async()=>Response.json({account:{enabled:true,min_remaining:0},credential_usable:true,credential_status:'ready',quota:{remaining:80,captured_at:Date.now(),valid_until:Date.now()+900000},fresh:true,hosts:['h1']})),
+    ACCOUNTS:namespace(async(id: string)=>Response.json({account:{enabled:true,min_remaining:0},credential_usable:true,credential_status:'ready',quota:{remaining:exhaustedAccounts.has(id)?0:80,captured_at:Date.now(),valid_until:Date.now()+900000},fresh:true,hosts:['h1']})),
     MAILBOXES:namespace(async(_id,r)=>{
       if(mailFailures>0){mailFailures--;return Response.json({error:'unavailable'},{status:503});}
       const body=await r.json() as any,actor=JSON.parse(r.headers.get('x-hub2-actor')!);
@@ -68,6 +69,7 @@ function fixture(routes=candidates){
   const db=()=>(project as any).db;
   return {call,reservations,mail,db,get project(){return project;},
     denyCapacity(n:number){capDenials=n;},failMail(n:number){mailFailures=n;},
+    exhaustQuota(account:string){exhaustedAccounts.add(account);},
     setPreflight(fn:((workspace:string)=>{checked:boolean;ok?:boolean;reason?:string;detail?:string})|null){preflightHandler=fn;},
     failEngine(engine:string){unhealthyEngines.push(engine);},
     reopen(){sql.close();open();},close(){sql.close();controlSql.close();rmSync(directory,{recursive:true});}};
@@ -403,6 +405,37 @@ test('a refused continuation start retries with backoff, then reports the unfini
     assert.equal(f.mail.length,1);assert.match(f.mail[0].body,/could not start a continuation/);
     assert(events(f,id).some(e=>e.kind==='developer_alert_raised'&&e.body.kind==='recovery_start_refused'));
   }finally{f.close();}
+});
+
+test('8146b538: a continuation that switched away from an exhausted route replays its draw after a refused start',async()=>{
+  // The continuation repeats Sonnet and its account is confirmed exhausted, so the start switches route.
+  // Capacity refuses that start after the switched draw was committed; the next alarm resends the same key.
+  const f=fixture([candidates[3],candidates[0]]),random=Math.random;Math.random=()=>0;
+  try{
+    const id=await createIntake(f,'quota-switch-continuation');
+    assert.equal((await start(f,id,'first')).status,201);
+    const failed=JSON.parse(sagas(f,id)[0].routing_json);
+    assert.equal(failed.policy_id,'sonnet-route');
+    await finish(f,await run(f,id),1);
+    assert.equal(completion(f,id).continuation.state,'pending');
+    f.exhaustQuota(failed.account_id);
+    f.denyCapacity(1);
+    dueContinuation(f,id);await f.project.alarm();
+    assert.equal(sagas(f,id).length,1,'capacity refused the first continuation start');
+    assert.equal(completion(f,id).continuation.state,'pending','a capacity refusal is retried, never a final refusal');
+    assert.equal(completion(f,id).continuation.last_reason,'active_session_limit');
+    dueContinuation(f,id);await f.project.alarm();
+    assert.equal(sagas(f,id).length,2,'the resent start replays the committed switched draw');
+    const next=JSON.parse(activeSaga(f,id).routing_json);
+    assert.notEqual(next.account_id,failed.account_id,'the continuation runs on a healthy account');
+    assert.equal(next.model_pin,undefined);
+    const kinds=events(f,id).map(e=>e.kind);
+    assert.equal(kinds.filter(kind=>kind==='task_continuation_started').length,1);
+    assert.equal(kinds.filter(kind=>kind==='model_route_quota_fallback').length,1,'the switch is recorded once');
+    // The failed session itself still raises its ordinary alert; the refused start must not add one.
+    assert.ok(!kinds.includes('task_continuation_refused'));
+    assert.ok(!events(f,id).some(e=>e.kind==='developer_alert_raised'&&e.body.kind==='recovery_start_refused'),kinds.join(','));
+  }finally{Math.random=random;f.close();}
 });
 
 test('an operator stop and a launch failure are reported, not continued; a dead session is continued',async()=>{
