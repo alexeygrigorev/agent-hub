@@ -1779,9 +1779,11 @@ test('intake 8146b538: a retried quota route switch replays its committed draw i
   const f=fixture({modelCandidates:models,claudeQuota:0,...options}),task=await intake(f,'quota-switch-'+name);
   const start={key:'switch-'+name,workspace:'/owned/scope',machine_id:'h1',engine:'claude',model:'opus',effort:'medium',
    override_reason:'hub_completion_continuation'};
-  const reserved=f.collectorSql.prepare('SELECT operation_id,session_id FROM session_start_reservations').get();
   assert.equal((await f.call('/api/intakes/'+task.id+'/start','POST',start,continuation)).status,firstStatus,name);
   assert.equal(f.sql.prepare('SELECT COUNT(*) AS n FROM dispatch_sagas').get()!.n,0,name+': the start did not persist');
+  // Only the lost response leaves the capacity reservation behind; a capacity refusal reserves nothing.
+  const reserved=f.collectorSql.prepare('SELECT operation_id,session_id FROM session_start_reservations').get() as {operation_id:string;session_id:string}|undefined;
+  assert.equal(reserved!==undefined,name==='lost-response',name+': reservation state after the failed start');
   const committedRows=()=>f.collectorSql.prepare('SELECT operation_id,attempt FROM picker_draws ORDER BY operation_id,attempt').all()
    .map((row:any)=>({operation_id:row.operation_id,attempt:row.attempt}));
   const committed=committedRows();
@@ -1793,7 +1795,8 @@ test('intake 8146b538: a retried quota route switch replays its committed draw i
   assert.deepEqual([saga.launch_spec_json,saga.routing_json].map(value=>JSON.parse(value).model),['gpt-6.1-sol','gpt-6.1-sol'],
    name+': the retry continues on the switched route');
   assert.equal(JSON.parse(saga.routing_json).model_pin,undefined);
-  if(reserved)assert.deepEqual({operation_id:saga.operation_id,session_id:saga.session_id},reserved,name+': the reserved identities');
+  if(reserved)assert.deepEqual([saga.operation_id,saga.session_id],[reserved.operation_id,reserved.session_id],
+   name+': the retried start reuses the reserved identities');
   assert.equal((await body(retried)).session.id,saga.session_id);
   assert.deepEqual(committedRows(),committed,
    name+': no second and no conflicting draw');
