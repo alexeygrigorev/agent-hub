@@ -1,3 +1,4 @@
+import { Hub2Webhooks, HUB2_WEBHOOK_SCHEMA } from './webhooks';
 import { DeploymentCredentials } from './deployment-credentials';
 import { isDeploymentActor } from './types';
 import {PickerAlerts,PICKER_ALERT_SCHEMA} from './picker-alerts';
@@ -147,13 +148,16 @@ export class ControlDO {
   private pickerObserverDirty = false;
   private pickerObserverEpoch = PICKER_COVERAGE_EPOCH;
 
+  private readonly webhooks: Hub2Webhooks;
+
   constructor(private readonly ctx: DurableObjectState, env: Hub2Env) {
     this.db = new MeteredDb(ctx.storage.sql);
     this.sqlReceipts = new SqlReceiptMeter(this.db);
     this.env = wrapSqlNamespaces(env, this.sqlReceipts) as Hub2Env;
     this.pickerAlerts=new PickerAlerts(this.db,ctx);
     this.workers=new WorkerCredentials(ctx,this.db,this.env);
-    this.ready=initializeSchema(ctx, this.db, 9, SCHEMA,[ONCALL_SCHEMA,['CREATE TABLE IF NOT EXISTS session_start_reservations(operation_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,expires_at INTEGER NOT NULL) WITHOUT ROWID', ...ENGINE_SCHEMA],ENGINE_SCHEMA,SHARED_MEMORY_SCHEMA,PICKER_ALERT_SCHEMA,ENGINE_REGISTRY_SCHEMA,STICKY_QUOTA_SCHEMA,SHELL_GRANTS_SCHEMA],async()=>{
+    this.webhooks=new Hub2Webhooks(ctx,this.db,this.env);
+    this.ready=initializeSchema(ctx, this.db, 10, SCHEMA,[ONCALL_SCHEMA,['CREATE TABLE IF NOT EXISTS session_start_reservations(operation_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,expires_at INTEGER NOT NULL) WITHOUT ROWID', ...ENGINE_SCHEMA],ENGINE_SCHEMA,SHARED_MEMORY_SCHEMA,PICKER_ALERT_SCHEMA,ENGINE_REGISTRY_SCHEMA,STICKY_QUOTA_SCHEMA,SHELL_GRANTS_SCHEMA,HUB2_WEBHOOK_SCHEMA],async()=>{
       this.workers.initialize();
       this.seedEngineRollout();
       if(this.db.schemaVersion>=6){
@@ -161,7 +165,7 @@ export class ControlDO {
         catch{this.invalidatePickerCoverage();}
       }
       await this.scheduleWake();
-    },1,schemaMigrationCeiling(env.HUB2_SCHEMA_MIGRATIONS,4,9));
+    },1,schemaMigrationCeiling(env.HUB2_SCHEMA_MIGRATIONS,4,10));
     this.memory=new SharedMemory(ctx,this.db,this.env);
     this.deploymentCredentials=new DeploymentCredentials(ctx,this.db,this.env);
     this.auth=new ControlAuth(ctx,this.db,this.env);
@@ -175,6 +179,8 @@ export class ControlDO {
     const url = new URL(request.url);
     try {
       await this.ready;
+      const webhookResponse = await this.webhooks.route(request);
+      if (webhookResponse) return webhookResponse;
       if(url.pathname==='/_internal/picker/draw'&&request.method==='POST')return await this.committedPickerDraw(request);
       if(url.pathname.startsWith('/api/picker-alerts'))return await this.pickerAlertRequest(request,url);
       const workerResponse=await this.workers.fetch(request);if(workerResponse)return workerResponse;
@@ -1870,7 +1876,7 @@ export class ControlDO {
       }
     }
     const wake = this.db.one<{next_attempt: number}>('SELECT next_attempt FROM mailbox_wakes ORDER BY next_attempt,owner LIMIT 1');
-    const next = Math.min(wake?.next_attempt ?? Infinity, oncallDue);
+    const next = Math.min(wake?.next_attempt ?? Infinity, oncallDue, this.webhooks.nextWake() ?? Infinity);
     this.db.alarmOperation();
     if (Number.isFinite(next)) await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, next));
     else await this.ctx.storage.deleteAlarm();
@@ -1894,7 +1900,7 @@ export class ControlDO {
         await this.oncallBacklogAlert({ pending, oldest_pending_ms: now - oldest }, now);
       }
     }
-    await this.scheduleWake();
+    try { await this.webhooks.pump(); } finally { await this.scheduleWake(); }
   }
 
 }

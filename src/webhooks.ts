@@ -370,7 +370,7 @@ export class WebhookService {
     });
   }
 
-  private async verifyRouteAuth(request: Request, route: any, bodyText: string): Promise<Response | null> {
+  protected async verifyRouteAuth(request: Request, route: any, bodyText: string): Promise<Response | null> {
     const stored = String(route.secret_storage || '');
     if (route.auth_mode === 'hmac') {
       const key = await this.unwrapHmacKey(route.id, stored);
@@ -446,7 +446,7 @@ export class WebhookService {
     return json({ error: 'method_not_allowed' }, 405);
   }
 
-  private async create(input: any, actor: string): Promise<Response> {
+  protected async create(input: any, actor: string, onCreate?: (id: string) => void): Promise<Response> {
     if (!input || typeof input !== 'object') return json({ error: 'invalid_request' }, 400);
     const name = typeof input.name === 'string' ? input.name : '';
     const targetLabel = typeof input.target_label === 'string' ? input.target_label.trim() : '';
@@ -486,6 +486,7 @@ export class WebhookService {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id, name, targetLabel, template, authMode, secretStorage, rate, maxBody, enabled ? 1 : 0, actor, at, at,
         promptId, promptVars === null ? null : JSON.stringify(promptVars));
+      onCreate?.(id);
       this.audit('webhook.create', actor, name, { webhook_id: id, auth_mode: authMode, target_label: targetLabel });
       // The secret appears exactly once, in this create response; every other
       // surface (list/show/UI) reports routes without secret material.

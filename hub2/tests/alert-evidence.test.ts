@@ -1354,6 +1354,9 @@ async function defineTests() {
       const hub=join(directory,'hub2');mkdirSync(hub);
       cpSync(join(ROOT,'hub2/node'),join(hub,'node'),{recursive:true});cpSync(join(ROOT,'hub2/src'),join(hub,'src'),{recursive:true});
       copyFileSync(join(ROOT,'hub2/production-worker.ts'),join(hub,'production-worker.ts'));
+      mkdirSync(join(directory,'src/auth'),{recursive:true});
+      copyFileSync(join(ROOT,'src/webhooks.ts'),join(directory,'src/webhooks.ts'));
+      copyFileSync(join(ROOT,'src/auth/crypto.ts'),join(directory,'src/auth/crypto.ts'));
       // This copy tests load independence and cutoff classification, not the
       // production 250 ms ingress cutoff or 150 ms proof budget: a cold child on
       // slow runner storage can miss those for a timely load (fs-latency.mjs at
@@ -1428,6 +1431,9 @@ async function defineTests() {
       const hub=join(directory,'hub2');mkdirSync(hub);
       cpSync(join(ROOT,'hub2/node'),join(hub,'node'),{recursive:true});cpSync(join(ROOT,'hub2/src'),join(hub,'src'),{recursive:true});
       copyFileSync(join(ROOT,'hub2/production-worker.ts'),join(hub,'production-worker.ts'));
+      mkdirSync(join(directory,'src/auth'),{recursive:true});
+      copyFileSync(join(ROOT,'src/webhooks.ts'),join(directory,'src/webhooks.ts'));
+      copyFileSync(join(ROOT,'src/auth/crypto.ts'),join(directory,'src/auth/crypto.ts'));
       const module=join(hub,'node/alert-evidence.ts');
       if(fault==='missing')rmSync(module);else if(fault==='broken')writeFileSync(module,"throw new Error('synthetic import fault'); export const AlertEvidence = null;\n");
       const observerDir=join(directory,'observer');
