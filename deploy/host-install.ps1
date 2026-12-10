@@ -79,10 +79,17 @@ function Test-ProtectedDirectory([string]$Path) {
   # DACL that allows nobody else. Inherited grants from %LOCALAPPDATA% or the
   # agent-hub2 root (for example a foreign local principal's write/delete)
   # cannot reach files created inside it.
-  $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-  if (-not $item -or -not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+  $info = New-Object System.IO.DirectoryInfo $Path
+  if (-not $info.Exists -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
   $trusted = Get-TrustedSids
-  $acl = Get-Acl -LiteralPath $Path
+  # .NET directly, not Get-Acl: Microsoft.PowerShell.Security can fail to
+  # autoload in Windows PowerShell under a PSModulePath inherited from pwsh.
+  $sections = [Security.AccessControl.AccessControlSections]'Owner, Access'
+  if ($PSVersionTable.PSEdition -eq 'Core') {
+    $acl = [System.IO.FileSystemAclExtensions]::GetAccessControl($info, $sections)
+  } else {
+    $acl = $info.GetAccessControl($sections)
+  }
   if (-not $acl.AreAccessRulesProtected) { return $false }
   $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
   if (-not ($trusted | Where-Object { $_.Equals($owner) })) { return $false }
