@@ -287,6 +287,30 @@ test('simulation with the real policy draws zero Codex when the account is fresh
  f.accountRows.get('codex').fresh=false;
  const stale=await simulateModelRoutes(f.env,{interactive:false},500,(()=>{let i=0;return()=>((i++)+.5)/500;})());
  assert.ok(!Object.keys(stale.counts).some(id=>id.startsWith('codex-')));
- // Explicit Codex with an excluded account is a typed refusal, never a restored route.
- await assert.rejects(()=>simulateModelRoutes(f.env,{interactive:false,engine:'codex'},1,()=>0),(e:any)=>e.code==='model_policy_unavailable');
+  // Explicit Codex with an excluded account is a typed refusal, never a restored route.
+  await assert.rejects(()=>simulateModelRoutes(f.env,{interactive:false,engine:'codex'},1,()=>0),(e:any)=>e.code==='model_policy_unavailable');
+});
+
+test('8146b538: an exhausted route is a typed HTTP refusal that keeps the excluded account detail',async()=>{
+ const f=fixture();
+ f.accountRows.get('claude').quota.remaining=0;
+ const pinned=await f.get('?n=200&engine=claude&model=opus&effort=medium');
+ assert.equal(pinned.status,503);
+ assert.deepEqual(await pinned.json(),{error:'model_quota_exhausted',detail:JSON.stringify({reason:'quota_exhausted',
+  excluded:[{policy_id:'claude-opus-medium',account_id:'claude',reason:'quota_exhausted'}]})});
+ // The dry-run pick refuses the same way when every automatic route is confirmed exhausted.
+ f.state.actor.scopes=['operator:admin'];
+ f.state.policies=f.state.policies.filter((row:any)=>row.account_id!=='codex');
+ for(const row of f.accountRows.values())row.quota.remaining=0;
+ const refused=await worker.fetch(new Request('https://hub.test/api/model-picker/pick',{method:'POST',
+  headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:'{}'}),f.env);
+ assert.equal(refused.status,503);
+ const result=await refused.json() as any;
+ assert.equal(result.error,'model_quota_exhausted');
+ const detail=JSON.parse(result.detail);
+ assert.equal(detail.reason,'quota_exhausted');
+ const policies=f.state.policies.map((row:any)=>row.id);
+ assert.ok(detail.excluded.length>0);
+ assert.ok(detail.excluded.every((row:any)=>policies.includes(row.policy_id)&&row.reason==='quota_exhausted'),JSON.stringify(detail));
+ assert.ok(detail.excluded.some((row:any)=>row.policy_id==='claude-opus-medium'));
 });

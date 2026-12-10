@@ -1359,7 +1359,10 @@ export class ProjectDO {
         if(!quotaRouteRepeat||!(caught instanceof HttpError)||caught.code!=='model_quota_exhausted')throw caught;
         quotaExhausted.push(...quotaExhaustedRefusal(caught.detail));
         const {machine_id:_repeatedMachine,engine:_repeatedEngine,model:_repeatedModel,effort:_repeatedEffort,...switched}=pickInput;
-        const picked=await pickCommittedModelRoute(this.env,switched,drawIdentity);
+        // The switched input has its own digest, so it commits under its own draw key. A start that did
+        // not persist (capacity refusal, crash before the saga) retries the same operation: the repeat
+        // draw is evaluated again and this draw replays instead of colliding with it (picker_draw_conflict).
+        const picked=await pickCommittedModelRoute(this.env,switched,{...drawIdentity,operation_id:operationId+':quota-switch'});
         route=picked.route;diagnostics=picked.diagnostics;
       }
       if(verificationOf!==undefined){

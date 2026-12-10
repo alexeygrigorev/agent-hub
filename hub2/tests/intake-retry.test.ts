@@ -17,7 +17,7 @@ const candidates=[
 ];
 const AC=['The task is finished with recorded proof'];
 
-function fixture(){
+function fixture(options:{candidates?:any[];engines?:string[]}={}){
   const parent=resolve('.local/tmp');mkdirSync(parent,{recursive:true});
   const directory=mkdtempSync(join(parent,'intake-retry-')),file=join(directory,'project.sqlite');
   const controlSql=new NodeSqlStorage(join(directory,'control.sqlite'));
@@ -25,27 +25,28 @@ function fixture(){
   const reservations:any[]=[],mail:any[]=[],pickerDraws:any[]=[];
   const directoryMachines=['m1','m2'],connectedMachines=new Set(['m1','m2']);
   let capDenials=0;
+  const routes=options.candidates??candidates,exhaustedAccounts=new Set<string>();
   const namespace=(handle:(id:string,request:Request)=>Promise<Response>)=>({idFromName:(id:string)=>id,
     get:(id:string)=>({fetch:(input:string|Request,init?:RequestInit)=>handle(id,input instanceof Request?input:new Request(input,init))})});
   const env:any={
     CONTROL:namespace(async(_id,r)=>{
       const path=new URL(r.url).pathname;
       if(path==='/api/directory')return Response.json({items:directoryMachines.map(id=>({id})),next:null});
-      if(path==='/_routing-policy')return Response.json({version:1,candidates});
+      if(path==='/_routing-policy')return Response.json({version:1,candidates:routes});
       if(path==='/_internal/session-cap/check'&&capDenials>0){capDenials--;return Response.json({error:'active_session_limit'},{status:429});}
       if(path==='/_internal/picker/draw'){pickerDraws.push(await r.clone().json());return control.fetch(r);}
       return Response.json({registered:true,accepted:true});
     }),
     MACHINES:namespace(async(id,r)=>{
       const path=new URL(r.url).pathname;
-      if(path==='/_internal/routing')return Response.json({machine_id:id,connected:connectedMachines.has(String(id)),engines:['codex'],capabilities:['headless','interactive']});
+      if(path==='/_internal/routing')return Response.json({machine_id:id,connected:connectedMachines.has(String(id)),engines:options.engines??['codex'],capabilities:['headless','interactive']});
       const body=await r.json() as any;
       if(path==='/_internal/reserve'){
         assert(new TextEncoder().encode(JSON.stringify(body.launch)).length<=12_000,'Machine launch limit');
         reservations.push(body);return Response.json({state:'staged',epoch:body.attempt+1});}
       return Response.json({state:'offered'});
     }),
-    ACCOUNTS:namespace(async()=>Response.json({account:{enabled:true,min_remaining:0},credential_usable:true,credential_status:'ready',quota:{remaining:80,captured_at:Date.now(),valid_until:Date.now()+900000},fresh:true,hosts:['h1']})),
+    ACCOUNTS:namespace(async(id: string)=>Response.json({account:{enabled:true,min_remaining:0},credential_usable:true,credential_status:'ready',quota:{remaining:exhaustedAccounts.has(id)?0:80,captured_at:Date.now(),valid_until:Date.now()+900000},fresh:true,hosts:['h1']})),
     MAILBOXES:namespace(async(_id,r)=>{
       const body=await r.json() as any,actor=JSON.parse(r.headers.get('x-hub2-actor')!);
       mail.push({...body,sender:r.headers.get('x-hub2-mailbox'),actor:actor.id});
@@ -62,6 +63,7 @@ function fixture(){
   return {call,reservations,mail,pickerDraws,db,get project(){return project;},
     setConnected(id:string,on:boolean){if(on)connectedMachines.add(id);else connectedMachines.delete(id);},
     denyCapacity(n:number){capDenials=n;},
+    exhaustQuota(account:string){exhaustedAccounts.add(account);},
     reopen(){sql.close();open();},close(){sql.close();controlSql.close();rmSync(directory,{recursive:true});}};
 }
 type F=ReturnType<typeof fixture>;
@@ -398,4 +400,41 @@ test('a shell retry reuses the failed machine when no other host is connected',a
     assert.equal(sagas(f,id).length,2,'the retry still starts');
     assert.equal(activeSaga(f,id).machine_id,'m1','the only connected host is reused despite the exclusion');
   }finally{f.close();}
+});
+
+test('8146b538: a failed-intake retry that switched away from an exhausted route replays its draw after a refused start',async()=>{
+  // The first retry repeats the failed Sonnet route and its account is confirmed exhausted, so the start
+  // switches route. Capacity refuses that start after the switched draw was committed; the retry pass
+  // resends the same key.
+  const sonnet={id:'sonnet-route',engine:'claude',model:'sonnet',effort:'medium',account_id:'claude-private',weight:1,capabilities:[],enabled:true};
+  const f=fixture({candidates:[sonnet,...candidates],engines:['codex','claude']}),random=Math.random;Math.random=()=>0;
+  try{
+    const id=await createIntake(f,'quota-switch-retry');
+    assert.equal((await startManaged(f,id,'k1','codex',null)).status,201);
+    await finish(f,await run(f,id),1);
+    // A legacy attempt: Hub's failed-intake retry owns it (no completion record).
+    f.db().run("UPDATE dispatch_sagas SET routing_json=json_set(routing_json,'$.completion_contract',json('false')) WHERE intake_id=?",id);
+    f.db().run("UPDATE intakes SET final_evidence_json=json_remove(final_evidence_json,'$.completion') WHERE id=?",id);
+    const failed=JSON.parse(sagas(f,id)[0].routing_json);
+    assert.equal(failed.policy_id,'sonnet-route');
+    f.exhaustQuota(failed.account_id);
+    f.denyCapacity(1);
+    age(f,id,61_000);
+    await f.project.alarm();
+    assert.equal(sagas(f,id).length,1,'capacity refused the retry start');
+    assert.equal(evidence(f,id).auto_retry.state,undefined,'a capacity refusal keeps the retry pending');
+    assert.equal(evidence(f,id).auto_retry.last_reason,'active_session_limit');
+    age(f,id,241_000);
+    await f.project.alarm();
+    assert.equal(sagas(f,id).length,2,'the resent retry replays the committed switched draw');
+    const next=JSON.parse(activeSaga(f,id).routing_json);
+    assert.equal(next.account_id,'codex-private','the retry continues on a healthy account');
+    assert.equal(next.model_pin,undefined);
+    const kinds=events(f,id).map(e=>e.kind);
+    assert.equal(kinds.filter(kind=>kind==='task_retry_started').length,1);
+    assert.equal(kinds.filter(kind=>kind==='model_route_quota_fallback').length,1,'the switch is recorded once');
+    // The failed session itself still raises its ordinary alert; the refused start must not add one.
+    assert.ok(!kinds.includes('task_retry_terminal'));
+    assert.ok(!events(f,id).some(e=>e.kind==='developer_alert_raised'&&/^retry_start_(refused|failed)$/.test(e.body.kind)),kinds.join(','));
+  }finally{Math.random=random;f.close();}
 });
