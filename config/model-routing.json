@@ -66,14 +66,12 @@
   },
   "tiers": {
     "deep": [
-      "argon",
-      "argon-gemini",
+      "antigravity-carbon-medium",
       "astra",
       "sonnet"
     ],
     "ask": [
-      "argon",
-      "argon-gemini",
+      "antigravity-carbon-medium",
       "muse",
       "glm-flash",
       "glm-flash-zcodex",
@@ -81,8 +79,7 @@
       "sonnet"
     ],
     "review": [
-      "argon",
-      "argon-gemini",
+      "antigravity-carbon-medium",
       "astra",
       "muse",
       "glm-flash",
@@ -98,7 +95,6 @@
       "deepseek-flash",
       "beam-free",
       "deepseek-v4-pro",
-      "gemini-4-argon-contributor",
       "gpt-5-6-luna",
       "gpt-6-luna",
       "hy3",
@@ -189,14 +185,6 @@
       "effort": "medium"
     },
     {
-      "id": "argon",
-      "model": "gemini-pro-orchestrator-argon",
-      "provider": "gemini",
-      "engine": "antigravity",
-      "profile": null,
-      "effort": "medium"
-    },
-    {
       "id": "luna",
       "model": "gpt-6-luna",
       "provider": "codex",
@@ -269,14 +257,6 @@
       "effort": "medium"
     },
     {
-      "id": "argon-gemini",
-      "model": "gemini-4-argon-medium",
-      "provider": "gemini",
-      "engine": "gemini",
-      "profile": null,
-      "effort": "medium"
-    },
-    {
       "id": "beam-free",
       "model": "opencode-go/beam-free",
       "provider": "go",
@@ -287,14 +267,6 @@
     {
       "id": "deepseek-v4-pro",
       "model": "opencode-go/deepseek-v4-pro",
-      "provider": "go",
-      "engine": "opencode",
-      "profile": null,
-      "effort": null
-    },
-    {
-      "id": "gemini-4-argon-contributor",
-      "model": "opencode-go/gemini-4-argon-contributor",
       "provider": "go",
       "engine": "opencode",
       "profile": null,
@@ -500,7 +472,7 @@
       "claude": 0.85,
       "grok": 0.2
     },
-    "auto_start_models": ["sonnet", "argon", "glm-flash-zcodex", "muse", "luna"],
+    "auto_start_models": ["sonnet", "antigravity-carbon-medium", "glm-flash-zcodex", "muse", "luna"],
     "low_headroom_percent": 30,
     "fallback_models": ["luna"],
     "fallback_factor": 0.6,

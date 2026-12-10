@@ -23,7 +23,6 @@ SHARED_ROUTE_PAIRS = (
     ('go-muse', 'muse'),
     ('glm-flash-zcodex', 'glm-flash-zcodex'),
     ('antigravity-hydrogen-medium', 'antigravity-hydrogen-medium'),
-    ('antigravity-argon-medium', 'argon'),
     ('antigravity-carbon-medium', 'antigravity-carbon-medium'),
     ('antigravity-neon-low', 'antigravity-neon-low'),
     ('antigravity-neon-medium', 'antigravity-neon-medium'),

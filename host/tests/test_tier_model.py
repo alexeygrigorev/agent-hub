@@ -12,7 +12,7 @@ from agent_hub_host.session_control import render_table
 
 
 @pytest.mark.parametrize('engine,provider,model_id', [
-    ('antigravity', 'antigravity', 'argon'), ('codex', 'codex', 'astra'),
+    ('antigravity', 'antigravity', 'antigravity-carbon-medium'), ('codex', 'codex', 'astra'),
     ('codex', 'zai', 'glm-flash'),
     ('codex', 'codex', 'sol'), ('codex', 'codex', 'luna'),
     ('claude', 'claude', 'sonnet'),
@@ -167,13 +167,14 @@ def test_claude_routes_keep_sonnet_default_and_allow_only_explicit_fable():
 
 
 def test_bundle_effort_policy_8852ba59():
-    """Intake 8852ba59 AC3: sol/astra/argon default to medium, never high for sol/astra."""
+    """Intake 8852ba59 AC3: sol/astra/carbon default to medium, never high; argon is retired."""
     config = json.loads((Path(__file__).resolve().parents[2] / 'config' / 'model-routing.json').read_text())
     by_id = {m['id']: m for m in config['models']}
     assert by_id['sol']['effort'] == 'medium'
     assert by_id['astra']['effort'] == 'medium'
-    assert by_id['argon']['effort'] == 'medium'
-    assert by_id['argon-gemini']['effort'] == 'medium'
+    assert by_id['antigravity-carbon-medium']['effort'] == 'medium'
+    assert 'argon' not in by_id
+    assert 'argon-gemini' not in by_id
     assert 'opus' not in by_id
     assert by_id['luna']['effort'] == 'max'
     for mid in ('sol', 'astra'):

@@ -136,15 +136,16 @@ test('Gemini 4 Hydrogen via Antigravity replaces the flash route for ordinary pi
   assert.equal(modelPolicyCandidateViolation({id: hydrogen.id, engine: 'antigravity', model: hydrogen.model, effort: 'medium', account_id: 'gemini', capabilities: []}), null);
 });
 
-test('Gemini 4 Carbon is allowlisted for pinned thinking only, outside every automatic tier', () => {
+test('Gemini 4 Carbon replaces retired Argon across policy and routing tiers', () => {
   const carbon = policy.candidates.find(candidate => candidate.id === 'antigravity-carbon-medium');
   assert.ok(carbon, 'Carbon candidate is in the Hub pool');
   assert.equal(carbon.engine, 'antigravity');
   assert.equal(carbon.model, 'gemini-4-carbon-medium');
   assert.equal(carbon.effort, 'medium');
   assert.equal(carbon.account_id, 'gemini');
-  assert.deepEqual(carbon.capabilities, ['think-only']);
+  assert.deepEqual(carbon.capabilities, []);
   assert.equal(carbon.enabled, true);
+  assert.equal(isThinkOnlyModel(carbon), false);
   assert.equal(modelPolicyCandidateViolation(carbon), null);
 
   const localCarbon = routing.models.find(model => model.id === 'antigravity-carbon-medium');
@@ -152,18 +153,22 @@ test('Gemini 4 Carbon is allowlisted for pinned thinking only, outside every aut
     id: 'antigravity-carbon-medium', model: 'gemini-4-carbon-medium', provider: 'gemini',
     engine: 'antigravity', profile: null, effort: 'medium',
   });
-  assert.ok(Object.values(routing.tiers).every(members => !members.includes('antigravity-carbon-medium')),
-    'Carbon must not join daily, review, deep or quick defaults');
-  assert.ok(!routing.rules.auto_start_models.includes('antigravity-carbon-medium'),
-    'Carbon must not join automatic starts');
+  for (const tier of ['deep', 'ask', 'review']) {
+    assert.ok(routing.tiers[tier].includes('antigravity-carbon-medium'), `Carbon is in ${tier} tier`);
+  }
+  assert.ok(routing.rules.auto_start_models.includes('antigravity-carbon-medium'),
+    'Carbon replaces Argon in auto_start_models');
   assert.ok(policy.candidates.some(candidate => candidate.id === 'antigravity-hydrogen-medium'
-    && candidate.model === 'gemini-4-hydrogen-medium'), 'Hydrogen remains the ordinary Gemini candidate');
+    && candidate.model === 'gemini-4-hydrogen-medium'), 'Hydrogen remains an ordinary Gemini candidate');
 });
 
-test('Carbon identity requires the exact think-only policy contract', () => {
+test('Carbon identity enforces the verified route contract while keeping think-only restorable', () => {
   const canonical = policy.candidates.find(candidate => candidate.id === 'antigravity-carbon-medium')!;
+  assert.equal(modelPolicyCandidateViolation({...canonical, capabilities: []}), null);
+  assert.equal(modelPolicyCandidateViolation({...canonical, capabilities: ['think-only']}), null);
+  assert.equal(isThinkOnlyModel({...canonical, capabilities: []}), false);
+  assert.equal(isThinkOnlyModel({...canonical, capabilities: ['think-only']}), true);
   const malformed = [
-    {...canonical, capabilities: []},
     {...canonical, id: 'generic-route', capabilities: []},
     {...canonical, id: 'generic-carbon-alias'},
     {...canonical, model: 'gemini-4-carbon-alias'},
@@ -173,7 +178,6 @@ test('Carbon identity requires the exact think-only policy contract', () => {
     {...canonical, capabilities: ['think-only', 'review-only']},
   ];
   for (const candidate of malformed) {
-    assert.equal(isThinkOnlyModel(candidate), true, `${candidate.id} remains think-only by identity`);
     assert.equal(modelPolicyCandidateViolation(candidate), 'carbon_policy_contract_invalid');
   }
 });
@@ -219,10 +223,25 @@ test('sol, argon and astra are never routed at high effort', () => {
   }
 });
 
-test('argon routes use the model id agy still serves (gemini-4-argon-* left its catalog, intake 4b6f6d3f)', () => {
-  const argon = policy.candidates.filter(candidate => candidate.engine === 'antigravity' && /argon/i.test(`${candidate.id} ${candidate.model}`));
-  assert.ok(argon.length >= 1, 'an antigravity argon route stays in the pool');
-  for (const candidate of argon) assert.equal(candidate.model, 'gemini-pro-orchestrator-argon', candidate.id);
+test('no retired Argon routes remain in model-policy or model-routing configs', () => {
+  assert.deepEqual(
+    policy.candidates.filter(candidate => /argon/i.test(`${candidate.id} ${candidate.model}`)),
+    [], 'no Argon candidate in config/model-policy.json');
+  assert.deepEqual(
+    routing.models.filter(model => /argon/i.test(`${model.id} ${model.model}`)),
+    [], 'no Argon model in config/model-routing.json');
+  for (const [tier, members] of Object.entries(routing.tiers)) {
+    assert.deepEqual(members.filter(id => /argon/i.test(id)), [], `no Argon in tier ${tier}`);
+  }
+  assert.deepEqual(
+    routing.rules.auto_start_models.filter(id => /argon/i.test(id)),
+    [], 'no Argon in auto_start_models');
+  const legacyArgon = {
+    id: 'antigravity-argon-medium', engine: 'antigravity', model: 'gemini-pro-orchestrator-argon',
+    effort: 'medium', account_id: 'gemini', capabilities: [],
+  };
+  assert.equal(modelPolicyCandidateViolation(legacyArgon), null, 'legacy v28 Argon remains writable for deploy rollback');
+  assert.equal(isModelPolicyCandidateAllowed(legacyArgon), false, 'retired Argon is excluded from runtime picks');
 });
 
 test('the pool spreads across several engines and quota accounts', () => {
