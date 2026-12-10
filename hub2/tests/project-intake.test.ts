@@ -1,8 +1,9 @@
 import {ControlDO} from '../src/control-do';
 import {MachineDO} from '../src/machine-do';
 import {test} from 'node:test';import assert from 'node:assert/strict';import {DatabaseSync} from 'node:sqlite';import {ProjectDO} from '../src/project-do';
+import {COMPLETION_ACTOR,RETRY_ACTOR} from '../src/task-completion';
 const admin={id:'human:admin',kind:'operator',scopes:['operator:admin']};
-function fixture(options:{realMachineRouting?:boolean;machineCapabilities?:string[];modelCandidates?:any[];accountHosts?:Record<string,string[]>;connected?:boolean;lostReleaseFailures?:number;machineFetch?:(request:Request)=>Promise<Response>;lostDrawResponse?:boolean;schemaMode?:string;denyCapacity?:boolean;routeOwners?:Record<string,string>;projectFetch?:(request:Request)=>Promise<Response>;lostCapResponse?:boolean;codexQuota?:number|null}={}){const sql=new DatabaseSync(':memory:');let alarm:any=null;const storageValues=new Map<string,unknown>(),ctx:any={id:{toString:()=> 'synthetic-project'},storage:{sql:{exec(q:string,...a:any[]){const p=sql.prepare(q);const rows=p.columns().length?p.all(...a):(p.run(...a),[]);return{toArray:()=>rows};}},transactionSync(fn:any){sql.exec('BEGIN');try{const r=fn();sql.exec('COMMIT');return r;}catch(e){sql.exec('ROLLBACK');throw e;}},async getAlarm(){return alarm;},async setAlarm(at:number){alarm=at;},async deleteAlarm(){alarm=null;},async get(key:string){return storageValues.get(key);},async put(key:string,value:unknown){storageValues.set(key,value);},async delete(key:string){return storageValues.delete(key);}},blockConcurrencyWhile:(f:any)=>Promise.resolve(f())};
+function fixture(options:{realMachineRouting?:boolean;machineCapabilities?:string[];modelCandidates?:any[];accountHosts?:Record<string,string[]>;connected?:boolean;lostReleaseFailures?:number;machineFetch?:(request:Request)=>Promise<Response>;lostDrawResponse?:boolean;schemaMode?:string;denyCapacity?:boolean;routeOwners?:Record<string,string>;projectFetch?:(request:Request)=>Promise<Response>;lostCapResponse?:boolean;codexQuota?:number|null;claudeQuota?:number}={}){const sql=new DatabaseSync(':memory:');let alarm:any=null;const storageValues=new Map<string,unknown>(),ctx:any={id:{toString:()=> 'synthetic-project'},storage:{sql:{exec(q:string,...a:any[]){const p=sql.prepare(q);const rows=p.columns().length?p.all(...a):(p.run(...a),[]);return{toArray:()=>rows};}},transactionSync(fn:any){sql.exec('BEGIN');try{const r=fn();sql.exec('COMMIT');return r;}catch(e){sql.exec('ROLLBACK');throw e;}},async getAlarm(){return alarm;},async setAlarm(at:number){alarm=at;},async deleteAlarm(){alarm=null;},async get(key:string){return storageValues.get(key);},async put(key:string,value:unknown){storageValues.set(key,value);},async delete(key:string){return storageValues.delete(key);}},blockConcurrencyWhile:(f:any)=>Promise.resolve(f())};
  const collectorSql=new DatabaseSync(':memory:');
  const collectorContext:any={...ctx,storage:{...ctx.storage,sql:{exec(q:string,...a:any[]){const statement=collectorSql.prepare(q);const rows=statement.columns().length?statement.all(...a):(statement.run(...a),[]);return{toArray:()=>rows};}},transactionSync(fn:any){collectorSql.exec('BEGIN');try{const result=fn();collectorSql.exec('COMMIT');return result;}catch(error){collectorSql.exec('ROLLBACK');throw error;}}}};
  let control:ControlDO;let loseDraw=options.lostDrawResponse,loseCap=options.lostCapResponse;
@@ -12,7 +13,7 @@ function fixture(options:{realMachineRouting?:boolean;machineCapabilities?:strin
  const CONTROL={idFromName:(id:any)=>id,get:()=>({fetch:async(input:string|Request,init?:RequestInit)=>{const request=requestOf(input,init),path=new URL(request.url).pathname;const value=request.method==='GET'?{}:await request.clone().json();routes.push(value);if(path==='/_internal/session-cap/check'&&options.lostCapResponse){const response=await control.fetch(request);if(loseCap&&response.ok){loseCap=false;throw new Error('synthetic_crash_after_capacity_reservation');}return response;}if(path==='/_internal/session-cap/check'&&options.denyCapacity)return Response.json({error:'active_session_limit'},{status:429});if(path==='/_internal/picker/draw'){const response=await control.fetch(request);if(loseDraw&&response.ok){loseDraw=false;throw new Error('synthetic_lost_draw_response');}return response;}if(path.startsWith('/_internal/shell-grants/')||path==='/api/shell-grants'){return control.fetch(request);}if(path==='/_internal/session-cap/release'){capReleases.push(value);if(remainingReleaseFailures>0){remainingReleaseFailures--;return Response.json({error:'unavailable'},{status:503});}}if(path.startsWith('/api/routes/intake/')&&options.routeOwners){const id=decodeURIComponent(path.slice(19));const owner=options.routeOwners[id];return owner?Response.json({route:{kind:'intake',id,owner,resource_id:owner,bound_intake_id:null}}):Response.json({error:'route_not_found'},{status:404});}if(path==='/_routing-policy')return Response.json({version:1,candidates:options.modelCandidates||[]});if(path==='/api/directory')return Response.json({items:[{id:'h1'}],next:null});return Response.json({registered:true,accepted:true});}})};
  const MACHINES={idFromName:(id:any)=>id,get:()=>({fetch:async(input:string|Request,init?:RequestInit)=>{const request=requestOf(input,init);const path=new URL(request.url).pathname;machineCalls.push(path);if(options.machineFetch&&(path!=='/_internal/routing'||options.realMachineRouting))return options.machineFetch(request);if(path==='/_internal/routing')return Response.json({machine_id:'h1',connected:options.connected??true,engines:['codex','claude'],capabilities:options.machineCapabilities||['headless','interactive']});return Response.json(path.endsWith('/reserve')?{state:'staged',epoch:1}:{state:'offered'});}})};
  const unused={idFromName:(id:any)=>id,get:()=>({fetch:async()=>Response.json({ok:true})})};
- const ACCOUNTS={idFromName:(id:any)=>id,get:(id:string)=>({fetch:async(input:string|Request)=>{const path=new URL(input instanceof Request?input.url:input).pathname;accountCalls.push(path);return Response.json({account:{enabled:true},quota:id==='codex'&&options.codexQuota===null?null:{remaining:id==='codex'?options.codexQuota??90:70,captured_at:Date.now(),valid_until:Date.now()+900000},fresh:true,hosts:options.accountHosts?.[id]||['h1'],credential_usable:false});}})};
+ const ACCOUNTS={idFromName:(id:any)=>id,get:(id:string)=>({fetch:async(input:string|Request)=>{const path=new URL(input instanceof Request?input.url:input).pathname;accountCalls.push(path);return Response.json({account:{enabled:true},quota:id==='codex'&&options.codexQuota===null?null:{remaining:id==='codex'?options.codexQuota??90:id==='claude'?options.claudeQuota??70:70,captured_at:Date.now(),valid_until:Date.now()+900000},fresh:true,hosts:options.accountHosts?.[id]||['h1'],credential_usable:false});}})};
  const PROJECTS=options.projectFetch?{idFromName:(id:any)=>id,get:()=>({fetch:async(input:string|Request,init?:RequestInit)=>options.projectFetch!(requestOf(input,init))})}:unused;
  const env:any={CONTROL,PROJECTS,MACHINES,ACCOUNTS,MAILBOXES:unused,HUB2_SCHEMA_MIGRATIONS:options.schemaMode};
  control=new ControlDO(collectorContext,env);
@@ -1716,4 +1717,53 @@ test('compat POST and PATCH intake updates persist multiline acceptance criteria
  }
  const finalShown=await body(await f.call(path));
  assert.deepEqual(finalShown.intake.acceptance_criteria,['Patch one','Patch two t44u']);
+});
+
+test('intake 8146b538: a Hub recovery start repeating a confirmed exhausted route switches route; a pin is refused',async()=>{
+ // The 09:59 CET continuation re-sent engine+model for Opus at 0% and drew the only candidate.
+ const models=[...scopedModels,
+  {id:'sol-route',engine:'codex',model:'gpt-6.1-sol',effort:'medium',account_id:'codex',weight:1,capabilities:[],enabled:true}];
+ const f=fixture({modelCandidates:models,claudeQuota:0});
+ const exhausted=[{policy_id:'opus-route',account_id:'claude',reason:'quota_exhausted'}];
+ const refused=async(key:string,extra:Record<string,unknown>,actor:any=admin)=>{
+  const response=await f.call('/api/intakes/'+(await intake(f,key)).id+'/start','POST',
+   {key:'start-'+key,workspace:'/owned/scope',...extra},actor);
+  assert.equal(response.status,503,key);
+  const refusal=await body(response);
+  assert.equal(refusal.error,'model_quota_exhausted',key);
+  assert.deepEqual(JSON.parse(refusal.detail),{reason:'quota_exhausted',excluded:exhausted},key);
+ };
+ // An operator pin is never repicked, and neither is a pin a recovery start re-asserts.
+ await refused('quota-pinned',{model:'opus',override_reason:'explicit opus'});
+ await refused('quota-repinned',{engine:'claude',model:'opus',effort:'medium',model_pin:true,override_reason:'hub_completion_continuation'},
+  {id:COMPLETION_ACTOR,kind:'agent',resource_id:'org/a',scopes:['session:start','intake:read','project:org/a']});
+ for(const [actorId,reason] of [[COMPLETION_ACTOR,'hub_completion_continuation'],[RETRY_ACTOR,'hub_failed_intake_retry']] as const){
+  const task=await intake(f,'quota-repeat-'+reason);
+  const started=await f.call('/api/intakes/'+task.id+'/start','POST',{key:'repeat-'+reason,workspace:'/owned/scope',
+   machine_id:'h1',engine:'claude',model:'opus',effort:'medium',override_reason:reason},
+   {id:actorId,kind:'agent',resource_id:'org/a',scopes:['session:start','intake:read','project:org/a']});
+  assert.equal(started.status,201,reason+': '+JSON.stringify(await started.clone().json()));
+  const sessionId=(await body(started)).session.id;
+  const saga=f.sql.prepare('SELECT * FROM dispatch_sagas WHERE intake_id=?').get(task.id) as any;
+  const launch=JSON.parse(saga.launch_spec_json),routing=JSON.parse(saga.routing_json);
+  assert.deepEqual([launch.engine,launch.model,launch.effort],['codex','gpt-6.1-sol','medium'],'the recovery continues on a healthy route');
+  assert.equal(routing.override_reason,null,'like the existing repick, the switched route is an automatic one');
+  assert.equal(launch.start_reason,reason);assert.equal(routing.model_pin,undefined);
+  assert.equal(routing.policy_id,'sol-route');
+  const events=f.sql.prepare('SELECT kind,body_json FROM intake_events WHERE task_id=? ORDER BY seq').all(task.id) as any[];
+  assert.equal(events.filter(row=>row.kind==='session_start_requested').length,1,'one start, not a retry pair');
+  assert.deepEqual(events.filter(row=>row.kind==='model_route_quota_fallback').map(row=>JSON.parse(row.body_json)),
+   [{session_id:sessionId,reason:'quota_exhausted',excluded:exhausted,next_policy_id:'sol-route',engine:'codex',model:'gpt-6.1-sol'}]);
+ }
+ // Stale/unknown quota is never exhaustion (see the picker tests): the repeat keeps a healthy quota route.
+ const healthy=fixture({modelCandidates:models,claudeQuota:60});
+ const task=await intake(healthy,'quota-healthy');
+ const started=await healthy.call('/api/intakes/'+task.id+'/start','POST',{key:'repeat-healthy',workspace:'/owned/scope',
+  machine_id:'h1',engine:'claude',model:'opus',effort:'medium',override_reason:'hub_completion_continuation'},
+  {id:COMPLETION_ACTOR,kind:'agent',resource_id:'org/a',scopes:['session:start','intake:read','project:org/a']});
+ assert.equal(started.status,201,JSON.stringify(await started.clone().json()));
+ const saga=healthy.sql.prepare('SELECT launch_spec_json FROM dispatch_sagas WHERE intake_id=?').get(task.id) as any;
+ assert.equal(JSON.parse(saga.launch_spec_json).model,'opus');
+ const events=healthy.sql.prepare('SELECT kind FROM intake_events WHERE task_id=?').all(task.id) as any[];
+ assert.ok(!events.some(row=>row.kind==='model_route_quota_fallback'));
 });

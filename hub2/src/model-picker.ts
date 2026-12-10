@@ -1,8 +1,8 @@
 import { HttpError } from './http';
 import type { CredentialMonitorEvidence, EvidenceInvalidationReason, Hub2Env, PickerDiagnosticProducer } from './types';
-import { buildRoutingPool, eligibleCandidates, weightedChoice, type AccountView, type MachineView,
+import { buildRoutingPool, eligibleCandidates, weightedChoice, QUOTA_EXHAUSTED, type AccountView, type MachineView,
   type RoutingPolicy, type RoutingSnapshot, type PickInput, type PickedRoute, type PickDiagnostics } from './routing-pool';
-export { weightedChoice, buildRoutingPool } from './routing-pool';
+export { weightedChoice, buildRoutingPool, quotaExhaustedRefusal, QUOTA_EXHAUSTED } from './routing-pool';
 export type { PickInput, PickedRoute, PickDiagnostics, RoutingSnapshot } from './routing-pool';
 
 const internalActor = JSON.stringify({ id: 'hub2-model-picker', kind: 'operator', scopes: ['operator:admin', 'routing:read'] });
@@ -98,7 +98,8 @@ function pickerFailureReason(stage: PickerStage, caught: unknown): EvidenceInval
       if (stage === 'snapshot' && caught.code === 'model_picker_data_unavailable') return 'picker_snapshot_data_unavailable';
       if (stage !== 'decision' && caught.code === 'no_connected_host')
         return stage === 'snapshot' ? 'picker_snapshot_no_host' : 'picker_pool_no_host';
-      if (stage !== 'decision' && (caught.code === 'model_policy_unavailable' || caught.code === 'model_policy_unconfigured' || caught.code === 'engine_auth_expired'))
+      if (stage !== 'decision' && (caught.code === 'model_policy_unavailable' || caught.code === 'model_policy_unconfigured' || caught.code === 'engine_auth_expired'
+        || caught.code === 'model_quota_exhausted'))
         return stage === 'snapshot' ? 'picker_snapshot_policy_unavailable' : 'picker_pool_policy_unavailable';
     }
   } catch { /* Diagnostics cannot change or expose an unknown exception. */ }
@@ -107,7 +108,7 @@ function pickerFailureReason(stage: PickerStage, caught: unknown): EvidenceInval
 
 /** Only normal quota filtering is non-alerting; new/unknown reasons stay actionable. */
 export function pickerExclusionsNeedAlert(excluded: PickDiagnostics['excluded']): boolean {
-  return excluded.some(row => row.reason !== 'codex_reserve' && row.reason !== 'quota_below_minimum');
+  return excluded.some(row => row.reason !== 'codex_reserve' && row.reason !== 'quota_below_minimum' && row.reason !== QUOTA_EXHAUSTED);
 }
 
 export async function pickModelRouteDetailed(env: Hub2Env, input: PickInput, random = Math.random): Promise<{route: PickedRoute; diagnostics: PickDiagnostics}> {

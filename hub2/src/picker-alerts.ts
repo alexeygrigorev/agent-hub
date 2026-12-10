@@ -44,7 +44,7 @@ const DEGRADED_STREAK = 3;
 // Exclusions caused by account/engine health. Request-scoped narrowing (pinned
 // engine/model/effort, verification exclusions, tier, workspace, capability or
 // goal advertisement) is the caller's choice and never makes a pick degraded.
-const HEALTH_REASONS = new Set(['codex_reserve','assistant_reserve','quota_below_minimum',
+const HEALTH_REASONS = new Set(['codex_reserve','assistant_reserve','quota_below_minimum','quota_exhausted',
   'central_credentials_unavailable','local_credentials_missing','credential_missing','credential_unknown',
   'credential_expired','credential_refresh_failed','credential_unavailable','engine_unhealthy','engine_auth_expired']);
 // Credential problems need a human relogin; they alert even when the pool stays wide.
@@ -153,7 +153,7 @@ function receipt(value: unknown): PickerReceipt {
 const DIAGNOSTIC_POLICIES = new Set(['codex-luna-max','codex-sol-medium','claude-sonnet-medium',
   'claude-fable-5-2','go-muse','go-orin-muse','claude-opus-medium','claude-opus-high','antigravity-hydrogen-medium',
   'antigravity-argon-medium','zai-glm-5-3-flash','antigravity-carbon-medium']);
-const DIAGNOSTIC_REASONS = new Set(['codex_reserve','assistant_reserve','quota_below_minimum','goal_not_advertised','orchestrate_not_advertised',
+const DIAGNOSTIC_REASONS = new Set(['codex_reserve','assistant_reserve','quota_below_minimum','quota_exhausted','goal_not_advertised','orchestrate_not_advertised',
   'engine_not_advertised','capability_not_advertised','central_host_not_approved',
   'central_credentials_unavailable','local_credentials_missing','credential_missing','credential_unknown',
   'credential_expired','credential_refresh_failed','credential_unavailable','credential_ready','deep_prefers_strong_model','deep_prefers_high_effort',

@@ -329,6 +329,26 @@ test('alerts are deduplicated per cause, carry the excluded accounts and re-fire
   assert.equal(f.collector.counters().occurrence_watermark, 3);
 });
 
+test('a confirmed exhausted account is a health cause (intake 8146b538): it degrades a narrow pool and stays a named diagnostic', async t => {
+  const f = fixture(); t.after(() => f.sqlite.close());
+  const exhausted = [{ policy_id: 'claude-opus-medium', account_id: 'claude', reason: 'quota_exhausted' }];
+  // Before the fix this pick was a silent request pin: the zero-quota row was only an advisory.
+  for (let i = 0; i < 3; i++) {
+    const facts = pick('x' + i); facts.committed_at = 100 + i;
+    f.collector.commitDraw(facts, 'd'.repeat(64), diagnosticResponse(exhausted), 100 + i);
+  }
+  assert.equal(f.collector.counters().degraded_picks, 3);
+  const [alert] = await f.collector.offers(1000);
+  assert.equal(alert.payload.subject, 'Hub picker pool degraded: claude=quota_exhausted');
+  assert.deepEqual((alert.payload as any).alerts[0].causes,
+    [{ account_id: 'claude', reason: 'quota_exhausted', policy_ids: ['claude-opus-medium'] }]);
+  assert.equal((alert.payload as any).alerts[0].action,
+    'Wait for quota/engine recovery or add capacity; no relogin needed for claude=quota_exhausted');
+  const page = await f.collector.drawDiagnostics(10);
+  assert.equal(page.items[0].status, 'observed');
+  assert.deepEqual(page.items[0].exclusions, [{ policy_id: 'claude-opus-medium', reason: 'quota_exhausted' }]);
+});
+
 test('expired credential is one actionable alert with the relogin path even on a wide pool', async t => {
   const f = fixture(); t.after(() => f.sqlite.close());
   const expired = [{ policy_id: 'codex-sol-medium', account_id: 'codex', reason: 'credential_expired' },
