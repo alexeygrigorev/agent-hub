@@ -30,6 +30,7 @@ const ROUTING_REFRESH_MINIMUM_MS=5*60_000;
 // generation. Created idempotently after schema init so a code rollback never
 // meets a newer schema version.
 const RENEWAL_TABLE='CREATE TABLE IF NOT EXISTS credential_renewal(id INTEGER PRIMARY KEY CHECK(id=1),generation INTEGER NOT NULL,access_expires_at INTEGER,next_at INTEGER,attempts INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL,reason TEXT,updated_at INTEGER NOT NULL)';
+const ACCOUNT_HEALTH_TABLE='CREATE TABLE IF NOT EXISTS account_health(id INTEGER PRIMARY KEY CHECK(id=1),unhealthy_until INTEGER NOT NULL,reason TEXT NOT NULL,updated_at INTEGER NOT NULL)';
 const RENEWAL_LEAD_MS=20*60_000;
 const RENEWAL_HORIZON_MS=6*3600_000;
 const RENEWAL_RETRY_BASE_MS=30_000;
@@ -73,6 +74,7 @@ export class AccountDO {
     if(credential.credential_usable)await this.lazyQuota();
     return this.routingView(credential);
    }
+   if(p==='/_internal/usage-limit'&&method==='POST')return await this.markUsageLimit(request);
    if(p==='/_metrics')return json({counts:this.db.snapshot()});
    if(p==='/api/account'&&method==='PATCH')return await this.configure(request,a);
    if(p==='/api/account/quota'&&method==='PUT')return await this.quota(request,a);
@@ -156,7 +158,19 @@ export class AccountDO {
   const rejected=approved.length?this.db.all<{host_id:string}>('SELECT host_id FROM credential_rejections WHERE generation=? AND host_id IN ('+approved.map(()=>'?').join(',')+')',generationRow?.generation??-1,...approved.map(v=>v.id)):[];
   const hosts=approved.filter(v=>!rejected.some(r=>r.host_id===v.id));
   if(hosts.length>50)return error('host_observation_limit',503);
-  return json({account:account||null,quota:quota||null,fresh:!!quota&&quota.valid_until>Date.now(),hosts:hosts.map(v=>v.id),credential_generation:generationRow?.generation??null,...credential});
+  this.db.run(ACCOUNT_HEALTH_TABLE);
+  const health=this.db.one<{unhealthy_until:number;reason:string}>('SELECT unhealthy_until,reason FROM account_health WHERE id=1');
+  const unhealthyActive=!!health&&health.unhealthy_until>Date.now();
+  return json({account:account||null,quota:quota||null,fresh:!!quota&&quota.valid_until>Date.now(),hosts:hosts.map(v=>v.id),credential_generation:generationRow?.generation??null,unhealthy_until:unhealthyActive?health!.unhealthy_until:null,unhealthy_reason:unhealthyActive?health!.reason:null,...credential});
+ }
+ private async markUsageLimit(r:Request):Promise<Response>{
+  const b=await bodyObject(r,4096),now=typeof b.observed_at==='number'&&Number.isFinite(b.observed_at)?b.observed_at:Date.now();
+  const resetsAt=typeof b.resets_at==='number'&&Number.isFinite(b.resets_at)&&b.resets_at>now?b.resets_at:now+30*60_000;
+  const reason=boundedString(b.reason,120)??'usage_limit_reached';
+  this.db.run(ACCOUNT_HEALTH_TABLE);
+  this.db.run('INSERT INTO account_health(id,unhealthy_until,reason,updated_at) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET unhealthy_until=MAX(account_health.unhealthy_until,excluded.unhealthy_until),reason=excluded.reason,updated_at=excluded.updated_at',resetsAt,reason,now);
+  this.db.run('UPDATE quota SET remaining=0,reset_at=? WHERE id=1',resetsAt);
+  return json({ok:true,unhealthy_until:resetsAt,reason});
  }
  private async configure(r:Request,a:Actor|undefined):Promise<Response>{
   if(!hasScope(a,'operator:admin'))return error('forbidden',403);

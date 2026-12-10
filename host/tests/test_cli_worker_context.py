@@ -411,3 +411,24 @@ def test_deeply_nested_json_is_typed_and_does_not_fall_back(scoped):
     path, _, _ = scoped
     path.write_text('[' * 2000 + ']' * 2000)
     with pytest.raises(worker_auth.WorkerContextError): config.load_config()
+
+
+def test_de2b8351_session_never_falls_back_to_operator_login(tmp_path, monkeypatch):
+    # Even if a stored human operator profile exists, a session must fail closed
+    # rather than silently authenticating as the operator.
+    monkeypatch.setattr(config, 'load_human_config', lambda: {'base_url': 'https://hub.example', 'access_token': 'operator-secret-token'})
+    monkeypatch.setattr(config, 'load_host_config', lambda: {'base_url': 'https://hub.example', 'access_token': 'host-secret-token'})
+    for key in ('HUB_CONFIG_FILE', 'HUB_WORKER_CONFIG_FILE', 'HUB_TOKEN', 'HUB_JOB_TOKEN', 'HUB2_CONFIG', 'APLEXER_TAG', 'APLEXER_WORKSPACE'):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv('HUB2_CONFIG', str(tmp_path / 'arbitrary-selector.json'))
+    assert worker_auth.is_v2_worker() is True
+    with pytest.raises(worker_auth.WorkerContextError):
+        config.load_config()
+    monkeypatch.delenv('HUB2_CONFIG')
+    monkeypatch.setenv('APLEXER_TAG', f'hub-{SID}')
+    monkeypatch.setenv('APLEXER_WORKSPACE', str(tmp_path))
+    assert worker_auth.is_hub_session_worker() is True
+    with pytest.raises(worker_auth.WorkerContextError):
+        config.load_config()
+    with pytest.raises(worker_auth.WorkerContextError):
+        intake.request('GET', '/api/v1/intake/tasks')

@@ -23,6 +23,7 @@ const START_FAILURE_FALLBACK_CAUSE: Readonly<Record<string, string>> = {
   disk_floor_exceeded: 'host disk free space is below the configured floor',
   host_disk_low: 'host disk free space is below the configured floor',
   insufficient_disk: 'host disk free space is below the configured floor',
+  no_capacity: 'no model route has remaining quota or healthy capacity (all remaining candidates at 0% or rate-limited)',
 };
 function startFailureCause(reason: string | undefined, detail: string | undefined): string | undefined {
   const cleanDetail = typeof detail === 'string' && detail.trim() ? detail.trim() : undefined;
@@ -43,7 +44,7 @@ import { nativeReturncode } from './native-exit';
 import { HOST_INVENTORY_LOST_MS } from './session-liveness';
 import { PROJECT_WORK_SCHEMA, ProjectWork, type ProjectWorkHooks } from './project-work';
 import {
-  BLOCKED_WAIT_MS, COMPLETION_ACTOR, ENGINE_PREFLIGHT_FAILURES, ENGINE_AUTH_REJECTED_REASON, MAX_CREDENTIAL_RELAUNCHES, CREDENTIAL_RELAUNCH_OVERRIDE, credentialRelaunchDelay, engineAuthRejected, isFastStartRefusal, RETRY_ACTOR, VERIFICATION_ACTOR, DEVELOPER_ALERT_RECIPIENT, HARD_BLOCKERS, DEADLINE_REASON, OOM_REASON, MAX_DEADLINE_CONTINUATIONS, continuationLimit, urgentContinuationLimit, isUrgentPriority, parseIntakePriority, DEFAULT_INTAKE_PRIORITY, shouldSwitchRoute, shouldEarlyRecover, SILENT_NO_PROGRESS_MS, NO_PROGRESS_REASON, WATCHDOG_RECHECK_MS, LAUNCH_EXPIRED_UNCONFIRMED_REASON, NATIVE_EXIT_124_REASON, MAX_AUTO_CONTINUATIONS, MAX_AUTO_RETRIES, MAX_CONTINUATION_TRIES, MAX_DELIVERY_TRIES, MAX_RETRY_START_TRIES, MAX_VERIFICATION_ATTEMPTS, MAX_VERIFICATION_START_TRIES,
+  BLOCKED_WAIT_MS, COMPLETION_ACTOR, ENGINE_PREFLIGHT_FAILURES, ENGINE_AUTH_REJECTED_REASON, USAGE_LIMIT_REACHED_REASON, MAX_CREDENTIAL_RELAUNCHES, CREDENTIAL_RELAUNCH_OVERRIDE, credentialRelaunchDelay, engineAuthRejected, engineUsageLimitReached, isFastStartRefusal, RETRY_ACTOR, VERIFICATION_ACTOR, DEVELOPER_ALERT_RECIPIENT, HARD_BLOCKERS, DEADLINE_REASON, OOM_REASON, MAX_DEADLINE_CONTINUATIONS, continuationLimit, urgentContinuationLimit, isUrgentPriority, parseIntakePriority, DEFAULT_INTAKE_PRIORITY, shouldSwitchRoute, shouldEarlyRecover, SILENT_NO_PROGRESS_MS, NO_PROGRESS_REASON, WATCHDOG_RECHECK_MS, LAUNCH_EXPIRED_UNCONFIRMED_REASON, NATIVE_EXIT_124_REASON, MAX_AUTO_CONTINUATIONS, MAX_AUTO_RETRIES, MAX_CONTINUATION_TRIES, MAX_DELIVERY_TRIES, MAX_RETRY_START_TRIES, MAX_VERIFICATION_ATTEMPTS, MAX_VERIFICATION_START_TRIES,
   LAUNCH_SPEC_LIMIT, basePrompt, completionClaim, continuationBudget, continuationPrompt, deliveryBody, exitCause, fitPromptToLaunchBudget, promptWithContract, retryDelay, retryPrompt, stripCompletion, taskBlocker, unwrapEvidence, verificationPrompt, verificationVerdict, verdictProblem, verifierNoVerdictCause,
   type CompletionClaim, type CompletionRecord, type ContinuationSnapshot, type TaskBlocker, type VerificationAction, type VerificationVerdict,
 } from './task-completion';
@@ -2101,6 +2102,9 @@ export class ProjectDO {
     // route after the credential sync without spending a recovery session.
     const authRejected = !preflight && !hostGateUnavailable && !launchFailed && !stopRequested && !deadlineExceeded && !oomKilled
       && body.exit_code !== 0 && engineAuthRejected(evidence);
+    const usageLimit = !preflight && !hostGateUnavailable && !launchFailed && !stopRequested && !deadlineExceeded && !oomKilled && !authRejected
+      && body.exit_code !== 0 ? engineUsageLimitReached(evidence) : { detected: false };
+    const usageLimitReached = usageLimit.detected;
     const duplicate=this.transaction(() => {
       const currentSaga=this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE operation_id=?',saga.operation_id);
       if(currentSaga?.state==='complete'&&currentSaga.native_id!==null&&(!reconcileLost||!lostAttempt(currentSaga))){replay();return true;}
@@ -2146,7 +2150,7 @@ export class ProjectDO {
           const claim=launchFailed?undefined:this.findCompletionClaim(current,saga);
           status=claim?'completed-awaiting-review':'failed';
           completion=this.completionOutcome(current,saga,claim,typedExit??(launchFailed?'launch_failed':stopRequested?'stop_requested'
-            :preflight??(authRejected?ENGINE_AUTH_REJECTED_REASON:body.exit_code===0?'exit_without_completion_claim':'native_exit_'+String(body.exit_code))),(!launchFailed||typedExit!==undefined)&&(!stopRequested||watchdogStop),true,now);
+            :preflight??(authRejected?ENGINE_AUTH_REJECTED_REASON:usageLimitReached?USAGE_LIMIT_REACHED_REASON:body.exit_code===0?'exit_without_completion_claim':'native_exit_'+String(body.exit_code))),(!launchFailed||typedExit!==undefined)&&(!stopRequested||watchdogStop),true,now);
         }
       }
       // An uncontrolled failed exit is Hub's own retry candidate: schedule its
@@ -2156,7 +2160,7 @@ export class ProjectDO {
       // completion to judge.
       const retryable=(status==='failed'&&!completion&&currentLaunch?.start_canary!==true)||(status==='failed'&&hostGateUnavailable&&currentLaunch?.start_canary!==true);
       this.db.run('UPDATE intakes SET status=?, final_evidence_json=?, updated_at=? WHERE id=?', status, JSON.stringify({ ...stripCompletion(evidence), native_id: body.native_id, exit_code: body.exit_code,native_exit_confirmed:true,
-        stop_requested:stopRequested,...(launchFailed?{launch_failed:true}:{}),...(preflight?{failure_reason:preflight}:{}),...(!preflight&&hostGateUnavailable?{failure_reason:'host_gh_auth_unavailable'}:{}),...(authRejected?{failure_reason:ENGINE_AUTH_REJECTED_REASON}:{}),...(completion?{completion}:{...(retryable?{auto_retry:this.failedRetryMarker(intake.id,now)}:{})}) }), now, intake.id);
+        stop_requested:stopRequested,...(launchFailed?{launch_failed:true}:{}),...(preflight?{failure_reason:preflight}:{}),...(!preflight&&hostGateUnavailable?{failure_reason:'host_gh_auth_unavailable'}:{}),...(authRejected?{failure_reason:ENGINE_AUTH_REJECTED_REASON}:{}),...(usageLimitReached?{failure_reason:USAGE_LIMIT_REACHED_REASON}:{}),...(completion?{completion}:{...(retryable?{auto_retry:this.failedRetryMarker(intake.id,now)}:{})}) }), now, intake.id);
       if(preflight)this.engineUnhealthyAlert(intake.id,saga,preflight,now);
       else if(hostGateUnavailable)this.engineUnhealthyAlert(intake.id,saga,'host_gh_auth_unavailable',now);
       else if(!launchFailed&&!stopRequested&&!deadlineExceeded&&isFastStartRefusal(body.exit_code,saga.created_at,now))
@@ -2165,6 +2169,12 @@ export class ProjectDO {
       this.appendEvent(intake.id, `finish:${saga.operation_id}`, 'hub2-host', 'finish_evidence_received', { session_id: saga.session_id, native_id: body.native_id, exit_code: body.exit_code, evidence,completion_digest:completionDigest,...(launchFailed?{launch_failed:true}:{}),...(reconcileLost?{late_lost:true}:{}) }, now);
       return false;
     });
+    if(!duplicate&&usageLimitReached&&saga.account_id){
+      await this.env.ACCOUNTS.get(this.env.ACCOUNTS.idFromName(saga.account_id)).fetch('https://account.internal/_internal/usage-limit',{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({resets_at:usageLimit.resetsAtMs??null,reason:USAGE_LIMIT_REACHED_REASON,observed_at:now}),
+      }).catch(()=>undefined);
+    }
     await this.scheduleNext();
     await this.releaseSessionCap(saga.operation_id,saga.session_id);
     return json({ ok: true, intake_id: intake.id,...(duplicate?{duplicate:true}:{}) });
@@ -2282,14 +2292,17 @@ export class ProjectDO {
   }
 
   /** Appends written after this attempt's start by this session's own authenticated
-   * actor (`session:<id>`), newest first. Operator or other-session appends are
-   * the append API's trusted actor_id, never note text, so a human follow-up is
-   * not worker output and cannot mask a terminal failure. */
+   * actor (`session:<id>`) or carrying this session's id in their evidence
+   * (e.g. a session-owned `task_blocked` / completion record appended under the
+   * operator actor), newest first. Plain operator or other-session notes without
+   * `evidence.session_id` remain excluded so human follow-ups cannot mask a
+   * terminal failure. */
   private appendRowsSinceStart(intake:IntakeRow,saga:SagaRow):Array<{seq:number;at:number;body:JsonRecord}>{
     const started=this.db.one<{seq:number}>('SELECT seq FROM intake_events WHERE task_id=? AND event_key=?',intake.id,`start:${saga.operation_id}:requested`)?.seq;
     if(started===undefined)return [];
     return this.db.all<{seq:number;at:number;body_json:string}>(
-      "SELECT seq,at,body_json FROM intake_events WHERE task_id=? AND kind='worker_append' AND actor_id=? AND seq>? ORDER BY seq DESC LIMIT 200",intake.id,'session:'+saga.session_id,started)
+      "SELECT seq,at,body_json FROM intake_events WHERE task_id=? AND kind='worker_append' AND (actor_id=? OR json_extract(body_json,'$.evidence.session_id')=?) AND seq>? ORDER BY seq DESC LIMIT 200",
+      intake.id,'session:'+saga.session_id,saga.session_id,started)
       .map(row=>({seq:row.seq,at:row.at,body:(this.parse(row.body_json) as JsonRecord|null)??{}}));
   }
 
@@ -2371,7 +2384,7 @@ export class ProjectDO {
     const credentialRelaunches=!claim&&continuable&&!contractOmitted&&!hard&&reason===ENGINE_AUTH_REJECTED_REASON?this.credentialRelaunchDepth(intake.id):undefined;
     if(credentialRelaunches!==undefined&&credentialRelaunches<MAX_CREDENTIAL_RELAUNCHES)
       record.continuation={state:'pending',key:'continue:'+saga.operation_id,tries:0,next_action_at:now+credentialRelaunchDelay(credentialRelaunches)};
-    else if(!claim&&continuable&&!contractOmitted&&!hard&&depth<limit&&reason!==ENGINE_AUTH_REJECTED_REASON)
+    else if(!claim&&continuable&&!contractOmitted&&!hard&&depth<limit&&reason!==ENGINE_AUTH_REJECTED_REASON&&reason!==USAGE_LIMIT_REACHED_REASON)
       record.continuation={state:'pending',key:'continue:'+saga.operation_id,tries:0,next_action_at:blocker?.cause==='waiting'?now+BLOCKED_WAIT_MS:now};
     else if(deliver)record.delivery={state:'pending',key:'terminal:'+saga.operation_id,tries:0,next_action_at:now};
     // Fail loudly (intake 42b42c9b): a session that ended on its own with no completion

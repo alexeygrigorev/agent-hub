@@ -1310,3 +1310,24 @@ test('model picker automatically prefers the latest generation per engine and fa
  const explicitOlder=await pickModelRouteDetailed(env,{interactive:false,model:'gpt-6.1-sol'},()=>0);
  assert.equal(explicitOlder.route.model,'gpt-6.1-sol');
 });
+
+test('de2b8351: picker excludes zero-quota and unhealthy accounts and refuses with no_capacity when none remain',()=>{
+ const zeroOnly=reserveSnapshot({codex:10,'codex-orin':10,claude:0,'shared-go':0,'zai-central':0,gemini:0});
+ assert.throws(()=>buildRoutingPool(zeroOnly,{interactive:false}),(e:any)=>e?.code==='no_capacity'&&e?.status===409);
+ const mixed=reserveSnapshot({codex:10,'codex-orin':10,claude:0,'shared-go':20,'zai-central':0,gemini:0});
+ const picked=buildRoutingPool(mixed,{interactive:false});
+ assert.ok(picked.options.length>0);
+ assert.ok(picked.options.every(row=>row.value.account_id!=='claude'));
+ assert.ok(picked.diagnostics.excluded.some(row=>row.account_id==='claude'&&row.reason==='quota_exhausted'));
+ const future=Date.now()+60*60_000;
+ const unhealthySnap=reserveSnapshot({codex:10,'codex-orin':10,claude:50,'shared-go':50,'zai-central':0,gemini:0});
+ unhealthySnap.accounts.set('claude',{...unhealthySnap.accounts.get('claude')!,unhealthy_until:future,unhealthy_reason:'usage_limit_reached'});
+ const aroundUnhealthy=buildRoutingPool(unhealthySnap,{interactive:false});
+ assert.ok(aroundUnhealthy.options.every(row=>row.value.account_id!=='claude'));
+ assert.ok(aroundUnhealthy.diagnostics.excluded.some(row=>row.account_id==='claude'&&row.reason==='account_unhealthy'));
+ unhealthySnap.accounts.set('shared-go',{...unhealthySnap.accounts.get('shared-go')!,unhealthy_until:future,unhealthy_reason:'usage_limit_reached'});
+ assert.throws(()=>buildRoutingPool(unhealthySnap,{interactive:false}),(e:any)=>e?.code==='no_capacity'&&e?.status===409);
+ unhealthySnap.observed_at=future+1000;
+ const recovered=buildRoutingPool(unhealthySnap,{interactive:false});
+ assert.ok(recovered.options.some(row=>row.value.account_id==='claude'));
+});

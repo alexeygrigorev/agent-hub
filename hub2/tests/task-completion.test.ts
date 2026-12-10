@@ -8,7 +8,7 @@ import {NodeSqlStorage,NodeDurableStorage} from '../node/sqlite-storage.ts';
 import {ProjectDO} from '../src/project-do';
 import {ControlDO} from '../src/control-do';
 import {MachineDO} from '../src/machine-do';
-import {CONTRACT_MARKER,CONTINUATION_MARKER,MAX_AUTO_CONTINUATIONS,MAX_CREDENTIAL_RELAUNCHES,engineAuthRejected,MAX_DEADLINE_CONTINUATIONS,MAX_VERIFICATION_ATTEMPTS,basePrompt,completionClaim,completionContract,continuationPrompt,taskBlocker,verificationPrompt} from '../src/task-completion';
+import {CONTRACT_MARKER,CONTINUATION_MARKER,MAX_AUTO_CONTINUATIONS,MAX_CREDENTIAL_RELAUNCHES,engineAuthRejected,engineUsageLimitReached,MAX_DEADLINE_CONTINUATIONS,MAX_VERIFICATION_ATTEMPTS,basePrompt,completionClaim,completionContract,continuationPrompt,taskBlocker,verificationPrompt} from '../src/task-completion';
 
 const admin={id:'human:completion-owner',kind:'operator',scopes:['operator:admin']};
 const candidates=[
@@ -27,6 +27,7 @@ function fixture(routes=candidates){
   const reservations:any[]=[],mail:any[]=[];
   let capDenials=0,mailFailures=0;
   let preflightHandler:((workspace:string)=>{checked:boolean;ok?:boolean;reason?:string;detail?:string})|null=null;
+  let accountHandler:((id:string,r:Request)=>Promise<Response>|Response)|null=null;
   const unhealthyEngines:string[]=[];
   const namespace=(handle:(id:string,request:Request)=>Promise<Response>)=>({idFromName:(id:string)=>id,
     get:(id:string)=>({fetch:(input:string|Request,init?:RequestInit)=>handle(id,input instanceof Request?input:new Request(input,init))})});
@@ -51,7 +52,7 @@ function fixture(routes=candidates){
         reservations.push(body);return Response.json({state:'staged',epoch:body.attempt+1});}
       return Response.json({state:'offered'});
     }),
-    ACCOUNTS:namespace(async()=>Response.json({account:{enabled:true,min_remaining:0},credential_usable:true,credential_status:'ready',quota:{remaining:80,captured_at:Date.now(),valid_until:Date.now()+900000},fresh:true,hosts:['h1']})),
+    ACCOUNTS:namespace(async(id,r)=>accountHandler?accountHandler(id,r):Response.json({account:{enabled:true,min_remaining:0},credential_usable:true,credential_status:'ready',quota:{remaining:80,captured_at:Date.now(),valid_until:Date.now()+900000},fresh:true,hosts:['h1']})),
     MAILBOXES:namespace(async(_id,r)=>{
       if(mailFailures>0){mailFailures--;return Response.json({error:'unavailable'},{status:503});}
       const body=await r.json() as any,actor=JSON.parse(r.headers.get('x-hub2-actor')!);
@@ -69,6 +70,7 @@ function fixture(routes=candidates){
   return {call,reservations,mail,db,get project(){return project;},
     denyCapacity(n:number){capDenials=n;},failMail(n:number){mailFailures=n;},
     setPreflight(fn:((workspace:string)=>{checked:boolean;ok?:boolean;reason?:string;detail?:string})|null){preflightHandler=fn;},
+    setAccountHandler(fn:((id:string,r:Request)=>Promise<Response>|Response)|null){accountHandler=fn;},
     failEngine(engine:string){unhealthyEngines.push(engine);},
     reopen(){sql.close();open();},close(){sql.close();controlSql.close();rmSync(directory,{recursive:true});}};
 }
@@ -1979,15 +1981,22 @@ test('an operator follow-up is never the failed worker\'s last note or output, a
   }finally{f.close();}
 });
 
-test('an operator-authored blocker record for a session does not count as that worker\'s blocker',async()=>{
+test('de2b8351 seq 16-17: a session task_blocked record appended under the operator actor stops the cascade without session_ended_no_output',async()=>{
   const f=fixture();
   try{
     const id=await createIntake(f,'operator-blocker');await start(f,id,'first');const work=await run(f,id);
-    const r=await f.call('/api/intakes/'+id+'/events','POST',{key:'op-blocked',event:{kind:'task_blocked',session_id:work.session_id,cause:'permission',detail:'typed by a human',next_step:'x'}});
+    // Seq 16: production-verification note under operator actor
+    assert.equal((await f.call('/api/intakes/'+id+'/events','POST',{key:'op-note-16',note:'Production verification complete; external DNS/deploy step required'})).status,201);
+    // Seq 17: task_blocked record for this session appended under operator actor
+    const r=await f.call('/api/intakes/'+id+'/events','POST',{key:'op-blocked-17',event:{kind:'task_blocked',session_id:work.session_id,cause:'external',detail:'waiting on external DNS cutover',next_step:'operator completes DNS cutover'}});
     assert.equal(r.status,201);
-    await finish(f,work,129);
-    assert.equal(completion(f,id).blocker,undefined);
-    assert.equal(completion(f,id).continuation?.state,'pending');
+    await finish(f,work,0);
+    assert.equal(completion(f,id).reason,'blocked_external');
+    assert.equal(completion(f,id).blocker?.cause,'external');
+    assert.equal(completion(f,id).blocker?.detail,'waiting on external DNS cutover');
+    assert.equal(completion(f,id).continuation,undefined,'blocker must stop continuation cascade');
+    assert.equal(events(f,id).some(e=>e.kind==='developer_alert_raised'&&e.body.kind==='session_ended_no_output'),false,'must not emit session_ended_no_output');
+    assert.equal(events(f,id).some(e=>e.kind==='developer_alert_raised'&&e.body.kind==='blocked'),true,'must raise blocked developer alert');
   }finally{f.close();}
 });
 
@@ -2275,5 +2284,66 @@ test('fe80bce2 AC2: when workspace preflight truly fails, failure summary names 
     const refused=events(f,id).find(e=>e.kind==='task_verification_start_refused');
     assert(refused);
     assert.equal(refused.body.detail,'workspace preflight refused: path does not exist; Hub will not create it');
+  }finally{f.close();}
+});
+
+test('de2b8351: continuation refuses with no_capacity and raises developer alert when only zero-quota candidates remain',async()=>{
+  const f=fixture();
+  try{
+    let remaining=80;
+    f.setAccountHandler(()=>Response.json({account:{enabled:true,min_remaining:0},credential_usable:true,credential_status:'ready',quota:{remaining,captured_at:Date.now(),valid_until:Date.now()+900000},fresh:true,hosts:['h1']}));
+    const id=await createIntake(f,'zero-quota-refusal');
+    assert.equal((await start(f,id,'first')).status,201);
+    const first=await run(f,id);
+    remaining=0;
+    await finish(f,first,1);
+    assert.equal(completion(f,id).continuation?.state,'pending');
+    await f.project.alarm();
+    assert.equal(completion(f,id).continuation?.state,'refused');
+    assert.equal(completion(f,id).continuation?.last_reason,'no_capacity');
+    const alert=events(f,id).find(e=>e.kind==='developer_alert_raised'&&e.body.kind==='recovery_start_refused');
+    assert(alert,'must raise recovery_start_refused developer alert');
+    assert.equal(alert.body.reason,'no_capacity');
+    assert.equal(sagas(f,id).length,1,'must not dispatch a continuation to a zero-quota candidate');
+  }finally{f.close();}
+});
+
+test('de2b8351: engineUsageLimitReached detects 429 seven_day usage_limit_reached and ignores escaped tool output',()=>{
+  const resetsAtSec=Math.floor((Date.now()+3600_000)/1000);
+  const tail=`{"type":"result","is_error":true,"error":"usage_limit_reached","rate_limit_type":"seven_day","api_error_status":429,"resetsAt":${resetsAtSec}}\n`;
+  const parsed=engineUsageLimitReached({host_diagnostic:{output_tail:tail}});
+  assert.equal(parsed.detected,true);
+  assert.equal(parsed.resetsAtMs,resetsAtSec*1000);
+  const escaped=`{"type":"user","content":"grep shows \\"error\\":\\"usage_limit_reached\\",\\"api_error_status\\":429,\\"rate_limit_type\\":\\"seven_day\\""}\n`;
+  assert.equal(engineUsageLimitReached({host_diagnostic:{output_tail:escaped}}).detected,false);
+});
+
+test('de2b8351: 429 usage_limit_reached marks account unhealthy until resetsAt without spending continuations',async()=>{
+  const f=fixture();
+  try{
+    const calls:Array<{url:string;body:any}>=[];
+    f.setAccountHandler(async(_id,r)=>{
+      if(new URL(r.url).pathname==='/_internal/usage-limit'){
+        const body=await r.json() as any;
+        calls.push({url:r.url,body});
+        return Response.json({ok:true,unhealthy_until:body.resets_at,reason:body.reason});
+      }
+      return Response.json({account:{enabled:true,min_remaining:0},credential_usable:true,credential_status:'ready',quota:{remaining:80,captured_at:Date.now(),valid_until:Date.now()+900000},fresh:true,hosts:['h1']});
+    });
+    const id=await createIntake(f,'usage-limit-429');
+    assert.equal((await start(f,id,'first')).status,201);
+    const first=await run(f,id);
+    const resetsAtSec=Math.floor((Date.now()+4*3600_000)/1000);
+    const tail=`{"type":"result","is_error":true,"error":"usage_limit_reached","rate_limit_type":"seven_day","api_error_status":429,"resetsAt":${resetsAtSec}}\n`;
+    const r=await f.call('/_internal/finish','POST',{...first,exit_code:1,native_exit_confirmed:true,
+      evidence:{source:'aplexer_status',containment_empty:true,native_exit:{code:1,exited_at_ms:Date.now(),oom_killed:false,signal:null},native_deadline:{exceeded:false},host_diagnostic:{output_tail:tail}}});
+    assert.equal(r.status,200,JSON.stringify(await r.clone().json()));
+    assert.equal(completion(f,id).reason,'usage_limit_reached');
+    assert.equal(completion(f,id).continuation,undefined,'must not spend continuations on usage_limit_reached');
+    assert.equal(calls.length,1,'must mark account unhealthy via /_internal/usage-limit');
+    assert.equal(calls[0].body.resets_at,resetsAtSec*1000);
+    assert.equal(calls[0].body.reason,'usage_limit_reached');
+    const alert=events(f,id).find(e=>e.kind==='developer_alert_raised'&&e.body.reason==='usage_limit_reached');
+    assert(alert,'must raise developer alert for usage_limit_reached');
   }finally{f.close();}
 });

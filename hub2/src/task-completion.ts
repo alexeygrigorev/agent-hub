@@ -505,6 +505,38 @@ export function engineAuthRejected(evidence: unknown): boolean {
   if (typeof tail !== 'string' || !tail) return false;
   return tail.split('\n').slice(-64).some(line => AUTH_REJECTED_PATTERNS.some(pattern => pattern.test(line)));
 }
+export const USAGE_LIMIT_REACHED_REASON = 'usage_limit_reached';
+const USAGE_LIMIT_LINE = /(?<!\\)"(?:error|type|code)"\s*:\s*"usage_limit_reached"/;
+const HTTP_429_LINE = /(?<!\\)"(?:api_error_status|status)"\s*:\s*429(?![0-9])/;
+const RESETS_AT_NUM = /(?<!\\)"(?:resetsAt|resets_at|reset_at)"\s*:\s*(\d{10,13})(?![0-9])/;
+const RESETS_AT_ISO = /(?<!\\)"(?:resetsAt|resets_at|reset_at)"\s*:\s*"([^"]{8,64})"/;
+/** True when a nonzero exit's host diagnostic shows HTTP 429 usage_limit_reached
+ * (e.g. seven_day), along with its parsed resetsAt timestamp in ms when present. */
+export function engineUsageLimitReached(evidence: unknown): { detected: boolean; resetsAtMs?: number } {
+  if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) return { detected: false };
+  const diagnostic = (evidence as Record<string, unknown>).host_diagnostic;
+  if (!diagnostic || typeof diagnostic !== 'object' || Array.isArray(diagnostic)) return { detected: false };
+  const tail = (diagnostic as Record<string, unknown>).output_tail;
+  if (typeof tail !== 'string' || !tail) return { detected: false };
+  const lines = tail.split('\n').slice(-64);
+  const matchLine = lines.find(line =>
+    (USAGE_LIMIT_LINE.test(line) && (HTTP_429_LINE.test(line) || /\b429\b/.test(line) || /seven_day/.test(line)))
+    || (HTTP_429_LINE.test(line) && /seven_day/.test(line) && /usage_limit_reached/.test(line)));
+  if (!matchLine) return { detected: false };
+  for (const candidate of [matchLine, ...lines]) {
+    const numMatch = RESETS_AT_NUM.exec(candidate);
+    if (numMatch) {
+      const value = Number(numMatch[1]);
+      if (Number.isFinite(value) && value > 0) return { detected: true, resetsAtMs: value < 1e12 ? value * 1000 : value };
+    }
+    const isoMatch = RESETS_AT_ISO.exec(candidate);
+    if (isoMatch) {
+      const parsed = Date.parse(isoMatch[1]);
+      if (Number.isFinite(parsed) && parsed > 0) return { detected: true, resetsAtMs: parsed };
+    }
+  }
+  return { detected: true };
+}
 /** How long a preflight-failed engine stays out of the picker on its machine. */
 export const ENGINE_UNHEALTHY_MS = 30 * 60_000;
 /** A launcher refusal this soon after the start means the engine never did real work. */
@@ -527,6 +559,7 @@ const REASON_TEXT: Record<string, string> = {
   engine_binary_unavailable: 'the engine binary or managed launcher is unavailable on the host; Hub repicks another engine',
   codex_launch_wrapper_unavailable: 'the Codex launch wrapper is unavailable on the host; Hub repicks another engine',
   [ENGINE_AUTH_REJECTED_REASON]: 'the engine API rejected the managed credential (authentication_failed, HTTP 401), as during a credential rotation before the host synced the new generation',
+  [USAGE_LIMIT_REACHED_REASON]: 'the engine API returned HTTP 429 usage_limit_reached (seven_day)',
 };
 
 /** One human-readable cause for an unfinished exit: the session's blocker

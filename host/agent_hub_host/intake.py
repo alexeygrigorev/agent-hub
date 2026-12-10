@@ -304,7 +304,7 @@ def request(method, path, payload=None, max_request=None):
     import urllib.request
     from . import _test_isolation, api, auth, config
 
-    from .worker_auth import validate_v2_request
+    from .worker_auth import WorkerContextError, is_hub_session_worker, validate_v2_request
     cfg = config.load_config()
     base = os.environ.get('HUB_URL') or os.environ.get('HUB_BASE_URL') or cfg.get('base_url')
     api.check_url(base)
@@ -313,7 +313,12 @@ def request(method, path, payload=None, max_request=None):
     if data is not None and len(data) > limit:
         raise IntakeInputError(f'Intake request exceeds {limit} UTF-8 bytes (JSON envelope included)')
     env_token = os.environ.get('HUB_TOKEN') or os.environ.get('HUB_JOB_TOKEN')
-    token = env_token or cfg.get('access_token') or auth.get_access_token()
+    if is_hub_session_worker():
+        token = cfg.get('access_token')
+        if not token:
+            raise WorkerContextError('context_missing')
+    else:
+        token = env_token or cfg.get('access_token') or auth.get_access_token()
     # GETs are safe to repeat. Task writes are safe only when the exact
     # idempotency key and serialized payload can be replayed; the Hub stores
     # their response receipt in the same transaction as the write.

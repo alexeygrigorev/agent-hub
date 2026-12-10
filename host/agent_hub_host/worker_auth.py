@@ -61,8 +61,14 @@ V2_LAUNCH = re.compile(r'task-hub2-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})
 def is_v2_worker():
     # A broken selector must not fall through to a privileged human/host profile.
     selector = os.environ.get('HUB2_CONFIG', '')
-    return (os.environ.get('APLEXER_TAG', '').startswith('task-hub2-')
-            or 'hub2-contexts' in Path(selector).parts)
+    return bool(selector) or os.environ.get('APLEXER_TAG', '').startswith('task-hub2-')
+
+
+def is_hub_session_worker():
+    """True when running inside any Hub-launched session (Hub2 or legacy Hub1)."""
+    return (is_v2_worker()
+            or bool(os.environ.get('HUB_WORKER_CONFIG_FILE'))
+            or bool(LAUNCH.fullmatch(os.environ.get('APLEXER_TAG', ''))))
 
 
 def refuse_v2_profile_io():

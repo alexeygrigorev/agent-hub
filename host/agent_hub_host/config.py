@@ -453,8 +453,15 @@ def load_config() -> dict:
         return scoped
     if os.environ.get('HUB_CONFIG_FILE'):
         return _load_from(get_config_path())
-    from .worker_auth import config_path
+    from .worker_auth import config_path, is_hub_session_worker, WorkerContextError
     worker = config_path()
+    if is_hub_session_worker():
+        if worker is None:
+            raise WorkerContextError('context_missing')
+        loaded = _load_from(worker)
+        if not loaded.get('access_token'):
+            raise WorkerContextError('context_missing')
+        return loaded
     if worker is not None:
         return _load_from(worker)
     human = load_human_config()

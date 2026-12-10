@@ -8,7 +8,7 @@ import { allowsAstra, sessionPurpose, type SessionPurpose } from './session-purp
 import {modelConstraintsAllow,normalizeModelConstraint,type ModelConstraint} from './intake-model-constraints';
 
 export type Candidate = { id: string; engine: string; model: string; effort?: string; account_id: string; weight: number; capabilities: string[]; enabled: boolean };
-export type AccountView = { credential_status?: string; account?: { min_remaining?: number; enabled?: boolean | number } | null; quota?: { remaining?: number; captured_at?: number; valid_until?: number } | null; fresh?: boolean; hosts?: string[]; credential_usable?: boolean };
+export type AccountView = { credential_status?: string; account?: { min_remaining?: number; enabled?: boolean | number } | null; quota?: { remaining?: number; captured_at?: number; valid_until?: number } | null; fresh?: boolean; hosts?: string[]; credential_usable?: boolean; unhealthy_until?: number | null; unhealthy_reason?: string | null };
 export type UnhealthyEngineEntry = { engine: string; mode?: 'interactive' | 'headless'; reason: string; detail?: string; session_id?: string; failed_at?: number; gated?: boolean; until?: number };
 export type MachineView = { machine_id?: string; engines?: string[]; capabilities?: string[]; connected?: boolean; last_seen?: number; os?: string;
   unhealthy_engines?: UnhealthyEngineEntry[] };
@@ -223,8 +223,14 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     typeof goOrinMin === 'number' && Number.isFinite(goOrinMin) ? goOrinMin : 0,
   );
   const reserveReason = (candidate: Candidate): string | null => {
-    if (candidate.engine === 'codex') return (headroom(candidate) ?? -1) > CODEX_RESERVE ? null : 'codex_reserve';
-    if (candidate.account_id === 'go-orin') return (headroom(candidate) ?? -1) > goOrinReserve ? null : 'assistant_reserve';
+    const view = accounts.get(candidate.account_id);
+    if (typeof view?.unhealthy_until === 'number' && Number.isFinite(view.unhealthy_until) && view.unhealthy_until > snapshot.observed_at) {
+      return 'account_unhealthy';
+    }
+    const left = headroom(candidate);
+    if (left !== null && left <= 0) return 'quota_exhausted';
+    if (candidate.engine === 'codex') return (left ?? -1) > CODEX_RESERVE ? null : 'codex_reserve';
+    if (candidate.account_id === 'go-orin') return (left ?? -1) > goOrinReserve ? null : 'assistant_reserve';
     return null;
   };
   const reserveDropped: PickDiagnostics['excluded'] = [];
@@ -234,7 +240,12 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     if (blocked) reserveDropped.push({ policy_id: candidate.id, account_id: candidate.account_id, reason: blocked });
     else live.push(candidate);
   }
-  if (!live.length) throw new HttpError('model_policy_unavailable', 503);
+  if (!live.length) {
+    if (reserveDropped.some(row => row.reason === 'quota_exhausted' || row.reason === 'account_unhealthy')) {
+      throw new HttpError('no_capacity', 409, 'no model route has remaining quota or healthy capacity');
+    }
+    throw new HttpError('model_policy_unavailable', 503);
+  }
   const managedCentral=input.managed_credential_label==='hub-claude';
   const dropped: PickDiagnostics['excluded'] = [], advisories: NonNullable<PickDiagnostics['advisories']> = [];
   const centralReady = (candidate: Candidate): boolean => {
