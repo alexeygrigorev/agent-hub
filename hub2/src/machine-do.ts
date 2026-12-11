@@ -1494,7 +1494,7 @@ export class MachineDO {
       || identity.workspace !== boundWorkspace(launch) || !nativeExit || nativeReturncode(nativeExit) !== body.exit_code) return error('unqualified_native_exit_evidence', 409);
     const lateLaunchFailure=launchFailed&&row.state==='failed'&&row.native_id===null&&row.evidence_digest===null;
     if (row.state === 'completed-awaiting-review' || (row.state === 'failed'&&!lateLaunchFailure)) {
-      return row.evidence_digest === evidenceDigest||row.evidence_digest===lateReplayDigest ? json({ ok: true, duplicate: true, state: row.state }) : error('finish_conflict', 409);
+      return row.evidence_digest === evidenceDigest||(lateReplayDigest!==null&&row.evidence_digest===lateReplayDigest) ? json({ ok: true, duplicate: true, state: row.state }) : error('finish_conflict', 409);
     }
     const nativeDeadline=evidence.native_deadline as JsonRecord|undefined;
     const admission=this.db.one<{observed_at:number}>('SELECT observed_at FROM launch_admissions WHERE operation_id=? AND session_id=? AND epoch=?',row.operation_id,row.id,row.epoch);
