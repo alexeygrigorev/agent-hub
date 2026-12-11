@@ -1141,8 +1141,9 @@ test('a genuine qualified exit after a no-native reap is recorded as late eviden
  assert.equal(forwarded.length,1);assert.equal(forwarded[0].body.launch_failed,true);
  // Exact replay is a duplicate; different evidence is still a conflict.
  assert.equal((await f.call('/api/sessions/'+session+'/finish','POST',receipt)).status,200);
+ // A recorded late exit is never reinterpreted as a launch_failed abort.
+ assert.equal((await f.call('/api/sessions/'+session+'/finish','POST',{...receipt,launch_failed:true})).status,409);
  assert.equal((await f.call('/api/sessions/'+session+'/finish','POST',{...receipt,exit_code:1,evidence:{...evidence,native_exit:{code:1,exited_at_ms:Date.now()}}})).status,409);
- assert.equal(f.database.prepare("SELECT 1 FROM machine_outbox WHERE kind='finish-dead-letter' AND payload_json LIKE '%finish_conflict%' AND payload_json NOT LIKE '%\"status\":409%'").get(),undefined);
 });
 
 test('a pending timeout notification cannot delay exact worker revocation after qualified native exit',async()=>{

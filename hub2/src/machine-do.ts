@@ -1469,8 +1469,10 @@ export class MachineDO {
     const row = this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=? AND machine_id=?', sessionId, machineId);
     if (!row) return error('session_not_found', 404);
     if(row.operation_id!==body.operation_id||row.epoch!==body.epoch)return error('stale_or_unmatched_finish',409);
-    const digestOf=(failedLaunch:boolean)=>sha256Hex(JSON.stringify({ epoch: body.epoch, native_id: body.native_id, exit_code: body.exit_code, evidence,
-      ...(failedLaunch?{launch_failed:true}:{}) }));
+    // Distinct digest domains: an exit the host flagged launch_failed and a genuine
+    // late exit never share a digest, so neither can be replayed as the other.
+    const digestOf=(kind:'launch_failed'|'late_reaped'|null)=>sha256Hex(JSON.stringify({ epoch: body.epoch, native_id: body.native_id, exit_code: body.exit_code, evidence,
+      ...(kind==='launch_failed'?{launch_failed:true}:kind==='late_reaped'?{late_reaped_exit:true}:{}) }));
     // A native session can start after the no-native reaper already failed its
     // attempt (a slow Windows start) and then exit on its own. That genuine
     // qualified exit is late evidence for the recorded launch failure, exactly
@@ -1480,10 +1482,10 @@ export class MachineDO {
     const reapedNoNative=row.state==='failed'&&row.native_id===null&&row.evidence_digest===null;
     const lateReapedExit=!reportedLaunchFailed&&reapedNoNative;
     const launchFailed=reportedLaunchFailed||lateReapedExit;
-    const evidenceDigest=await digestOf(launchFailed);
+    const evidenceDigest=await digestOf(reportedLaunchFailed?'launch_failed':lateReapedExit?'late_reaped':null);
     // A replay of an already recorded late exit finds a bound native id, so it is
-    // recognised by its late-exit digest as well as the plain one.
-    const lateReplayDigest=!reportedLaunchFailed&&row.state==='failed'&&row.evidence_digest!==null?await digestOf(true):null;
+    // recognised by its own late-exit digest only (never a launch_failed one).
+    const lateReplayDigest=!reportedLaunchFailed&&row.state==='failed'&&row.evidence_digest!==null?await digestOf('late_reaped'):null;
     const launch = this.parse(row.launch_json) as JsonRecord;
     const identity = evidence.native_identity as JsonRecord | undefined;
     const nativeExit = evidence.native_exit as JsonRecord | undefined;
