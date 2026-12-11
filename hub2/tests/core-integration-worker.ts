@@ -29,6 +29,14 @@ async function dispatch(request:Request,ctx:DurableObjectState,core:Core,kind:st
   (core as any).db.cache.clear(); // Test-only raw deadline mutation must invalidate instance data.
   await core.alarm!();return Response.json({forced_due:true});
  }
+ if(path==='/_fixture/reap-claimed'&&request.method==='POST'&&kind==='machine'){
+  // Test-only: age one claimed no-native launch past its grace, then run the real reaper.
+  const b=await request.json() as {id:string;machine_id:string;age_ms:number};
+  const at=Date.now()-b.age_ms;
+  ctx.storage.sql.exec("UPDATE sessions SET created_at=?,updated_at=? WHERE id=? AND state='claimed'",at,at,b.id).toArray();
+  (core as any).db.cache.clear();
+  return core.fetch(new Request('https://fixture.internal/_internal/reap',{method:'POST',headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify({id:'machine:'+b.machine_id,kind:'machine',resource_id:b.machine_id,generation:'1',scopes:['machine:heartbeat','session:report']})},body:JSON.stringify({dry_run:false})}));
+ }
  if(path==='/_fixture/due-outbox'&&request.method==='POST'&&kind==='machine'){
   const b=await request.json() as {id:string};
   ctx.storage.sql.exec('UPDATE machine_outbox SET next_action_at=? WHERE id=? AND state=?',Date.now()-1,b.id,'pending').toArray();
@@ -97,7 +105,7 @@ export class CoreMachine{
  webSocketError(s:WebSocket,e:unknown){return this.core.webSocketError(s,e);}
 }
 export default {async fetch(request:Request,env:any):Promise<Response>{
- const u=new URL(request.url),m=u.pathname.match(/^\/_fixture\/(control|project|machine|account|mailbox)\/([^/]+)\/(state|pause-normal|provider-failure|expire-quota|hold-finish-response|finish-response-state|release-finish-response|machine-deadlines|meter-invalid|outbound-fault|fault|fail-next-alarm|hold-alarm|release-alarm|alarm|expire-offer|due-saga|due-outbox|clock|worker-storage|hold-worker-crypt|worker-crypt-state|release-worker-crypt|revoke-worker)$/);
+ const u=new URL(request.url),m=u.pathname.match(/^\/_fixture\/(control|project|machine|account|mailbox)\/([^/]+)\/(state|pause-normal|provider-failure|expire-quota|hold-finish-response|finish-response-state|release-finish-response|machine-deadlines|meter-invalid|outbound-fault|fault|fail-next-alarm|hold-alarm|release-alarm|alarm|expire-offer|reap-claimed|due-saga|due-outbox|clock|worker-storage|hold-worker-crypt|worker-crypt-state|release-worker-crypt|revoke-worker)$/);
  if(!m)return worker.fetch(request,{...env,ASSETS:{fetch:async()=>new Response(env.HUB2_FIXTURE_ASSET_HTML,{headers:{'Content-Type':'text/html; charset=utf-8'}})}});
  if(request.headers.get('Authorization')!=='Bearer '+env.HUB2_DEV_OPERATOR_TOKEN)return Response.json({error:'unauthorized'},{status:401});
  const ns=({control:env.CONTROL,project:env.PROJECTS,machine:env.MACHINES,account:env.ACCOUNTS,mailbox:env.MAILBOXES} as any)[m[1]];
