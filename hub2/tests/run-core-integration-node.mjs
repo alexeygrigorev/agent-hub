@@ -221,6 +221,7 @@ try{
   liveSocket.socket.close();liveSocket=null;
  });
  if(process.env.HUB2_CORE_ABORT!=='0')await test('qualified admitted abort preserves zero exit, revocation and retry binding',async()=>{const{admittedAbort}=await import('./normal-day-abort.mjs');measurements.admitted_abort=await admittedAbort({api,expect,fixture,socket,intake,start,project,machine,hostToken});});
+ if(process.env.HUB2_CORE_ABORT!=='0')await test('genuine qualified exit after a no-native reap is late evidence through the real edge',async()=>{const{lateReapedExit}=await import('./normal-day-late-exit.mjs');measurements.late_reaped_exit=await lateReapedExit({api,expect,fixture,socket,intake,start,project,machine,hostToken});});
  await test('lost reserve and activation responses replay one operation and epoch',async()=>{
   const target='synthetic-fault-machine';
   const pair=expect(await api('/api/enrollments/pair','POST',{machine_id:target,alias:'Synthetic lost-response fixture'}),201,'fault pairing');
