@@ -1458,7 +1458,7 @@ export class MachineDO {
     if(body.launch_expired!==undefined)return await this.finishExpired(machineId,sessionId,body);
     if(body.failure_kind!==undefined||body.native_outcome!==undefined)return await this.finishLegacyUnobserved(machineId,sessionId,body);
     if(body.no_dispatch!==undefined)return await this.finishWithoutDispatch(machineId,sessionId,body);
-    const launchFailed=body.launch_failed===true;
+    const reportedLaunchFailed=body.launch_failed===true;
     if(body.launch_failed!==undefined&&typeof body.launch_failed!=='boolean')return error('invalid_launch_failure',400);
     if (typeof body.operation_id !== 'string' || !Number.isSafeInteger(body.epoch) || typeof body.exit_code !== 'number'
       || !Number.isInteger(body.exit_code) || body.exit_code < -2147483648 || body.exit_code > 2147483647
@@ -1466,11 +1466,24 @@ export class MachineDO {
     const evidence = body.evidence && typeof body.evidence === 'object' && !Array.isArray(body.evidence) ? body.evidence as JsonRecord : {};
     const evidenceJson = JSON.stringify(evidence);
     if (new TextEncoder().encode(evidenceJson).byteLength > 8192) return error('evidence_too_large', 413);
-    const evidenceDigest = await sha256Hex(JSON.stringify({ epoch: body.epoch, native_id: body.native_id, exit_code: body.exit_code, evidence,
-      ...(launchFailed?{launch_failed:true}:{}) }));
     const row = this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=? AND machine_id=?', sessionId, machineId);
     if (!row) return error('session_not_found', 404);
     if(row.operation_id!==body.operation_id||row.epoch!==body.epoch)return error('stale_or_unmatched_finish',409);
+    const digestOf=(failedLaunch:boolean)=>sha256Hex(JSON.stringify({ epoch: body.epoch, native_id: body.native_id, exit_code: body.exit_code, evidence,
+      ...(failedLaunch?{launch_failed:true}:{}) }));
+    // A native session can start after the no-native reaper already failed its
+    // attempt (a slow Windows start) and then exit on its own. That genuine
+    // qualified exit is late evidence for the recorded launch failure, exactly
+    // like an exit the host flags launch_failed: it never reopens the attempt
+    // or turns the timeout into a completion, so it takes the same fenced path
+    // (admission, notification and identity proofs below) instead of finish_conflict.
+    const reapedNoNative=row.state==='failed'&&row.native_id===null&&row.evidence_digest===null;
+    const lateReapedExit=!reportedLaunchFailed&&reapedNoNative;
+    const launchFailed=reportedLaunchFailed||lateReapedExit;
+    const evidenceDigest=await digestOf(launchFailed);
+    // A replay of an already recorded late exit finds a bound native id, so it is
+    // recognised by its late-exit digest as well as the plain one.
+    const lateReplayDigest=!reportedLaunchFailed&&row.state==='failed'&&row.evidence_digest!==null?await digestOf(true):null;
     const launch = this.parse(row.launch_json) as JsonRecord;
     const identity = evidence.native_identity as JsonRecord | undefined;
     const nativeExit = evidence.native_exit as JsonRecord | undefined;
@@ -1479,7 +1492,7 @@ export class MachineDO {
       || identity.workspace !== boundWorkspace(launch) || !nativeExit || nativeReturncode(nativeExit) !== body.exit_code) return error('unqualified_native_exit_evidence', 409);
     const lateLaunchFailure=launchFailed&&row.state==='failed'&&row.native_id===null&&row.evidence_digest===null;
     if (row.state === 'completed-awaiting-review' || (row.state === 'failed'&&!lateLaunchFailure)) {
-      return row.evidence_digest === evidenceDigest ? json({ ok: true, duplicate: true, state: row.state }) : error('finish_conflict', 409);
+      return row.evidence_digest === evidenceDigest||row.evidence_digest===lateReplayDigest ? json({ ok: true, duplicate: true, state: row.state }) : error('finish_conflict', 409);
     }
     const nativeDeadline=evidence.native_deadline as JsonRecord|undefined;
     const admission=this.db.one<{observed_at:number}>('SELECT observed_at FROM launch_admissions WHERE operation_id=? AND session_id=? AND epoch=?',row.operation_id,row.id,row.epoch);
@@ -1577,7 +1590,7 @@ export class MachineDO {
       // The launcher refused within seconds (exit 75/127): route around this engine here too.
       await this.markEngineUnhealthy(launch.engine,'native_exit_'+String(body.exit_code),row.id,now,failureDetail);
     else if(state==='failed'&&!typedFailure&&!payload.stop_requested&&nativeDeadline?.exceeded!==true&&typeof launch.engine==='string'
-      &&launch.engine!=='shell'&&(launchFailed||(launch.interactive===true&&Number(body.exit_code)!==0&&Number.isFinite(row.created_at)&&now-row.created_at<=FAST_START_FAILURE_MS)))
+      &&launch.engine!=='shell'&&((launchFailed&&!lateReapedExit)||(launch.interactive===true&&Number(body.exit_code)!==0&&Number.isFinite(row.created_at)&&now-row.created_at<=FAST_START_FAILURE_MS)))
       // Untyped launch failure or fast nonzero exit of an interactive pane (intake 2699b8d7: DESKTOP-FP4OP26 interactive exit 1 after ~40 s
       // was re-picked): quarantine this engine and mode here until it backs off and a canary passes.
       await this.markLaunchQuarantine(launch.engine,launch.interactive===true,launchFailed?'launch_failed':'native_exit_'+String(body.exit_code),row.id,now,failureDetail);

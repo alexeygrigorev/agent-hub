@@ -1112,6 +1112,39 @@ test('qualified exit after an admitted launch timeout records failure evidence a
 });
 
 
+test('a genuine qualified exit after a no-native reap is recorded as late evidence, not finish_conflict',async()=>{
+ const f=fixture(1),session='late-genuine-exit',epoch=await startClaimed(f,session,null),started=Date.now()-120_000;
+ f.database.prepare('INSERT INTO launch_admissions VALUES(?,?,?,?)').run('op-'+session,session,epoch,started);
+ f.database.prepare("UPDATE sessions SET updated_at=?,created_at=? WHERE id=?").run(started,started,session);
+ f.clearCache();
+ await f.call('/_internal/reap','POST',{dry_run:false});
+ const launch=JSON.parse((f.database.prepare('SELECT launch_json FROM sessions WHERE id=?').get(session) as any).launch_json);
+ f.database.prepare('UPDATE sessions SET launch_json=? WHERE id=?').run(JSON.stringify({...launch,timeout_seconds:1800}),session);
+ f.clearCache();
+ const native='33333333-3333-4333-8333-333333333333';
+ const evidence={source:'aplexer_status',containment_empty:true,native_identity:{id:native,tag:'task-hub2-'+session,workspace:'/tmp'},
+   native_exit:{code:0,exited_at_ms:Date.now()},native_deadline:{deadline_ms:started+1800_000,exceeded:false}};
+ // No launch_failed flag: the host's journal saw the native session run and exit.
+ const receipt={operation_id:'op-'+session,epoch,native_id:native,exit_code:0,native_exit_confirmed:true,evidence};
+ // Stale identity and unqualified proof stay rejected.
+ assert.equal((await f.call('/api/sessions/'+session+'/finish','POST',{...receipt,epoch:epoch+1})).status,409);
+ assert.equal((await f.call('/api/sessions/'+session+'/finish','POST',{...receipt,evidence:{...evidence,containment_empty:false}})).status,409);
+ assert.equal((await f.call('/api/sessions/'+session+'/finish','POST',{...receipt,evidence:{...evidence,native_identity:{...evidence.native_identity,workspace:'/foreign'}}})).status,409);
+ const first=await f.call('/api/sessions/'+session+'/finish','POST',receipt);
+ assert.equal(first.status,202,await first.text());
+ const row=f.database.prepare('SELECT state,native_id,exit_code FROM sessions WHERE id=?').get(session);
+ // The timeout failure stays the outcome; a clean exit never turns it into a completion.
+ assert.deepEqual({...row},{state:'failed',native_id:native,exit_code:0});
+ f.database.prepare("UPDATE machine_outbox SET next_action_at=? WHERE state='pending'").run(Date.now()-1);
+ f.clearCache();await f.machine.alarm();
+ const forwarded=f.events.filter(e=>e.path==='/_internal/finish');
+ assert.equal(forwarded.length,1);assert.equal(forwarded[0].body.launch_failed,true);
+ // Exact replay is a duplicate; different evidence is still a conflict.
+ assert.equal((await f.call('/api/sessions/'+session+'/finish','POST',receipt)).status,200);
+ assert.equal((await f.call('/api/sessions/'+session+'/finish','POST',{...receipt,exit_code:1,evidence:{...evidence,native_exit:{code:1,exited_at_ms:Date.now()}}})).status,409);
+ assert.equal(f.database.prepare("SELECT 1 FROM machine_outbox WHERE kind='finish-dead-letter' AND payload_json LIKE '%finish_conflict%' AND payload_json NOT LIKE '%\"status\":409%'").get(),undefined);
+});
+
 test('a pending timeout notification cannot delay exact worker revocation after qualified native exit',async()=>{
  const f=fixture(0,3),session='late-exit-project-offline',epoch=await startClaimed(f,session,null),started=Date.now()-120_000;
  f.database.prepare('INSERT INTO launch_admissions VALUES(?,?,?,?)').run('op-'+session,session,epoch,started);
