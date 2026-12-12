@@ -26,6 +26,8 @@ MAX_MANIFEST = 128 * 1024
 MAX_INSTALLER = 512 * 1024
 INSTALLER = 'host-install.ps1'
 CREATE_BREAKAWAY_FROM_JOB = getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0x01000000)
+CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+DETACHED_PROCESS = getattr(subprocess, 'DETACHED_PROCESS', 0x00000008)
 CREDENTIAL_MODES = ('local', 'central')
 
 
@@ -153,7 +155,10 @@ def windows_self_update(base_url, force=False, opener=urlopen, spawn=subprocess.
         stream.write(data)
     env = {**os.environ, 'HUB_BASE_URL': base_url.rstrip('/'), 'HUB2_INSTALL_MODE': 'update',
            'HUB2_EXPECTED_HOST_VERSION': version}
-    flags = getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+    # Intake 36d3b5ec: powershell.exe started with DETACHED_PROCESS (no console
+    # at all) exits 0 without running -File, so the installer never logged a
+    # line. CREATE_NO_WINDOW gives it a hidden console and the script runs.
+    flags = CREATE_NO_WINDOW | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
     argv = ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', temporary]
     options = dict(env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     # Intake 4b6f6d3f AC7: the daily AgentHub2HostUpdate task runs this process

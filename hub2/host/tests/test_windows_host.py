@@ -186,6 +186,10 @@ class WindowsSelfUpdateTests(unittest.TestCase):
             windows_host.windows_self_update('https://hub.example', opener=opener_for(files), spawn=spawn, out=io.StringIO())
         self.assertEqual(spawn.call_count, 1)
         self.assertTrue(spawn.call_args.kwargs['creationflags'] & windows_host.CREATE_BREAKAWAY_FROM_JOB)
+        # Intake 36d3b5ec: a console-less (DETACHED_PROCESS) powershell.exe exits
+        # 0 without running the script; it needs a hidden console instead.
+        self.assertTrue(spawn.call_args.kwargs['creationflags'] & windows_host.CREATE_NO_WINDOW)
+        self.assertFalse(spawn.call_args.kwargs['creationflags'] & windows_host.DETACHED_PROCESS)
         # A job that forbids breakaway refuses the spawn; fall back without it.
         spawn = Mock(side_effect=[PermissionError(5, 'Access is denied'), None])
         with tempfile.TemporaryDirectory() as directory, \
