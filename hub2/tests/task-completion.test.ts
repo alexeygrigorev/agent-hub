@@ -1716,6 +1716,194 @@ test('re-evaluation after verifier escalation reviews the implementation session
   }finally{f.close();}
 });
 
+// 296e70ad: an intake Hub reopened (retirement, or an operator note) sits `open`
+// with no live session. Its merge gate can be satisfied, yet close answered a
+// bare review_required/acceptance_verification_required and reevaluate refused
+// it, so a merge_gate_blocked alert on it could never be cleared without force.
+/** Leave an intake `open` the way retirement does when its recovery start is
+ * refused: no live session, the implementation session finished unclaimed. */
+async function reopenByIdleRetirement(f:F,key:string){
+  const id=await createIntake(f,key,true);
+  await start(f,id,'first');const first=await run(f,id);
+  f.db().run("UPDATE dispatch_sagas SET state='complete',routing_json=json_remove(routing_json,'$.completion_contract') WHERE intake_id=?",id);
+  f.db().run("UPDATE intakes SET status='completed-awaiting-review',final_evidence_json=?,updated_at=? WHERE id=?",
+    JSON.stringify({source:'aplexer_retirement',exit_code:0,native_exit_confirmed:true}),Date.now(),id);
+  f.setPreflight(()=>({checked:true,ok:false,reason:'workspace_unavailable'}));
+  f.reopen();
+  assert.equal((await json(await f.call('/api/intakes/'+id))).intake.status,'open');
+  await f.project.alarm();
+  f.setPreflight(null);
+  assert.equal(intakeRow(f,id).status,'open','a refused recovery start leaves no live session');
+  assert.equal(completion(f,id).continuation.state,'refused');
+  return {id,first};
+}
+const gateAlerts=(f:F,id:string)=>events(f,id).filter(e=>e.kind==='developer_alert_raised'&&e.body.kind==='merge_gate_blocked');
+/** `hub intake close` / `hub intake update --status`: the Hub1-shaped task
+ * update the CLI posts, with the current version fetched like the CLI does. */
+const compatEdit=async(f:F,id:string,key:string,extra:object)=>{
+  const shown=await json(await f.call('/api/intakes/'+id));
+  return f.call('/api/intakes/'+id,'POST',{key,expected_version:shown.task.control.version,...extra});
+};
+
+test('an operator re-evaluates an idle open intake: an independent verifier accepts merged work without --force',async()=>{
+  const f=fixture();
+  try{
+    const {id,first}=await reopenByIdleRetirement(f,'reeval-idle-open');
+    await addMergeProof(f,id);
+    assert.equal((await json(await f.call('/api/intakes/'+id+'/merge-state'))).merge_gate.ok,true);
+    // Close and update --status name the command that works instead of a bare code.
+    const refusedClose=await compatEdit(f,id,'close-1',{status:'done',note:'merged and deployed'});
+    assert.equal(refusedClose.status,409);
+    const closeBody=await json(refusedClose);
+    assert.equal(closeBody.error,'acceptance_verification_required');assert.match(closeBody.detail,/hub intake reevaluate/);
+    const badStatus=await compatEdit(f,id,'status-failed',{status:'failed'});
+    assert.equal(badStatus.status,400);
+    const badBody=await json(badStatus);
+    assert.equal(badBody.error,'invalid_intake_edit');assert.match(badBody.detail,/hub intake reevaluate/);assert.match(badBody.detail,/hub sessions start --intake-task-id/);
+    assert.equal(intakeRow(f,id).status,'open');
+    const workerTry=await f.call('/api/intakes/'+id+'/reevaluate','POST',{key:'worker'},{id:'session:'+first.session_id,kind:'agent',resource_id:id,scopes:['intake:append']});
+    assert.equal(workerTry.status,403,'re-evaluation stays an operator action');
+    // Nothing but the operator's round starts a verifier on an open intake.
+    const forged=await f.call('/api/intakes/'+id+'/start','POST',{key:'forged-verifier',workspace:'/srv/work/feature',prompt:'verify',purpose:'review',
+      verification_of_session_id:first.session_id,verification_origin_session_id:first.session_id,verification_attempt:1},
+      {id:'hub2-verifier',kind:'agent',resource_id:'org/completion',scopes:['session:start','intake:read','project:org/completion']});
+    assert.equal(forged.status,409);assert.equal((await json(forged)).error,'verification_start_stale');
+    const before=sagas(f,id).length;
+    const requested=await f.call('/api/intakes/'+id+'/reevaluate','POST',{key:'r1',reason:'Work is merged and deployed; verify it'});
+    assert.equal(requested.status,202,await requested.clone().text());
+    assert.equal((await json(requested)).previous_status,'open');
+    assert.equal(intakeRow(f,id).status,'open','the intake waits for its verifier');
+    const duplicate=await f.call('/api/intakes/'+id+'/reevaluate','POST',{key:'r1'});
+    assert.equal((await json(duplicate)).duplicate,true);
+    const overlapping=await f.call('/api/intakes/'+id+'/reevaluate','POST',{key:'r2'});
+    assert.equal(overlapping.status,409);
+    assert.equal((await json(overlapping)).error,'reevaluation_pending');
+    await f.project.alarm();
+    assert.equal(sagas(f,id).length,before+1,'one independent verifier');
+    const verifier=activeSaga(f,id),route=JSON.parse(verifier.routing_json);
+    assert.equal(route.acceptance_verification,true);assert.equal(route.verification_origin_session_id,first.session_id);
+    assert.notEqual(route.picker.policy_id,JSON.parse(sagas(f,id)[0].routing_json).picker.policy_id);
+    assert(['queued','running'].includes(intakeRow(f,id).status));
+    assert.equal((await f.call('/api/intakes/'+id+'/reevaluate','POST',{key:'r3'})).status,409,'not while the verifier runs');
+    const vrun=await run(f,id);
+    await f.call('/api/intakes/'+id+'/merge-evidence','POST',{key:'verifier-proof',evidence:mergeProof},{id:'session:'+vrun.session_id,kind:'agent',resource_id:id,scopes:['intake:append']});
+    await verify(f,id,vrun.session_id,'pass');await finish(f,vrun,0);
+    assert.equal(intakeRow(f,id).status,'accepted','open -> accepted without --force');
+    assert.equal(completion(f,id).verification.state,'passed');
+    assert(events(f,id).some(e=>e.kind==='task_reevaluation_requested'&&e.body.previous_status==='open'));
+    assert(events(f,id).some(e=>e.kind==='task_acceptance_verified'));
+    // merge-check ok=true: nothing on the way raised merge_gate_blocked again.
+    assert.deepEqual(gateAlerts(f,id),[]);
+    const closed=await compatEdit(f,id,'close-2',{status:'done',note:'verified'});
+    assert.equal(closed.status,200,await closed.clone().text());assert.equal(intakeRow(f,id).status,'accepted');
+    assert.deepEqual(gateAlerts(f,id),[]);
+  }finally{f.close();}
+});
+
+test('close accepts a reopened intake whose verifier already passed, and a reopened merge-only intake once merge-check is ok',async()=>{
+  const f=fixture();
+  try{
+    // DONE (independently verified, accepted), then reopened by an operator note.
+    const done=await createIntake(f,'reopened-verified',true);
+    await start(f,done,'first');const first=await run(f,done);await claim(f,done,first.session_id);await addMergeProof(f,done);await finish(f,first,0);
+    await f.project.alarm();
+    const verifier=await run(f,done);await verify(f,done,verifier.session_id,'pass');await finish(f,verifier,0);
+    assert.equal(intakeRow(f,done).status,'accepted');
+    await f.call('/api/intakes/'+done+'/events','POST',{key:'audit-note',note:'DONE: backlog audit 2026-12-12; the fix is merged and deployed'});
+    const reopened=await compatEdit(f,done,'reopen',{status:'open',reason:'backlog audit'});
+    assert.equal(reopened.status,200,await reopened.clone().text());assert.equal(intakeRow(f,done).status,'open');
+    // The passed verification still counts: no --force, no second verifier round.
+    const closed=await compatEdit(f,done,'close-again',{status:'done',note:'DONE: still merged and deployed'});
+    assert.equal(closed.status,200,await closed.clone().text());assert.equal(intakeRow(f,done).status,'accepted');
+    assert.equal(sagas(f,done).length,2,'no new verifier for an already verified intake');
+    assert.deepEqual(gateAlerts(f,done),[]);
+    // A session started after the reopen replaces that record; the old pass no
+    // longer closes the intake while the new session is live.
+    assert.equal((await compatEdit(f,done,'reopen-2',{status:'open'})).status,200);
+    await start(f,done,'second');
+    const active=await compatEdit(f,done,'close-live',{status:'done',note:'DONE'});
+    assert.equal(active.status,409);assert.equal((await json(active)).error,'intake_active');
+    assert.equal(intakeRow(f,done).status,'queued');
+    assert.deepEqual(gateAlerts(f,done),[]);
+
+    // The verifier passed every criterion and only the gate held the intake
+    // back. Reopened to amend the AC, it is accepted as soon as merge-check is ok.
+    const held=await createIntake(f,'reopened-merge-only',true);
+    await start(f,held,'first');const work=await run(f,held);await claim(f,held,work.session_id);await finish(f,work,0);
+    await f.project.alarm();
+    const check=await run(f,held);await verify(f,held,check.session_id,'pass');await finish(f,check,0);
+    assert.equal(intakeRow(f,held).status,'failed');assert.equal(completion(f,held).verification.merge_gate_only,true);
+    const raised=gateAlerts(f,held).length;
+    const reopenHeld=await compatEdit(f,held,'reopen',{status:'open',reason:'amend: direct-main AC'});
+    assert.equal(reopenHeld.status,200,await reopenHeld.clone().text());assert.equal(intakeRow(f,held).status,'open');
+    await f.call('/api/intakes/'+held+'/events','POST',{key:'done-note',note:'DONE: pushed straight to main'});
+    await addMergeProof(f,held);
+    assert.equal(intakeRow(f,held).status,'accepted','merge-check ok=true accepts the reopened intake at once');
+    assert.equal(completion(f,held).verification.state,'passed');
+    assert.equal(gateAlerts(f,held).length,raised,'nothing re-raises merge_gate_blocked once merge-check is ok');
+
+    await compatEdit(f,held,'reopen-with-new-ac',{status:'open',acceptance_criteria:['A new criterion needs independent verification']});
+    const changed=await compatEdit(f,held,'close-with-new-ac',{status:'done'});
+    assert.equal(changed.status,409);
+    assert.match((await json(changed)).detail,/hub intake reevaluate/);
+    assert.equal(intakeRow(f,held).status,'open');
+    assert.equal(gateAlerts(f,held).length,raised);
+  }finally{f.close();}
+});
+
+test('close on an intake that is not accepted yet names the command that moves it forward',async()=>{
+  const f=fixture();
+  try{
+    const detail=async(r:Response)=>{const body=await json(r);assert.equal(body.error,'review_required',JSON.stringify(body));
+      assert(typeof body.detail==='string'&&body.detail.length<=300,'the CLI prints the first 300 characters: '+JSON.stringify(body));return body.detail as string;};
+    // A legacy intake: its session finished, Hub has no completion record.
+    const legacy=await createIntake(f,'close-legacy',false);
+    await start(f,legacy,'first');const first=await run(f,legacy);await finish(f,first,0);
+    f.db().run("UPDATE intakes SET status='open',final_evidence_json='{}' WHERE id=?",legacy);
+    assert.match(await detail(await compatEdit(f,legacy,'close-1',{status:'done'})),/run hub intake reevaluate/);
+    assert.equal(intakeRow(f,legacy).status,'open','a bare operator close still never accepts unverified work');
+    // It can be archived with a note, not without one.
+    const bare=await f.call('/api/intakes/'+legacy,'PATCH',{key:'archive-bare',status:'archived'});
+    assert.equal(bare.status,409);assert.match(await detail(bare),/hub intake update .* --status archived --note TEXT/);
+    f.db().run("UPDATE intakes SET status='needs_attention' WHERE id=?",legacy);
+    assert.match(await detail(await compatEdit(f,legacy,'close-2',{status:'done'})),/reopen it with hub intake update .* --status open, then run hub intake reevaluate/);
+    // An intake that never ran has nothing to re-evaluate.
+    const fresh=await createIntake(f,'close-never-ran');
+    assert.match(await detail(await f.call('/api/intakes/'+fresh,'PATCH',{key:'accept-bare',status:'accepted'})),/run hub sessions start --intake-task-id/);
+    // A reviewer who may edit the intake still cannot accept it.
+    const writer={id:'operator:writer',kind:'operator',resource_id:'org/completion',scopes:['intake:write']};
+    const awaiting=await createIntake(f,'close-awaiting');
+    await start(f,awaiting,'first');const second=await run(f,awaiting);await claim(f,awaiting,second.session_id);await finish(f,second,0);
+    await f.project.alarm();
+    const passed=await run(f,awaiting);await verify(f,awaiting,passed.session_id,'pass');await finish(f,passed,0);
+    assert.equal(intakeRow(f,awaiting).status,'accepted');
+    assert.match(await detail(await f.call('/api/intakes/'+awaiting,'PATCH',{key:'writer-accept',status:'accepted'},writer)),/only an operator can accept/);
+  }finally{f.close();}
+});
+
+test('re-evaluation refuses what is not an idle open intake with a finished session, naming the next command',async()=>{
+  const f=fixture();
+  try{
+    const refusal=async(r:Response,code:string)=>{const body=await json(r);assert.equal(body.error,code,JSON.stringify(body));
+      assert(typeof body.detail==='string'&&body.detail.length<=300,'the CLI prints the first 300 characters: '+JSON.stringify(body));return body.detail as string;};
+    const fresh=await createIntake(f,'reeval-never-ran');
+    assert.match(await refusal(await f.call('/api/intakes/'+fresh+'/reevaluate','POST',{key:'never'}),'reevaluation_not_applicable'),/hub sessions start --intake-task-id/);
+    const live=await createIntake(f,'reeval-live');
+    await start(f,live,'first');
+    f.db().run("UPDATE intakes SET status='open' WHERE id=?",live);
+    assert.match(await refusal(await f.call('/api/intakes/'+live+'/reevaluate','POST',{key:'live'}),'reevaluation_session_active'),/hub sessions stop/);
+    assert.equal(sagas(f,live).length,1,'no verifier starts on a live intake');
+    const archived=await createIntake(f,'reeval-archived');
+    assert.equal((await compatEdit(f,archived,'archive',{status:'archived'})).status,200);
+    assert.match(await refusal(await f.call('/api/intakes/'+archived+'/reevaluate','POST',{key:'archived'}),'reevaluation_not_applicable'),/reopen it with hub intake update .* --status open, then run hub intake reevaluate/);
+    // A session that carries no completion contract has nothing to re-evaluate.
+    const shell=await createIntake(f,'reeval-shell');
+    await start(f,shell,'first');const shelled=await run(f,shell);await finish(f,shelled,0);
+    f.db().run("UPDATE dispatch_sagas SET launch_spec_json=json_set(launch_spec_json,'$.engine','shell') WHERE intake_id=?",shell);
+    assert.match(await refusal(await f.call('/api/intakes/'+shell+'/reevaluate','POST',{key:'shell'}),'reevaluation_not_applicable'),/hub intake update .* --status archived --note TEXT/);
+  }finally{f.close();}
+});
+
 test('merge evidence for a PR of another repository never satisfies the gate',async()=>{
   const f=fixture();
   try{

@@ -527,7 +527,7 @@ def add_commands(sub):
     merge_check.add_argument('--pr', default=None, help='Hub2: the PR (URL or number) that merged this work, only when the intake explicitly requests a PR; a URL may be in any repository (run once per repository the work merged in); default: the newest PR of the intake project cited in the intake, else a PR of a branch the host pushed for it')
     merge_state = commands.add_parser('merge-state', help="One intake's programmatic merge gate (Hub2), or the list of unmerged intakes (legacy Hub)")
     merge_state.add_argument('id', nargs='?')
-    reevaluate = commands.add_parser('reevaluate', help='Operator: re-run Hub acceptance verification and the merge gate on a failed intake; a pass accepts it, a fail sends it back with named gaps')
+    reevaluate = commands.add_parser('reevaluate', help='Operator: re-run Hub acceptance verification and the merge gate on a failed intake, or on an open intake with no live session (for example one reopened by retirement); a pass accepts it, a fail sends it back with named gaps')
     reevaluate.add_argument('id')
     reevaluate.add_argument('--reason', default=None, help='Why the intake is re-evaluated (shown to the verifier)')
     reevaluate.add_argument('--key', help='Stable retry key; generated automatically when omitted')

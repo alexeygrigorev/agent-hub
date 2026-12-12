@@ -191,6 +191,17 @@ test('real Hub host CLI writes merge evidence and session-finished events throug
     const events=(project as any).db.all('SELECT body_json FROM intake_events WHERE task_id=? AND kind=\'worker_append\' ORDER BY seq',id);
     assert(events.some((event:any)=>JSON.parse(event.body_json).evidence?.kind==='session_finished'));
     assert(events.some((event:any)=>JSON.parse(event.body_json).evidence?.kind==='merge_gate'));
+
+    (project as any).db.run("UPDATE dispatch_sagas SET state='complete' WHERE session_id=?",sessionId);
+    (project as any).db.run("UPDATE intakes SET status='open',final_evidence_json='{}' WHERE id=?",id);
+    for (const args of [['close',id],['update',id,'--status','completed-awaiting-review']]) {
+      const refused=await operatorInvoke(publicToken,'intake',...args);
+      assert.notEqual(refused.status,0);
+      assert.match(refused.stderr,new RegExp('hub intake reevaluate '+id));
+    }
+    const reevaluate=await operatorInvoke(publicToken,'intake','reevaluate',id,'--key','reopened-intake');
+    assert.equal(reevaluate.status,0,reevaluate.stderr);
+    assert.equal(JSON.parse(reevaluate.stdout).previous_status,'open');
   }finally{
     await closeServer();projectSql.close();controlSql.close();rmSync(directory,{recursive:true,force:true});
   }

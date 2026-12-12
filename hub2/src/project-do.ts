@@ -785,15 +785,18 @@ export class ProjectDO {
    * Once fresh merge evidence satisfies the gate, the intake is accepted
    * without another verifier round and without an operator `done`. The
    * verification record is resolved to passed: its criteria all held, and Hub
-   * itself just validated the gate that had blocked it. */
+   * itself just validated the gate that had blocked it. An intake reopened to
+   * `open` after that failure is released the same way while no session is
+   * live on it. */
   private autoAcceptMergeGateOnly(intakeId:string):void{
     try{
       this.transaction(()=>{
         const row=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',intakeId);
-        if(!row||row.status!=='failed')return;
+        if(!row||!(row.status==='failed'||row.status==='open'&&this.intakeIdle(row.id)))return;
         const evidence=(this.parse(row.final_evidence_json??'{}') as JsonRecord|null)??{};
         const completion=evidence.completion as CompletionRecord|undefined;
-        if(!this.onlyMergeBlocked(row,completion))return;
+        if(!this.onlyMergeBlocked(row,completion)
+          ||row.status==='open'&&!this.currentReopenedVerdict(row,completion))return;
         if(!this.intakeMergeGate(row).ok)return;
         const at=Math.max(Date.now(),row.updated_at+1);
         if(completion?.verification){
@@ -801,8 +804,8 @@ export class ProjectDO {
           delete (completion.verification as {gaps?:string[]}).gaps;
           delete (completion.verification as {last_reason?:string|null}).last_reason;
         }
-        this.db.run("UPDATE intakes SET status='accepted',final_evidence_json=?,updated_at=? WHERE id=? AND status='failed'",
-          JSON.stringify({...evidence,completion}),at,row.id);
+        this.db.run("UPDATE intakes SET status='accepted',final_evidence_json=?,updated_at=? WHERE id=? AND status=?",
+          JSON.stringify({...evidence,completion}),at,row.id,row.status);
         this.appendEvent(row.id,'auto-accept-merge-gate:'+row.id,COMPLETION_ACTOR,'intake_updated',
           {status:'accepted',note:'Hub auto-accepted: the merge gate is satisfied after recorded merge evidence; independent verification had already passed every criterion (merge_gate_only).'},at);
       });
@@ -827,8 +830,56 @@ export class ProjectDO {
         :gate.ok?'Merge gate satisfied.':`Push the work straight to origin/main with a fast-forward push (no PR; every commit must carry a 'Hub-Task: ${intake.id}' trailer), wait for green checks on the exact SHA, then run hub intake merge-check ${intake.id} --sha <full SHA>. Only when the intake explicitly requests a PR: merge the PR to main with green checks for its exact head, then run hub intake merge-check ${intake.id} --pr <PR URL>.`});
   }
 
-  /** Operator: re-run Hub's gate on an intake that ended failed (or is waiting
-   * for review): an independent verifier checks every criterion and the merge
+  /** True when no dispatch of the intake is live. */
+  private intakeIdle(intakeId:string):boolean{
+    return !this.db.one("SELECT 1 FROM dispatch_sagas WHERE intake_id=? AND state<>'complete' LIMIT 1",intakeId);
+  }
+
+  /** A prior verdict still covers a reopened intake if its criteria are unchanged. */
+  private currentReopenedVerdict(intake:IntakeRow,completion:CompletionRecord|undefined):boolean{
+    if(!completion||completion.session_id!==intake.session_id)return false;
+    const verifier=this.db.one<{seq:number}>(`SELECT seq FROM intake_events WHERE task_id=?
+      AND kind='session_start_requested'
+      AND json_extract(body_json,'$.session_id')=? ORDER BY seq DESC LIMIT 1`,intake.id,completion.session_id);
+    if(!verifier)return false;
+    if(this.db.one(`SELECT 1 FROM intake_events WHERE task_id=? AND seq>?
+      AND kind IN ('intake_amended','design_ac_auto_added') LIMIT 1`,intake.id,verifier.seq))return false;
+    const criteriaEdit=this.db.one<{criteria:string}>(`SELECT json_extract(body_json,'$.acceptance_criteria_json') AS criteria
+      FROM intake_events WHERE task_id=? AND seq<? AND kind='intake_updated'
+      AND json_type(body_json,'$.acceptance_criteria_json')='text' ORDER BY seq DESC LIMIT 1`,intake.id,verifier.seq);
+    const laterEdit=this.db.one(`SELECT 1 FROM intake_events WHERE task_id=? AND seq>?
+      AND kind='intake_updated' AND json_type(body_json,'$.acceptance_criteria_json')='text' LIMIT 1`,intake.id,verifier.seq);
+    if(!laterEdit)return true;
+    const created=this.db.one<{criteria:string}>(`SELECT json_extract(body_json,'$.acceptance_criteria') AS criteria
+      FROM intake_events WHERE task_id=? AND kind='created' LIMIT 1`,intake.id);
+    return (criteriaEdit?.criteria??created?.criteria)===intake.acceptance_criteria_json;
+  }
+
+  /** Why an `open` intake cannot be re-evaluated yet, or undefined when it is
+   * idle and has a last session. An intake reopened by retirement or by an
+   * operator note keeps the session that ran the work; one that never ran has
+   * nothing to verify. */
+  private openReevaluateRefusal(intake:IntakeRow):Response|undefined{
+    const live=this.db.one<{session_id:string}>("SELECT session_id FROM dispatch_sagas WHERE intake_id=? AND state<>'complete' LIMIT 1",intake.id);
+    if(live)return error('reevaluation_session_active',409,`session ${live.session_id} on this intake is still active; wait for it to finish or stop it (hub sessions stop ${live.session_id})`);
+    if(!intake.session_id)return error('reevaluation_not_applicable',409,`intake is open and never ran, so there is no finished session to re-evaluate; start the work with hub sessions start --intake-task-id ${intake.id}, or archive it with hub intake close ${intake.id} --note TEXT`);
+    return undefined;
+  }
+
+  /** The command that moves an unaccepted intake forward: re-evaluate its
+  * finished session, or run the work when no session finished yet. An intake
+  * outside failed/open (needs_attention, archived) is reopened first. */
+  private acceptanceNextStep(intake:IntakeRow):string{
+    const reopen=['failed','open'].includes(intake.status)?'':`reopen it with hub intake update ${intake.id} --status open, then `;
+    const finished=!!intake.session_id&&!!this.db.one("SELECT 1 FROM dispatch_sagas WHERE session_id=? AND intake_id=? AND state='complete'",intake.session_id,intake.id);
+    return finished
+      ?`${reopen}run hub intake reevaluate ${intake.id}: an independent verifier checks the finished session and a pass accepts the intake`
+      :`${reopen}run hub sessions start --intake-task-id ${intake.id}: no session has finished on it yet, and Hub verifies the work when one does`;
+  }
+
+  /** Operator: re-run Hub's gate on an intake that ended failed, is waiting for
+   * review, or sits `open` with no live session (reopened by retirement or by an
+   * operator note): an independent verifier checks every criterion and the merge
    * gate; a pass accepts the intake, a fail sends it back with named gaps. */
   private async reevaluate(request:Request,intakeId:string):Promise<Response>{
     const actor=actorFrom(request),body=await bodyObject(request,4096),key=this.idempotencyKey(request,body);
@@ -841,14 +892,26 @@ export class ProjectDO {
       if(!intake)return error('intake_not_found',404);
       const previous=this.db.one<{body_json:string}>('SELECT body_json FROM intake_events WHERE event_key=?',eventKey);
       if(previous)return json({reevaluation:'requested',duplicate:true,intake_id:intake.id,...(this.parse(previous.body_json) as JsonRecord)});
-      if(!['failed','completed-awaiting-review'].includes(intake.status))return error('reevaluation_not_applicable',409,`intake is ${intake.status}; only failed or completed-awaiting-review intakes are re-evaluated`);
+      const idleOpen=intake.status==='open';
+      if(idleOpen){const refusal=this.openReevaluateRefusal(intake);if(refusal)return refusal;}
+      const evidence=(this.parse(intake.final_evidence_json??'{}') as JsonRecord|null)??{};
+      const pending=(evidence.completion as CompletionRecord|undefined)?.verification;
+      if(idleOpen&&pending?.state==='pending')return error('reevaluation_pending',409,'independent verification is already scheduled; check progress with hub intake show '+intakeId);
+      if(!idleOpen&&!['failed','completed-awaiting-review'].includes(intake.status)){
+        const next=intake.status==='accepted'?'it is already accepted'
+          :['queued','running'].includes(intake.status)?'a session is live on it; wait for that session to finish'
+          :['needs_attention','archived'].includes(intake.status)?`reopen it with hub intake update ${intake.id} --status open, then run hub intake reevaluate ${intake.id}`
+          :'only failed, completed-awaiting-review or idle open intakes are re-evaluated';
+        return error('reevaluation_not_applicable',409,`intake is ${intake.status}; ${next}`);
+      }
       const saga=intake.session_id?this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE session_id=? AND intake_id=?',intake.session_id,intake.id):undefined;
       if(!saga||saga.state!=='complete')return error('reevaluation_session_active',409,'the intake has no finished session to re-evaluate');
       const criteria=this.parse(intake.acceptance_criteria_json);
       if(!Array.isArray(criteria)||!criteria.length)return error('acceptance_criteria_required',409);
       const launch=(this.parse(saga.launch_spec_json) as JsonRecord|null)??{};
-      if(String(launch.engine??'').toLowerCase()==='shell')return error('reevaluation_not_applicable',409,'shell sessions carry no completion contract');
-      if(launch.start_canary===true)return error('reevaluation_not_applicable',409,'start canaries carry no completion contract');
+      const noContract=(kind:string)=>error('reevaluation_not_applicable',409,`the last session (${kind}) carries no completion contract; start a session (hub sessions start --intake-task-id ${intake.id}) so Hub verifies it, or archive it with a note: hub intake update ${intake.id} --status archived --note TEXT`);
+      if(String(launch.engine??'').toLowerCase()==='shell')return noContract('operator shell');
+      if(launch.start_canary===true)return noContract('start canary');
       // The work under review is the implementation session: when the intake
       // last ran a verifier, re-evaluate that verifier's origin, never the verifier.
       const lastRoute=(this.parse(saga.routing_json) as JsonRecord|null)??{};
@@ -863,7 +926,6 @@ export class ProjectDO {
       const now=Date.now();
       const reason=typeof body.reason==='string'&&body.reason.trim()?body.reason.trim():'operator re-evaluation';
       const summary=`Re-evaluation requested (${reason}). Check the current state of the work (merged PRs, deployed code, recorded notes), not only the last session.`;
-      const evidence=(this.parse(intake.final_evidence_json??'{}') as JsonRecord|null)??{};
       const record:CompletionRecord={controlled:true,session_id:saga.session_id,outcome:'unfinished',reason:'reevaluation_requested',depth:0,summary,
         verification:{state:'pending',key:'verify:'+origin.session_id+':'+round+':1',attempts:0,tries:0,next_action_at:now,original_session_id:origin.session_id,
           summary,excluded_policy_ids:[],round}};
@@ -996,7 +1058,11 @@ export class ProjectDO {
     if(body.parent_intake_id!==undefined&&body.parent_intake_id!==null&&(typeof body.parent_intake_id!=='string'||!body.parent_intake_id.trim()))return error('invalid_parent_intake_id',400);
     if(typeof body.parent_intake_id==='string'&&body.parent_intake_id.trim().length<6)return error('prefix_too_short',400,'parent_intake_id prefix must be at least 6 characters');
     if(body.project!==undefined&&(typeof body.project!=='string'||!/^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/.test(body.project)))return error('invalid_intake_project',400);
-    if(body.title!==undefined&&(typeof body.title!=='string'||!body.title.trim()||body.title.length>240)||body.text!==undefined&&(typeof body.text!=='string'||!body.text.trim()||new TextEncoder().encode(body.text).length>32_768)||body.note!==undefined&&(typeof body.note!=='string'||!body.note.trim()||body.note.length>4000)||body.priority!==undefined&&(!Number.isInteger(body.priority)||Number(body.priority)<0||Number(body.priority)>3)||body.status!==undefined&&!['open','archived','needs_attention','accepted'].includes(String(body.status)))return error('invalid_intake_edit',400);
+    if(body.title!==undefined&&(typeof body.title!=='string'||!body.title.trim()||body.title.length>240)||body.text!==undefined&&(typeof body.text!=='string'||!body.text.trim()||new TextEncoder().encode(body.text).length>32_768)||body.note!==undefined&&(typeof body.note!=='string'||!body.note.trim()||body.note.length>4000)||body.priority!==undefined&&(!Number.isInteger(body.priority)||Number(body.priority)<0||Number(body.priority)>3))return error('invalid_intake_edit',400);
+    // Hub sets failed and completed-awaiting-review itself, from a session's
+    // end: name the commands that move the intake instead of a bare code.
+    if(body.status!==undefined&&!['open','archived','needs_attention','accepted'].includes(String(body.status)))
+      return error('invalid_intake_edit',400,`status ${String(body.status).slice(0,40)} is not settable; use open, archived, needs_attention or accepted. Verify finished work: hub intake reevaluate ${intakeId}; continue it: hub sessions start --intake-task-id ${intakeId}`);
     if(INTAKE_CONTEXT_FIELDS.some(field=>body[field]!==undefined&&body[field]!==null&&(typeof body[field]!=='string'||new TextEncoder().encode(body[field] as string).length>8192)))return error('invalid_intake_context',400);
     if(body.acceptance_criteria!==undefined){const problem=criteriaError(body.acceptance_criteria);if(problem)return problem;}
     const digest=await sha256Hex(JSON.stringify(body)),scope='intake:edit:'+intakeId;
@@ -1028,7 +1094,13 @@ export class ProjectDO {
         if(resolved instanceof Response)return resolved;
         nextParentId=resolved;
       }
-      const mergeGateReleased=(completion: CompletionRecord|undefined)=>(hasScope(actor,'operator:admin')||workerClose)&&row.status==='failed'&&this.onlyMergeBlocked(row,completion);
+      // An `open` intake with no live dispatch was reopened (retirement, an
+      // operator note) after its session ended: it is released like a failed one
+      // when the verifier had passed every criterion and only the gate held it.
+      const idleOpen=row.status==='open'&&this.intakeIdle(row.id);
+      const mergeGateReleased=(completion: CompletionRecord|undefined)=>(hasScope(actor,'operator:admin')||workerClose)
+        &&this.onlyMergeBlocked(row,completion)
+        &&(row.status==='failed'||idleOpen&&this.currentReopenedVerdict(row,completion));
       if(body.status==='accepted'){
         const gate=this.intakeMergeGate(row);
         if(!gate.ok){
@@ -1047,7 +1119,7 @@ export class ProjectDO {
         const verifiedPass=completion?.controlled===true&&completion.verification?.state==='passed';
         const mergeReleased=mergeGateReleased(completion);
         if(completion?.controlled===true&&!verifiedPass&&!mergeReleased)
-          return error('acceptance_verification_required',409,'Independent acceptance verification must pass before this intake can be accepted. When the merge gate is now satisfied, run hub intake reevaluate.');
+          return error('acceptance_verification_required',409,`Independent acceptance verification must pass before this intake can be accepted; run hub intake reevaluate ${intakeId} to start it (a pass accepts the intake).`);
       }
       const changesCore=body.title!==undefined||body.text!==undefined||body.acceptance_criteria!==undefined||body.status!==undefined;
       if(changesCore&&(['queued','running'].includes(row.status)||(row.session_id&&this.db.one<SagaRow>("SELECT * FROM dispatch_sagas WHERE session_id=? AND state<>'complete'",row.session_id))))return error('intake_active',409,'intake is active; use POST /api/intakes/:id/amend (`hub intake amend`) to append acceptance criteria or notes without stopping the session');
@@ -1056,9 +1128,16 @@ export class ProjectDO {
         const acceptCompletion=finalAccept.completion as CompletionRecord|undefined;
         const acceptVerified=acceptCompletion?.controlled===true&&acceptCompletion.verification?.state==='passed';
         const acceptReleased=mergeGateReleased(acceptCompletion);
-        if(!['completed-awaiting-review','accepted'].includes(row.status)&&!acceptReleased||!(hasScope(actor,'operator:admin')||(workerClose&&(acceptVerified||acceptReleased))))return error('review_required',409);
+        // A reopened intake keeps its passed verification: an idle `open` intake
+        // whose verifier already passed is accepted again without another round.
+        const stateOk=['completed-awaiting-review','accepted'].includes(row.status)||acceptReleased
+          ||idleOpen&&acceptVerified&&this.currentReopenedVerdict(row,acceptCompletion);
+        const actorOk=hasScope(actor,'operator:admin')||(workerClose&&(acceptVerified||acceptReleased));
+        if(!stateOk||!actorOk)return error('review_required',409,stateOk
+          ?'only an operator can accept this intake; its own worker session can accept it only with a verified completion'
+          :this.acceptanceNextStep(row));
       }
-      if(body.status==='archived'&&row.session_id!==null&&row.status!=='completed-awaiting-review'&&typeof body.note!=='string')return error('review_required',409);
+      if(body.status==='archived'&&row.session_id!==null&&row.status!=='completed-awaiting-review'&&typeof body.note!=='string')return error('review_required',409,`an intake that ran a session is archived with a note: hub intake update ${intakeId} --status archived --note TEXT`);
       const sourceObj={...((this.parse(row.source_json) as JsonRecord|null)??{})};
       const existingCriteria=this.parse(row.acceptance_criteria_json);
       const baseCriteria:string[]=Array.isArray(body.acceptance_criteria)
@@ -1196,6 +1275,7 @@ export class ProjectDO {
       &&actor?.id!==VERIFICATION_ACTOR)return error('verification_start_forbidden',403);
     if(body.verification_round!==undefined&&verificationRound===undefined)return error('verification_start_stale',409);
     let verificationPrevious:SagaRow|undefined,verificationOriginal:SagaRow|undefined;
+    let reevaluationStart=false;
     const retryStart=actor?.id===RETRY_ACTOR;
     // A Hub continuation excludes the route whose engine failed its preflight check.
     const fallbackStart=retryStart||actor?.id===COMPLETION_ACTOR;
@@ -1222,11 +1302,13 @@ export class ProjectDO {
       // The first verifier of an operator re-evaluation checks the intake's last
       // finished session itself, whatever that session claimed.
       const pending=((this.parse(intake.final_evidence_json??'{}') as JsonRecord|null)?.completion as CompletionRecord|undefined)?.verification;
-      const reevaluationStart=verificationRound!==undefined&&verificationAttempt===1&&verificationOf===intake.session_id
+      reevaluationStart=verificationRound!==undefined&&verificationAttempt===1&&verificationOf===intake.session_id
         &&pending?.state==='pending'&&pending.round===verificationRound&&pending.original_session_id===verificationOrigin;
       if(verificationRound!==undefined&&!reevaluationStart&&previousRoute.verification_round!==verificationRound)return error('verification_start_stale',409);
+      // An idle `open` intake admits only the first verifier of an operator
+      // re-evaluation round; its status then follows that session.
       if(!verificationPrevious||!verificationOriginal||!this.completionControlled(verificationOriginal)
-        ||!['completed-awaiting-review','failed'].includes(intake.status)
+        ||!(reevaluationStart&&intake.status==='open')&&!['completed-awaiting-review','failed'].includes(intake.status)
         ||(intake.status==='completed-awaiting-review'&&verificationAttempt!==1)
         ||(intake.status==='failed'&&!reevaluationStart&&(previousRoute.acceptance_verification!==true||Number(verificationAttempt)!==Number(previousRoute.verification_attempt)+1
           ||previousRoute.verification_origin_session_id!==verificationOrigin)))return error('verification_start_stale',409);
@@ -1576,7 +1658,12 @@ export class ProjectDO {
           throw new HttpError('intake_model_constraints_changed',409);
         if (current && continuationOf !== undefined && current.session_id !== continuationOf)
           throw new HttpError('intake_already_assigned', 409, 'continuation superseded');
-      const allowedVerification=verificationOf!==undefined&&current?.session_id===verificationOf&&['completed-awaiting-review','failed'].includes(current.status);
+        if(reevaluationStart&&(!current||current.session_id!==verificationOf
+          ||current.final_evidence_json!==intake.final_evidence_json
+          ||current.acceptance_criteria_json!==intake.acceptance_criteria_json))
+          throw new HttpError('verification_start_stale',409);
+      const allowedVerification=verificationOf!==undefined&&current?.session_id===verificationOf
+        &&(['completed-awaiting-review','failed'].includes(current.status)||current.status==='open'&&reevaluationStart);
       if (!current || (!allowedVerification&&current.status !== 'open' && !(current.status === 'queued' && current.session_id === null)&&!this.retryableFailure(current)))
           throw new HttpError('intake_already_assigned', 409, !current ? undefined : ['queued','running'].includes(current.status)||current.status==='failed'
             ? `intake is ${current.status} with session ${current.session_id}; stop it first (hub sessions stop ${current.session_id}), then start again on this intake`
