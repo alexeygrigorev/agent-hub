@@ -52,17 +52,17 @@ def build_query(args):
 
 def fetch_status_get(args):
     """Single authenticated GET /api/status (readonly paginated projection)."""
-    return api.replay_get(lambda: _call_status(args, 'GET', None))
+    return _status_errors(lambda: api.replay_get(lambda: _call_status(args, 'GET', None)))
 
 
 def fetch_status_post(args):
     """Single authenticated POST /api/status: complete bounded summary plus
     the caller's own baseline advance, one call total."""
-    return _call_status(args, 'POST', b'{}')
+    return _status_errors(lambda: _call_status(args, 'POST', b'{}'))
 
 
 def fetch_status(args):
-    """Exactly one authenticated /api/status call per invocation. Default is
+    """Fetch authenticated /api/status. Default is
     POST (complete summary + own baseline diff); --limit/--after stay on the
     readonly paginated GET, which never advances the baseline."""
     if getattr(args, 'limit', None) is not None or getattr(args, 'after', None) is not None:
@@ -89,25 +89,27 @@ def _call_status(args, method, body):
             method=method,
             headers=headers,
         )
-        try:
-            return api.safe_http_json(req, timeout=status_timeout())
-        except urllib.error.HTTPError:
-            raise
-        except Exception as exc:
-            if _is_timeout(exc):
-                raise StatusTimeout() from None
-            raise
+        return api.safe_http_json(req, timeout=status_timeout())
 
     try:
         return send(token)
     except urllib.error.HTTPError as exc:
-        if exc.code == 401 and not env_token:
-            auth.refresh_token()
-            try:
-                return send(auth.get_access_token())
-            except urllib.error.HTTPError:
-                raise ValueError('Status HTTP request failed') from None
+        if exc.code != 401 or env_token:
+            raise
+        auth.refresh_token()
+        return send(auth.get_access_token())
+
+
+def _status_errors(call):
+    # Translate errors for the CLI only after the GET retry policy sees them.
+    try:
+        return call()
+    except urllib.error.HTTPError:
         raise ValueError('Status HTTP request failed') from None
+    except Exception as exc:
+        if _is_timeout(exc):
+            raise StatusTimeout() from None
+        raise
 
 
 def _render_hub_evidence(hub):

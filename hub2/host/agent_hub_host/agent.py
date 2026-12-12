@@ -103,6 +103,8 @@ class Journal:
             self.db.execute("ALTER TABLE launches ADD COLUMN legacy_failure_json TEXT")
         if "workspace_repair_digest" not in {row[1] for row in self.db.execute("PRAGMA table_info(launches)")}:
             self.db.execute("ALTER TABLE launches ADD COLUMN workspace_repair_digest TEXT")
+        if "stop_dispatched" not in {row[1] for row in self.db.execute("PRAGMA table_info(launches)")}:
+            self.db.execute("ALTER TABLE launches ADD COLUMN stop_dispatched INTEGER NOT NULL DEFAULT 0")
         self.db.execute("CREATE INDEX IF NOT EXISTS launches_active ON launches(state,operation_id)")
         launch_reaper.initialize(self)
         exiting_reaper.initialize(self)
@@ -170,6 +172,10 @@ def offer_ack_frame(session, epoch, workspace_binding=None):
                       sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 
 
+class OfferAcknowledgementInterrupted(RuntimeError):
+    """The host cannot tell whether the Hub received its offer acknowledgement."""
+
+
 class OfferAcknowledgement:
     """A claim ACK stays compatible; only an exact binding echo proves repair."""
     def __init__(self, binding):
@@ -192,7 +198,7 @@ class OfferAcknowledgement:
 
     def wait(self, timeout):
         if not self.ready.wait(timeout):
-            raise RuntimeError('claim_ack_unverified')
+            raise OfferAcknowledgementInterrupted('claim_ack_timeout')
         if self.rejection is not None:
             raise RuntimeError('claim_ack_unverified')
         return self.binding_verified
@@ -843,6 +849,25 @@ class Bridge:
                 return False
         return False
 
+    def reconcile_offer_ack(self, offer, workspace_binding):
+        session = offer['session_id']
+        try:
+            reply = self.client.request('GET', f'/api/sessions/{session}?claim_status=1', timeout=5)
+        except (ApiError, OSError):
+            reply = {}
+        status = reply.get('session') if isinstance(reply, dict) else None
+        if (isinstance(status, dict) and status.get('id') == session
+                and status.get('operation_id') == offer['operation_id']
+                and status.get('epoch') == offer['epoch']
+                and (status.get('state') == 'claimed'
+                     or (status.get('state') == 'running' and offer.get('recovery_native_id')
+                         and status.get('native_id') == offer['recovery_native_id']))
+                and status.get('claim_confirmed') is True
+                and status.get('workspace_binding') == workspace_binding):
+            logging.getLogger(__name__).info('Offer ACK recovered from Hub status session=%s', session)
+            return workspace_binding is not None
+        raise OfferAcknowledgementInterrupted('claim_ack_unverified')
+
     def offer(self, offer, acknowledge=None):
         db = self.journal.db
         session, epoch = offer.get('session_id'), offer.get('epoch')
@@ -884,11 +909,12 @@ class Bridge:
                              if launch['workspace'] != requested_workspace or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', requested_workspace)
                              else None)
         def acknowledge_workspace():
-            if acknowledge:
+            try:
                 if workspace_binding is None:
                     return acknowledge(session, epoch)
-                else:
-                    return acknowledge(session, epoch, workspace_binding)
+                return acknowledge(session, epoch, workspace_binding)
+            except OfferAcknowledgementInterrupted:
+                return self.reconcile_offer_ack(offer, workspace_binding)
         digest = hashlib.sha256(canonical(launch).encode()).hexdigest()
         operation, session, epoch = offer["operation_id"], offer["session_id"], offer["epoch"]
         previous=db.execute('SELECT * FROM launches WHERE session_id=?',(session,)).fetchone()
@@ -1541,13 +1567,15 @@ class Bridge:
                 row['session_id'], row['operation_id'], row['native_id'], code, canonical(diagnostic)[:1500])
             return diagnostic
         stopped = False
-        try:
-            stopped = self.journal.db.execute(
-                'SELECT 1 FROM stop_fences WHERE session_id=? AND epoch>=?', (row['session_id'], row['epoch'])).fetchone() is not None
-        except (AttributeError, KeyError, TypeError, sqlite3.Error):
-            stopped = False
-        if stopped and (code in (-1, 129) or diagnostic.get('exit_signal') in ('1', 'SIGHUP', 'HUP')):
-            # Operator/Hub STOP is implemented by SIGHUP: expected end, not a host failure.
+        if code == 129 or diagnostic.get('exit_signal') in ('1', 'SIGHUP', 'HUP'):
+            try:
+                stopped = self.journal.db.execute(
+                    'SELECT 1 FROM launches WHERE operation_id=? AND session_id=? AND epoch=? AND native_id=? '
+                    'AND stop_dispatched=1',
+                    (row['operation_id'], row['session_id'], row['epoch'], row['native_id'])).fetchone() is not None
+            except (AttributeError, KeyError, TypeError, sqlite3.Error):
+                stopped = False
+        if stopped:
             diagnostic['detail'] = 'native_stopped_by_request'
             logging.getLogger(__name__).warning(
                 'NATIVE EXIT AFTER STOP session=%s operation=%s native=%s exit_code=%s diagnostic=%s',
@@ -1959,6 +1987,10 @@ class Bridge:
             return result
         with db:
             self.begin_command(identity, digest)
+            if kind == "stop":
+                db.execute(
+                    'UPDATE launches SET stop_dispatched=1 WHERE operation_id=? AND session_id=? AND epoch=? AND native_id=?',
+                    (row['operation_id'], row['session_id'], row['epoch'], native_id))
         if kind == "stop":
             diagnostic.update(native_control_stage='stop_kill',native_control_error='unknown')
             try:
@@ -2254,6 +2286,12 @@ class Bridge:
             elif event.get("type") == "resync":
                 self.reconcile()
                 self.journal.flush(self.client)
+        except OfferAcknowledgementInterrupted:
+            offer = event['offer']
+            logging.getLogger(__name__).warning(
+                'Offer ACK interrupted; awaiting Hub replay session=%s operation=%s',
+                offer['session_id'], offer['operation_id'])
+            return False
         except Exception as error:
             command=event.get('command')
             command_id=command.get('id') if event.get('type')=='session.command' and isinstance(command,dict) else None
@@ -2864,6 +2902,7 @@ class Bridge:
         # and launch as slots free; a full queue is backpressure, never a
         # disconnect (which would fail every in-flight claim ack).
         pending = collections.deque()
+        resync_offers = threading.Event()
         delay = 1
         while True:
             safety=time.time()*1000 < self.budget_paused_until
@@ -2886,7 +2925,12 @@ class Bridge:
                         try:
                             frame = offer_ack_frame(session, epoch, workspace_binding)
                             for attempt in range(CLAIM_ACK_ATTEMPTS):
-                                _socket.send(frame)
+                                try:
+                                    _socket.send(frame)
+                                except RuntimeError as error:
+                                    if str(error) != 'websocket_send_unavailable':
+                                        raise
+                                    raise OfferAcknowledgementInterrupted('websocket_send_unavailable') from None
                                 if ready.ready.wait(CLAIM_ACK_WAIT_SECONDS):
                                     break
                                 # Unanswered is not refused: the Hub answers a
@@ -2901,6 +2945,7 @@ class Bridge:
                         command_obj = event.get('command') if is_command and isinstance(event.get('command'), dict) else None
                         command_id = command_obj.get('id') if command_obj and isinstance(command_obj.get('id'), str) else None
                         is_readonly_capture = bool(command_obj and command_obj.get('kind') == 'capture' and command_obj.get('target_kind') != 'native')
+                        needs_resync = False
                         try:
                             if is_command:
                                 with self._inflight_lock:
@@ -2910,7 +2955,9 @@ class Bridge:
                             with self._inflight_lock:
                                 lock = self._session_locks.setdefault(lock_key, threading.RLock())
                             with lock:
-                                self.dispatch(event, _socket, _acknowledge)
+                                needs_resync = self.dispatch(event, _socket, _acknowledge) is False
+                            if needs_resync:
+                                return
                             self._flush_tolerant()
                             if is_command:
                                 # Distinct from the per-offer line: a command is not a launch result.
@@ -2934,10 +2981,13 @@ class Bridge:
                                     self._inflight.discard(session)
                                 if is_readonly_capture and command_id:
                                     self._session_locks.pop('capture:' + command_id, None)
+                            if needs_resync:
+                                resync_offers.set()
                             _slots.release()
                             self.journal.close_thread()
                     next_live_session_heartbeat = time.monotonic() + LIVE_SESSION_HEARTBEAT_SECONDS
                     next_queue_report = time.monotonic() + LAUNCH_QUEUE_REPORT_SECONDS
+                    next_offer_resync = 0
                     self._flush_tolerant()
                     self.reconcile()
                     delay = 1
@@ -2948,6 +2998,15 @@ class Bridge:
                         if now >= next_live_session_heartbeat:
                             self.heartbeat(labels)
                             next_live_session_heartbeat = time.monotonic() + LIVE_SESSION_HEARTBEAT_SECONDS
+                        if resync_offers.is_set() and now >= next_offer_resync:
+                            # Replay on the current socket after releasing in-flight deduplication.
+                            resync_offers.clear()
+                            try:
+                                socket.send(canonical({'type': 'resync'}))
+                            except RuntimeError:
+                                resync_offers.set()
+                                raise
+                            next_offer_resync = now + 5
                         active = self.journal.db.execute("SELECT 1 FROM launches WHERE state IN ('running','aborting','deadline_stopping','launching') LIMIT 1").fetchone()
                         while pending and slots.acquire(blocking=False):
                             entry = pending.popleft()
@@ -2970,7 +3029,7 @@ class Bridge:
                         outbox_waiting = self.journal.db.execute("SELECT 1 FROM outbox LIMIT 1").fetchone() is not None
                         command_hot = (self._command_busy > 0
                                        or time.monotonic() - getattr(self, '_command_settled_at', -10) < 3)
-                        recv_timeout = 0.25 if pending or command_hot else 1 if outbox_waiting else 5 if active else min(
+                        recv_timeout = 0.25 if pending or command_hot else 1 if outbox_waiting else 5 if (active or resync_offers.is_set()) else min(
                             LIVE_SESSION_HEARTBEAT_SECONDS,
                             max(0.01, next_live_session_heartbeat - now),
                         )

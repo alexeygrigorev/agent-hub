@@ -5,8 +5,9 @@ import os
 import subprocess
 import sys
 import unittest
+from urllib.error import HTTPError, URLError
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from agent_hub_host import cli, status
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -149,6 +150,32 @@ class TestStatusCli(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('timed out', error)
         self.assertNotIn('authentication', error)
+
+    def test_status_get_retries_timeouts_and_502(self):
+        for exc in (TimeoutError(), URLError(TimeoutError()),
+                    HTTPError('https://hub.test/api/status', 502, 'Bad Gateway', {}, None)):
+            with self.subTest(error=type(exc).__name__), \
+                 patch.object(status.config, 'load_config', return_value={'base_url': 'https://hub.test'}), \
+                 patch.dict(os.environ, {'HUB_TOKEN': 'synthetic', 'HUB_URL': 'https://hub.test'}), \
+                 patch.object(status.api, 'safe_http_json', side_effect=[exc, FIXTURE_DTO]) as request, \
+                 patch.object(status.api, 'time', Mock(wraps=status.api.time, sleep=Mock())) as clock:
+                code, _, error = self.run_cli('status', '--limit', '5')
+            self.assertEqual(code, 0, error)
+            self.assertEqual([call.args[0].method for call in request.call_args_list], ['GET', 'GET'])
+            clock.sleep.assert_called_once_with(status.api.KEYED_REPLAY_DELAYS[0])
+
+    def test_status_does_not_retry_forbidden_get_or_timed_out_post(self):
+        for args, exc in ((('--limit', '5'), HTTPError('https://hub.test/api/status', 403, 'Forbidden', {}, None)),
+                          ((), TimeoutError())):
+            with self.subTest(args=args), \
+                 patch.object(status.config, 'load_config', return_value={'base_url': 'https://hub.test'}), \
+                 patch.dict(os.environ, {'HUB_TOKEN': 'synthetic', 'HUB_URL': 'https://hub.test'}), \
+                 patch.object(status.api, 'safe_http_json', side_effect=exc) as request, \
+                 patch.object(status.api, 'time', Mock(wraps=status.api.time, sleep=Mock())) as clock:
+                code, _, _ = self.run_cli('status', *args)
+            self.assertEqual(code, 1)
+            request.assert_called_once()
+            clock.sleep.assert_not_called()
 
     def test_default_uses_single_post_and_limit_falls_back_to_get(self):
         with patch.object(status, 'fetch_status_post', return_value=FIXTURE_DTO) as post, \

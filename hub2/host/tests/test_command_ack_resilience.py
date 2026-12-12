@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from agent_hub_host.agent import Bridge, Journal
+from agent_hub_host.agent import Bridge, Journal, OfferAcknowledgementInterrupted
 from agent_hub_host.client import ApiError
 
 
@@ -62,6 +62,16 @@ class CommandAckTests(unittest.TestCase):
         self.assertEqual(len(threads), 1)
         self.assertTrue(threads[0].startswith('hub2-command'), threads)
         self.assertTrue(any('Host command received kind=send command_id=cmd-1' in line for line in logs), logs)
+
+    def test_unverified_offer_ack_is_deferred_without_a_host_error_frame(self):
+        bridge = Bridge.__new__(Bridge)
+        socket = Mock()
+        bridge.offer = Mock(side_effect=OfferAcknowledgementInterrupted())
+        offer = {'session_id': 's1', 'operation_id': 'op1', 'epoch': 1}
+        with self.assertLogs('agent_hub_host.agent', level='WARNING') as logs:
+            self.assertIs(bridge.dispatch({'type': 'session.offer', 'offer': offer}, socket, Mock()), False)
+        self.assertIn('Offer ACK interrupted', logs.output[0])
+        socket.send.assert_not_called()
 
     def test_hub_502_on_receipt_flush_keeps_the_socket_and_the_outbox(self):
         def request(method, path, body, key):
@@ -244,19 +254,33 @@ class NativeExitDiagnosticTests(unittest.TestCase):
         self.assertIn('NATIVE EXIT AT DEADLINE', logs.output[0])
         self.assertNotIn('NATIVE EXIT NONZERO', logs.output[0])
 
-    def test_hangup_after_stop_is_a_warning_not_a_native_exit_error(self):
-        import sqlite3, types
-        bridge = Bridge.__new__(Bridge)
-        db = sqlite3.connect(':memory:')
-        db.execute('CREATE TABLE stop_fences(session_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL)')
-        db.execute("INSERT INTO stop_fences VALUES('s1', 1)")
-        bridge.journal = types.SimpleNamespace(db=db)
-        row = {'session_id': 's1', 'operation_id': 'op', 'native_id': 'n1', 'workspace': '/nonexistent', 'epoch': 1,
-               'tag': 't'}
-        with self.assertLogs('agent_hub_host.agent', level='WARNING') as logs:
-            diagnostic = bridge._exit_diagnostic(row, {}, -1)
-        self.assertEqual(diagnostic['detail'], 'native_stopped_by_request')
-        self.assertIn('NATIVE EXIT AFTER STOP', logs.output[0])
+    def test_managed_stop_records_exact_native_for_later_exit_diagnostic(self):
+        with tempfile.TemporaryDirectory() as temp:
+            journal = Journal(Path(temp) / 'journal.sqlite')
+            self.addCleanup(journal.close_thread)
+            bridge = Bridge.__new__(Bridge)
+            bridge.journal = journal
+            with journal.db:
+                journal.db.execute(
+                    "INSERT INTO launches(operation_id,session_id,epoch,digest,workspace,tag,native_id,state) "
+                    "VALUES('op','s1',1,'digest','/nonexistent','t','n1','running')")
+            bridge.resolve_launch_native = Mock(return_value=('n1', {'phase': 'running'}))
+            bridge.native = Mock()
+            native = {'phase': 'exited', 'containment_empty': True, 'exit': {'code': None, 'signal': 1}}
+            bridge.lookup = Mock(return_value=native)
+            self.assertTrue(bridge.command({'kind': 'stop', 'id': 'stop-1', 'session_id': 's1', 'epoch': 1})['stopped'])
+            bridge.native.assert_called_once_with('kill', 'n1')
+            row = dict(journal.db.execute('SELECT * FROM launches').fetchone())
+            with self.assertLogs('agent_hub_host.agent', level='WARNING') as logs:
+                diagnostic = bridge._exit_diagnostic(row, native, -1)
+            self.assertEqual(diagnostic['detail'], 'native_stopped_by_request')
+            self.assertIn('NATIVE EXIT AFTER STOP', logs.output[0])
+            for observed, exit_details in (({**row, 'epoch': 2}, native),
+                                           ({**row, 'native_id': 'other'}, native),
+                                           (row, {'exit': {'code': -1, 'signal': 9}})):
+                with self.assertLogs('agent_hub_host.agent', level='ERROR'):
+                    diagnostic = bridge._exit_diagnostic(observed, exit_details, -1)
+                self.assertNotEqual(diagnostic.get('detail'), 'native_stopped_by_request')
 
     def test_no_underlying_error_is_stated_explicitly_never_silent(self):
         bridge = Bridge.__new__(Bridge)

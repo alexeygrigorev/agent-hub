@@ -163,6 +163,48 @@ test('positive reaped receipt fences reject mismatched identity, loss, sparse AC
  assert.notEqual((await view()).stop_confirmed,true,'state and a sparse legacy ACK cannot replace the missing positive receipt');
 });
 
+test('offer ACK loss can recover the delivered claim and binding only on its own host',async()=>{
+ const f=fixture(),session='lost-claim-ack',epoch=await startOffered(f,session);
+ const actor=(machine:string,scope:string)=>({'x-hub2-actor':JSON.stringify({
+  id:'machine:'+machine,kind:'machine',resource_id:machine,scopes:[scope],
+ })});
+ const path='/api/sessions/'+session+'?claim_status=1';
+ const status=async()=>{
+  const response=await f.call(path,'GET',undefined,actor('h1','machine:offer'));
+  assert.equal(response.status,200);
+  return (await response.json() as any).session;
+ };
+ assert.equal((await status()).claim_confirmed,false);
+ assert.equal((await f.call(path,'GET',undefined,actor('h2','machine:offer'))).status,404);
+ assert.equal((await f.call(path,'GET',undefined,actor('h1','machine:heartbeat'))).status,404);
+ const socket={readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',
+  generation:'1',connected_at:1,connection_id:'lost-claim-ack'}),send:(value:string)=>{
+   if(JSON.parse(value).type==='ack')throw Error('connection lost');
+  }};
+ f.sockets.push(socket);
+ const binding={version:1,requested_workspace:'relay',resolved_workspace:'/owned/enrolled/relay'};
+ await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'offer_ack',session_id:session,epoch,workspace_binding:binding}));
+ assert.deepEqual(await status(),{id:session,operation_id:'op-'+session,epoch,state:'claimed',native_id:null,
+  claim_confirmed:true,workspace_binding:binding});
+ f.database.prepare("UPDATE machine_outbox SET state='pending' WHERE id=?").run('claim:op-'+session);
+ f.clearCache();
+ assert.equal((await status()).claim_confirmed,false);
+});
+
+test('session attention preserves stored deadline and native exit reasons',async()=>{
+ const f=fixture(),session='finish-attention',native='11111111-2222-4333-8444-555555555555';
+ await startClaimed(f,session,native);
+ const actor={'x-hub2-actor':JSON.stringify({id:'operator',kind:'operator',scopes:['operator:admin']})};
+ for (const reason of ['native_deadline_exceeded','native_exit_-1','native_exit_1','host_operation_failed']) {
+  f.database.prepare('INSERT OR REPLACE INTO attention(session_id,reason,observed_at) VALUES(?,?,?)').run(session,reason,Date.now());
+  f.clearCache();
+  const detail=await (await f.call('/api/sessions/'+session,'GET',undefined,actor)).json() as any;
+  const events=await (await f.call('/api/sessions/'+session+'/events','GET',undefined,actor)).json() as any;
+  assert.equal(detail.session.attention.reason,reason);
+  assert.equal(events.events.find((event:any)=>event.kind==='attention')?.reason,reason);
+ }
+});
+
 test('repo label ACK binds canonical cwd for public view and qualified exit without changing request',async()=>{
  const f=fixture(),session='repo-label-lifecycle',epoch=await startOffered(f,session),frames:any[]=[];
  const socket={readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:'repo-label'}),send:(value:string)=>frames.push(JSON.parse(value))};

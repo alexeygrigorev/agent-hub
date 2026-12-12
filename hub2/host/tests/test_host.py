@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent_hub_host.agent import Bridge, Journal, offer_ack_frame, OfferAcknowledgement
+from agent_hub_host.agent import Bridge, Journal, offer_ack_frame, OfferAcknowledgement, OfferAcknowledgementInterrupted
 from agent_hub_host import resource_admission
 from agent_hub_host.client import ApiError, Client, save_config
 from agent_hub_host.cli import main as cli_main
@@ -83,7 +83,7 @@ class FakeClient:
         self.calls, self.fail = [], False
         self.base_url='http://127.0.0.1:1'
 
-    def request(self, method, path, body=None, key=None):
+    def request(self, method, path, body=None, key=None, timeout=None):
         if self.fail:
             raise ApiError("unavailable")
         self.calls.append((method, path, body, key))
@@ -743,6 +743,38 @@ class HostTests(unittest.TestCase):
         self.assertEqual(" ".join(starts[0]).count("Print hello; $(do not interpret as shell)"), 1)
         self.assertFalse(any(call[1] == "send" for call, _ in self.native.calls))
         self.assertEqual(len(self.journal.db.execute("SELECT * FROM outbox").fetchall()), 1)
+
+    def test_lost_offer_ack_recovers_only_a_matching_committed_claim(self):
+        workspace = self.root / 'relay'
+        workspace.mkdir()
+        offer = self.offer()
+        offer['launch']['workspace'] = 'relay'
+        binding = {'version': 1, 'requested_workspace': 'relay', 'resolved_workspace': str(workspace.resolve())}
+        match = {'id': offer['session_id'], 'operation_id': offer['operation_id'], 'epoch': offer['epoch'],
+                 'state': 'claimed', 'claim_confirmed': True, 'workspace_binding': binding}
+        real_request = self.bridge.client.request
+
+        def interrupted(*args):
+            raise OfferAcknowledgementInterrupted('websocket_send_unavailable')
+
+        def status_request(method, path, *args, **kwargs):
+            if (method, path) == ('GET', '/api/sessions/session-1?claim_status=1'):
+                return {'session': observed}
+            return real_request(method, path, *args, **kwargs)
+
+        with patch.object(self.bridge.client, 'request', side_effect=status_request) as request:
+            for mismatch in ({'state': 'offered'}, {'state': 'running'}, {'epoch': 2},
+                             {'operation_id': 'other'}, {'workspace_binding': None}, {'claim_confirmed': False}):
+                observed = {**match, **mismatch}
+                with self.assertRaises(OfferAcknowledgementInterrupted):
+                    self.bridge.offer(offer, interrupted)
+                self.assertEqual(self.journal.db.execute('SELECT state FROM launches').fetchone()[0], 'pending_admission')
+                self.assertFalse(any(call[1] == 'start' for call, _ in self.native.calls))
+            observed = match
+            self.bridge.offer(offer, interrupted)
+            request.assert_any_call('GET', '/api/sessions/session-1?claim_status=1', timeout=5)
+        self.bridge.offer(offer)
+        self.assertEqual(sum(call[1] == 'start' for call, _ in self.native.calls), 1)
 
     def test_registered_workspace_label_resolves_and_launches_native_process(self):
         workspace = self.root / "relay"
