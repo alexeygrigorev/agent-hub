@@ -1462,7 +1462,13 @@ class NativeLauncher:
         return reason is None
 
     def go_profile_readiness(self, route):
-        """True when the local hub-shared-go profile and its launcher python/archive exist."""
+        """True when the local hub-shared-go profile and its launcher exist.
+
+        Accepts the stable managed launcher (exec <opencode>, no release
+        path, intake 7e6c099a) and the legacy provisioning.execute launcher
+        whose python/archive still exist. A release-pinned launcher whose
+        python or .pyz is gone (deleted release) is not working.
+        """
         if os.name == 'nt' or not isinstance(route, dict) or route.get('profile') != 'hub-shared-go':
             return True
         if self.runner is not subprocess.run and 'APLEXER_CONFIG' not in os.environ:
@@ -1486,15 +1492,40 @@ class NativeLauncher:
             import shlex
             try:
                 lines = entry.read_text(encoding='utf-8').splitlines()
-                parts = shlex.split(lines[1]) if len(lines) >= 2 else []
+                raw = entry.read_bytes()[:8192].decode('utf-8', errors='replace')
             except (OSError, ValueError):
                 return False
-            if len(parts) < 4 or parts[0] != 'exec' or not _is_executable_file(parts[1]):
+            # The exec line is the first non-comment after the shebang (stable
+            # launchers carry a comment header; legacy ones exec on line 2).
+            exec_line = ''
+            for line in lines[1:]:
+                stripped = line.strip()
+                if not stripped or stripped.startswith('#'):
+                    continue
+                exec_line = line
+                break
+            try:
+                parts = shlex.split(exec_line) if exec_line else []
+            except ValueError:
                 return False
-            if parts[2] == '-c':
-                for match in re.finditer(r"sys\.path\.insert\(0,\s*'([^']+)'\)", parts[3]):
-                    if match.group(1).endswith('.pyz') and not Path(match.group(1)).is_file():
-                        return False
+            # Stale release-pinned launchers name a release directory; they are
+            # working only while that release still exists.
+            if 'releases/' in raw or re.search(r'[0-9a-f]{40}', raw):
+                if len(parts) < 4 or parts[0] != 'exec' or not _is_executable_file(parts[1]):
+                    return False
+                if parts[2] == '-c':
+                    for match in re.finditer(r"sys\.path\.insert\(0,\s*'([^']+)'\)", parts[3]):
+                        if match.group(1).endswith('.pyz') and not Path(match.group(1)).is_file():
+                            return False
+                else:
+                    return False
+                return True
+            # Stable managed launcher (intake 7e6c099a): exec <opencode>, no release pin.
+            if len(parts) >= 3 and parts[0] == 'exec' and parts[-1] == '"$@"':
+                return _is_executable_file(parts[1])
+            if len(parts) >= 2 and parts[0] == 'exec':
+                return _is_executable_file(parts[1])
+            return False
         return True
 
     def local_profile_readiness(self, route):

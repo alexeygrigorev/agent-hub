@@ -2138,3 +2138,121 @@ def test_scoped_install_scalar_state_refuses_before_package_and_hooks(tmp_path,m
         p.install(b,lambda *a:pytest.fail('no API operation'),credential_generation=6)
     assert state.read_text()==raw
     assert sorted(x.name for x in dest.iterdir())==[credentials.STATE_FILE]
+
+
+def _go_test_env(tmp_path, monkeypatch):
+    """Isolated managed dir with Go credentials and a fake opencode binary."""
+    managed = tmp_path / 'managed'
+    managed.mkdir(mode=0o700)
+    monkeypatch.setenv('AGENT_HUB_MANAGED_DIR', str(managed))
+    binary = tmp_path / 'bin' / 'opencode'
+    binary.parent.mkdir(parents=True)
+    binary.write_text('#!/bin/sh\nexit 0\n')
+    binary.chmod(0o700)
+    (managed / 'opencode-device-shared-go').mkdir(parents=True, mode=0o700)
+    monkeypatch.setattr(p, 'resolve_go_binary', lambda: binary)
+    return managed, binary
+
+
+def test_go_stable_launcher_has_no_release_path(tmp_path, monkeypatch):
+    managed, binary = _go_test_env(tmp_path, monkeypatch)
+    cmd = p.write_stable_go_launcher()
+    assert cmd == [str(managed / 'engine-launch' / 'shared-go.sh')]
+    body = Path(cmd[0]).read_bytes().decode('utf-8')
+    assert body.startswith('#!/bin/sh\n')
+    assert 'releases/' not in body
+    assert not p._RELEASE_DIR_RE.search(body)
+    assert str(binary) in body
+    assert Path(cmd[0]).stat().st_mode & 0o777 == 0o700
+    # Idempotent: second write keeps bytes.
+    before = Path(cmd[0]).read_bytes()
+    assert p.write_stable_go_launcher() == cmd
+    assert Path(cmd[0]).read_bytes() == before
+
+
+def test_sync_delivers_managed_go_inside_block_and_preserves_working(tmp_path, monkeypatch):
+    from agent_hub_host import engine_rollout
+    monkeypatch.setattr(engine_rollout, 'deferred_labels', lambda: set())
+    managed, binary = _go_test_env(tmp_path, monkeypatch)
+    # Hub delivers only hub-claude (intake 7e6c099a). Fake the install so the
+    # test does not need npm; the Go assertions are about profiles(), not npm.
+    claude = dict(label='hub-claude', provider='claude', version='2.1.322',
+                  revision='22222222-2222-4222-8222-222222222222',
+                  files={'.claude/.credentials.json': '{"token":"x"}'}, env={}, args=[])
+
+    def fake_install(b, request=None, **kw):
+        from agent_hub_host import provisioning as _p
+        dest = _p.root() / (b['label'] + '-' + b['revision'])
+        (dest / 'home').mkdir(parents=True, mode=0o700, exist_ok=True)
+        try:
+            dest.chmod(0o700)
+            (dest / 'home').chmod(0o700)
+        except OSError:
+            pass
+        _p.save_bundle(dest, b)
+
+    monkeypatch.setattr(p, 'install', fake_install)
+    desired = [claude]
+
+    def request(method, path, payload=None):
+        if method == 'GET':
+            return {'engines': desired, 'logins': []}
+        return {'status': 'installed'}
+
+    result = p.sync(request)
+    assert 'hub-shared-go' in result['profiles']
+    text = p.profile_path().read_text()
+    assert text.count(p.BEGIN) == 1
+    before, rest = text.split(p.BEGIN)
+    block, after = rest.split(p.END)
+    assert '[profiles.hub-shared-go]' in block
+    assert '[profiles.hub-hub-claude]' in block
+    # The Go launcher has no release path and the profile uses it.
+    import tomllib as _toml
+    managed_profiles = _toml.loads(block).get('profiles', {})
+    go_cmd = managed_profiles['hub-shared-go']['command']
+    assert go_cmd == [str(managed / 'engine-launch' / 'shared-go.sh')]
+    assert 'releases/' not in Path(go_cmd[0]).read_bytes().decode()
+    # Second sync never removes the working Go profile it does not deliver.
+    result2 = p.sync(request)
+    assert 'hub-shared-go' in result2['profiles']
+    assert '[profiles.hub-shared-go]' in p.profile_path().read_text().split(p.BEGIN)[1]
+
+
+def test_sync_migrates_outside_hand_added_go_to_managed(tmp_path, monkeypatch):
+    from agent_hub_host import engine_rollout
+    monkeypatch.setattr(engine_rollout, 'deferred_labels', lambda: set())
+    managed, binary = _go_test_env(tmp_path, monkeypatch)
+    # Hand-added outside profile (hetzner 2026-12-12) plus empty managed block.
+    p.profile_path().parent.mkdir(parents=True, exist_ok=True)
+    p.profile_path().write_text(
+        'version = 1\n[profiles.hub-shared-go]\nengine = "opencode"\n'
+        'command = ["/usr/bin/opencode"]\n\n' + p.BEGIN + p.END)
+    claude = dict(label='hub-claude', provider='claude', version='2.1.322',
+                  revision='22222222-2222-4222-8222-222222222222',
+                  files={'.claude/.credentials.json': '{"token":"x"}'}, env={}, args=[])
+
+    def fake_install(b, request=None, **kw):
+        from agent_hub_host import provisioning as _p
+        dest = _p.root() / (b['label'] + '-' + b['revision'])
+        (dest / 'home').mkdir(parents=True, mode=0o700, exist_ok=True)
+        try:
+            dest.chmod(0o700)
+            (dest / 'home').chmod(0o700)
+        except OSError:
+            pass
+        _p.save_bundle(dest, b)
+
+    monkeypatch.setattr(p, 'install', fake_install)
+
+    def request(method, path, payload=None):
+        if method == 'GET':
+            return {'engines': [claude], 'logins': []}
+        return {'status': 'installed'}
+
+    p.sync(request)
+    text = p.profile_path().read_text()
+    # Exactly one copy, inside the managed block.
+    assert text.count('[profiles.hub-shared-go]') == 1
+    assert '[profiles.hub-shared-go]' in text.split(p.BEGIN)[1]
+    assert 'releases/' not in text.split(p.BEGIN)[1]

@@ -1458,6 +1458,11 @@ def _posix_engine_launcher(command, label, windows=False):
         # batch-unsafe characters, and every real prompt does. Use a native console-script style
         # launcher (pip's distlib stub + shebang + zipped __main__.py): it execs `python <exe> args...`.
         return _windows_exe_launcher(command, label)
+    # Go (opencode) no longer uses the release-pinned provisioning.execute
+    # launcher: Hub2 delivers no Go bundles, and the old shared-go.sh pointed
+    # at a deleted release (intake 7e6c099a). Use the stable opencode wrapper.
+    if label in ('shared-go', 'go-orin'):
+        return _stable_go_launcher_command(label)
     path = root() / 'engine-launch' / (label + '.sh')
     body = '#!/bin/sh' + chr(10) + 'exec ' + shlex.quote(command[0]) + ' -c ' + shlex.quote(command[2]) + ' "$@"' + chr(10)
     try:
@@ -1468,6 +1473,288 @@ def _posix_engine_launcher(command, label, windows=False):
     except (OSError, ValueError) as exc:
         raise LauncherUnavailable('cannot materialize launcher for %s: %s' % (label, exc)) from exc
     return [str(path), label]
+
+
+# Managed Go route (intake 7e6c099a): Hub2 delivers only hub-claude, so the
+# local Go profile must be maintained from local OpenCode device credentials,
+# never from Hub bundles. The launcher survives release changes: it contains
+# no path to a release directory (no `releases/` and no 40-hex hash).
+GO_MANAGED_PROFILE = 'hub-shared-go'
+GO_MANAGED_LABEL = 'shared-go'
+GO_LAUNCHER_NAME = 'shared-go.sh'
+_RELEASE_DIR_RE = re.compile(r'(?:releases/|[0-9a-f]{40})')
+
+
+def resolve_go_binary():
+    """Absolute host opencode binary, or None when not installed."""
+    found = shutil.which('opencode')
+    if found and Path(found).is_absolute():
+        try:
+            if os.access(found, os.X_OK) and Path(found).is_file():
+                return Path(found)
+        except OSError:
+            pass
+    candidates = []
+    nvm_root = Path.home() / '.nvm' / 'versions' / 'node'
+    try:
+        if nvm_root.is_dir():
+            for child in sorted(nvm_root.iterdir(), reverse=True):
+                cand = child / 'bin' / 'opencode'
+                candidates.append(cand)
+    except OSError:
+        pass
+    candidates += [Path.home() / '.local' / 'bin' / 'opencode',
+                   Path('/usr/local/bin/opencode'), Path('/usr/bin/opencode')]
+    for cand in candidates:
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def go_credentials_present(managed_dir=None):
+    """True when this host holds local Go (OpenCode device) credentials for shared-go."""
+    try:
+        managed = Path(managed_dir) if managed_dir is not None else root()
+    except Exception:
+        return False
+    try:
+        if (managed / 'opencode-device-shared-go.json').is_file():
+            return True
+        if (managed / 'opencode-device-default.json').is_file():
+            return True
+        if (managed / 'opencode-device-shared-go').is_dir():
+            return True
+        subs_path = managed.parent / 'subscriptions.json'
+        try:
+            subs = json.loads(subs_path.read_bytes()[:262144].decode('utf-8'))
+        except (OSError, ValueError, UnicodeDecodeError):
+            subs = None
+        if isinstance(subs, dict):
+            if isinstance(subs.get('opencode_auth'), dict):
+                return True
+            accounts = subs.get('opencode_auth_accounts')
+            if isinstance(accounts, dict) and isinstance(accounts.get('shared-go'), dict):
+                return True
+            for row in subs.get('subscriptions', []) if isinstance(subs.get('subscriptions'), list) else []:
+                if isinstance(row, dict) and row.get('service') == 'go':
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def stable_go_launcher_path(managed_dir=None):
+    try:
+        managed = Path(managed_dir) if managed_dir is not None else root()
+    except Exception:
+        managed = root()
+    return managed / 'engine-launch' / GO_LAUNCHER_NAME
+
+
+def write_stable_go_launcher(path=None, binary=None):
+    """Write the managed Go launcher with no release-directory path. Returns command list."""
+    import shlex
+    path = Path(path) if path is not None else stable_go_launcher_path()
+    resolved = Path(binary) if binary is not None else resolve_go_binary()
+    if resolved is None:
+        raise LauncherUnavailable('cannot materialize launcher for shared-go: opencode not found')
+    body = ('#!/bin/sh\n# Managed Go launcher (intake 7e6c099a): runs host opencode, no release pin.\n'
+            'exec ' + shlex.quote(str(resolved)) + ' "$@"\n')
+    if _RELEASE_DIR_RE.search(body):
+        raise LauncherUnavailable('stable Go launcher must not name a release directory')
+    try:
+        with private_fs.parent(path, create=True):
+            pass
+        try:
+            if path.is_file() and not path.is_symlink() and path.read_bytes().decode('utf-8') == body:
+                try:
+                    os.chmod(path, 0o700)
+                except OSError:
+                    pass
+                return [str(path)]
+        except (OSError, UnicodeDecodeError):
+            pass
+        private_fs.atomic_write(path, body.encode('utf-8'), 65536)
+        os.chmod(path, 0o700)
+    except (OSError, ValueError) as exc:
+        raise LauncherUnavailable('cannot materialize launcher for shared-go: %s' % (exc,)) from exc
+    return [str(path)]
+
+
+def _stable_go_launcher_command(label):
+    """Stable [launcher] command for a Go label; never a release-pinned python -c."""
+    if label != GO_MANAGED_LABEL:
+        raise LauncherUnavailable('stable Go launcher supports only shared-go')
+    if os.name == 'nt':
+        binary = resolve_go_binary()
+        if binary is None:
+            raise LauncherUnavailable('cannot materialize launcher for shared-go: opencode not found')
+        return [str(binary)]
+    return write_stable_go_launcher()
+
+
+def _remove_outside_profile(text, name):
+    """Remove an operator-owned [profiles.<name>] table so the managed block can own it."""
+    lines = text.splitlines(keepends=True)
+    header = '[profiles.' + name + ']'
+    out = []
+    index = 0
+    removed = False
+    while index < len(lines):
+        if lines[index].strip() == header:
+            removed = True
+            index += 1
+            while index < len(lines) and not lines[index].lstrip().startswith('['):
+                index += 1
+            continue
+        out.append(lines[index])
+        index += 1
+    return ''.join(out), removed
+
+
+def _read_profile_text_raw(profile_file):
+    """Bounded owner-safe read of the aplexer config for Go migration.
+
+    Refuses symlinks; missing file means a fresh config. Used by the Go
+    migration so tests under TMPDIR and existing 0644 configs both work;
+    publication still goes through private_fs.atomic_write.
+    """
+    p = Path(profile_file)
+    try:
+        if p.is_symlink():
+            raise ValueError('Unmanaged profile link')
+        raw = p.read_bytes()[:262145]
+    except FileNotFoundError:
+        return 'version = 1\n'
+    if len(raw) > 262144:
+        raise ValueError('Profile exceeds byte bound')
+    return raw.decode()
+
+
+def ensure_managed_go_profile(path=None):
+    """Ensure the managed hub-shared-go profile exists when Go credentials exist.
+
+    Returns 'added', 'current' or 'absent'. Removes a stale outside hand-added
+    [profiles.hub-shared-go] (intake 7e6c099a migration) and replaces any
+    release-pinned shared-go.sh with the stable launcher. Never fails the
+    surrounding sync: all errors mean 'absent'.
+    """
+    try:
+        profile_file = Path(path) if path is not None else profile_path()
+        if not go_credentials_present():
+            return 'absent'
+        if resolve_go_binary() is None:
+            return 'absent'
+        # Tighten the aplexer dir like profiles() so atomic_write passes.
+        try:
+            with private_fs.parent(profile_file, create=True, private=False,
+                                   owned=(os.name == 'nt')) as anchor:
+                if os.name != 'nt':
+                    try:
+                        if os.fstat(anchor).st_uid == os.geteuid():
+                            os.fchmod(anchor, 0o700)
+                    except OSError:
+                        pass
+        except (OSError, ValueError):
+            pass
+        try:
+            text = _read_profile_text_raw(profile_file)
+        except (OSError, ValueError, UnicodeDecodeError):
+            return 'absent'
+        if text.count(BEGIN) != text.count(END) or text.count(BEGIN) > 1:
+            return 'absent'
+        if BEGIN in text:
+            before, rest = text.split(BEGIN)
+            block, after = rest.split(END)
+        else:
+            before, block, after = text, '', ''
+        # Migrate any outside hand-added copy into the managed block.
+        new_before, removed_before = _remove_outside_profile(before, GO_MANAGED_PROFILE)
+        new_after, removed_after = _remove_outside_profile(after, GO_MANAGED_PROFILE)
+        removed_outside = removed_before or removed_after
+        before, after = new_before, new_after
+        # Ensure the stable launcher exists (replaces any release-pinned one).
+        try:
+            command = write_stable_go_launcher()
+        except LauncherUnavailable:
+            # Still persist an outside removal if that was the only change.
+            if not removed_outside:
+                return 'absent'
+            command = None
+        try:
+            managed = tomllib.loads(block).get('profiles', {}) if block.strip() else {}
+        except tomllib.TOMLDecodeError:
+            return 'absent'
+        if command is None:
+            updated = before + BEGIN + block + END + after if BEGIN in text else before
+            try:
+                tomllib.loads(updated)
+            except tomllib.TOMLDecodeError:
+                return 'absent'
+            _tighten_profile_file_for_write(profile_file)
+            with private_fs.parent(profile_file, create=True):
+                pass
+            private_fs.atomic_write(profile_file, updated.encode(), 262144)
+            return 'added'
+        existing = managed.get(GO_MANAGED_PROFILE) if isinstance(managed, dict) else None
+        if (not removed_outside and isinstance(existing, dict)
+                and existing.get('engine') == 'opencode' and existing.get('command') == command):
+            return 'current'
+        heading = '[profiles.' + GO_MANAGED_PROFILE + ']\n'
+        rendered = heading + 'engine = "opencode"\ncommand = ' + json.dumps(command) + '\n'
+        if heading in block:
+            parts = re.split(r'(?m)(?=^\[)', block)
+            rebuilt_parts, replaced = [], False
+            for section in parts:
+                if section.startswith(heading):
+                    if replaced:
+                        return 'absent'
+                    rebuilt_parts.append(rendered)
+                    replaced = True
+                else:
+                    rebuilt_parts.append(section)
+            if not replaced:
+                return 'absent'
+            new_block = ''.join(rebuilt_parts)
+        else:
+            new_block = block if block.endswith('\n') or not block else block + '\n'
+            new_block += '\n' + rendered
+        updated = before + BEGIN + new_block + END + after if BEGIN in text else before.rstrip() + '\n\n' + BEGIN + new_block + END
+        try:
+            proposed = tomllib.loads(updated)
+        except tomllib.TOMLDecodeError:
+            return 'absent'
+        if not isinstance((proposed.get('profiles') or {}).get(GO_MANAGED_PROFILE), dict):
+            return 'absent'
+        _tighten_profile_file_for_write(profile_file)
+        with private_fs.parent(profile_file, create=True):
+            pass
+        private_fs.atomic_write(profile_file, updated.encode(), 262144)
+        return 'added'
+    except (OSError, ValueError, TypeError):
+        return 'absent'
+
+
+def _tighten_profile_file_for_write(profile_file):
+    """Best-effort fchmod of an existing aplexer config to 0600, like profiles()."""
+    try:
+        with private_fs.parent(profile_file, create=True, private=False,
+                               owned=(os.name == 'nt')) as anchor:
+            try:
+                fd = private_fs._open(anchor, profile_file, os.O_RDONLY, private=False)
+            except FileNotFoundError:
+                return
+            else:
+                try:
+                    if os.name != 'nt' and os.fstat(fd).st_uid == os.geteuid():
+                        os.fchmod(fd, 0o600)
+                finally:
+                    os.close(fd)
+    except (OSError, ValueError):
+        pass
 
 
 def module_command(handler, label, managed_dir=None):
@@ -1563,10 +1850,16 @@ def profiles(bundles, path=None, is_windows=None):
         _, after = rest.split(END)
         text = before + after
     block = BEGIN
+    bundle_labels = {b.get('label') for b in bundles if isinstance(b, dict)}
     for b in bundles:
         name = 'hub-' + b['label']
         if re.search(r'^\s*\[profiles\.' + re.escape(name) + r'(?:\]|\.)', text, re.M):
-            raise ValueError('Operator profile collision')
+            # Intake 7e6c099a migration: the managed Go route owns hub-shared-go.
+            # A stale outside hand-added copy is removed instead of failing the sync.
+            if name == GO_MANAGED_PROFILE and go_credentials_present():
+                text, _ = _remove_outside_profile(text, name)
+            else:
+                raise ValueError('Operator profile collision')
         # Only public label and paths go into native registry command metadata.
         command = module_command('execute', b['label'])
         if b.get('provider') == 'go':
@@ -1579,6 +1872,19 @@ def profiles(bundles, path=None, is_windows=None):
                 if command is None:
                     raise
         block += '\n[profiles.' + name + ']\nengine = ' + json.dumps(PACKAGES[b['provider']][2]) + '\ncommand = ' + json.dumps(command) + '\n'
+    # Intake 7e6c099a AC1: Hub2 delivers only hub-claude, but every host with
+    # Go credentials keeps a managed hub-shared-go profile. Add it when Hub
+    # bundles do not include it (never removes a working profile it does not deliver).
+    if GO_MANAGED_LABEL not in bundle_labels and go_credentials_present():
+        if re.search(r'^\s*\[profiles\.' + re.escape(GO_MANAGED_PROFILE) + r'(?:\]|\.)', text, re.M):
+            text, _ = _remove_outside_profile(text, GO_MANAGED_PROFILE)
+        try:
+            go_command = _stable_go_launcher_command(GO_MANAGED_LABEL)
+            # Never publish a release-pinned Go command.
+            if not _RELEASE_DIR_RE.search(json.dumps(go_command)):
+                block += '\n[profiles.' + GO_MANAGED_PROFILE + ']\nengine = "opencode"\ncommand = ' + json.dumps(go_command) + '\n'
+        except LauncherUnavailable:
+            pass
     # After our block is stripped, any [engines.opencode] left in the file is
     # operator-owned and wins over the managed pin (duplicate tables would not
     # even parse for aplexer).
@@ -2498,6 +2804,10 @@ def sync(request=None, *, target_label=None, expected_generation=None, lock_time
             raise ValueError('Managed engine installation failed')
         profiles(installed_bundles)
         write_json(root() / 'state.json', [{'label': b['label'], 'revision': b['revision'], 'provider': b['provider']} for b in installed_bundles])
+        # Intake 7e6c099a: Hub bundles never include Go, but the managed
+        # hub-shared-go profile is maintained locally from Go credentials.
+        # profiles() already adds it; this is the safety net for direct callers.
+        go_status = ensure_managed_go_profile()
         for b in installed_bundles:
             try:
                 sync_native_antigravity(b)
@@ -2513,6 +2823,8 @@ def sync(request=None, *, target_label=None, expected_generation=None, lock_time
         engine_login.tick(response.get('logins', []), installed_bundles, request)
     report_sync(request, 'synced', installed_bundles, failed_bundles, errors)
     result = {'status': 'synced', 'profiles': ['hub-' + b['label'] for b in installed_bundles]}
+    if go_status in ('added', 'current') and GO_MANAGED_PROFILE not in result['profiles']:
+        result['profiles'] = sorted(result['profiles'] + [GO_MANAGED_PROFILE])
     if failed_bundles:
         result['failed_labels'] = [b['label'] for b in failed_bundles]
     return result

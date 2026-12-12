@@ -2193,6 +2193,32 @@ class GoBinaryAndPreflightTests(unittest.TestCase):
                         'prompt': 'do work', 'interactive': False, 'timeout_seconds': 90,
                     })
 
+    def test_stable_go_launcher_without_release_path_keeps_headless(self):
+        # Intake 7e6c099a AC2: the managed launcher survives release changes.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            opencode = root / 'bin' / 'opencode'
+            opencode.parent.mkdir(parents=True)
+            opencode.write_text('#!/bin/sh\nexit 0\n')
+            opencode.chmod(0o700)
+            launcher = root / 'engine-launch/shared-go.sh'
+            launcher.parent.mkdir(parents=True)
+            launcher.write_text('#!/bin/sh\n# Managed Go launcher (intake 7e6c099a)\n'
+                                'exec ' + str(opencode) + ' "$@"\n')
+            launcher.chmod(0o700)
+            body = launcher.read_bytes().decode()
+            self.assertNotIn('releases/', body)
+            self.assertIsNone(__import__('re').search(r'[0-9a-f]{40}', body))
+            config = root / 'config.toml'
+            config.write_text('[profiles.hub-shared-go]\nengine = "opencode"\ncommand = ["'
+                              + str(launcher) + '"]\n')
+            adapter = nl.NativeLauncher({'private_provider_homes': False,
+                                         'routes': {'go': nl.LOCAL_ROUTES['go']}},
+                                        aplexer='synthetic-aplexer', runner=lambda *a, **k: None)
+            with mock.patch.dict(os.environ, {'APLEXER_CONFIG': str(config)}):
+                self.assertTrue(adapter.go_profile_readiness({'provider': 'go', 'profile': 'hub-shared-go'}))
+                self.assertIn('headless', adapter.capabilities().get('go', set()))
+
     def test_local_antigravity_defaults_to_native_engine_not_hub1_profile(self):
         # Intake cfd5d97a: Hub2 never re-provisions the Hub1 managed profile.
         self.assertEqual(nl.LOCAL_ROUTES['antigravity'], {'provider': 'antigravity', 'engine': 'antigravity'})

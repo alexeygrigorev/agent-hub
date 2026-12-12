@@ -1038,6 +1038,262 @@ EXECUTE_CODE = re.compile(
 
 CODEX_PROFILE = 'hub-shared-codex'
 
+GO_MANAGED_PROFILE = 'hub-shared-go'
+GO_MANAGED_LABEL = 'shared-go'
+GO_LAUNCHER_NAME = 'shared-go.sh'
+_GO_RELEASE_RE = re.compile(r'(?:releases/|[0-9a-f]{40})')
+
+
+def _stable_go_binary():
+    import shutil as _shutil
+    found = _shutil.which('opencode')
+    if found and Path(found).is_absolute():
+        try:
+            if os.access(found, os.X_OK) and Path(found).is_file():
+                return Path(found)
+        except OSError:
+            pass
+    candidates = []
+    try:
+        nvm_root = Path.home() / '.nvm' / 'versions' / 'node'
+        if nvm_root.is_dir():
+            for child in sorted(nvm_root.iterdir(), reverse=True):
+                candidates.append(child / 'bin' / 'opencode')
+    except OSError:
+        pass
+    candidates += [Path.home() / '.local' / 'bin' / 'opencode',
+                   Path('/usr/local/bin/opencode'), Path('/usr/bin/opencode')]
+    for cand in candidates:
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _go_credentials_present(managed_dir=None):
+    try:
+        if managed_dir is None:
+            explicit = os.environ.get('AGENT_HUB_MANAGED_DIR')
+            managed = Path(explicit) if explicit else (Path.home() / '.config' / 'agent-hub' / 'managed-engines')
+        else:
+            managed = Path(managed_dir)
+    except Exception:
+        return False
+    try:
+        if (managed / 'opencode-device-shared-go.json').is_file():
+            return True
+        if (managed / 'opencode-device-default.json').is_file():
+            return True
+        if (managed / 'opencode-device-shared-go').is_dir():
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _stable_go_launcher_body(binary):
+    import shlex as _shlex
+    return ('#!/bin/sh\n# Managed Go launcher (intake 7e6c099a): runs host opencode, no release pin.\n'
+            'exec ' + _shlex.quote(str(binary)) + ' "$@"\n')
+
+
+def _ensure_stable_go_launcher(managed_dir=None):
+    """Rewrite any release-pinned shared-go.sh to the stable form. Returns command or None."""
+    try:
+        explicit = os.environ.get('AGENT_HUB_MANAGED_DIR')
+        managed = Path(managed_dir) if managed_dir is not None else (Path(explicit) if explicit else (Path.home() / '.config' / 'agent-hub' / 'managed-engines'))
+    except Exception:
+        return None
+    if not _go_credentials_present(managed):
+        return None
+    binary = _stable_go_binary()
+    if binary is None:
+        return None
+    launcher = managed / 'engine-launch' / GO_LAUNCHER_NAME
+    try:
+        body = _stable_go_launcher_body(binary)
+    except Exception:
+        return None
+    if _GO_RELEASE_RE.search(body):
+        return None
+    try:
+        if launcher.is_symlink():
+            return None
+        if launcher.is_file():
+            try:
+                if launcher.read_bytes().decode('utf-8') == body:
+                    try:
+                        os.chmod(launcher, 0o700)
+                    except OSError:
+                        pass
+                    return [str(launcher)]
+            except (OSError, UnicodeDecodeError):
+                pass
+        else:
+            launcher.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(launcher, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o700)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(body.encode('utf-8'))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(launcher, 0o700)
+        except Exception:
+            try:
+                launcher.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+        sync_directory(launcher.parent)
+        return [str(launcher)]
+    except (OSError, ValueError):
+        return None
+
+
+def _remove_outside_go_profile(text):
+    lines = text.splitlines(keepends=True)
+    header = '[profiles.' + GO_MANAGED_PROFILE + ']'
+    out, index, removed = [], 0, False
+    while index < len(lines):
+        if lines[index].strip() == header:
+            removed = True
+            index += 1
+            while index < len(lines) and not lines[index].lstrip().startswith('['):
+                index += 1
+            continue
+        out.append(lines[index])
+        index += 1
+    return ''.join(out), removed
+
+
+def ensure_managed_go_in_config(path=None, managed_dir=None):
+    """Ensure the managed block owns hub-shared-go with the stable launcher.
+
+    Migrates the hand-added outside profile (intake 7e6c099a) and replaces any
+    release-pinned launcher. Returns True when the file changed, False otherwise.
+    Never raises: failures mean no change.
+    """
+    try:
+        cfg = Path(path) if path is not None else managed_profile_path()
+        try:
+            raw = cfg.read_bytes()[:262145]
+        except FileNotFoundError:
+            raw = b'version = 1\n'
+        if len(raw) > 262144:
+            return False
+        text = raw.decode()
+        if text.count(MANAGED_BEGIN) != 1 or text.count(MANAGED_END) != 1:
+            # No managed block yet: only create when credentials exist; keep it minimal.
+            if text.count(MANAGED_BEGIN) != 0:
+                return False
+            command = _ensure_stable_go_launcher(managed_dir)
+            if command is None:
+                return False
+            if re.search(r'^\s*\[profiles\.' + re.escape(GO_MANAGED_PROFILE) + r'(?:\]|\.)', text, re.M):
+                text, _ = _remove_outside_go_profile(text)
+            block = '\n[profiles.' + GO_MANAGED_PROFILE + ']\nengine = "opencode"\ncommand = ' + json.dumps(command) + '\n'
+            updated = text.rstrip() + '\n\n' + MANAGED_BEGIN + block + MANAGED_END
+            tomllib.loads(updated)
+            fd, temporary = tempfile.mkstemp(prefix=cfg.name + '.', dir=cfg.parent)
+            try:
+                with os.fdopen(fd, 'wb') as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    stream.write(updated.encode())
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, cfg)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+            sync_directory(cfg.parent)
+            return True
+        before, rest = text.split(MANAGED_BEGIN)
+        block, after = rest.split(MANAGED_END)
+        cleaned_before, removed_before = _remove_outside_go_profile(before)
+        cleaned_after, removed_after = _remove_outside_go_profile(after)
+        removed_outside = removed_before or removed_after
+        before, after = cleaned_before, cleaned_after
+        try:
+            profiles_table = tomllib.loads(block).get('profiles', {}) if block.strip() else {}
+        except tomllib.TOMLDecodeError:
+            return False
+        command = _ensure_stable_go_launcher(managed_dir)
+        if command is None:
+            # No Go credentials/binary: leave the block alone, but still drop
+            # a stale outside hand-added copy only when we manage the name? No:
+            # without credentials we do not own the name, so keep operator content.
+            if not removed_outside:
+                return False
+            # Persist only the outside removal.
+            updated = before + MANAGED_BEGIN + block + MANAGED_END + after
+            tomllib.loads(updated)
+            fd, temporary = tempfile.mkstemp(prefix=cfg.name + '.', dir=cfg.parent)
+            try:
+                with os.fdopen(fd, 'wb') as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    stream.write(updated.encode())
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, cfg)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+            sync_directory(cfg.parent)
+            return True
+        existing = profiles_table.get(GO_MANAGED_PROFILE) if isinstance(profiles_table, dict) else None
+        needs_block = not (isinstance(existing, dict) and existing.get('engine') == 'opencode'
+                           and existing.get('command') == command)
+        # Also migrate an old 2-element [launcher, label] command to the stable 1-element form,
+        # and any release-pinned command.
+        if isinstance(existing, dict) and not needs_block:
+            pass
+        elif isinstance(existing, dict):
+            needs_block = True
+        else:
+            # Missing from managed block: add it.
+            needs_block = True
+        if not needs_block and not removed_outside:
+            return False
+        heading = '[profiles.' + GO_MANAGED_PROFILE + ']\n'
+        rendered = heading + 'engine = "opencode"\ncommand = ' + json.dumps(command) + '\n'
+        if heading in block:
+            parts = re.split(r'(?m)(?=^\[)', block)
+            rebuilt, replaced = [], False
+            for section in parts:
+                if section.startswith(heading):
+                    if replaced:
+                        return False
+                    rebuilt.append(rendered)
+                    replaced = True
+                else:
+                    rebuilt.append(section)
+            if not replaced:
+                return False
+            new_block = ''.join(rebuilt)
+        else:
+            new_block = block if block.endswith('\n') or not block else block + '\n'
+            new_block += '\n' + rendered
+        updated = before + MANAGED_BEGIN + new_block + MANAGED_END + after
+        tomllib.loads(updated)
+        # Compare-and-set against the file we read.
+        with cfg.open('rb') as stream:
+            if stream.read(262145) != raw:
+                return False
+        fd, temporary = tempfile.mkstemp(prefix=cfg.name + '.', dir=cfg.parent)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(updated.encode())
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, cfg)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        sync_directory(cfg.parent)
+        return True
+    except (OSError, ValueError, TypeError, tomllib.TOMLDecodeError):
+        return False
+
 
 def release_execute_command(target, label, managed_dir, *, engine=None):
     archive = target / 'hub.pyz'
@@ -1134,26 +1390,46 @@ def repin_managed_profiles(target):
 
     Best effort and bounded to the marked block: a failure leaves the file as it
     was and never fails the update (the Claude pin has its own fenced path).
-    Returns the re-pinned profile names.
+    The Go route uses the stable launcher (no release pin, intake 7e6c099a):
+    it is migrated here, never repinned. Returns the re-pinned profile names.
     """
+    # Migrate/ensure the stable Go profile first; it owns hub-shared-go and the
+    # hand-added outside copy. Best effort: failures never fail the update.
+    try:
+        go_changed = ensure_managed_go_in_config()
+    except Exception:
+        go_changed = False
     path = managed_profile_path()
     try:
         archive = target / 'hub.pyz'
         if not archive.is_file() or not (target / 'bin/python').is_file():
-            return []
+            return [GO_MANAGED_PROFILE] if go_changed else []
         with path.open('rb') as stream:
             raw = stream.read(262145)
         if len(raw) > 262144:
-            return []
+            return [GO_MANAGED_PROFILE] if go_changed else []
         text = raw.decode()
         if text.count(MANAGED_BEGIN) != 1 or text.count(MANAGED_END) != 1:
-            return []
+            return [GO_MANAGED_PROFILE] if go_changed else []
         before, rest = text.split(MANAGED_BEGIN)
         block, after = rest.split(MANAGED_END)
         profiles = tomllib.loads(block).get('profiles', {})
         changed = []
         script_targets = []
         for name, table in profiles.items():
+            if name == GO_MANAGED_PROFILE:
+                # Stable launcher: never repinned to a release once migrated.
+                # If migration already handled it (or it is already stable),
+                # skip; otherwise fall through to the legacy repin as a
+                # best-effort repair for hosts without Go credentials/binary.
+                try:
+                    stable = _ensure_stable_go_launcher()
+                except Exception:
+                    stable = None
+                if stable is not None and table.get('command') == stable:
+                    continue
+                if go_changed:
+                    continue
             managed = repinnable_execute_profile(name, table)
             if managed is None:
                 found_script = repinnable_launcher_script(name, table)
@@ -1179,7 +1455,7 @@ def repin_managed_profiles(target):
                     changed.append(name)
         config_changed = [name for name in changed if name not in {item[0] for item in script_targets}]
         if not config_changed:
-            return changed
+            return ([GO_MANAGED_PROFILE] if go_changed else []) + changed
         updated = before + MANAGED_BEGIN + block + MANAGED_END + after
         parsed = tomllib.loads(updated).get('profiles', {})
         if any(parsed.get(name, {}).get('command') != release_execute_command(
@@ -1203,7 +1479,7 @@ def repin_managed_profiles(target):
             finally:
                 temporary.unlink(missing_ok=True)
             sync_directory(path.parent)
-        return changed
+        return (([GO_MANAGED_PROFILE] if go_changed else []) + changed)
     except (OSError, ValueError, TypeError, KeyError, UnicodeDecodeError, TimeoutError, tomllib.TOMLDecodeError) as exc:
         print('managed profile re-pin skipped: ' + type(exc).__name__, file=sys.stderr)
         return []

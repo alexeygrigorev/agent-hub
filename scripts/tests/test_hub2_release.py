@@ -3963,7 +3963,10 @@ class ManagedProfileRepinTests(unittest.TestCase):
                                                   ('hub-shared-go', 'opencode', go),
                                                   ('hub-shared-codex', 'codex', source)],
                                            outside='\n[profiles.mine]\ncommand = ["x"]\n')
-            with patch.dict(os.environ, {'APLEXER_CONFIG': str(config)}):
+            # No Go credentials in this tmp managed dir: the Go profile stays
+            # byte-identical (intake 7e6c099a migration only runs with creds).
+            with patch.dict(os.environ, {'APLEXER_CONFIG': str(config),
+                                         'AGENT_HUB_MANAGED_DIR': str(root / 'managed')}):
                 self.assertEqual(updater.repin_managed_profiles(target), ['hub-hub-antigravity', 'hub-shared-codex'])
                 self.assertEqual(updater.repin_managed_profiles(target), [])
             profiles = updater.tomllib.loads(config.read_text())['profiles']
@@ -4000,14 +4003,65 @@ class ManagedProfileRepinTests(unittest.TestCase):
             launcher.write_text('#!/bin/sh\nexec ' + shlex.quote(str(root / 'releases' / OLD_SHA / 'bin/python'))
                                 + ' -c ' + shlex.quote(stale[-2]) + ' "$@"\n')
             launcher.chmod(0o700)
-            with patch.dict(os.environ, {'APLEXER_CONFIG': str(config)}):
+            # Intake 7e6c099a: with Go credentials the stale release-pinned
+            # launcher migrates to the stable form (no release directory),
+            # not to the new release.
+            opencode = root / 'bin' / 'opencode'
+            opencode.parent.mkdir(parents=True)
+            opencode.write_text('#!/bin/sh\nexit 0\n')
+            opencode.chmod(0o700)
+            (managed / 'opencode-device-shared-go').mkdir(parents=True)
+            env = {'APLEXER_CONFIG': str(config),
+                   'AGENT_HUB_MANAGED_DIR': str(managed),
+                   'PATH': str(opencode.parent) + os.pathsep + os.environ.get('PATH', '')}
+            with patch.dict(os.environ, env):
                 self.assertEqual(updater.repin_managed_profiles(target), ['hub-shared-go'])
                 self.assertEqual(updater.repin_managed_profiles(target), [])
             text = launcher.read_text()
-            self.assertIn(str(target / 'bin/python'), text)
-            self.assertIn(str(target / 'hub.pyz'), text)
+            self.assertNotIn('releases/', text)
             self.assertNotIn(OLD_SHA, text)
+            self.assertNotIn(str(target / 'bin/python'), text)
+            self.assertNotIn(str(target / 'hub.pyz'), text)
+            self.assertIn(str(opencode), text)
             self.assertEqual(launcher.stat().st_mode & 0o777, 0o700)
+            profiles = updater.tomllib.loads(config.read_text())['profiles']
+            self.assertEqual(profiles['hub-shared-go']['engine'], 'opencode')
+            self.assertEqual(profiles['hub-shared-go']['command'], [str(launcher)])
+
+    def test_go_migration_removes_outside_hand_added_and_uses_stable_launcher(self):
+        # Intake 7e6c099a AC1/AC3: the hand-added outside profile moves into the
+        # managed block with a launcher that has no release path.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            managed = root / 'managed'
+            managed.mkdir()
+            (managed / 'reconcile.lock').write_text('')
+            target = root / 'releases' / SHA
+            (target / 'bin').mkdir(parents=True)
+            (target / 'bin/python').write_text('')
+            (target / 'hub.pyz').write_bytes(b'PK')
+            opencode = root / 'bin' / 'opencode'
+            opencode.parent.mkdir(parents=True)
+            opencode.write_text('#!/bin/sh\nexit 0\n')
+            opencode.chmod(0o700)
+            (managed / 'opencode-device-shared-go').mkdir(parents=True)
+            config = root / 'aplexer' / 'config.toml'
+            config.parent.mkdir()
+            outside = '\n[profiles.hub-shared-go]\nengine = "opencode"\ncommand = ["' + str(opencode) + '"]\n'
+            config.write_text('version = 1\n' + outside + '\n' + updater.MANAGED_BEGIN + updater.MANAGED_END)
+            env = {'APLEXER_CONFIG': str(config),
+                   'AGENT_HUB_MANAGED_DIR': str(managed),
+                   'PATH': str(opencode.parent) + os.pathsep + os.environ.get('PATH', '')}
+            with patch.dict(os.environ, env):
+                self.assertTrue(updater.ensure_managed_go_in_config())
+                self.assertFalse(updater.ensure_managed_go_in_config())
+            text = config.read_text()
+            self.assertEqual(text.count('[profiles.hub-shared-go]'), 1)
+            self.assertIn('[profiles.hub-shared-go]', text.split(updater.MANAGED_BEGIN)[1])
+            launcher = managed / 'engine-launch' / 'shared-go.sh'
+            body = launcher.read_text()
+            self.assertNotIn('releases/', body)
+            self.assertNotRegex(body, r'[0-9a-f]{40}')
 
     def test_three_argument_execute_generator_keeps_conservative_generic_output(self):
         target = Path('/synthetic/release')
@@ -4031,7 +4085,8 @@ class ManagedProfileRepinTests(unittest.TestCase):
                 before = config.read_bytes()
                 expected = [str(target / 'bin/python'), '-I', '-S',
                             *self.stale(str(target / 'hub.pyz'), managed, 'shared-codex')[1:]]
-                with patch.dict(os.environ, {'APLEXER_CONFIG': str(config)}):
+                with patch.dict(os.environ, {'APLEXER_CONFIG': str(config),
+                                             'AGENT_HUB_MANAGED_DIR': str(root / 'managed')}):
                     self.assertEqual(updater.repin_managed_profiles(target), ['hub-shared-codex'])
                     self.assertEqual(updater.repin_managed_profiles(target), [])
                 profile = updater.tomllib.loads(config.read_text())['profiles']['hub-shared-codex']
@@ -4046,7 +4101,8 @@ class ManagedProfileRepinTests(unittest.TestCase):
                 source = self.stale('/operator/source', str(root / 'managed'), name[4:])
                 config, target, _ = self.write(root, [(name, engine, source)])
                 before = config.read_bytes()
-                with patch.dict(os.environ, {'APLEXER_CONFIG': str(config)}):
+                with patch.dict(os.environ, {'APLEXER_CONFIG': str(config),
+                                             'AGENT_HUB_MANAGED_DIR': str(root / 'managed')}):
                     self.assertEqual(updater.repin_managed_profiles(target), [])
                 self.assertEqual(config.read_bytes(), before)
 
@@ -4057,13 +4113,15 @@ class ManagedProfileRepinTests(unittest.TestCase):
             wrong = self.stale('/r/hub.pyz', managed, 'hub-claude')
             config, target, _ = self.write(root, [('hub-hub-antigravity', 'antigravity', wrong)])
             before = config.read_bytes()
-            with patch.dict(os.environ, {'APLEXER_CONFIG': str(config)}):
+            with patch.dict(os.environ, {'APLEXER_CONFIG': str(config),
+                                         'AGENT_HUB_MANAGED_DIR': str(root / 'managed')}):
                 self.assertEqual(updater.repin_managed_profiles(target), [])
             self.assertEqual(config.read_bytes(), before)
 
     def test_missing_config_never_fails_the_update(self):
         with tempfile.TemporaryDirectory() as tmp, \
-                patch.dict(os.environ, {'APLEXER_CONFIG': str(Path(tmp) / 'absent.toml')}):
+                patch.dict(os.environ, {'APLEXER_CONFIG': str(Path(tmp) / 'absent.toml'),
+                                        'AGENT_HUB_MANAGED_DIR': str(Path(tmp) / 'managed')}):
             self.assertEqual(updater.repin_managed_profiles(Path(tmp) / 'releases' / SHA), [])
 
 
