@@ -21,6 +21,24 @@ REPO = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 PR_URL = re.compile(r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]{0,9})\b')
 BRANCH = re.compile(r'^[A-Za-z0-9._/-]{1,200}$')
 GH_TIMEOUT = 90
+COMMIT_MESSAGE_LIMIT = 1000
+# A line that ties a commit to its intake: the required trailer, the Closes
+# form, or a bare intake UUID. Long commit messages are truncated for the
+# journal, but these lines are always kept so reconciliation keeps working.
+TRAILER_LINE = re.compile(r'(?i)(hub-task\s*:|closes\s+hub\s*:|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})')
+
+
+def commit_message_for_evidence(message: str) -> str:
+    """Bounded commit message with intake trailers preserved: truncation drops
+    the middle, never a trailer line, so a long message keeps citing its
+    intake for commit-based reconciliation."""
+    text = message.strip()
+    if len(text) <= COMMIT_MESSAGE_LIMIT:
+        return text
+    trailers = [line for line in text.splitlines() if TRAILER_LINE.search(line)]
+    tail = '\n' + '\n'.join(trailers) if trailers else ''
+    head = text[:max(0, COMMIT_MESSAGE_LIMIT - len(tail) - 2)] + '\n…'
+    return (head + tail)[:COMMIT_MESSAGE_LIMIT]
 
 
 def default_branch(repository: str, runner: Callable = subprocess.run,
@@ -492,7 +510,7 @@ def collect_direct(repository: str, sha: str, runner: Callable = subprocess.run,
             evidence['merged_at'] = date if isinstance(date, str) and date else None
             message = ((commit.get('commit') or {}).get('message'))
             if isinstance(message, str) and message.strip():
-                evidence['commit_message'] = message.strip()[:1000]
+                evidence['commit_message'] = commit_message_for_evidence(message)
             checks = _checks(repository, sha, runner)
             if checks.get('observation_error'):
                 errors.append(checks.pop('observation_error'))

@@ -505,6 +505,16 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIsNone(hme.discover_landed_commit(REPO, [], self.runner({self.SHA_A})))
         self.assertIsNone(hme.discover_landed_commit('not a repo', events, self.runner({self.SHA_A})))
 
+    def test_long_commit_messages_keep_their_intake_trailer(self):
+        trailer = 'Hub-Task: 77c4d069-318c-45c5-86bb-4c9605cd4a4a'
+        long_message = 'fix: ' + 'x' * 2000 + '\n\n' + trailer + '\n'
+        kept = hme.commit_message_for_evidence(long_message)
+        self.assertLessEqual(len(kept), 1000)
+        self.assertIn(trailer, kept)
+        self.assertIn('fix:', kept)
+        short = 'fix: one line\n\n' + trailer + '\n'
+        self.assertEqual(hme.commit_message_for_evidence(short), short.strip())
+
 
 class SupersededRunsTests(unittest.TestCase):
     """Intake bd66a140: GitHub keeps the check run of every workflow run on a commit, so
