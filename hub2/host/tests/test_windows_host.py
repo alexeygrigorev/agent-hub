@@ -199,6 +199,9 @@ class WindowsSelfUpdateTests(unittest.TestCase):
                                                               spawn=spawn, out=io.StringIO()), 0)
         self.assertEqual(spawn.call_count, 2)
         self.assertFalse(spawn.call_args.kwargs['creationflags'] & windows_host.CREATE_BREAKAWAY_FROM_JOB)
+        # The fallback keeps the hidden console too, or the installer never runs.
+        self.assertTrue(spawn.call_args.kwargs['creationflags'] & windows_host.CREATE_NO_WINDOW)
+        self.assertFalse(spawn.call_args.kwargs['creationflags'] & windows_host.DETACHED_PROCESS)
 
     def test_self_update_is_a_no_op_when_current(self):
         version, files = release_files()
