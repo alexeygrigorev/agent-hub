@@ -48,6 +48,10 @@ export type PickInput = {
   /** Server-authorized explicit central delivery, never inferred from a capability hint. */
   managed_credential_label?: 'hub-claude';
   machine_id?: string; engine?: string; model?: string; effort?: string; override_reason?: string;
+  /** Hub recovery must not reuse a route with an active engine health failure. */
+  require_healthy_engine?: boolean;
+  /** Hub recovery can lift its inherited host pin and use a portable workspace. */
+  host_fallback?: { workspace: string; repository_clone_url?: string };
   tier?: string; interactive: boolean; with_goal?: boolean; required_capabilities?: string[]; exclude_policy_ids?: string[];
   /** Launch workspace: a label or an absolute path on the target host. */
   workspace?: string;
@@ -289,31 +293,44 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   const local = (candidate: Candidate, id: string): boolean => !managedCentral && !localMissing(candidate,id) && machines.get(id)?.engines?.includes(candidate.engine) === true
     && machines.get(id)?.capabilities?.includes(`credentials:local:${input.interactive ? 'interactive' : 'headless'}:${candidate.engine}:${candidate.account_id}`) === true;
   const hostsFor = (candidate: Candidate): string[] => {
-    const approved = (accounts.get(candidate.account_id)?.hosts || []).filter(id => ids.has(id));
+    const advertised = [...ids].filter(id => machines.get(id)?.engines?.includes(candidate.engine));
+    const approved = advertised.filter(id => accounts.get(candidate.account_id)?.hosts?.includes(id));
     // Central credential delivery approval does not constrain host-owned logins.
-    const hosts = input.machine_id ? [input.machine_id] : approved.length
-      ? managedCentral ? approved : [...new Set([...approved,...[...ids].filter(id=>local(candidate,id))])] : [...ids];
-    const matching = hosts.filter(id => machines.get(id)?.engines?.includes(candidate.engine));
-    return matching.length ? matching : hosts;
+    if (input.machine_id) return advertised.filter(id => id === input.machine_id);
+    if (!approved.length) return advertised;
+    return managedCentral ? approved : advertised.filter(id => approved.includes(id) || local(candidate,id));
   };
   dropped.push(...reserveDropped);
-  const scored = live.map(candidate => {
+  const scored = live.flatMap(candidate => {
+    const originalHosts = hostsFor(candidate);
+    if (!originalHosts.length) {
+      dropped.push({policy_id:candidate.id,account_id:candidate.account_id,reason:'engine_not_advertised'});
+      return [];
+    }
     const left = headroom(candidate);
     const effectiveLeft = left === null ? NEUTRAL_QUOTA
       : candidate.account_id === 'go-orin' ? Math.max(0.01, left - goOrinReserve)
       : Math.max(0.01, left);
     const base = Math.max(0.0001, candidate.weight) * effectiveLeft * (deep && isDeepWorkModel(candidate) ? DEEP_BIAS : 1);
-    const originalHosts = hostsFor(candidate), observedHosts = originalHosts.filter(id=>!localMissing(candidate,id));
+    const observedHosts = originalHosts.filter(id=>!localMissing(candidate,id));
     const hosts = observedHosts.length ? observedHosts : originalHosts;
     const localHosts = observedHosts.filter(id => local(candidate,id));
     const knownLocalMissing = originalHosts.length>0 && observedHosts.length===0;
     const enabled = accounts.get(candidate.account_id)?.account?.enabled;
-    return { candidate, left, base, hosts: !centralReady(candidate) && localHosts.length ? localHosts : hosts,
+    return [{ candidate, left, base, hosts: !centralReady(candidate) && localHosts.length ? localHosts : hosts,
       credentialObserved: managedCentral
         ? centralReady(candidate)&&hosts.some(id=>(accounts.get(candidate.account_id)?.hosts||[]).includes(id))
-        : !knownLocalMissing && enabled !== false && enabled !== 0 && (centralReady(candidate) || localHosts.length > 0), localHosts,knownLocalMissing };
+        : !knownLocalMissing && enabled !== false && enabled !== 0 && (centralReady(candidate) || localHosts.length > 0), localHosts,knownLocalMissing }];
   });
-  // Auth/quota/advertisement observations narrow the pool, but never turn into a refusal when nothing survives.
+  if (!scored.length) {
+    const engines = [...new Set(live.map(candidate => candidate.engine))];
+    const advertisedOn = [...ids].filter(id => machines.get(id)?.engines?.some(engine => engines.includes(engine)));
+    throw new HttpError('engine_not_advertised', 503, JSON.stringify({
+      machines: input.machine_id ? [input.machine_id] : [...ids], engines, advertised_on: advertisedOn,
+      ...(engines.length === 1 ? {engine: engines[0]} : {}),
+    }));
+  }
+  // Advisory observations narrow the pool when at least one route survives.
   const narrow = (rows: typeof scored, keep: (row: typeof scored[number]) => boolean, reason: (row: typeof scored[number]) => string) => {
     const kept = rows.filter(keep);
     for (const row of rows.filter(row => !keep(row))) (kept.length ? dropped : advisories).push({
@@ -334,7 +351,7 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   });
   if (!pool.length) throw new HttpError('model_policy_unavailable', 503);
   // An engine that failed its auth/preflight check on a machine is unhealthy
-  // there (intake 62ccfa1e): route around it, but never refuse when it is all that is left.
+  // there (intake 62ccfa1e): prefer another route. Recovery requires a healthy route.
   const isUnhealthyEntryActive = (entry: UnhealthyEngineEntry | undefined): boolean =>
     !!entry && (entry.gated === true || (Number.isFinite(Number(entry.until)) && Number(entry.until) > snapshot.observed_at));
   const unhealthyOn = (id: string, engine: string) => (machines.get(id)?.unhealthy_engines || [])
@@ -360,6 +377,9 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
         machines: [...new Set(pool.flatMap(row => row.hosts))],
       }));
     }
+    if (input.require_healthy_engine) throw new HttpError('engine_unhealthy', 503, JSON.stringify({
+      routes: pool.map(row => ({engine: row.candidate.engine, machines: row.hosts})),
+    }));
     for (const [index, row] of pool.entries()) if (lost(index))
       advisories.push({policy_id:row.candidate.id,account_id:row.candidate.account_id,reason:'engine_unhealthy'});
   }
@@ -407,24 +427,6 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     : row.knownLocalMissing?'local_credentials_missing'
     :'credential_' + (accounts.get(row.candidate.account_id)?.credential_status || 'unavailable'));
   pool = narrow(pool, row => row.left === null || row.left >= MIN_HEADROOM, () => 'quota_below_minimum');
-  pool = narrow(pool, row => row.hosts.some(id => machines.get(id)?.engines?.includes(row.candidate.engine)), () => 'engine_not_advertised');
-  // An explicitly pinned engine must land where a host advertises it. When the
-  // surviving pool keeps the pin only through advisory fallback while another
-  // connected host does advertise it, the start would be refused with
-  // engine_not_allowed: fail closed and name the capable host instead of
-  // claiming a session the host must refuse (intake 4b6f6d3f).
-  const pinnedEngine = input.engine
-    ?? (input.model && new Set(candidates.map(candidate => candidate.engine)).size === 1 ? candidates[0].engine : undefined);
-  if (pinnedEngine && !pool.some(row => row.candidate.engine === pinnedEngine
-      && row.hosts.some(id => machines.get(id)?.engines?.includes(row.candidate.engine)))) {
-    const advertisers = [...machines]
-      .filter(([, machine]) => machine?.connected === true && machine?.engines?.includes(pinnedEngine))
-      .map(([id]) => id).sort();
-    if (advertisers.length) throw new HttpError('engine_not_advertised', 503, JSON.stringify({
-      engine: pinnedEngine, advertised_on: advertisers,
-      detail: `engine ${pinnedEngine} is not advertised on any surviving host; it is advertised on ${advertisers.join(', ')}`,
-    }));
-  }
   // Capability preference is global: a candidate without a capable host must not
   // survive its own advisory fallback when another candidate can satisfy launch.
   // Apply after the other eligibility observations, so capability hints cannot

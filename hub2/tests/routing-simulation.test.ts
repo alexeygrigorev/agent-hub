@@ -145,8 +145,8 @@ test('1000 simulated draws use one passive observation set and the committed ord
  }
  assert.equal(result.advisories.filter(row=>row.reason==='local_login_unverified').length,result.pool.length);
  assert.equal(result.advisories.filter(row=>row.reason==='capability_not_advertised').length,result.pool.length);
- // The committed GLM 5.4 zcodex route stays out of the h1 pool (no zcodex engine, unusable credential).
- assert.deepEqual(result.excluded.map(row=>[row.policy_id,row.reason]),[['glm-flash-zcodex','credential_missing']]);
+ // The committed GLM 5.4 zcodex route stays out of the h1 pool (no zcodex engine).
+ assert.deepEqual(result.excluded.map(row=>[row.policy_id,row.reason]),[['glm-flash-zcodex','engine_not_advertised']]);
  assert.ok(result.advisories.every(row=>['local_login_unverified','capability_not_advertised'].includes(row.reason)));
 });
 
@@ -208,19 +208,19 @@ test('an explicitly pinned engine fails closed when only another host advertises
   // Without the machine pin the capable host is used.
   const moved=buildRoutingPool(passive,{interactive:false,engine:'claude'});
   assert.ok(moved.options.every(row=>row.value.machine_id==='h2'));
-  // With no advertiser anywhere the advisory fallback survives (pinned recovery).
+  // Without an advertiser anywhere, the machine pin still fails closed.
   f.machines.delete('h2');
-  const fallback=buildRoutingPool(await loadRoutingSnapshot(f.env,{interactive:false},true),{interactive:false,machine_id:'h1',engine:'claude'});
-  assert.ok(fallback.options.every(row=>row.value.machine_id==='h1'));
+  const noAdvertiser=await loadRoutingSnapshot(f.env,{interactive:false},true);
+  assert.throws(()=>buildRoutingPool(noAdvertiser,{interactive:false,machine_id:'h1',engine:'claude'}),
+    (error:any)=>error.code==='engine_not_advertised'&&JSON.parse(error.detail).advertised_on.length===0);
 });
 
 test('unhealthy observations retained by soft fallback are advisories, never claimed exclusions',async()=>{
  const f=fixture();f.machines.get('h1').capabilities=[];
  const {diagnostics}=buildRoutingPool(await loadRoutingSnapshot(f.env,{interactive:false},true),{interactive:false});
- // Only the committed zcodex route is a claimed exclusion: no host advertises its engine
- // while the six legacy routes survive, so the soft fallback never applies to it.
+ // No host advertises zcodex. Credential advisories only cover the remaining routes.
  assert.deepEqual(diagnostics.excluded.map(row=>[row.policy_id,row.reason]),[['glm-flash-zcodex','engine_not_advertised']]);
- assert.equal(diagnostics.advisories.filter(row=>row.reason==='credential_missing').length,diagnostics.pool.length+1);
+ assert.equal(diagnostics.advisories.filter(row=>row.reason==='credential_missing').length,diagnostics.pool.length);
  assert.equal(diagnostics.advisories.filter(row=>row.reason==='capability_not_advertised').length,diagnostics.pool.length);
  assert.ok(diagnostics.advisories.every(row=>['credential_missing','capability_not_advertised'].includes(row.reason)));
  const only=f.state.policies.filter((row:any)=>row.id==='codex-luna-max');f.state.policies=only;
@@ -244,18 +244,17 @@ test('legacy monitor retains all-bad credential diagnostics while passive simula
   headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({})}),f.env);
  const failed=await post(),old=await failed.json() as any;
  assert.equal(failed.status,200);
- // The legacy monitor claims every all-bad-credential route as an exclusion,
- // plus the committed zcodex route whose credential is equally unusable.
- assert.equal(old.excluded.filter((row:any)=>row.reason==='credential_missing').length,old.pool.length+1);
- assert.ok(old.excluded.some((row:any)=>row.policy_id==='glm-flash-zcodex'));
+ // The legacy monitor reports credential exclusions for the advertised routes.
+ assert.equal(old.excluded.filter((row:any)=>row.reason==='credential_missing').length,old.pool.length);
+ assert.ok(!old.excluded.some((row:any)=>row.policy_id==='glm-flash-zcodex'));
  const passive=await (await f.get('?n=1')).json() as any;
  assert.deepEqual(passive.excluded.map((row:any)=>[row.policy_id,row.reason]),[['glm-flash-zcodex','engine_not_advertised']]);
- assert.equal(passive.advisories.filter((row:any)=>row.reason==='credential_missing').length,passive.pool.length+1);
+ assert.equal(passive.advisories.filter((row:any)=>row.reason==='credential_missing').length,passive.pool.length);
  assert.equal(passive.advisories.filter((row:any)=>row.reason==='capability_not_advertised').length,passive.pool.length);
  assert.ok(passive.advisories.every((row:any)=>['credential_missing','capability_not_advertised'].includes(row.reason)));
  f.machines.get('h1').capabilities=flags();
  const local=await (await post()).json() as any;
- assert.deepEqual(local.excluded.map((row:any)=>[row.policy_id,row.reason]),[['glm-flash-zcodex','credential_missing']]);
+ assert.deepEqual(local.excluded,[]);
  assert.equal(local.advisories.filter((row:any)=>row.reason==='local_login_unverified').length,local.pool.length);
  assert.equal(local.advisories.filter((row:any)=>row.reason==='capability_not_advertised').length,local.pool.length);
  assert.ok(local.advisories.every((row:any)=>['local_login_unverified','capability_not_advertised'].includes(row.reason)));

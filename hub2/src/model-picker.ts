@@ -10,15 +10,14 @@ const internalActor = JSON.stringify({ id: 'hub2-model-picker', kind: 'operator'
 export type CommittedPickIdentity = {
   project_id: string; operation_id: string; attempt: 0 | 1; previous_picker?: unknown;
 };
+type ModelPick = { route: PickedRoute; diagnostics: PickDiagnostics; used_host_fallback?: true };
 
 /** Real starts and auth fallback share the global Control draw sequence. */
-export async function pickCommittedModelRoute(env: Hub2Env, input: PickInput, identity: CommittedPickIdentity): Promise<{
-  route: PickedRoute; diagnostics: PickDiagnostics;
-}> {
+export async function pickCommittedModelRoute(env: Hub2Env, input: PickInput, identity: CommittedPickIdentity): Promise<ModelPick> {
   const response = await env.CONTROL.get(env.CONTROL.idFromName('global')).fetch('https://picker.internal/_internal/picker/draw', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...identity, input }),
   });
-  const value = await response.json() as { route: PickedRoute; diagnostics: PickDiagnostics; error?: string; detail?: string };
+  const value = await response.json() as ModelPick & { error?: string; detail?: string };
   if (!response.ok) throw new HttpError(value.error ?? 'model_picker_data_unavailable', response.status, value.detail);
   return value;
 }
@@ -99,7 +98,7 @@ function pickerFailureReason(stage: PickerStage, caught: unknown): EvidenceInval
       if (stage !== 'decision' && caught.code === 'no_connected_host')
         return stage === 'snapshot' ? 'picker_snapshot_no_host' : 'picker_pool_no_host';
       if (stage !== 'decision' && (caught.code === 'model_policy_unavailable' || caught.code === 'model_policy_unconfigured' || caught.code === 'engine_auth_expired'
-        || caught.code === 'model_quota_exhausted'))
+        || caught.code === 'model_quota_exhausted' || caught.code === 'engine_not_advertised' || caught.code === 'engine_unhealthy'))
         return stage === 'snapshot' ? 'picker_snapshot_policy_unavailable' : 'picker_pool_policy_unavailable';
     }
   } catch { /* Diagnostics cannot change or expose an unknown exception. */ }
@@ -111,7 +110,12 @@ export function pickerExclusionsNeedAlert(excluded: PickDiagnostics['excluded'])
   return excluded.some(row => row.reason !== 'codex_reserve' && row.reason !== 'quota_below_minimum' && row.reason !== QUOTA_EXHAUSTED);
 }
 
-export async function pickModelRouteDetailed(env: Hub2Env, input: PickInput, random = Math.random): Promise<{route: PickedRoute; diagnostics: PickDiagnostics}> {
+const HOST_REPICK_ERRORS = new Set([
+  'no_connected_host', 'engine_not_advertised', 'engine_unhealthy', 'engine_auth_expired', 'model_policy_unavailable',
+  'repository_workspace_unavailable', 'repository_checkout_missing', 'goal_capability_unavailable', 'orchestrate_capability_unavailable',
+]);
+
+export async function pickModelRouteDetailed(env: Hub2Env, input: PickInput, random = Math.random): Promise<ModelPick> {
   const excluded = diagnosticObservation(env, 'picker_excluded');
   const quota = diagnosticObservation(env, 'picker_quota_stale');
   let stage: PickerStage = 'snapshot';
@@ -119,7 +123,20 @@ export async function pickModelRouteDetailed(env: Hub2Env, input: PickInput, ran
   try {
     const snapshot = await loadRoutingSnapshot(env, input);
     stage = 'pool';
-    const {options, diagnostics} = buildRoutingPool(snapshot, input);
+    let usedHostFallback = false;
+    let pool: ReturnType<typeof buildRoutingPool>;
+    try {
+      pool = buildRoutingPool(snapshot, input);
+    } catch (caught) {
+      if (!input.machine_id || !input.host_fallback || !(caught instanceof HttpError) || !HOST_REPICK_ERRORS.has(caught.code))
+        throw caught;
+      // Select from the same observation set and commit one draw for the start.
+      // A transport retry then replays the chosen host and workspace together.
+      const {machine_id: _previousMachine, host_fallback, ...relocated} = input;
+      pool = buildRoutingPool(snapshot, {...relocated, ...host_fallback});
+      usedHostFallback = true;
+    }
+    const {options, diagnostics} = pool;
     stage = 'decision';
     const exclusionAlert = pickerExclusionsNeedAlert(diagnostics.excluded);
     excluded.complete(exclusionAlert);
@@ -130,7 +147,13 @@ export async function pickModelRouteDetailed(env: Hub2Env, input: PickInput, ran
     }
     quota.complete(!!diagnostics.warnings?.length);
     if (diagnostics.warnings?.length) console.error('[hub2] QUOTA_STALE alert=dev@dtcdev.click', JSON.stringify(diagnostics.warnings));
-    return {route: weightedChoice(options, random), diagnostics};
+    const route = weightedChoice(options, random);
+    if (usedHostFallback) {
+      // A relocated verifier/recovery still owns its route-level fallback.
+      route.override_reason ??= input.override_reason?.trim() || 'hub_recovery_host_repick';
+      return {route, diagnostics, used_host_fallback: true};
+    }
+    return {route, diagnostics};
   } catch (caught) {
     failureReason = pickerFailureReason(stage, caught);
     throw caught;

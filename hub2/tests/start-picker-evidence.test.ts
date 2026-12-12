@@ -7,9 +7,10 @@ import {ProjectDO} from '../src/project-do';
 import {ControlDO} from '../src/control-do';
 import {buildStartPickerEvidence,normalizeStartPickerEvidence,MAX_PICKER_BYTES} from '../src/start-picker-evidence';
 import type {PickedRoute,PickDiagnostics} from '../src/model-picker';
+import type {Candidate,MachineView} from '../src/routing-pool';
 
 const admin={id:'human:picker-test',kind:'operator',scopes:['operator:admin']};
-const candidates=[
+const candidates:Candidate[]=[
   {id:'sol-route',engine:'codex',model:'gpt-6.1-sol',effort:'medium',account_id:'codex-private',weight:1,capabilities:[],enabled:true},
   {id:'sonnet-route',engine:'claude',model:'sonnet',effort:'medium',account_id:'claude-private',weight:1,capabilities:[],enabled:true},
 ];
@@ -21,7 +22,8 @@ function fixture(){
   const controlSql=new NodeSqlStorage(join(directory,'control.sqlite'));
   let control:ControlDO;
   let sql:NodeSqlStorage,project:ProjectDO,policy=structuredClone(candidates),version=1,policyReads=0;
-  let engines=['codex','claude'];
+  let engines=['codex','claude','shell'];
+  const machineViews=new Map<string,Partial<MachineView>>();
   let policyGate:{entered:()=>void;wait:Promise<void>}|undefined;
   const reservations:any[]=[];
   const namespace=(handle:(id:string,request:Request)=>Promise<Response>)=>({idFromName:(id:string)=>id,
@@ -41,7 +43,7 @@ function fixture(){
     }),
     MACHINES:namespace(async(id,r)=>{
       const path=new URL(r.url).pathname;
-      if(path==='/_internal/routing')return Response.json({machine_id:id,connected:true,engines,capabilities:['headless']});
+      if(path==='/_internal/routing')return Response.json({machine_id:id,connected:true,engines,capabilities:['headless'],...machineViews.get(id)});
       const body=await r.json() as any;
       if(path==='/_internal/reserve'){
         reservations.push(body);
@@ -67,7 +69,7 @@ function fixture(){
   const call=(path:string,method='GET',body?:unknown)=>project.fetch(new Request('https://project.test'+path,{method,
     headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(admin)},
     ...(body===undefined?{}:{body:JSON.stringify(body)})}));
-  return {call,reservations,get policyReads(){return policyReads;},get sql(){return sql;},
+  return {call,reservations,machineViews,alarm:()=>project.alarm(),get policyReads(){return policyReads;},get sql(){return sql;},
     setPolicy(value:typeof candidates){policy=structuredClone(value);version++;},
     setEngines(value:string[]){engines=[...value];},
     pauseNextPolicy(){
@@ -196,9 +198,7 @@ test('an unselected eligible engine accepted by the real 120-byte policy contrac
       headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(admin)},body:JSON.stringify({candidates:policy})}));
     assert.equal(checked.status,200);
     f.setPolicy((await parsed(checked)).candidates);
-    // No engine advertisements: the existing picker deliberately falls back
-    // to its eligible policy pool. The long unselected row remains eligible.
-    f.setEngines([]);
+    f.setEngines(policy.map(row=>row.engine));
     const own=await intake(f,'long-engine');
     const response=await f.call('/api/intakes/'+own.id+'/start','POST',{key:'long-engine-start',workspace:'picker'});
     assert.equal(response.status,201);const created=await parsed(response);
@@ -267,3 +267,50 @@ test('operator shell picker evidence describes its actual single selected option
     assert.equal(f.policyReads,0);
   }finally{f.close();}
 });
+
+for (const recovery of ['continuation','verification'] as const) {
+  test(`a ${recovery} moves from a desktop with no healthy eligible engine`,async()=>{
+    const f=fixture();
+    try {
+      const desktop=['antigravity','claude','codex','shell'];
+      const repo='repo-'+'a'.repeat(59),caps=['headless','effort','repo-identity:v1','workspace:'+repo];
+      f.machineViews.set('h1',{os:'windows',engines:desktop,capabilities:caps});
+      f.machineViews.set('h2',{os:'linux',engines:['codex','go'],capabilities:caps});
+      const go={...candidates[1],id:'go-muse',engine:'go',model:'opencode-go/muse-spark-1.3-contributor',
+        account_id:'shared-go',effort:undefined};
+      f.setPolicy([{...candidates[0],account_id:'shared-codex'},go]);
+      const own=await intake(f,'recovery-'+recovery);
+      const response=await f.call('/api/intakes/'+own.id+'/start','POST',{
+        key:'desktop-first',workspace:repo,machine_id:'h1',engine:'codex',model:'gpt-6.1-sol',prompt:'do work',
+      });
+      assert.equal(response.status,201,await response.clone().text());
+      const {session}=await parsed(response);
+      const saga=f.sql.exec('SELECT * FROM dispatch_sagas WHERE session_id=?',session.id).toArray()[0] as any;
+      f.sql.exec("UPDATE dispatch_sagas SET state='admitted' WHERE session_id=?",session.id);
+      f.clearCache();
+      const binding={operation_id:saga.operation_id,attempt_operation_id:saga.attempt_operation_id,
+        session_id:session.id,machine_id:'h1',epoch:saga.epoch,native_id:crypto.randomUUID()};
+      const started=await f.call('/_internal/started','POST',{...binding,workspace_binding:{
+        version:1,requested_workspace:repo,resolved_workspace:'C:\\work\\project',
+      }});
+      assert.equal(started.status,201,await started.clone().text());
+      f.machineViews.set('h1',{...f.machineViews.get('h1'),unhealthy_engines:[{
+        engine:'codex',mode:'headless',reason:'launch_timeout_no_native',until:Date.now()+60_000,
+      }]});
+      if(recovery==='verification'){
+        const claimed=await f.call('/api/intakes/'+own.id+'/events','POST',{key:'claim',event:{
+          kind:'task_complete',session_id:session.id,summary:'Implementation complete',acceptance:[{status:'met',proof:'test evidence'}],
+        }});
+        assert.equal(claimed.status,201,await claimed.clone().text());
+      }
+      const ended=await f.call('/_internal/finish','POST',{
+        ...binding,native_exit_confirmed:true,exit_code:0,evidence:{result:'exit',native_deadline:{exceeded:false}},
+      });
+      assert.equal(ended.status,200,await ended.clone().text());
+      await f.alarm();
+      assert.deepEqual(f.reservations.map(row=>[row.machine_id,row.launch.engine,row.launch.workspace]),
+        [['h1','codex',repo],['h2',recovery==='verification'?'go':'codex',repo]]);
+      assert.equal(f.policyReads,2,'each start uses a single policy snapshot');
+    } finally {f.close();}
+  });
+}

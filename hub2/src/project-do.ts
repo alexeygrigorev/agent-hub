@@ -9,7 +9,7 @@ import { MeteredDb, initializeSchema } from './db';
 import { hostSupportsEngineMode } from './routing-pool';
 import { SqlReceiptMeter, SQL_PROBE_HEADER, wrapSqlNamespaces } from './sql-receipt';
 import { sha256Hex } from './crypto';
-import { qualifiedRepositoryWorkspace, repositoryCloneUrl } from './repository-identity';
+import { QUALIFIED_REPOSITORY_WORKSPACE, qualifiedRepositoryWorkspace, repositoryCloneUrl } from './repository-identity';
 import { actorFrom, bodyObject, boundedString, error, forbiddenScope, hasScope, HttpError, json } from './http';
 import { advanceDispatch } from './dispatch';
 import { pickCommittedModelRoute, quotaExhaustedRefusal, type PickedRoute, type PickDiagnostics, type PickInput } from './model-picker';
@@ -1126,8 +1126,8 @@ export class ProjectDO {
     });return result;
   }
 
-  private async startIntake(request: Request, intakeId: string): Promise<Response> {
-    const accepted=await this.serializeRouting(()=>this.prepareStartIntake(request,intakeId));
+  private async startIntake(request: Request, intakeId: string, recoveryLaunch?: JsonRecord): Promise<Response> {
+    const accepted=await this.serializeRouting(()=>this.prepareStartIntake(request,intakeId,recoveryLaunch));
     if(accepted instanceof Response)return accepted;
     // Routing decisions are serialized only until their durable receipt exists;
     // dispatch and host launch do not hold the picker queue.
@@ -1169,7 +1169,7 @@ export class ProjectDO {
     try{return await action();}finally{release();}
   }
 
-  private async prepareStartIntake(request: Request, intakeId: string): Promise<Response|string> {
+  private async prepareStartIntake(request: Request, intakeId: string, recoveryLaunch?: JsonRecord): Promise<Response|string> {
     const actor = actorFrom(request);
     const body = await bodyObject(request, 65_536);
     if(body.model_constraints!==undefined)return error('model_constraints_start_forbidden',403,'model constraints belong to operator-owned intake metadata');
@@ -1342,6 +1342,8 @@ export class ProjectDO {
     const quotaExhausted:PickDiagnostics['excluded']=[];
     let route: PickedRoute;
     let diagnostics:PickDiagnostics;
+    let launchWorkspace = workspace;
+    let launchCloneUrl = typeof cloneUrl === 'string' ? cloneUrl : undefined;
     if (typeof engineInput === 'string' && engineInput.toLowerCase() === 'shell') {
       if (!actor) return error('forbidden', 403);
       // Interactive shells are default-deny with no admin exception: an
@@ -1403,10 +1405,15 @@ export class ProjectDO {
           age_ms: typeof host.last_seen === 'number' ? Math.max(0, Date.now() - host.last_seen) : null };
       }));
       const connected = hosts.filter(host => host.connected);
+      if (!connected.length) return error('no_connected_host', 503, JSON.stringify({ machines: hosts }));
+      const shellHosts = connected.filter(host => host.engines.includes('shell'));
+      if (!shellHosts.length) return error('engine_not_advertised', 503, JSON.stringify({
+        machines: connected.map(host => host.machine_id), engines: ['shell'],
+      }));
       const eligible = interactive
-        ? connected.filter(host => hostSupportsEngineMode(host, 'shell', 'interactive'))
-        : connected;
-      if (interactive && connected.length && !eligible.length) {
+        ? shellHosts.filter(host => hostSupportsEngineMode(host, 'shell', 'interactive'))
+        : shellHosts;
+      if (!eligible.length) {
         return error('launcher_capability_unavailable_interactive', 409, 'shell supports headless only; interactive is not advertised on any target host');
       }
       // A retry prefers any other connected host; the failed machine is only
@@ -1414,7 +1421,6 @@ export class ProjectDO {
       const selected = excludedMachineIds?.length
         ? eligible.find(host => !excludedMachineIds!.includes(host.machine_id)) ?? eligible[0]
         : eligible[0];
-      if (!selected) return error('no_connected_host', 503, JSON.stringify({ machines: hosts }));
       route = {
         machine_id: selected.machine_id, engine: 'shell', model: 'shell', account_id: '', policy_id: 'operator-shell',
         policy_version: 1, override_reason: overrideReason ?? null, weight: 1, quota_remaining: 0,
@@ -1423,6 +1429,14 @@ export class ProjectDO {
       diagnostics={pool:[{policy_id:route.policy_id,engine:route.engine,model:route.model,
         effort:route.effort??null,weight:1,share:1}],excluded:[]};
     } else {
+      // When leaving the previous host, resolve the registered repository on
+      // the new host rather than carrying over a host-local checkout path.
+      const recoveryRepo = typeof recoveryLaunch?.workspace === 'string' && QUALIFIED_REPOSITORY_WORKSPACE.test(recoveryLaunch.workspace)
+        ? recoveryLaunch.workspace : undefined;
+      const hostFallback = recoveryLaunch && typeof machineInput === 'string' ? {
+        workspace: recoveryRepo ?? workspace,
+        repository_clone_url: recoveryRepo ? repositoryCloneUrl(recoveryLaunch.repository_clone_url) : launchCloneUrl,
+      } : undefined;
       const pickInput:PickInput={
           ...(modelConstraints.length?{model_constraints:modelConstraints.map(row=>row.constraint)}:{}),
           ...(typeof machineInput === 'string' ? { machine_id: machineInput } : {}),
@@ -1436,10 +1450,16 @@ export class ProjectDO {
           interactive, purpose, with_goal: withGoal, required_capabilities: requiredCapabilities, workspace,
           ...(typeof cloneUrl === 'string' ? { repository_clone_url: cloneUrl } : {}),
           ...(managedLabel!==undefined?{managed_credential_label:'hub-claude' as const}:{}),
+          ...(recoveryLaunch ? { require_healthy_engine: true } : {}),
+          ...(hostFallback ? { host_fallback: hostFallback } : {}),
       };
       const drawIdentity={project_id:intake.project,operation_id:operationId,attempt:0 as const};
       try{
         const picked=await pickCommittedModelRoute(this.env,pickInput,drawIdentity);
+        if (picked.used_host_fallback && hostFallback) {
+          launchWorkspace = hostFallback.workspace;
+          launchCloneUrl = hostFallback.repository_clone_url;
+        }
         route=picked.route;diagnostics=picked.diagnostics;
       }catch(caught){
         if(!quotaRouteRepeat||!(caught instanceof HttpError)||caught.code!=='model_quota_exhausted')throw caught;
@@ -1475,7 +1495,7 @@ export class ProjectDO {
       if(host.connected!==true||!Array.isArray(host.capabilities)||!host.capabilities.includes('managed:hub-claude:opus:medium:v1'))
         return error('managed_exec_unavailable',409);
     }
-    if (absoluteWorkspace) {
+    if (absoluteWorkspace && launchWorkspace === workspace) {
       try {
         const preflightResponse = await this.env.MACHINES.get(this.env.MACHINES.idFromName(route.machine_id)).fetch(
           'https://machine.internal/_internal/workspace-preflight',
@@ -1510,13 +1530,13 @@ export class ProjectDO {
       && (hasScope(actor, 'operator:admin')
         || ((actor?.id === COMPLETION_ACTOR || actor?.id === RETRY_ACTOR) && body.orchestrator === true));
     const launchSpec = {
-      workspace, engine: route.engine, model: route.model, ...(route.effort ? { effort: route.effort } : {}),
+      workspace: launchWorkspace, engine: route.engine, model: route.model, ...(route.effort ? { effort: route.effort } : {}),
       prompt, interactive, purpose, with_goal:withGoal, timeout_seconds: Number(timeoutSeconds), start_deadline_at: Date.now()+120_000,
       ...(orchestrator ? { orchestrator: true } : {}),
       ...(startCanary ? { start_canary: true } : {}),
       ...(intakeWorktree !== undefined ? { intake_worktree: intakeWorktree } : {}),
       ...(exactCwd ? { exact_cwd: true } : {}),
-      ...(typeof cloneUrl === 'string' ? { repository_clone_url: cloneUrl } : {}),
+      ...(launchCloneUrl !== undefined ? { repository_clone_url: launchCloneUrl } : {}),
       ...(route.engine.toLowerCase() === 'shell' ? { shell_reason: overrideReason, ...(interactive && actor ? { shell_actor_id: actor.id } : {}) } : {}),
       ...(overrideReason&&route.engine.toLowerCase()!=='shell'?{start_reason:overrideReason}:{}),
       ...(managedLabel!==undefined?{managed_credential_label:managedLabel}:{}),
@@ -2660,7 +2680,7 @@ export class ProjectDO {
     let outcome:{state:'started'|'retry'|'refused';reason?:string;detail?:string;session_id?:string};
     try{
       const response=await this.startIntake(new Request('https://project.internal/api/intakes/'+encodeURIComponent(intake.id)+'/start',{
-        method:'POST',headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify(body)}),intake.id);
+        method:'POST',headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify(body)}),intake.id,originalLaunch);
       const result=await response.json().catch(()=>({})) as JsonRecord;
       const detail=typeof result.detail==='string'&&result.detail.trim()?result.detail.trim():undefined;
       if(response.ok)outcome={state:'started',session_id:String((result.session as JsonRecord|undefined)?.id??verifierSessionId)};
@@ -2831,8 +2851,8 @@ export class ProjectDO {
     if(!previousSaga||!saga||!launch||intake.session_id!==record.session_id)outcome={state:'superseded',reason:'attempt_replaced'};
     else{
       const route=this.parse(saga.routing_json) as JsonRecord|null;
-      // A credential relaunch (intake 1b3372a2) keeps the route, the machine and
-      // the recovery count: the engine was healthy, its credential was mid-sync.
+      // A credential relaunch keeps the model and recovery count. Prefer the
+      // same host while its engine is healthy.
       const credentialRelaunch=record.reason===ENGINE_AUTH_REJECTED_REASON;
       const timeout=Number(launch.timeout_seconds)||1800,depth=credentialRelaunch?Math.max(1,record.depth):record.depth+1;
       // Repick immediately for an engine start fault, or after a repeated
@@ -2853,7 +2873,7 @@ export class ProjectDO {
       // failover); ordinary intakes keep the established same-route renewal so
       // bounded deadline budgets do not exhaust the routing pool.
       const mustSwitch=shouldSwitchRoute(record.reason,silentNoOutput)&&isUrgentPriority(intake.priority);
-      // An explicit model pin is never repicked: same pin (same host) or an accurate refusal.
+      // An explicit model pin stays fixed across host failover.
       const pinned=!!route?.model_pin;
       const repick=!credentialRelaunch&&!pinned&&(ENGINE_PREFLIGHT_FAILURES.has(record.reason)||startRefused||repeatedCrash||mustSwitch)&&launch.managed_credential_label===undefined&&typeof route?.policy_id==='string';
       const excluded=Array.isArray(route?.exclude_policy_ids)?route.exclude_policy_ids.filter((id):id is string=>typeof id==='string'):[];
@@ -2861,7 +2881,9 @@ export class ProjectDO {
       // Policy exclusion switches engine/model; the picker may still move
       // machines on its own. Forcing a machine exclusion here would refuse the
       // recovery on single-host fleets (the only host is the failed one).
-      const body:JsonRecord={key:action.key,workspace:checkoutWorkspace(launch,this.workspaceBinding(saga)),...(repick?{}:{machine_id:saga.machine_id}),
+      const workspace = repick && typeof launch.workspace === 'string' && QUALIFIED_REPOSITORY_WORKSPACE.test(launch.workspace)
+        ? launch.workspace : checkoutWorkspace(launch,this.workspaceBinding(saga));
+      const body:JsonRecord={key:action.key,workspace,...(repick?{}:{machine_id:saga.machine_id}),
         ...(repick?{exclude_policy_ids:excluded}:{engine:launch.engine,model:launch.model,...(typeof launch.effort==='string'?{effort:launch.effort}:{})}),
         ...(pinned?{model_pin:true}:{}),
         interactive:launch.interactive===true,with_goal:launch.with_goal===true,
@@ -2885,7 +2907,7 @@ export class ProjectDO {
       const actor:Actor={id:COMPLETION_ACTOR,kind:'agent',resource_id:intake.project,scopes:['session:start','intake:read','project:'+intake.project]};
       try{
         const response=await this.startIntake(new Request('https://project.internal/api/intakes/'+encodeURIComponent(intake.id)+'/start',{method:'POST',
-          headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify(body)}),intake.id);
+          headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify(body)}),intake.id,launch);
         const result=await response.json().catch(()=>({})) as JsonRecord;
         const detail=typeof result.detail==='string'&&result.detail.trim()?result.detail.trim():undefined;
         if(response.ok)outcome={state:'started',session_id:String((result.session as JsonRecord|undefined)?.id??'')};

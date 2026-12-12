@@ -39,7 +39,7 @@ function fixture(options:{candidates?:any[];engines?:string[]}={}){
     }),
     MACHINES:namespace(async(id,r)=>{
       const path=new URL(r.url).pathname;
-      if(path==='/_internal/routing')return Response.json({machine_id:id,connected:connectedMachines.has(String(id)),engines:options.engines??['codex'],capabilities:['headless','interactive']});
+      if(path==='/_internal/routing')return Response.json({machine_id:id,connected:connectedMachines.has(String(id)),engines:options.engines??['codex','shell'],capabilities:['headless','interactive']});
       const body=await r.json() as any;
       if(path==='/_internal/reserve'){
         assert(new TextEncoder().encode(JSON.stringify(body.launch)).length<=12_000,'Machine launch limit');

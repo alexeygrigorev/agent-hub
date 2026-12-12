@@ -1355,6 +1355,17 @@ test('engine mode declarations do not override unrelated global capabilities or 
  assert.deepEqual(buildRoutingPool(snapshot,{interactive:false}).options.map(row=>row.value.engine),['claude'],'another positive declaration cannot heal a complete negative');
 });
 
+test('a pinned desktop can only receive advertised engines',async()=>{
+ const policy=pool.filter(row=>['go-muse','claude-sonnet-medium'].includes(row.id));
+ const env=poolEnv({'shared-go':true,claude:true},{'shared-go':90,claude:90},['antigravity','claude','codex','shell'],policy);
+ const input={interactive:false,machine_id:'h1'};
+ const picked=await pickModelRouteDetailed(env,input,()=>0);
+ assert.equal(picked.route.engine,'claude');
+ assert(picked.diagnostics.excluded.some(row=>row.policy_id==='go-muse'&&row.reason==='engine_not_advertised'));
+ await assert.rejects(pickModelRoute(env,{...input,engine:'go'}),(error:any)=>
+  error.code==='engine_not_advertised'&&JSON.parse(error.detail).machines.includes('h1'));
+});
+
 test('intake 62ccfa1e: an engine that failed its preflight check on a machine is routed around there, never a refusal',async()=>{
  const policy=pool.filter(row=>['go-muse','claude-sonnet-medium'].includes(row.id));
  const view=(unhealthy:unknown[])=>({idFromName:(id:string)=>id,get:()=>({fetch:async()=>Response.json({machine_id:'h1',connected:true,
@@ -1370,6 +1381,8 @@ test('intake 62ccfa1e: an engine that failed its preflight check on a machine is
  const pinned=await pickModelRouteDetailed(env,{interactive:false,engine:'go'},()=>0);
  assert.equal(pinned.route.engine,'go','an explicit engine with nothing else left narrows, it does not refuse');
  assert(pinned.diagnostics.advisories?.some(row=>row.reason==='engine_unhealthy'));
+ await assert.rejects(pickModelRoute(env,{interactive:false,engine:'go',require_healthy_engine:true}),
+  (error:any)=>error.code==='engine_unhealthy');
  env.MACHINES=view([{...failed,until:Date.now()-1}]);
  const lapsed=await pickModelRouteDetailed(env,{interactive:false},()=>0);
  assert.equal(lapsed.diagnostics.excluded.some(row=>row.reason==='engine_unhealthy'),false,'an expired legacy hold restores the engine');
