@@ -7,6 +7,7 @@ import {buildIntakeStats} from './intake-stats';
 import {boundWorkspace,checkoutWorkspace,mergeWorkspaceBinding,type WorkspaceBinding} from './workspace-binding';
 import { MeteredDb, initializeSchema } from './db';
 import { hostSupportsEngineMode } from './routing-pool';
+import { continuationRouteEnabled } from './continuation-policy';
 import { SqlReceiptMeter, SQL_PROBE_HEADER, wrapSqlNamespaces } from './sql-receipt';
 import { sha256Hex } from './crypto';
 import { QUALIFIED_REPOSITORY_WORKSPACE, qualifiedRepositoryWorkspace, repositoryCloneUrl } from './repository-identity';
@@ -2849,7 +2850,7 @@ export class ProjectDO {
     const launch=saga?this.parse(saga.launch_spec_json) as JsonRecord:undefined;
     let outcome:{state:'started'|'superseded'|'retry'|'refused';reason?:string;detail?:string;session_id?:string};
     if(!previousSaga||!saga||!launch||intake.session_id!==record.session_id)outcome={state:'superseded',reason:'attempt_replaced'};
-    else{
+    else try{
       const route=this.parse(saga.routing_json) as JsonRecord|null;
       // A credential relaunch keeps the model and recovery count. Prefer the
       // same host while its engine is healthy.
@@ -2875,16 +2876,27 @@ export class ProjectDO {
       const mustSwitch=shouldSwitchRoute(record.reason,silentNoOutput)&&isUrgentPriority(intake.priority);
       // An explicit model pin stays fixed across host failover.
       const pinned=!!route?.model_pin;
-      const repick=!credentialRelaunch&&!pinned&&(ENGINE_PREFLIGHT_FAILURES.has(record.reason)||startRefused||repeatedCrash||mustSwitch)&&launch.managed_credential_label===undefined&&typeof route?.policy_id==='string';
-      const excluded=Array.isArray(route?.exclude_policy_ids)?route.exclude_policy_ids.filter((id):id is string=>typeof id==='string'):[];
-      if(repick&&!excluded.includes(String(route!.policy_id)))excluded.push(String(route!.policy_id));
+      const policyId=typeof route?.policy_id==='string'?route.policy_id:undefined;
+      const canRepick=!pinned&&launch.managed_credential_label===undefined&&launch.engine!=='shell';
+      const effort=typeof launch.effort==='string'?launch.effort:undefined;
+      const policyRetired=canRepick&&typeof launch.engine==='string'&&typeof launch.model==='string'
+        &&!await continuationRouteEnabled(this.env,policyId,launch.engine,launch.model,effort);
+      const failureRepick=canRepick&&!credentialRelaunch&&policyId!==undefined
+        &&(ENGINE_PREFLIGHT_FAILURES.has(record.reason)||startRefused||repeatedCrash||mustSwitch);
+      const repick=policyRetired||failureRepick;
+      const excluded=failureRepick&&!policyRetired?[...new Set([
+        ...(Array.isArray(route?.exclude_policy_ids)?route.exclude_policy_ids.filter((id):id is string=>typeof id==='string'):[]),policyId,
+      ])]:[];
       // Policy exclusion switches engine/model; the picker may still move
       // machines on its own. Forcing a machine exclusion here would refuse the
       // recovery on single-host fleets (the only host is the failed one).
       const workspace = repick && typeof launch.workspace === 'string' && QUALIFIED_REPOSITORY_WORKSPACE.test(launch.workspace)
         ? launch.workspace : checkoutWorkspace(launch,this.workspaceBinding(saga));
-      const body:JsonRecord={key:action.key,workspace,...(repick?{}:{machine_id:saga.machine_id}),
-        ...(repick?{exclude_policy_ids:excluded}:{engine:launch.engine,model:launch.model,...(typeof launch.effort==='string'?{effort:launch.effort}:{})}),
+      // A refused start may already have committed a draw for the old route.
+      // Keep that draw's key distinct from the unrestricted replacement.
+      const body:JsonRecord={key:policyRetired?action.key+':policy-repick':action.key,workspace,
+        ...(repick?{}:{machine_id:saga.machine_id,engine:launch.engine,model:launch.model,...(effort!==undefined?{effort}:{})}),
+        ...(excluded.length?{exclude_policy_ids:excluded}:{}),
         ...(pinned?{model_pin:true}:{}),
         interactive:launch.interactive===true,with_goal:launch.with_goal===true,
         ...(launch.orchestrator===true?{orchestrator:true}:{}),
@@ -2905,18 +2917,16 @@ export class ProjectDO {
       const reason=fixingVerification?`${record.reason}: ${record.cause??record.verification?.gaps?.join(' | ')??'acceptance criteria were not met'}`:record.reason;
       body.prompt=continuationPrompt(intake.id,depth,record.session_id,reason,basePrompt(String(launch.prompt??''))||intake.text,this.continuationSnapshot(intake,action.snapshot_seq??this.latestSeq(intake.id)),budget);
       const actor:Actor={id:COMPLETION_ACTOR,kind:'agent',resource_id:intake.project,scopes:['session:start','intake:read','project:'+intake.project]};
-      try{
-        const response=await this.startIntake(new Request('https://project.internal/api/intakes/'+encodeURIComponent(intake.id)+'/start',{method:'POST',
-          headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify(body)}),intake.id,launch);
-        const result=await response.json().catch(()=>({})) as JsonRecord;
-        const detail=typeof result.detail==='string'&&result.detail.trim()?result.detail.trim():undefined;
-        if(response.ok)outcome={state:'started',session_id:String((result.session as JsonRecord|undefined)?.id??'')};
-        else if(result.error==='intake_already_assigned')outcome={state:'superseded',reason:'intake_already_assigned'};
-        else outcome={state:response.status>=500||response.status===429?'retry':'refused',reason:String(result.error??response.status),...(detail?{detail}:{})};
-      }catch(caught){outcome=caught instanceof HttpError
-        ?{state:caught.status>=500||caught.status===429?'retry':'refused',reason:caught.code,...(caught.detail?{detail:caught.detail}:{})}
-        :{state:'retry',reason:'continuation_start_uncertain'};}
-    }
+      const response=await this.startIntake(new Request('https://project.internal/api/intakes/'+encodeURIComponent(intake.id)+'/start',{method:'POST',
+        headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify(body)}),intake.id,launch);
+      const result=await response.json().catch(()=>({})) as JsonRecord;
+      const detail=typeof result.detail==='string'&&result.detail.trim()?result.detail.trim():undefined;
+      if(response.ok)outcome={state:'started',session_id:String((result.session as JsonRecord|undefined)?.id??'')};
+      else if(result.error==='intake_already_assigned')outcome={state:'superseded',reason:'intake_already_assigned'};
+      else outcome={state:response.status>=500||response.status===429?'retry':'refused',reason:String(result.error??response.status),...(detail?{detail}:{})};
+    }catch(caught){outcome=caught instanceof HttpError
+      ?{state:caught.status>=500||caught.status===429?'retry':'refused',reason:caught.code,...(caught.detail?{detail:caught.detail}:{})}
+      :{state:'retry',reason:'continuation_start_uncertain'};}
     if(outcome.state==='started'){
       // The start transaction replaced the intake's terminal record; the event keeps it.
       this.transaction(()=>this.appendEvent(intake.id,action.key,COMPLETION_ACTOR,'task_continuation_started',

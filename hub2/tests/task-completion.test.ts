@@ -407,6 +407,63 @@ test('a refused continuation start retries with backoff, then reports the unfini
   }finally{f.close();}
 });
 
+for(const pinned of [false,true]){
+  test(`f9c6076a: a retired Argon route ${pinned?'refuses an explicit pin':'repicks an inherited model'}`,async()=>{
+    const f=fixture([candidates[0],candidates[3]]);
+    try{
+      const id=await createIntake(f,'retired-argon');
+      assert.equal((await start(f,id,'first',{engine:'claude',...(pinned?{model:'sonnet'}:{})})).status,201);
+      const binding=await run(f,id);
+      const argon='gemini-4-argon-medium',policyId='antigravity-argon-medium';
+      // Seed a saga written by the previous policy. Current Hub cannot launch Argon.
+      f.db().run(`UPDATE dispatch_sagas
+        SET launch_spec_json=json_set(launch_spec_json,'$.engine','antigravity','$.model',?),
+            routing_json=json_set(routing_json,'$.policy_id',?,'$.engine','antigravity','$.model',?,'$.policy_version',28)
+        WHERE session_id=?`,argon,policyId,argon,binding.session_id);
+      if(pinned)f.db().run(`UPDATE dispatch_sagas SET routing_json=json_set(routing_json,'$.model_pin.engine','antigravity','$.model_pin.model',?) WHERE session_id=?`,argon,binding.session_id);
+      await finish(f,binding,1);
+      await f.project.alarm();
+      if(pinned){
+        for(let i=0;i<2;i++){
+          f.db().run("UPDATE intakes SET final_evidence_json=json_set(final_evidence_json,'$.completion.continuation.next_action_at',0) WHERE id=?",id);
+          await f.project.alarm();
+        }
+        assert.equal(sagas(f,id).length,1);
+        assert(events(f,id).some(e=>e.kind==='task_continuation_refused'&&e.body.reason==='model_policy_unavailable'));
+      }else{
+        const next=activeSaga(f,id),route=JSON.parse(next.routing_json);
+        assert.notEqual(next.session_id,binding.session_id);
+        assert.notEqual(route.engine,'antigravity');
+        assert.equal(route.exclude_policy_ids,undefined);
+        assert(!route.model_pin);
+        assert(events(f,id).some(e=>e.kind==='task_continuation_started'&&e.body.session_id===next.session_id));
+      }
+    }finally{f.close();}
+  });
+}
+
+for(const change of ['policy id','model']){
+  test(`f9c6076a: continuation repicks when the ${change} changes after a capacity refusal`,async()=>{
+    const routes=[candidates[0],candidates[3]],f=fixture(routes);
+    try{
+      const id=await createIntake(f,'policy-change');
+      assert.equal((await start(f,id,'first',{engine:'claude'})).status,201);
+      const binding=await run(f,id);
+      await finish(f,binding,1);
+      f.denyCapacity(1);
+      await f.project.alarm();
+      assert.equal(completion(f,id).continuation.last_reason,'active_session_limit');
+      routes[1]=change==='policy id'?{...routes[1],id:'renamed-sonnet-route'}:{...routes[1],model:'opus'};
+      f.db().run("UPDATE intakes SET final_evidence_json=json_set(final_evidence_json,'$.completion.continuation.next_action_at',0) WHERE id=?",id);
+      await f.project.alarm();
+      const next=activeSaga(f,id),route=JSON.parse(next.routing_json);
+      assert.notEqual(next.session_id,binding.session_id);
+      assert(route.picker.pool.some((candidate:any)=>candidate.policy_id==='sol-route'));
+      assert.equal(route.exclude_policy_ids,undefined);
+    }finally{f.close();}
+  });
+}
+
 test('8146b538: a continuation that switched away from an exhausted route replays its draw after a refused start',async()=>{
   // The continuation repeats Sonnet and its account is confirmed exhausted, so the start switches route.
   // Capacity refuses that start after the switched draw was committed; the next alarm resends the same key.
