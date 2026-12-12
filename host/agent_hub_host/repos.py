@@ -1,6 +1,7 @@
 """Private repository discovery. Uses git/gh argv only; never reads gh credentials."""
 import datetime as dt
 import json
+import time
 import os
 import shutil
 import re
@@ -387,6 +388,12 @@ def add_commands(sub):
     edit = commands.add_parser('edit', help='Operator-only repository metadata for an existing entry; JSON object file')
     edit.add_argument('name')
     edit.add_argument('--file', required=True)
+    hold = commands.add_parser('hold', help='Owner push hold: launcher salvage and the pre-push gate will not push this project')
+    hold.add_argument('name')
+    hold.add_argument('--reason', default='')
+    release = commands.add_parser('release', help='Clear the owner push hold')
+    release.add_argument('name')
+    commands.add_parser('holds', help='List projects under a push hold')
     for action in ('seed', 'refresh'):
         cmd = commands.add_parser(action)
         cmd.add_argument('--root', action='append')
@@ -427,6 +434,17 @@ def execute(args):
                 raise intake.IntakeInputError(f'repo_missing: {args.name} is not registered; create it in one command with: hub repos add {args.name} --file <json> (requires "canonical_url")') from None
             raise
         return intake.request('PATCH', BASE + '/' + quote(args.name, safe=''), payload)
+    if args.repos_cmd == 'holds':
+        return intake.request('GET', '/api/push-holds')
+    if args.repos_cmd in ('hold', 'release'):
+        validate_repo_name(args.name)
+        path = BASE + '/' + quote(args.name, safe='')
+        metadata = dict((intake.request('GET', path).get('repo') or {}).get('metadata') or {})
+        if args.repos_cmd == 'hold':
+            metadata['push_hold'] = {'held': True, 'reason': args.reason, 'set_at': int(time.time() * 1000)}
+        else:
+            metadata.pop('push_hold', None)
+        return intake.request('PATCH', path, {'metadata': metadata})
     if args.repos_cmd == 'seed':
         roots = scan_roots(args.root)
         if len(roots) != 1: raise ValueError('seed_requires_one_root')

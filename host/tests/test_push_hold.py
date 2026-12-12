@@ -14,7 +14,7 @@ URL = 'git@github.com:DataTalksClub/website.git'
 
 def runner(payload=None, fail=False):
     def run(cmd, **kwargs):
-        assert cmd == ['hub', 'repos', 'holds', '--json']
+        assert cmd == ['hub', 'repos', 'holds']
         if fail:
             raise subprocess.CalledProcessError(1, cmd)
         return SimpleNamespace(stdout=json.dumps(payload))
@@ -39,3 +39,22 @@ class PushHoldTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RepoHoldCliTests(unittest.TestCase):
+    def test_hold_and_release_patch_metadata(self):
+        from unittest.mock import patch
+        from agent_hub_host import repos
+        calls = []
+
+        def fake(method, path, payload=None, *a, **k):
+            calls.append((method, path, payload))
+            return {'repo': {'metadata': {'keep': 1, 'push_hold': {'held': True}}}}
+        with patch.object(repos.intake, 'request', fake):
+            repos.execute(SimpleNamespace(repos_cmd='hold', name='DataTalksClub/website', reason='queue'))
+            repos.execute(SimpleNamespace(repos_cmd='release', name='DataTalksClub/website'))
+            repos.execute(SimpleNamespace(repos_cmd='holds'))
+        held = calls[1][2]['metadata']
+        self.assertEqual((calls[1][0], held['keep'], held['push_hold']['reason'], held['push_hold']['held']), ('PATCH', 1, 'queue', True))
+        self.assertEqual(calls[3][2], {'metadata': {'keep': 1}})
+        self.assertEqual(calls[4][1], '/api/push-holds')

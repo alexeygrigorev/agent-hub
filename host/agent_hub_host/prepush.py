@@ -231,7 +231,7 @@ def push_hold_refusal(root, remote_url, run=subprocess.run):
         if not match:
             return None
         slug = f'{match.group(1)}/{match.group(2)}'.lower()
-        out = run(['hub', 'repos', 'holds', '--json'], capture_output=True, text=True, timeout=20, check=True).stdout
+        out = run(['hub', 'repos', 'holds'], capture_output=True, text=True, timeout=20, check=True).stdout
         data = json.loads(out)
         items = data.get('items') if isinstance(data, dict) else None
         if not isinstance(items, list):
