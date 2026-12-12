@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Hub push-hold guard for `git push` (intake 690a95f5). Every other git command
+# execs the next real git on PATH untouched; `push` first asks push-hold-check
+# whether the destination is a GitHub project under an owner push hold.
+self_dir=$(cd "${BASH_SOURCE[0]%/*}" && pwd -P)
+real=""
+IFS=: read -ra _dirs <<< "$PATH"
+for _d in "${_dirs[@]}"; do
+  [ -n "$_d" ] && [ -f "$_d/git" ] && [ -x "$_d/git" ] || continue
+  [ "$(cd "$_d" 2>/dev/null && pwd -P)" = "$self_dir" ] && continue
+  real="$_d/git"; break
+done
+[ -n "$real" ] || real=/usr/bin/git
+i=1; sub=""
+while [ $i -le $# ]; do
+  a=${!i}
+  case "$a" in
+    -C|-c|--git-dir|--work-tree|--namespace|--config-env|--super-prefix) i=$((i+2)) ;;
+    -*) i=$((i+1)) ;;
+    *) sub=$a; break ;;
+  esac
+done
+[ "$sub" = push ] || exec "$real" "$@"
+python3 "$self_dir/push-hold-check" git "$real" "$@" || exit 1
+exec "$real" "$@"

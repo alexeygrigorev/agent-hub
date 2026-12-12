@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Hub push-hold guard for agent shells (intake 690a95f5).
+
+The owner sets a hold with `hub repos hold OWNER/REPO`. A hold means no agent
+may move that project's GitHub state: no `git push` to it, and no `gh` call
+that dispatches a workflow (prod promote), re-runs a run, merges a PR, or
+writes refs/contents through the API. The `git` and `gh` shims in this
+directory call this checker only for those commands, so ordinary git/gh use
+stays on the fast path.
+
+    push-hold-check git REAL_GIT ARGS...   exit 0 allow, 1 refuse (reason on stderr)
+    push-hold-check gh  REAL_GH  ARGS...
+
+Holds come from `hub repos holds`. When Hub cannot be read the last list read
+within CACHE_MAX_AGE is used; with no usable list the command is refused
+(fail closed). Destinations that are not a GitHub OWNER/REPO (local paths,
+other hosts) are never held.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CACHE = Path(__file__).resolve().parent.parent / 'push-holds-cache.json'
+CACHE_MAX_AGE = 24 * 3600
+GIT_VALUE_OPTS = {'-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix'}
+PUSH_VALUE_OPTS = {'-o', '--push-option', '--receive-pack', '--exec', '--repo'}
+SLUG = re.compile(
+    r'(?:[a-z][a-z0-9+.-]*://(?:[^/@]*@)?github\.com(?::\d+)?/|[^/@:\s]+@github\.com:|github\.com[:/])'
+    r'([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?\Z', re.IGNORECASE)
+
+
+def slug_of(url):
+    """Lower-cased owner/repo of a GitHub remote URL, else None."""
+    match = SLUG.search((url or '').strip())
+    return f'{match.group(1)}/{match.group(2)}'.lower() if match else None
+
+
+def read_holds():
+    """Hold items, or None when neither Hub nor a fresh cache answers."""
+    try:
+        out = subprocess.run(['hub', 'repos', 'holds'], capture_output=True, text=True,
+                             timeout=20, check=True, stdin=subprocess.DEVNULL).stdout
+        items = json.loads(out).get('items')
+        if not isinstance(items, list):
+            raise ValueError('no items')
+        try:
+            tmp = CACHE.with_name(CACHE.name + f'.{os.getpid()}')
+            tmp.write_text(json.dumps({'at': time.time(), 'items': items}))
+            os.replace(tmp, CACHE)
+        except OSError:
+            pass
+        return items
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        pass
+    try:
+        cached = json.loads(CACHE.read_text())
+        if time.time() - float(cached['at']) <= CACHE_MAX_AGE and isinstance(cached['items'], list):
+            print('push-hold-guard: Hub unreadable; using hold list cached '
+                  f"{int(time.time() - float(cached['at']))}s ago", file=sys.stderr)
+            return cached['items']
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def held(slugs, holds):
+    """(project, reason) of the first hold covering any slug, else None."""
+    for item in holds:
+        names = {str(n).lower() for n in [item.get('project', ''), *item.get('aliases', [])]}
+        for slug in slugs:
+            if slug in names:
+                return item.get('project'), item.get('reason') or 'owner has not released pushes'
+    return None
+
+
+def run(cmd):
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return res.stdout.split() if res.returncode == 0 else []
+
+
+def git_targets(real, args):
+    """GitHub slugs a `git ... push ...` invocation could write to."""
+    i, prefix = 0, []
+    while i < len(args) and args[i] != 'push':
+        prefix.append(args[i])
+        if args[i] in GIT_VALUE_OPTS and i + 1 < len(args):
+            prefix.append(args[i + 1])
+            i += 1
+        i += 1
+    rest, positional, i = args[i + 1:], [], 0
+    repo_opt = None
+    while i < len(rest):
+        a = rest[i]
+        if a == '--':
+            positional += rest[i + 1:]
+            break
+        if a.startswith('--repo='):
+            repo_opt = a.split('=', 1)[1]
+        elif a in PUSH_VALUE_OPTS:
+            if a == '--repo' and i + 1 < len(rest):
+                repo_opt = rest[i + 1]
+            i += 1
+        elif not a.startswith('-'):
+            positional.append(a)
+        i += 1
+    git = [real, *prefix]
+    remote = positional[0] if positional else repo_opt
+    if not remote:
+        branch = (run(git + ['symbolic-ref', '--short', '-q', 'HEAD']) or [''])[0]
+        for key in ([f'branch.{branch}.pushRemote'] if branch else []) + ['remote.pushDefault'] + \
+                   ([f'branch.{branch}.remote'] if branch else []):
+            found = run(git + ['config', '--get', key])
+            if found:
+                remote = found[0]
+                break
+        remote = remote or 'origin'
+    urls = []
+    if re.fullmatch(r'[A-Za-z0-9_.-]+', remote):
+        # Raw and insteadOf-expanded forms: a rewrite cannot hide a held project.
+        urls += run(git + ['config', '--get-all', f'remote.{remote}.pushurl'])
+        urls += run(git + ['config', '--get-all', f'remote.{remote}.url'])
+        urls += run(git + ['remote', 'get-url', '--push', '--all', remote])
+    if not urls:
+        urls = [remote]
+    return {s for s in map(slug_of, urls) if s}
+
+
+def gh_repo_value(value):
+    """`-R`/GH_REPO forms: OWNER/REPO, HOST/OWNER/REPO or a URL."""
+    value = value.strip().rstrip('/')
+    if slug_of(value):
+        return slug_of(value)
+    parts = value.lower().split('/')
+    return '/'.join(parts[-2:]) if len(parts) in (2, 3) and all(parts) else None
+
+
+def gh_targets(args):
+    """(guarded, slugs): whether this gh call moves repo state, and its repos."""
+    repo, rest, i = None, [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ('-R', '--repo') and i + 1 < len(args):
+            repo = args[i + 1]
+            i += 2
+            continue
+        if a.startswith('--repo='):
+            repo = a.split('=', 1)[1]
+        else:
+            rest.append(a)
+        i += 1
+    words = [a for a in rest if not a.startswith('-')]
+    guarded, slugs = False, set()
+    if words[:2] in (['workflow', 'run'], ['run', 'rerun'], ['pr', 'merge']):
+        guarded = True
+    elif words[:1] == ['api']:
+        method = 'GET'
+        for j, a in enumerate(rest):
+            if a in ('-X', '--method') and j + 1 < len(rest):
+                method = rest[j + 1].upper()
+            elif a.startswith('--method='):
+                method = a.split('=', 1)[1].upper()
+            elif a in ('-f', '-F', '--field', '--raw-field', '--input') or a.startswith(('--field=', '--raw-field=', '--input=')):
+                method = 'POST' if method == 'GET' else method
+        path = next((w for w in words[1:] if 'repos/' in w), '')
+        moving = re.search(r'/(dispatches|merges|actions/runs/[^/]+/rerun[^/]*|pulls/\d+/merge|git/refs.*|contents/.*)$',
+                           path.split('?')[0])
+        if moving and method != 'GET':
+            guarded = True
+            m = re.search(r'repos/([^/]+)/([^/]+)/', path)
+            if m and '{' not in m.group(0):
+                slugs.add(f'{m.group(1)}/{m.group(2)}'.lower())
+    if not guarded:
+        return False, set()
+    for value in filter(None, [repo, os.environ.get('GH_REPO')]):
+        s = gh_repo_value(value)
+        if s:
+            slugs.add(s)
+    if not slugs:
+        # gh picks the repository from the current checkout's remotes.
+        for line in run(['git', 'config', '--get-regexp', r'^remote\..*\.url$'])[1::2]:
+            s = slug_of(line)
+            if s:
+                slugs.add(s)
+    return True, slugs
+
+
+def main(argv):
+    if len(argv) < 3 or argv[1] not in ('git', 'gh'):
+        print('usage: push-hold-check git|gh REAL ARGS...', file=sys.stderr)
+        return 2
+    tool, real, args = argv[1], argv[2], argv[3:]
+    if tool == 'git':
+        slugs, what = git_targets(real, args), 'git push'
+    else:
+        guarded, slugs = gh_targets(args)
+        if not guarded:
+            return 0
+        what = 'gh ' + ' '.join(a for a in args[:2])
+    if not slugs:
+        return 0
+    holds = read_holds()
+    if holds is None:
+        print(f'push-hold-guard: REFUSED {what}: Hub push holds are unreadable and no recent cached list '
+              'exists, so a hold on ' + ', '.join(sorted(slugs)) + ' cannot be ruled out. Nothing was sent.',
+              file=sys.stderr)
+        return 1
+    hit = held(slugs, holds)
+    if hit:
+        print(f'push-hold-guard: REFUSED {what}: Hub push hold on {hit[0]}: {hit[1]}. Nothing was sent. '
+              'Only the owner lifts it (`hub repos release ' + str(hit[0]) + '`).', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

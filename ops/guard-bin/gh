@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Hub push-hold guard for gh (intake 690a95f5): `workflow run` (prod promote),
+# `run rerun`, `pr merge` and state-moving `api` calls on a held project are
+# refused. Everything else (auth, credential helper, reads) execs the real gh.
+self_dir=$(cd "${BASH_SOURCE[0]%/*}" && pwd -P)
+real=""
+IFS=: read -ra _dirs <<< "$PATH"
+for _d in "${_dirs[@]}"; do
+  [ -n "$_d" ] && [ -f "$_d/gh" ] && [ -x "$_d/gh" ] || continue
+  [ "$(cd "$_d" 2>/dev/null && pwd -P)" = "$self_dir" ] && continue
+  real="$_d/gh"; break
+done
+[ -n "$real" ] || { echo "gh: not found" >&2; exit 127; }
+case " $* " in
+  *" workflow "*|*" run "*|*" pr "*|*" api "*)
+    python3 "$self_dir/push-hold-check" gh "$real" "$@" || exit 1 ;;
+esac
+exec "$real" "$@"
