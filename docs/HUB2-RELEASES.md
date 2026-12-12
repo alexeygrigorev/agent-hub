@@ -181,7 +181,24 @@ its `test`, `hub2` and `distribution` jobs plus green Python host tests and
 release tooling for the same SHA. Deploy and rollback jobs share the
 `agent-hub-production` queue. Deploys check that the candidate is still the
 tip of `main` when they get the queue slot and again under the VM lock before
-starting the transaction.
+starting the transaction. The VM repeats the check after staging and before
+reloading Caddy.
+
+Production runs alternate between two loopback systemd slots on ports 8791
+and 8792. The first handoff starts from the legacy unit on 8787. Each slot
+uses a separate source and dependency checkout. The incoming listener must
+report standby on its local `/healthz` endpoint before Caddy reloads. New
+requests can wait at that listener while the previous unit drains and stops.
+A durable active-port file then authorizes SQLite initialization and the
+alarm sweep, so the two processes never act as database owners at the same
+time. WebSocket clients reconnect during a handoff. The VM checks actual
+`/health` readiness after activation and samples the public endpoint
+throughout the switch. Any observed HTTP 502 or other unsuccessful sample
+fails the deployment. Rollback uses a Caddy reload and gives the previous
+unit database ownership again.
+
+Use the full deployment path after the first slot cutover. The older
+`hub_only` option applies only to the legacy single-unit installation.
 
 The workflow publishes `/cli/host-release.json` for that commit, starts the
 Hetzner host updater immediately (the six-hour timer batching does not apply),
