@@ -667,5 +667,133 @@ with _repository_lock(sys.argv[1]):
         self.assertEqual(self.git(recovered, 'rev-parse', 'HEAD'), tip)
         self.assertEqual((recovered / 'owned').read_text(), 'retained')
 
+
+class WindowsLongpathTests(unittest.TestCase):
+    """Intake 702494f9: nested Hub worktree on Windows exceeds MAX_PATH.
+
+    DESKTOP-FP4OP26 enrolled workspace (60 chars) + "/.local/hub-worktrees/"
+    + 64-hex digest = 146-char nested root; longest tracked path 131 chars;
+    total ~278 > 260. Git for Windows fails `worktree add` with exit 128
+    "Filename too long" unless core.longpaths=true. A failed add also left
+    the empty target directory, blocking retries with owner_conflict.
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=os.environ['TMPDIR'])
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / 'enrolled'
+        self.git(self.root, 'init', '-b', 'main', str(self.repo))
+        self.git(self.repo, 'config', 'user.email', 'test@example.test')
+        self.git(self.repo, 'config', 'user.name', 'test')
+        (self.repo / 'source').write_text('main')
+        self.git(self.repo, 'add', 'source')
+        self.git(self.repo, 'commit', '-m', 'main')
+        self.git(self.root, 'clone', '--bare', str(self.repo), str(self.root / 'origin.git'))
+        self.git(self.repo, 'remote', 'add', 'origin', str(self.root / 'origin.git'))
+        self.identity = {'intake_id': 'win-intake', 'project_id': 'org/project'}
+        self.digest = hashlib.sha256(json.dumps(self.identity, sort_keys=True).encode()).hexdigest()
+        self.target = self.repo / '.local' / 'hub-worktrees' / self.digest
+
+    def git(self, root, *args):
+        return subprocess.run(['git', '-C', str(root), *args], capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+    def test_git_invocations_carry_core_longpaths(self):
+        seen = []
+        real_run = subprocess.run
+
+        def spy(argv, **kwargs):
+            if argv[:2] == ['git', '-C']:
+                seen.append(list(argv))
+            return real_run(argv, **kwargs)
+
+        with patch.object(module.subprocess, 'run', side_effect=spy):
+            module.prepare_workspace(self.repo, 'implement', **self.identity)
+        worktree_adds = [argv for argv in seen if 'worktree' in argv]
+        self.assertTrue(worktree_adds, 'expected a git worktree add')
+        for argv in seen:
+            self.assertIn('-c', argv)
+            self.assertIn('core.longpaths=true', argv)
+            # Global -c option precedes the subcommand (argv[4]).
+            self.assertLess(argv.index('core.longpaths=true'), 5)
+
+    def test_windows_style_long_nested_path_succeeds(self):
+        # Model the Windows path math without needing MAX_PATH: the nested
+        # root is <workspace>/.local/hub-worktrees/<64-hex> and the target
+        # name is exactly the 64-hex digest (146-char root on the reporter).
+        self.assertEqual(len(self.digest), 64)
+        self.assertEqual(self.target.parent.name, 'hub-worktrees')
+        nested = module.prepare_workspace(self.repo, 'implement', **self.identity)
+        self.assertEqual(nested, self.target)
+        self.assertEqual(self.git(nested, 'rev-parse', '--show-toplevel'), str(nested))
+
+    def test_filename_too_long_stderr_becomes_closed_reason(self):
+        failing = subprocess.CompletedProcess(
+            ['git', 'worktree', 'add'], 128, '',
+            "error: unable to create file docs/migrations/kb.md: Filename too long\n"
+            "fatal: Could not reset index file to revision 'HEAD'.")
+        with patch.object(module.subprocess, 'run', return_value=failing):
+            with self.assertRaises(ValueError) as raised:
+                module._git(self.repo, 'worktree', 'add', 'target', 'branch')
+        self.assertEqual(
+            str(raised.exception),
+            'implement_worktree_git_failed operation=worktree exit_code=128 reason=filename_too_long')
+        self.assertNotIn('kb.md', str(raised.exception))
+
+    def test_already_exists_stderr_becomes_closed_reason(self):
+        failing = subprocess.CompletedProcess(
+            ['git', 'worktree', 'add'], 128, '',
+            "fatal: 'target' already exists\n")
+        with patch.object(module.subprocess, 'run', return_value=failing):
+            with self.assertRaises(ValueError) as raised:
+                module._git(self.repo, 'worktree', 'add', 'target', 'branch')
+        self.assertEqual(
+            str(raised.exception),
+            'implement_worktree_git_failed operation=worktree exit_code=128 reason=already_exists')
+
+    def test_failed_worktree_add_removes_empty_target(self):
+        self.target.parent.mkdir(parents=True, exist_ok=True)
+        self.target.mkdir()
+        real_git = module._git
+
+        def flaky(root, *args):
+            if args[:2] == ('worktree', 'add'):
+                raise ValueError('implement_worktree_git_failed operation=worktree exit_code=128 reason=already_exists')
+            return real_git(root, *args)
+
+        with patch.object(module, '_git', side_effect=flaky):
+            with self.assertRaisesRegex(ValueError, 'implement_worktree_git_failed operation=worktree'):
+                module._git_worktree_add(self.repo, self.target, 'worktree', 'add', str(self.target), 'branch')
+        self.assertFalse(self.target.exists())
+
+    def test_empty_leftover_does_not_block_retry(self):
+        # Simulate the 702494f9 aftermath: failed add left the empty directory.
+        self.target.parent.mkdir(parents=True, exist_ok=True)
+        self.target.mkdir()
+        self.assertTrue(module._discard_empty_unregistered_leftover(self.repo, self.target))
+        self.assertFalse(self.target.exists())
+        recovered = module.prepare_workspace(self.repo, 'implement', **self.identity)
+        self.assertEqual(recovered, self.target)
+
+    def test_nonempty_leftover_still_conflicts(self):
+        self.target.parent.mkdir(parents=True, exist_ok=True)
+        self.target.mkdir()
+        (self.target / 'foreign').write_text('keep')
+        self.assertFalse(module._discard_empty_unregistered_leftover(self.repo, self.target))
+        with self.assertRaisesRegex(ValueError, 'owner_conflict'):
+            module.prepare_workspace(self.repo, 'implement', **self.identity)
+        self.assertTrue((self.target / 'foreign').is_file())
+
+    def test_closed_host_failure_forwards_git_reason(self):
+        from agent_hub_host.agent import closed_host_failure
+        reason, detail = closed_host_failure(ValueError(
+            'implement_worktree_git_failed operation=worktree exit_code=128 reason=filename_too_long'))
+        self.assertEqual(reason, 'implement_worktree_git_failed')
+        self.assertEqual(
+            detail,
+            'Workspace git operation failed. (operation=worktree exit_code=128 reason=filename_too_long)')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -30,6 +30,34 @@ _HUB_SESSION_LOCK_RE = re.compile(
 )
 _HUB_WORKTREE_NAME_RE = re.compile(r'^(?:[0-9a-f]{64}|detached-[0-9a-f]{24})$')
 
+# Intake 702494f9: Git for Windows still enforces MAX_PATH unless
+# core.longpaths=true is set, even with Windows LongPathsEnabled=1. The
+# nested intake worktree root (<workspace>/.local/hub-worktrees/<64-hex> =
+# ~146 chars on DESKTOP-FP4OP26) plus a 131-char tracked path exceeds 260
+# and `git worktree add` fails with exit 128 "Filename too long". Pass the
+# flag on every Git invocation; it is a no-op on other platforms.
+_GIT_LONGPATHS_ARGS = ('-c', 'core.longpaths=true')
+
+# Closed, secret-free classification of Git stderr for host launch detail.
+# Never forward raw stderr (remote URLs may contain credentials); only these
+# lowercase substring matches become `reason=<closed>` facts that already pass
+# the host detail allowlists (agent.py HOST_FAILURE_FACTS, machine-do.ts
+# HOST_DETAIL_FACT).
+_GIT_STDERR_REASONS = (
+    ('filename too long', 'filename_too_long'),
+    ('already exists', 'already_exists'),
+    ('no space left on device', 'no_space'),
+    ('permission denied', 'permission_denied'),
+)
+
+
+def _sanitized_git_reason(stderr):
+    lowered = (stderr or '').lower()
+    for needle, reason in _GIT_STDERR_REASONS:
+        if needle in lowered:
+            return reason
+    return None
+
 
 def unwrap_hub_worktree_path(path):
     """Strip one or more trailing `.local/hub-worktrees/<worktree>` layers."""
@@ -52,11 +80,12 @@ _RECORD_SOURCES = frozenset({'prepare', 'legacy_worktree_bootstrap', 'operator_l
 
 def _run_git(root, args, allowed=(0,)):
     # Never propagate Git's argv/stderr (remote URLs may contain credentials).
+    # Only the operation, exit code and a closed stderr classification travel.
     operation = args[0] if args and args[0] in {
         'rev-parse', 'fetch', 'worktree', 'for-each-ref', 'symbolic-ref', 'ls-remote'
     } else 'other'
     try:
-        result = subprocess.run(['git', '-C', str(root), *args], capture_output=True,
+        result = subprocess.run(['git', '-C', str(root), *_GIT_LONGPATHS_ARGS, *args], capture_output=True,
                                 text=True, timeout=120, check=False,
                                 env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
     except subprocess.TimeoutExpired:
@@ -64,7 +93,9 @@ def _run_git(root, args, allowed=(0,)):
     except OSError:
         raise ValueError(f'implement_worktree_git_failed operation={operation} reason=unavailable') from None
     if result.returncode not in allowed:
-        raise ValueError(f'implement_worktree_git_failed operation={operation} exit_code={int(result.returncode)}')
+        classified = _sanitized_git_reason(result.stderr)
+        suffix = f' reason={classified}' if classified else ''
+        raise ValueError(f'implement_worktree_git_failed operation={operation} exit_code={int(result.returncode)}{suffix}')
     return result.returncode, result.stdout.strip()
 
 
@@ -81,7 +112,7 @@ def _is_plain_directory(root):
     loud typed refusal. The probe forces the C locale so Git's message is stable.
     """
     try:
-        result = subprocess.run(['git', '-C', str(root), 'rev-parse', '--is-inside-work-tree'],
+        result = subprocess.run(['git', '-C', str(root), *_GIT_LONGPATHS_ARGS, 'rev-parse', '--is-inside-work-tree'],
                                 capture_output=True, text=True, timeout=120, check=False,
                                 env={**os.environ, 'GIT_TERMINAL_PROMPT': '0', 'LC_ALL': 'C',
                                      'LANG': 'C', 'LANGUAGE': 'C'})
@@ -103,7 +134,9 @@ def _is_plain_directory(root):
             and not husk and not os.path.lexists(Path(root) / '.git')
             and not os.environ.get('GIT_DIR') and not os.environ.get('GIT_WORK_TREE')):
         return True
-    raise ValueError(f'implement_worktree_git_failed operation=rev-parse exit_code={int(result.returncode)}')
+    classified = _sanitized_git_reason(result.stderr)
+    suffix = f' reason={classified}' if classified else ''
+    raise ValueError(f'implement_worktree_git_failed operation=rev-parse exit_code={int(result.returncode)}{suffix}')
 
 
 def _symbolic_head(root):
@@ -577,10 +610,14 @@ def adopt_legacy_intake_branch(
         if target.is_symlink():
             raise ValueError('implement_worktree_path_untrusted')
         if target.exists():
+            _discard_empty_unregistered_leftover(root, target)
+        if target.exists():
             raise ValueError('implement_worktree_owner_conflict')
         with _repository_lock(root):
             if target.is_symlink():
                 raise ValueError('implement_worktree_path_untrusted')
+            if target.exists():
+                _discard_empty_unregistered_leftover(root, target)
             if target.exists():
                 raise ValueError('implement_worktree_owner_conflict')
             common = Path(_git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
@@ -670,6 +707,59 @@ def _discard_retired_husk(root, target):
     return True
 
 
+def _discard_empty_unregistered_leftover(root, target):
+    """Remove an empty, unregistered directory left by a failed `worktree add`.
+
+    Intake 702494f9 (t223u): on Windows with core.longpaths off, a failed
+    nested `git worktree add` (exit 128 "Filename too long") left the empty
+    directory `.local/hub-worktrees/<digest>` behind. The next retry then
+    failed with implement_worktree_owner_conflict instead of retrying. An
+    empty directory (no entries at all) with no `.git`, no symlink, and no
+    registration in `git worktree list` carries nothing to protect and is
+    removed. Anything else is left untouched.
+    """
+    try:
+        if target.is_symlink() or not target.is_dir():
+            return False
+        if os.path.lexists(target / '.git'):
+            return False
+        resolved = str(target.resolve())
+        for entry in _worktree_entries(root):
+            try:
+                if str(Path(entry['path']).resolve()) == resolved:
+                    return False
+            except OSError:
+                return False
+        with os.scandir(target) as it:
+            if any(True for _ in it):
+                return False
+    except OSError:
+        return False
+    try:
+        target.rmdir()
+    except OSError:
+        return False
+    return True
+
+
+def _git_worktree_add(root, target, *git_args):
+    """Run `git worktree add` and clean an empty leftover on failure.
+
+    A failed checkout (e.g. Filename too long) may create the target
+    directory but leave it empty; remove exactly that case so the next
+    retry does not hit implement_worktree_owner_conflict. The typed
+    git failure (with its closed stderr reason) is always re-raised.
+    """
+    try:
+        return _git(root, *git_args)
+    except ValueError:
+        try:
+            _discard_empty_unregistered_leftover(root, Path(target))
+        except Exception:
+            pass
+        raise
+
+
 def _prepare_detached_worktree(root, launch_key):
     """Create (or reuse this launch's own) detached worktree at fresh origin/<default>.
 
@@ -684,6 +774,9 @@ def _prepare_detached_worktree(root, launch_key):
     with _LOCK, _repository_lock(root):
         if target.is_symlink():
             raise ValueError(f'implement_worktree_path_untrusted worktree={target}')
+        if target.exists() and not target.is_symlink():
+            _discard_retired_husk(root, target)
+            _discard_empty_unregistered_leftover(root, target)
         if target.exists():
             # Idempotent replay of the same launch only: must be a detached worktree of its own.
             if (Path(_git(target, 'rev-parse', '--show-toplevel')).resolve() != target.resolve()
@@ -697,7 +790,7 @@ def _prepare_detached_worktree(root, launch_key):
         _git(root, 'fetch', '--no-tags', 'origin',
              f'+refs/heads/{default_branch}:refs/remotes/origin/{default_branch}')
         base = _git(root, 'rev-parse', '--verify', f'refs/remotes/origin/{default_branch}^{{commit}}')
-        _git(root, 'worktree', 'add', '--detach', str(target), base)
+        _git_worktree_add(root, target, 'worktree', 'add', '--detach', str(target), base)
         if _git(target, 'rev-parse', 'HEAD') != base or _symbolic_head(target) is not None:
             raise ValueError('implement_worktree_branch_changed')
         return target.resolve()
@@ -748,6 +841,7 @@ def prepare_workspace(workspace, purpose, intake_id, project_id, *, session_is_d
         if target.exists() and not target.is_symlink():
             with _repository_lock(root):
                 _discard_retired_husk(root, target)
+                _discard_empty_unregistered_leftover(root, target)
         if target.exists():
             if (_owner(target) != identity
                     or Path(_git(target, 'rev-parse', '--show-toplevel')).resolve() != target):
@@ -759,6 +853,8 @@ def prepare_workspace(workspace, purpose, intake_id, project_id, *, session_is_d
             # Recheck after acquiring the cross-process fence.
             if target.is_symlink():
                 raise ValueError(f'implement_worktree_path_untrusted worktree={target}')
+            if target.exists():
+                _discard_empty_unregistered_leftover(root, target)
             if target.exists():
                 raise ValueError(f'implement_worktree_owner_conflict worktree={target}')
             common = Path(_git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
@@ -774,7 +870,7 @@ def prepare_workspace(workspace, purpose, intake_id, project_id, *, session_is_d
                             f'refs/remotes/origin/{default_branch}^{{commit}}')
                 # `-b` refuses an existing ref, so a foreign ref created after
                 # the tip check makes this fail with no ownership published.
-                _git(root, 'worktree', 'add', '-b', branch, str(target), base)
+                _git_worktree_add(root, target, 'worktree', 'add', '-b', branch, str(target), base)
                 if (_branch_tip(root, ref) != base
                         or _git(target, 'rev-parse', 'HEAD') != base
                         or _symbolic_head(target) != ref):
@@ -829,7 +925,7 @@ def prepare_workspace(workspace, purpose, intake_id, project_id, *, session_is_d
                 _require_unused_branch(root, ref)
                 if _branch_tip(root, ref) != tip:
                     raise ValueError('implement_worktree_branch_changed')
-                _git(root, 'worktree', 'add', str(target), branch)
+                _git_worktree_add(root, target, 'worktree', 'add', str(target), branch)
                 if (_branch_tip(root, ref) != tip
                         or _git(target, 'rev-parse', 'HEAD') != tip
                         or _git(target, 'symbolic-ref', 'HEAD') != ref):
