@@ -131,6 +131,14 @@ test('canary and diagnostic probes default to non-code intakes', () => {
   // A canary deployment is a delivery strategy, not a probe.
   assert.equal(readOnlyBrief('t', 'Roll out the canary deployment.', []), false);
   assert.equal(readOnlyBrief('Run a diagnostic', 'Do not edit files, commit the fix and open a PR.', []), false);
+  // Ordinary commit references in an explicitly no-code diagnostic probe name
+  // existing observations for discovery and never order delivery (77c4d069).
+  assert.equal(readOnlyBrief(
+    'Probe: landed-commit sweep discovers trailer-cited main commit',
+    'Diagnostic probe for the landed-commit sweep (AC1 trigger E2E). No code work is ordered: this intake exists so the sweep and bare merge-check can discover a trailer-cited main commit. It must never be implemented; archive when done.',
+    ['A main commit citing this intake ID is discoverable via bare merge-check dry-run.']), true);
+  // Negated past-tense delivery ("never be implemented/deployed") stays read-only.
+  assert.equal(readOnlyBrief('t', 'It must never be implemented; archive when done. Diagnostic probe.', []), true);
 });
 
 test('Hub-Task trailer recognition: commit messages cite their intake (commit-based reconciliation)', () => {
