@@ -764,42 +764,116 @@ def _prepare_detached_worktree(root, launch_key):
     """Create (or reuse this launch's own) detached worktree at fresh origin/<default>.
 
     Never returns `root` itself or any worktree this launch did not create.
+
+    Intake f735c486: a continuation may name the predecessor detached worktree
+    (which may already be retired/prunable) as its requested workspace. The
+    caller unwraps to the parent checkout, but the requested path itself may
+    no longer exist. Resolve the unwrapped parent when the raw path is a Hub
+    worktree instead of failing with ENOENT. A prunable registration for this
+    launch's own target is pruned so the replay recreates instead of failing
+    with `git worktree add` exit 128. A live collision at the per-launch
+    target allocates a new suffix path instead of running `worktree add` on
+    the existing directory.
     """
-    root = unwrap_hub_worktree_path(root).resolve(strict=True)
+    try:
+        raw_resolved = Path(root).resolve(strict=True)
+    except FileNotFoundError:
+        candidate = unwrap_hub_worktree_path(Path(root))
+        if candidate == Path(root):
+            raise
+        raw_resolved = candidate.resolve(strict=True)
+    root = unwrap_hub_worktree_path(raw_resolved).resolve(strict=True)
     if _is_plain_directory(root):
         raise ValueError('detached_worktree_requires_git_repository')
-    digest = hashlib.sha256(str(launch_key).encode()).hexdigest()[:24]
+    base_digest = hashlib.sha256(str(launch_key).encode()).hexdigest()[:24]
     directory = root / '.local' / 'hub-worktrees'
-    target = directory / ('detached-' + digest)
     with _LOCK, _repository_lock(root):
-        if target.is_symlink():
-            raise ValueError(f'implement_worktree_path_untrusted worktree={target}')
-        if target.exists() and not target.is_symlink():
-            _discard_retired_husk(root, target)
-            _discard_empty_unregistered_leftover(root, target)
-        if target.exists():
-            # Idempotent replay of the same launch only: must be a detached worktree of its own.
-            if (Path(_git(target, 'rev-parse', '--show-toplevel')).resolve() != target.resolve()
-                    or _symbolic_head(target) is not None):
-                raise ValueError(f'implement_worktree_owner_conflict worktree={target}')
-            return target.resolve()
         if not directory.resolve().parent.parent.samefile(root):
             raise ValueError(f'implement_worktree_path_untrusted worktree={directory}')
         directory.mkdir(parents=True, exist_ok=True)
-        default_branch = _default_origin_branch(root)
-        _git(root, 'fetch', '--no-tags', 'origin',
-             f'+refs/heads/{default_branch}:refs/remotes/origin/{default_branch}')
-        base = _git(root, 'rev-parse', '--verify', f'refs/remotes/origin/{default_branch}^{{commit}}')
-        _git_worktree_add(root, target, 'worktree', 'add', '--detach', str(target), base)
-        if _git(target, 'rev-parse', 'HEAD') != base or _symbolic_head(target) is not None:
-            raise ValueError('implement_worktree_branch_changed')
-        return target.resolve()
+        for attempt in range(5):
+            digest = base_digest if attempt == 0 else hashlib.sha256(
+                f'{launch_key}:{attempt}'.encode()).hexdigest()[:24]
+            target = directory / ('detached-' + digest)
+            if target.is_symlink():
+                raise ValueError(f'implement_worktree_path_untrusted worktree={target}')
+            if target.exists() and not target.is_symlink():
+                _discard_retired_husk(root, target)
+                _discard_empty_unregistered_leftover(root, target)
+            if target.exists():
+                # Idempotent replay of the same launch only: must be a detached worktree of its own.
+                try:
+                    toplevel = Path(_git(target, 'rev-parse', '--show-toplevel')).resolve()
+                except ValueError:
+                    # Existing directory that is not a worktree of ours:
+                    # allocate a new per-launch path instead of running
+                    # `worktree add` on the existing path.
+                    continue
+                if toplevel != target.resolve() or _symbolic_head(target) is not None:
+                    continue
+                return target.resolve()
+            # Target directory is free but may still be registered as prunable
+            # (retired session removed the directory without pruning). Prune a
+            # matching detached registration so `worktree add` does not fail
+            # with exit 128 "missing but already registered".
+            try:
+                entries = _worktree_entries(root)
+            except ValueError:
+                entries = []
+            norm_target = os.path.normpath(str(target))
+            for entry in entries:
+                try:
+                    same = os.path.normpath(entry.get('path', '')) == norm_target
+                except Exception:
+                    same = False
+                if same and entry.get('branch') is None and (
+                        entry.get('prunable') or not Path(entry['path']).exists()):
+                    try:
+                        _git(root, 'worktree', 'prune')
+                    except ValueError:
+                        pass
+                    break
+            if target.exists():
+                continue
+            default_branch = _default_origin_branch(root)
+            _git(root, 'fetch', '--no-tags', 'origin',
+                 f'+refs/heads/{default_branch}:refs/remotes/origin/{default_branch}')
+            base = _git(root, 'rev-parse', '--verify', f'refs/remotes/origin/{default_branch}^{{commit}}')
+            try:
+                _git_worktree_add(root, target, 'worktree', 'add', '--detach', str(target), base)
+            except ValueError as failed:
+                # Another actor won the same fresh path between our check and
+                # add (or git still sees it as existing): allocate a new path
+                # instead of surfacing `already exists` for a continuation.
+                if 'already_exists' in str(failed) or 'already registered' in str(failed):
+                    try:
+                        _discard_empty_unregistered_leftover(root, Path(target))
+                    except Exception:
+                        pass
+                    continue
+                raise
+            if _git(target, 'rev-parse', 'HEAD') != base or _symbolic_head(target) is not None:
+                raise ValueError('implement_worktree_branch_changed')
+            return target.resolve()
+        raise ValueError(f'implement_worktree_owner_conflict worktree={target}')
 
 
 def prepare_workspace(workspace, purpose, intake_id, project_id, *, session_is_dead=None, allowed_roots=None,
                       intake_worktree=None, exact_cwd=False, launch_key=None):
-    """A bound continuation preserves all commits and dirty files, even offline."""
-    root = Path(workspace).resolve(strict=True)
+    """A bound continuation preserves all commits and dirty files, even offline.
+
+    Intake f735c486: a continuation may name a predecessor worktree whose
+    directory was already cleaned up (prunable/missing). Unwrap such a Hub
+    worktree path to its parent checkout instead of failing with ENOENT, so
+    the retry adopts the retained branch or allocates a fresh detached path.
+    """
+    try:
+        root = Path(workspace).resolve(strict=True)
+    except FileNotFoundError:
+        candidate = unwrap_hub_worktree_path(Path(workspace))
+        if candidate == Path(workspace):
+            raise
+        root = candidate.resolve(strict=True)
     if exact_cwd or purpose in {'review', 'think', 'orchestrate'}:
         # An explicit --cwd is the directory the operator chose: run exactly there.
         # Review/think run in place (no intake worktree). Orchestrate also runs

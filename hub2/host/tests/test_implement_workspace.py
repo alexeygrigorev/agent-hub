@@ -197,6 +197,45 @@ class ImplementWorkspaceTests(unittest.TestCase):
         self.assertEqual(named.parent, self.shared.resolve() / '.local' / 'hub-worktrees')
         self.assertFalse((wt / '.local' / 'hub-worktrees').exists())
 
+    def test_detached_continuation_from_existing_worktree_never_adds_on_existing_path(self):
+        # Intake f735c486: a continuation given a predecessor detached worktree
+        # path must adopt or allocate new, never fail with
+        # implement_worktree_git_failed / git exit 128 "already exists".
+        import shutil
+        (self.seed / 'tracked').write_text('fresh-main')
+        self.git(self.seed, 'commit', '-am', 'advance origin')
+        self.git(self.seed, 'push', 'origin', 'main')
+        wt_old = prepare_workspace(self.shared, 'implement', 'intake-detached', 'org/repo',
+                                   intake_worktree='detached', launch_key='session-old')
+        # Existing detached path as requested: allocate a new path, no git 128.
+        wt_new = prepare_workspace(wt_old, 'implement', 'intake-detached', 'org/repo',
+                                   intake_worktree='detached', launch_key='session-new')
+        self.assertNotEqual(wt_new, wt_old.resolve())
+        self.assertTrue(wt_new.is_dir())
+        # Retired (prunable) own target: replay prunes and recreates.
+        shutil.rmtree(wt_old)
+        wt_re = prepare_workspace(self.shared, 'implement', 'intake-detached', 'org/repo',
+                                 intake_worktree='detached', launch_key='session-old')
+        self.assertTrue(wt_re.is_dir())
+        self.assertEqual(wt_re, wt_old.resolve() if wt_old.exists() else wt_re)
+        # Missing requested worktree path unwraps to the parent checkout.
+        shutil.rmtree(wt_re, ignore_errors=True)
+        wt_missing = prepare_workspace(wt_re, 'implement', 'intake-detached', 'org/repo',
+                                       intake_worktree='detached', launch_key='session-missing')
+        self.assertTrue(wt_missing.is_dir())
+        self.assertEqual(wt_missing.parent, self.shared.resolve() / '.local' / 'hub-worktrees')
+        # Colliding per-launch target with foreign files allocates new.
+        import hashlib
+        digest = hashlib.sha256(b'session-collide').hexdigest()[:24]
+        colliding = self.shared.resolve() / '.local' / 'hub-worktrees' / ('detached-' + digest)
+        colliding.parent.mkdir(parents=True, exist_ok=True)
+        colliding.mkdir(exist_ok=True)
+        (colliding / 'foreign').write_text('keep')
+        wt_alloc = prepare_workspace(self.shared, 'implement', 'intake-detached', 'org/repo',
+                                    intake_worktree='detached', launch_key='session-collide')
+        self.assertNotEqual(wt_alloc, colliding.resolve())
+        self.assertTrue((colliding / 'foreign').is_file())
+
     def test_exact_cwd_runs_in_that_directory_without_nested_worktree(self):
         wt = prepare_workspace(self.shared, 'implement', 'intake-cwd', 'org/repo', exact_cwd=True)
         self.assertEqual(wt, self.shared.resolve())
