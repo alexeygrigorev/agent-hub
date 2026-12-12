@@ -156,6 +156,11 @@ with tempfile.TemporaryDirectory(prefix="hub-installer-readiness-", dir=scratch)
     require('{"ok":true,"service":"hub2"}' in proc.stdout, "missing health response on stdout")
     require(not any("caddy" in line for line in sys_calls), "Hub-only mode must not touch caddy")
 
+    proc, _, _, sys_calls, _ = run_services(hub_only="false")
+    require(proc.returncode == 0, f"full mode should reach readiness after reloading Caddy: {proc.stderr}")
+    require([line for line in sys_calls if line.endswith(" caddy")] == ["reload caddy"],
+            f"full mode must issue exactly one reload and no other Caddy operation: {sys_calls}")
+
     # A healthy shared VM may need more than the old 15s startup window.
     proc, curls, sleeps, _, _ = run_services(fail_curl_first=20, fake_clock=True)
     require(proc.returncode == 0, f"healthy startup after 20s must be accepted: {proc.stderr}")
