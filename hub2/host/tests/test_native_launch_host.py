@@ -864,7 +864,8 @@ class LaunchReceiptTest(unittest.TestCase):
                 receipt = adapter.launch('t1', spec)
             self.assertFalse(receipt['first_action_verified'])
             command = runner.call_args.args[0]
-            self.assertEqual(command[command.index('--memory') + 1], '1500M')
+            # The 'zai' route runs zcodex, which gets its engine ceiling (intake f07c1f6c).
+            self.assertEqual(command[command.index('--memory') + 1], '4096M')
 
     def test_launch_refuses_unknown_route(self):
         adapter = nl.NativeLauncher({'private_provider_homes': True, 'routes': {}})
@@ -973,7 +974,9 @@ class OrdinaryInteractiveNativeEngineTests(unittest.TestCase):
                 self.assertEqual(got['goal_calls'],0);self.assertEqual(got['receipt']['mode'],'interactive')
                 self.assertNotIn('goal_registration',got['receipt'])
                 self.assertIn(model,got['child']);self.assertNotIn('exec',got['child']);self.assertNotIn('-p',got['child'])
-                self.assertEqual(prefix[prefix.index('--memory')+1],'1500M');self.assertEqual(prefix[prefix.index('--pids')+1],'256')
+                # zcodex (TUI + Node core ~1.1 GiB baseline) gets its engine ceiling (intake f07c1f6c).
+                memory='4096M' if provider=='zai' else '1500M'
+                self.assertEqual(prefix[prefix.index('--memory')+1],memory);self.assertEqual(prefix[prefix.index('--pids')+1],'256')
                 self.assertEqual(prefix[prefix.index('--workspace')+1],got['workspace'])
                 self.assertEqual(prefix[prefix.index('--cwd')+1],got['workspace'])
                 if provider=='codex':self.assertEqual(got['child'][0],'/synthetic/verified-launch-codex.sh')

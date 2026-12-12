@@ -357,6 +357,28 @@ class WorkerCapsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resource_admission.validate_worker_caps(memory, pids)
 
+    def test_zcodex_gets_engine_ceiling_other_engines_keep_launcher_cap(self):
+        # Intake f07c1f6c: zcodex under 1500 MiB was memcg-OOM-killed mid-turn.
+        self.assertEqual(resource_admission.validate_worker_caps(None, None, 'zcodex'),
+                         {'memory_mb': 4096, 'pids': 256})
+        self.assertEqual(resource_admission.validate_worker_caps(1000, 128, 'zcodex'),
+                         {'memory_mb': 4096, 'pids': 128})
+        for engine in (None, 'codex', 'claude', 'opencode', 'agy', 'zai'):
+            self.assertEqual(resource_admission.validate_worker_caps(1500, 256, engine),
+                             {'memory_mb': 1500, 'pids': 256}, msg=engine)
+        # The launcher config is still validated for zcodex; no clamping.
+        with self.assertRaises(ValueError):
+            resource_admission.validate_worker_caps(1501, 256, 'zcodex')
+
+    def test_resolved_caps_accept_only_launcher_range_or_exact_engine_ceiling(self):
+        self.assertEqual(resource_admission.validate_resolved_caps({'memory_mb': 4096, 'pids': 256}),
+                         {'memory_mb': 4096, 'pids': 256})
+        self.assertEqual(resource_admission.validate_resolved_caps({'memory_mb': 1500, 'pids': 256}),
+                         {'memory_mb': 1500, 'pids': 256})
+        for memory in (1501, 4095, 4097, True, '4096', 4096.0):
+            with self.assertRaises(ValueError, msg=repr(memory)):
+                resource_admission.validate_resolved_caps({'memory_mb': memory, 'pids': 256})
+
 
 class ConcurrentAdmissionTests(unittest.TestCase):
     """Two real SQLite connections on ONE journal file; admission must
@@ -435,6 +457,38 @@ class ConcurrentAdmissionTests(unittest.TestCase):
         self.assertEqual(rows, {'operation-a': 1, 'operation-b': 0})
         self.assertEqual(self.journal.db.execute(
             'SELECT COUNT(*) FROM resource_reservations').fetchone()[0], 1)
+
+    def test_zcodex_ceiling_is_reserved_and_charged_at_its_full_size(self):
+        # Intake f07c1f6c: the admission reservation matches the larger
+        # zcodex cgroup ceiling, and a later admission charges it fully.
+        zcodex = resource_admission.validate_worker_caps(None, None, 'zcodex')
+        zcodex_bytes = 4096 * 1024 * 1024
+        with self.journal.db as db:
+            db.execute("DELETE FROM launches WHERE operation_id='operation-b'")
+        with self.assertRaisesRegex(RuntimeError, 'host_launch_queue_full'):
+            resource_admission.admit_dispatch(admit_bridge(self.journal), 'operation-a', 'session-a', 1, zcodex,
+                                              census=None, sample=lambda deadline: FLOOR + zcodex_bytes - 1)
+        available = FLOOR + zcodex_bytes + ALLOWANCE + 4096
+        permit = resource_admission.admit_dispatch(admit_bridge(self.journal), 'operation-a', 'session-a', 1, zcodex,
+                                                   census=None, sample=lambda deadline: available)
+        self.assertIsInstance(permit, resource_admission.DispatchPermit)
+        self.assertEqual(self.journal.db.execute(
+            "SELECT allowance_bytes FROM resource_reservations WHERE operation_id='operation-a'").fetchone()[0],
+            zcodex_bytes)
+        # operation-a is still unbound (native_id NULL while aplexer starts):
+        # headroom that would fit if it were charged only the 1500 MiB default
+        # must refuse, because its stored 4096 MiB reservation is charged.
+        launching_row(self.journal, 'operation-b', 'session-b')
+        self.assertIsNone(self.journal.db.execute(
+            "SELECT native_id FROM resource_reservations WHERE operation_id='operation-a'").fetchone()[0])
+        with self.assertRaisesRegex(RuntimeError, 'host_launch_queue_full'):
+            resource_admission.admit_dispatch(admit_bridge(self.journal), 'operation-b', 'session-b', 1,
+                                              {'memory_mb': 1500, 'pids': 256}, census=None,
+                                              sample=lambda deadline: FLOOR + 2 * ALLOWANCE + 4096)
+        permit = resource_admission.admit_dispatch(admit_bridge(self.journal), 'operation-b', 'session-b', 1,
+                                                   {'memory_mb': 1500, 'pids': 256},
+                                                   census=None, sample=lambda deadline: available)
+        self.assertIsInstance(permit, resource_admission.DispatchPermit)
 
     def test_reservation_is_durable_across_restart_and_private_per_journal(self):
         self.available = FLOOR + 2 * ALLOWANCE + 4096  # sibling preparer is conservatively charged
@@ -728,7 +782,7 @@ class ResidentCreditTests(unittest.TestCase):
         ok = lambda session, operation, epoch: 'attempt'
         bad = lambda session, operation, epoch: 'different'
         self.assertEqual(self.charges(rows, attempt_label=bad), DEFAULT)  # wrong attempt
-        for allowance in (0, -1, 2 * ALLOWANCE, 1.5):
+        for allowance in (0, -1, resource_admission.MAX_ALLOWANCE_BYTES + 1, 1.5):
             with self.journal.db as db:
                 db.execute("UPDATE resource_reservations SET allowance_bytes=? "
                            "WHERE operation_id='operation-1'", (allowance,))

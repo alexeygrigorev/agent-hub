@@ -42,6 +42,15 @@ MAX_RESERVED_FLOOR_BYTES = 10 * 1024**3
 DEFAULT_ALLOWANCE_BYTES = 1500 * 1024 * 1024
 DEFAULT_MEMORY_MB = 1500
 MAX_MEMORY_MB = 1500
+# Per-engine cgroup ceiling that replaces the launcher memory_mb for that
+# engine (intake f07c1f6c, Hub1 precedent 85bd4e43 / intake de6f2139).
+# zcodex runs a Rust TUI (~600 MiB RSS) plus its Node zcode core (~500 MiB)
+# before any tool runs; under 1500 MiB the kernel memcg OOM killer picked the
+# zcodex leader itself mid-turn (exit -9) as soon as tests or a headless
+# browser started. The admission reservation charges the same larger value.
+ENGINE_MEMORY_MB = {'zcodex': 4096}
+MAX_ENGINE_MEMORY_MB = max(MAX_MEMORY_MB, *ENGINE_MEMORY_MB.values())
+MAX_ALLOWANCE_BYTES = MAX_ENGINE_MEMORY_MB * 1024 * 1024
 DEFAULT_PIDS = 256
 MAX_PIDS = 256
 # ONE original monotonic deadline, established before any evidence
@@ -123,10 +132,27 @@ def reserved_floor_bytes(launcher_config):
     return raw * 1024 * 1024
 
 
-def validate_worker_caps(memory_mb, pids):
-    """Validate the exact caps the argv will emit; defaults only when absent."""
-    return {'memory_mb': _validated_cap(memory_mb, DEFAULT_MEMORY_MB, MAX_MEMORY_MB),
+def validate_worker_caps(memory_mb, pids, engine=None):
+    """Validate the exact caps the argv will emit; defaults only when absent.
+
+    The launcher config value is always validated against MAX_MEMORY_MB; an
+    engine listed in ENGINE_MEMORY_MB then gets that engine's ceiling."""
+    caps = {'memory_mb': _validated_cap(memory_mb, DEFAULT_MEMORY_MB, MAX_MEMORY_MB),
             'pids': _validated_cap(pids, DEFAULT_PIDS, MAX_PIDS)}
+    if engine in ENGINE_MEMORY_MB:
+        caps['memory_mb'] = ENGINE_MEMORY_MB[engine]
+    return caps
+
+
+def validate_resolved_caps(caps):
+    """Re-validate caps already resolved by validate_worker_caps.
+
+    Memory is a launcher-range value (<= MAX_MEMORY_MB) or exactly one of the
+    per-engine ceilings; anything else refuses instead of clamping."""
+    memory_mb = caps.get('memory_mb')
+    if not (type(memory_mb) is int and memory_mb in ENGINE_MEMORY_MB.values()):
+        memory_mb = _validated_cap(memory_mb, DEFAULT_MEMORY_MB, MAX_MEMORY_MB)
+    return {'memory_mb': memory_mb, 'pids': _validated_cap(caps.get('pids'), DEFAULT_PIDS, MAX_PIDS)}
 
 
 def parse_linux_meminfo(raw):
@@ -660,7 +686,7 @@ def _reservation_record_valid(reservation, attempt_label):
     failure makes the record an unknown current inflight: the full
     conservative default, never zero, never dropped or migrated."""
     allowance = reservation['allowance_bytes']
-    if not (type(allowance) is int and 0 < allowance <= DEFAULT_ALLOWANCE_BYTES):
+    if not (type(allowance) is int and 0 < allowance <= MAX_ALLOWANCE_BYTES):
         return False
     if attempt_label is not None:
         try:
@@ -773,8 +799,13 @@ def _current_charges(db, residents, exclude_operation, now_ms, attempt_label=Non
         if not bound or not _reservation_record_valid(reservation, attempt_label):
             # Unresolvable identity or an invalid stored tuple (bad allowance,
             # wrong attempt label): unknown current inflight keeps the full
-            # conservative default BEFORE any maturity credit can apply.
-            total += DEFAULT_ALLOWANCE_BYTES
+            # conservative default BEFORE any maturity credit can apply. A
+            # valid stored allowance above the default (a zcodex ceiling still
+            # starting, not yet bound) keeps its larger reserved charge.
+            charge = DEFAULT_ALLOWANCE_BYTES
+            if _reservation_record_valid(reservation, attempt_label):
+                charge = max(charge, reservation['allowance_bytes'])
+            total += charge
             continue
         if _mature_resident(reservation, residents, credited, now_ms):
             continue
@@ -873,7 +904,7 @@ def admit_dispatch(bridge, operation, session, epoch, caps, census=None, sample=
         launcher_config = getattr(getattr(bridge, 'launcher', None), 'config', None)
         caps = validate_worker_caps((launcher_config or {}).get('memory_mb', None),
                                     (launcher_config or {}).get('pids', None))
-    allowance = validate_worker_caps(caps.get('memory_mb'), caps.get('pids'))['memory_mb'] * 1024 * 1024
+    allowance = validate_resolved_caps(caps)['memory_mb'] * 1024 * 1024
     launcher_config = getattr(getattr(bridge, 'launcher', None), 'config', None)
     floor = reserved_floor_bytes(launcher_config)
     observation = _raw_census_rows(bridge) if census is None else census

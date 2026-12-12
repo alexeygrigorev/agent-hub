@@ -1686,7 +1686,10 @@ class NativeLauncher:
         workspace = Path(specification["workspace"])
         # One validated cap snapshot feeds both the argv below and the admission
         # transaction; malformed or oversized values refuse instead of clamping.
-        caps = resource_admission.validate_worker_caps(self.config.get("memory_mb"), self.config.get("pids"))
+        # The per-engine ceiling keys on the resolved binary, so both the Hub
+        # 'zcodex' engine and a direct 'zai' route get the zcodex cap.
+        caps = resource_admission.validate_worker_caps(self.config.get("memory_mb"), self.config.get("pids"),
+                                                       PROVIDER_BINARIES.get(provider))
         specification["admission_caps"] = caps
         goal = specification["prompt"]
         fa_path = workspace / ".local" / f"first-action-{task_id}.json"
