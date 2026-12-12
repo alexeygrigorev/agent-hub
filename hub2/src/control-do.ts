@@ -204,7 +204,7 @@ export class ControlDO {
       if (url.pathname === '/_delegate' && request.method === 'POST') return await this.delegate(request);
       if (url.pathname === '/_mailboxes' && request.method === 'POST') return this.delegatedMailboxes(request);
       if (url.pathname === '/_recipient' && request.method === 'POST') return await this.recipient(request);
-      if (url.pathname.startsWith('/api/routes/') && request.method === 'GET') return this.lookupRoute(request);
+      if (url.pathname.startsWith('/api/routes/') && request.method === 'GET') return await this.lookupRoute(request);
       if (url.pathname === '/api/directory' && request.method === 'GET') return this.directory(request);
       if (url.pathname === '/api/named-agents') return await this.namedAgents(request);
       if (url.pathname === '/api/shell-grants') return await this.shellGrants(request);
@@ -1666,32 +1666,52 @@ export class ControlDO {
   private async registerRoute(request:Request):Promise<Response>{
     const b=await bodyObject(request,8192);
     if(!['intake','session','message','schedule'].includes(String(b.kind))||!boundedString(b.id,180)||!boundedString(b.owner,180)||!boundedString(b.resource_id,180)||!Array.isArray(b.participants)||b.participants.length>32||!b.participants.every(v=>boundedString(v,180)))return error('invalid_route',400);
-    if(b.bound_intake_id!==undefined&&(b.kind!=='session'||!boundedString(b.bound_intake_id,180)))return error('invalid_route_intake',400);
+    if(b.bound_intake_id!==undefined&&((b.kind!=='session'&&b.kind!=='intake')||!boundedString(b.bound_intake_id,180)))return error('invalid_route_intake',400);
     const epoch=Number(b.epoch??1);if(!Number.isSafeInteger(epoch)||epoch<1)return error('invalid_route_epoch',400);
     const participants=[...new Set(b.participants as string[])].sort();
     const digest=await sha256Hex(JSON.stringify([b.kind,b.id,b.owner,b.resource_id,b.bound_intake_id??null,participants]));
     this.db.transaction(this.ctx,()=>{
       const prior=this.db.one<{owner:string;resource_id:string;epoch:number;digest:string;participants_json:string;bound_intake_id:string|null}>('SELECT owner,resource_id,bound_intake_id,epoch,digest,participants_json FROM object_routes WHERE kind=? AND id=?',b.kind,b.id);
-      if(prior&&(prior.owner!==b.owner||prior.resource_id!==b.resource_id||prior.bound_intake_id!==(b.bound_intake_id??null)))throw new HttpError('route_conflict',409);
-      if(prior&&(epoch<prior.epoch||(epoch===prior.epoch&&digest!==prior.digest)))throw new HttpError('route_epoch_conflict',409);
-      if(prior&&epoch===prior.epoch)return;
+      if(prior&&(prior.owner!==b.owner||prior.resource_id!==b.resource_id||(b.kind==='session'&&prior.bound_intake_id!==(b.bound_intake_id??null))))throw new HttpError('route_conflict',409);
+      if(b.kind==='intake'){
+        if(prior&&epoch<prior.epoch)throw new HttpError('route_epoch_conflict',409);
+        if(prior&&epoch===prior.epoch&&digest===prior.digest)return;
+      }else{
+        if(prior&&(epoch<prior.epoch||(epoch===prior.epoch&&digest!==prior.digest)))throw new HttpError('route_epoch_conflict',409);
+        if(prior&&epoch===prior.epoch)return;
+      }
       let old:string[]=[];if(prior){try{old=JSON.parse(prior.participants_json);}catch{throw new HttpError('route_acl_corrupt',503);}if(!Array.isArray(old)||old.length>32||!old.every(v=>boundedString(v,180)))throw new HttpError('route_acl_corrupt',503);}
-      this.db.run('INSERT INTO object_routes(kind,id,owner,resource_id,bound_intake_id,epoch,digest,participants_json) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET epoch=excluded.epoch,digest=excluded.digest,participants_json=excluded.participants_json',b.kind,b.id,b.owner,b.resource_id,b.bound_intake_id??null,epoch,digest,JSON.stringify(participants));
+      this.db.run('INSERT INTO object_routes(kind,id,owner,resource_id,bound_intake_id,epoch,digest,participants_json) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET epoch=excluded.epoch,digest=excluded.digest,participants_json=excluded.participants_json,bound_intake_id=excluded.bound_intake_id',b.kind,b.id,b.owner,b.resource_id,b.bound_intake_id??null,epoch,digest,JSON.stringify(participants));
       for(const actor of old)this.db.run('DELETE FROM route_acl WHERE actor_id=? AND kind=? AND id=?',actor,b.kind,b.id);
       for(const actor of participants)this.db.run('INSERT INTO route_acl(actor_id,kind,id) VALUES(?,?,?)',actor,b.kind,b.id);
       if(b.kind==='session')this.db.run('INSERT OR IGNORE INTO actor_directory(id,kind,enabled) VALUES(?,?,1)','session:'+b.id,'session');
     });return json({registered:true});
   }
-  private lookupRoute(request:Request):Response{
+  private async lookupRoute(request:Request):Promise<Response>{
     const actor=actorFrom(request);if(!actor)return error('forbidden',403);
     const match=new URL(request.url).pathname.match(/^\/api\/routes\/(intake|session|message|schedule)\/([^/]+)$/);if(!match)return error('not_found',404);
     const kind=match[1],value=decodeURIComponent(match[2]);if(!boundedString(value,180))return error('invalid_route_id',400);
     type Route={id:string;owner:string;resource_id:string;bound_intake_id:string|null};
     const columns='id,owner,resource_id,bound_intake_id',admin=hasScope(actor,'operator:admin')||(actor.kind!=='agent'&&hasScope(actor,'routing:read'))||(kind==='session'&&hasScope(actor,'session:read')&&actor.client_id!=='evidence-read');
-    const bound=(r:Route)=>kind!=='message'&&hasScope(actor,'intake:read')&&((kind==='intake'&&actor.resource_id===r.id)||(kind==='session'&&!!r.bound_intake_id&&actor.resource_id===r.bound_intake_id)||hasScope(actor,'project:'+r.resource_id));
+    const bound=(r:Route)=>kind!=='message'&&hasScope(actor,'intake:read')&&((kind==='intake'&&(actor.resource_id===r.id||(!!actor.resource_id&&!!r.bound_intake_id&&actor.resource_id===r.bound_intake_id)))||(kind==='session'&&!!r.bound_intake_id&&actor.resource_id===r.bound_intake_id)||hasScope(actor,'project:'+r.resource_id));
+    // A continuation worker session bound to the parent intake (actor.resource_id === child.parent_intake_id)
+    // resolves its own child intakes, mirroring ProjectDO.canReadIntake/canStartIntake. The fast path is the
+    // parent pointer stored as bound_intake_id on intake routes; the fallback reads the live parent from the
+    // owner ProjectDO so already-registered routes and operator parent edits keep working.
+    const isParentContinuation=async (r:Route):Promise<boolean>=>{
+      if(kind!=='intake'||!hasScope(actor,'intake:read')||!actor.resource_id||actor.resource_id===r.id)return false;
+      if(!!r.bound_intake_id&&actor.resource_id===r.bound_intake_id)return true;
+      try{
+        const response=await this.env.PROJECTS.get(this.env.PROJECTS.idFromName(r.owner))
+          .fetch(new Request('https://project.internal/_internal/model-constraint-ancestor/'+encodeURIComponent(r.id)));
+        if(!response.ok)return false;
+        const row=await response.json() as {id?:string;parent_intake_id?:string|null};
+        return !!row&&row.id===r.id&&row.parent_intake_id===actor.resource_id;
+      }catch{return false;}
+    };
     const exact=this.db.one<Route>('SELECT '+columns+' FROM object_routes WHERE kind=? AND id=?',kind,value);
     const denied=(id:string)=>forbiddenScope(kind==='message'?'message:read':kind==='schedule'?'schedule:read':'intake:read',`${kind} ${id} exists but is not visible to ${actor.id}; grant intake:read with project:<owner>, a route ACL, the bound or child-intake worker session, or operator:admin`);
-    if(exact){if(!admin&&!bound(exact)&&!this.db.one('SELECT id FROM route_acl WHERE actor_id=? AND kind=? AND id=?',actor.id,kind,exact.id))return denied(exact.id);return json({route:{kind,...exact}});}
+    if(exact){if(!admin&&!bound(exact)&&!this.db.one('SELECT id FROM route_acl WHERE actor_id=? AND kind=? AND id=?',actor.id,kind,exact.id)&&!(await isParentContinuation(exact)))return denied(exact.id);return json({route:{kind,...exact}});}
     if(value.length<6)return error('prefix_too_short',400);
     const rows:Route[]=[],add=(items:Route[])=>{for(const item of items)if(!rows.some(v=>v.id===item.id))rows.push(item);};
     if(admin)add(this.db.all('SELECT '+columns+' FROM object_routes WHERE kind=? AND id>=? AND id<? ORDER BY id LIMIT 2',kind,value,value+'\uffff'));
@@ -1700,11 +1720,20 @@ export class ControlDO {
       if(kind!=='message'&&hasScope(actor,'intake:read')){
         if(kind==='intake'&&actor.resource_id?.startsWith(value)){const r=this.db.one<Route>('SELECT '+columns+' FROM object_routes WHERE kind=? AND id=?',kind,actor.resource_id);if(r)add([r]);}
         if(kind==='session'&&actor.resource_id)add(this.db.all('SELECT '+columns+' FROM object_routes WHERE bound_intake_id=? AND kind=? AND id>=? AND id<? ORDER BY id LIMIT 2',actor.resource_id,kind,value,value+'\uffff'));
+        if(kind==='intake'&&actor.resource_id)add(this.db.all('SELECT '+columns+' FROM object_routes WHERE bound_intake_id=? AND kind=? AND id>=? AND id<? ORDER BY id LIMIT 2',actor.resource_id,kind,value,value+'\uffff'));
         const projects=actor.scopes.filter(v=>v.startsWith('project:')).map(v=>v.slice(8));if(projects.length>32)return error('project_scope_observation_limit',503);
         for(const project of projects)add(this.db.all('SELECT '+columns+' FROM object_routes WHERE resource_id=? AND kind=? AND id>=? AND id<? ORDER BY id LIMIT 2',project,kind,value,value+'\uffff'));
       }
     }
     if(rows.length>1)return error('ambiguous_prefix',409);if(rows.length)return json({route:{kind,...rows[0]}});
+    // A parent continuation resolves a child by prefix even before its route carries the parent pointer.
+    if(!admin&&kind==='intake'&&hasScope(actor,'intake:read')&&actor.resource_id){
+      const candidates=this.db.all<Route>('SELECT '+columns+' FROM object_routes WHERE kind=? AND id>=? AND id<? ORDER BY id LIMIT 2',kind,value,value+'\uffff');
+      const matched:Route[]=[];
+      for(const candidate of candidates)if(await isParentContinuation(candidate))matched.push(candidate);
+      if(matched.length>1)return error('ambiguous_prefix',409);
+      if(matched.length===1)return json({route:{kind,...matched[0]}});
+    }
     // Fail loudly: a prefix that names a real but invisible intake or session is a scope refusal, not a miss.
     // Message and schedule ids stay a plain miss so prefix probing cannot enumerate them.
     if(!admin&&(kind==='intake'||kind==='session')&&this.db.one('SELECT id FROM object_routes WHERE kind=? AND id>=? AND id<? LIMIT 1',kind,value,value+'\uffff'))return denied(value);

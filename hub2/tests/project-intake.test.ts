@@ -83,6 +83,66 @@ test('a parent intake in another project is read from its owner project; a truly
  }finally{Math.random=random;}
 });
 
+test('cross-project child without parent constraints starts cleanly and registers the parent pointer (t3271u)',async()=>{
+ const other=fixture({modelCandidates:scopedModels});
+ const parentResponse=await other.call('/api/intakes?project=org/b','POST',{key:'other-parent-plain',title:'Parent elsewhere',text:'Lives in org/b',acceptance_criteria:['Result']});
+ assert.equal(parentResponse.status,201);const parent=(await body(parentResponse)).intake;
+ const f=fixture({modelCandidates:scopedModels,routeOwners:{[parent.id]:'org/b'},projectFetch:async request=>other.project.fetch(request)});
+ const random=Math.random;Math.random=()=>0;
+ try{
+  const child=await intake(f,'cross-project-plain-child');
+  f.sql.prepare('UPDATE intakes SET parent_intake_id=? WHERE id=?').run(parent.id,child.id);
+  const started=await f.call('/api/intakes/'+child.id+'/start','POST',{key:'cross-plain-start',workspace:'/owned/scope'});
+  assert.equal(started.status,201,JSON.stringify(await started.clone().json()));
+  const saga=f.sql.prepare('SELECT * FROM dispatch_sagas WHERE intake_id=?').get(child.id) as any;
+  assert.deepEqual(JSON.parse(saga.routing_json).model_constraint_sources??[],[]);
+  const regs=f.routes.filter(r=>(r as any).kind==='intake'&&(r as any).id===child.id) as any[];
+  assert.ok(regs.length>=1,'intake route registered');
+  assert.equal(regs.at(-1).bound_intake_id,parent.id,'parent pointer stored for continuation lookup');
+ }finally{Math.random=random;}
+});
+
+test('continuation worker bound to parent resolves child intake routes via fast path and live fallback (t4013u)',async()=>{
+ const database=new DatabaseSync(':memory:');
+ const state:any={storage:{async setAlarm(){},async deleteAlarm(){},sql:{exec(q:string,...a:any[]){const s=database.prepare(q);const rows=s.columns().length?s.all(...a):(s.run(...a),[]);return{toArray:()=>rows};}},transactionSync(fn:()=>unknown){database.exec('BEGIN');try{const v=fn();database.exec('COMMIT');return v;}catch(e){database.exec('ROLLBACK');throw e;}}},blockConcurrencyWhile:(fn:()=>unknown)=>Promise.resolve(fn())};
+ const parentId='11111111-1111-4111-8111-111111111111';
+ const childFast='22222222-2222-4222-8222-222222222222';
+ const childFallback='33333333-3333-4333-8333-333333333333';
+ const childOwner='org/b';
+ const liveParents=new Map<string,string>([[childFallback,parentId]]);
+ const projectFetch=async(request:Request)=>{
+  const path=new URL(request.url).pathname;
+  const m=path.match(/^\/_internal\/model-constraint-ancestor\/([^/]+)$/);
+  if(m){
+   const id=decodeURIComponent(m[1]);
+   const live=liveParents.get(id);
+   if(id===childFast)return Response.json({id,parent_intake_id:parentId,source_json:'{}'});
+   if(live!==undefined)return Response.json({id,parent_intake_id:live,source_json:'{}'});
+   return Response.json({error:'intake_not_found'},{status:404});
+  }
+  return Response.json({ok:true});
+ };
+ let control:ControlDO;
+ const stub={idFromName:(id:string)=>id,get:()=>({fetch:async()=>Response.json({ok:true})})};
+ const env:any={CONTROL:{idFromName:(id:string)=>id,get:()=>({fetch:(i:string|Request,init?:RequestInit)=>control.fetch(i instanceof Request?i:new Request(i,init))})},
+  PROJECTS:{idFromName:(id:string)=>id,get:()=>({fetch:projectFetch})},MACHINES:stub,ACCOUNTS:stub,MAILBOXES:stub};
+ control=new ControlDO(state,env);
+ const call=(p:string,m='GET',b?:unknown,a:unknown=admin)=>control.fetch(new Request('https://control.test'+p,{method:m,headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(a)},...(b===undefined?{}:{body:JSON.stringify(b)})}));
+ const continuation={id:'session:99999999-9999-4999-8999-999999999999',kind:'agent',resource_id:parentId,scopes:['intake:read']};
+ const stranger={id:'session:88888888-8888-4888-8888-888888888888',kind:'agent',resource_id:'00000000-0000-4000-8000-000000000000',scopes:['intake:read']};
+ assert.equal((await call('/_routes/register','POST',{kind:'intake',id:childFast,owner:childOwner,resource_id:childOwner,participants:[],bound_intake_id:parentId})).status,200);
+ assert.equal((await call('/_routes/register','POST',{kind:'intake',id:childFallback,owner:childOwner,resource_id:childOwner,participants:[]})).status,200);
+ const fast=await call('/api/routes/intake/'+childFast,'GET',undefined,continuation);
+ assert.equal(fast.status,200,'fast path via stored parent pointer');
+ assert.equal(((await fast.json()) as any).route.id,childFast);
+ const fallback=await call('/api/routes/intake/'+childFallback,'GET',undefined,continuation);
+ assert.equal(fallback.status,200,'live fallback when the stored pointer is absent');
+ assert.equal(((await fallback.json()) as any).route.id,childFallback);
+ assert.equal((await call('/api/routes/intake/'+childFast,'GET',undefined,stranger)).status,403);
+ assert.equal((await call('/api/routes/intake/'+childFallback,'GET',undefined,stranger)).status,403);
+ database.close();
+});
+
 test('only operators may change constraints; start bodies and worker metadata cannot override ancestry',async()=>{
  const f=fixture({modelCandidates:scopedModels}),own=await intake(f,'constraint-authority');
  const writer={id:'human:writer',kind:'operator',scopes:['intake:read','intake:write','session:start','project:org/a']};

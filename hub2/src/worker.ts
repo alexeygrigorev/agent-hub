@@ -258,6 +258,7 @@ const router = {
         // Control routes cover only a worker's own intake; its parent intake is resolved and authorized
         // by the worker's own project object, so a denied route here is not yet final for a session.
         let routeDenied: Response | undefined;
+        let childBound: string | null | undefined;
         if (!requested && intakeId) {
           const response = await control.fetch(
             await forwardRequest(
@@ -270,9 +271,10 @@ const router = {
           if (!response.ok) routeDenied = response;
           else {
             const { route } = (await response.json()) as {
-              route: { id: string; owner: string };
+              route: { id: string; owner: string; bound_intake_id?: string | null };
             };
             requested = route.owner;
+            childBound = route.bound_intake_id ?? null;
             url.pathname = url.pathname.replace('/' + intakeId, '/' + route.id);
           }
         }
@@ -282,6 +284,32 @@ const router = {
           const {route} = await response.json() as {route:{owner:string}};
           const crossProjectOrchestrator = !!requested && requested !== route.owner
             && hasScope(actor, 'session:list') && hasScope(actor, 'repos:write');
+          // A continuation worker session bound to the parent intake reads its own child intakes
+          // cross-project, mirroring ProjectDO.canReadIntake/canStartIntake. Fast path: the child
+          // route already carries the parent pointer; fallback: live parent from the child project.
+          let crossProjectChild = false;
+          if (!crossProjectOrchestrator && !!requested && requested !== route.owner && !!actor.resource_id) {
+            if (!!childBound && childBound === actor.resource_id) crossProjectChild = true;
+            else if (intakeId && hasScope(actor, 'intake:read')) {
+              try {
+                const childId = decodeURIComponent(intakeId);
+                const parentRes = await env.PROJECTS.get(env.PROJECTS.idFromName(requested))
+                  .fetch(new Request('https://project.internal/_internal/model-constraint-ancestor/' + encodeURIComponent(childId)));
+                if (parentRes.ok) {
+                  const prow = await parentRes.json() as {id?: string; parent_intake_id?: string | null};
+                  if (!!prow && prow.id === childId && prow.parent_intake_id === actor.resource_id) crossProjectChild = true;
+                }
+              } catch { /* fail closed: keep crossProjectChild false */ }
+            }
+          }
+          if (crossProjectChild && !!requested) {
+            const internalPath = url.pathname.replace('/api/intake/tasks', '/api/intakes');
+            const relation = await relationForward(request, env, control, actor, internalPath);
+            if (relation instanceof Response) return relation;
+            url.searchParams.set('project', requested);
+            return env.PROJECTS.get(env.PROJECTS.idFromName(requested)).fetch(await forwardRequest(request,
+              'https://project.internal' + internalPath + url.search, actor, undefined, undefined, undefined, relation));
+          }
           if (!crossProjectOrchestrator) {
             if (requested && requested !== route.owner)
               return json({ error: 'project_forbidden', missing_scope: `project:${requested}`, detail: `session is scoped to project ${route.owner}; missing scope project:${requested} or operator:admin` }, 403);

@@ -1250,6 +1250,10 @@ export class ProjectDO {
       this.db.run('INSERT INTO idempotency(scope,request_key,request_digest,response_json,created_at,expires_at) VALUES(?,?,?,?,?,?)',scope,key,digest,JSON.stringify({id:row.id}),at,at+180*86400000);
       return json({intake:this.viewIntake({...row,...next,updated_at:at} as IntakeRow)});
     });
+    if(result.status<300&&body.parent_intake_id!==undefined){
+      const updated=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',intakeId);
+      if(updated)await this.registerIntakeRoute(updated);
+    }
     if(result.status<300&&typeof body.status==='string'&&['accepted','archived'].includes(body.status))await this.resolveIntakeAttention(intakeId,'intake_closed');
     return result;
   }
@@ -1367,7 +1371,7 @@ export class ProjectDO {
         &&typeof (previousRoute.picker as JsonRecord).policy_id==='string'
         &&!excludedPolicyIds.includes(String((previousRoute.picker as JsonRecord).policy_id)))return error('verification_model_not_independent',409);
     }
-    if (intake.route_registered !== 1 && !await this.registerIntakeRoute(intake)) {
+    if ((intake.route_registered !== 1 || !!intake.parent_intake_id) && !await this.registerIntakeRoute(intake)) {
       await this.scheduleNext();
       return error('route_registration_pending', 503);
     }
@@ -3156,7 +3160,7 @@ export class ProjectDO {
   private async registerIntakeRoute(intake:IntakeRow):Promise<boolean>{
     try{
       const participants=[intake.owner_actor_id,intake.assigned_actor_id].filter((v):v is string=>!!v);
-      const registered=await this.registerControlRoute('intake',intake.id,intake.project,intake.project,participants);
+      const registered=await this.registerControlRoute('intake',intake.id,intake.project,intake.project,participants,intake.parent_intake_id??undefined);
       if(!registered){
         this.db.run('UPDATE intakes SET route_next_action_at=? WHERE route_registered=0 AND route_next_action_at<=?',Date.now()+30000,Date.now());
         return false;
