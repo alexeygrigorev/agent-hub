@@ -98,7 +98,8 @@ function pickerFailureReason(stage: PickerStage, caught: unknown): EvidenceInval
       if (stage !== 'decision' && caught.code === 'no_connected_host')
         return stage === 'snapshot' ? 'picker_snapshot_no_host' : 'picker_pool_no_host';
       if (stage !== 'decision' && (caught.code === 'model_policy_unavailable' || caught.code === 'model_policy_unconfigured' || caught.code === 'engine_auth_expired'
-        || caught.code === 'model_quota_exhausted' || caught.code === 'engine_not_advertised' || caught.code === 'engine_unhealthy'))
+        || caught.code === 'model_quota_exhausted' || caught.code === 'engine_not_advertised' || caught.code === 'engine_unhealthy'
+        || caught.code === 'interactive_launch_unproven'))
         return stage === 'snapshot' ? 'picker_snapshot_policy_unavailable' : 'picker_pool_policy_unavailable';
     }
   } catch { /* Diagnostics cannot change or expose an unknown exception. */ }
@@ -113,6 +114,7 @@ export function pickerExclusionsNeedAlert(excluded: PickDiagnostics['excluded'])
 const HOST_REPICK_ERRORS = new Set([
   'no_connected_host', 'engine_not_advertised', 'engine_unhealthy', 'engine_auth_expired', 'model_policy_unavailable',
   'repository_workspace_unavailable', 'repository_checkout_missing', 'workspace_host_os_mismatch', 'goal_capability_unavailable', 'orchestrate_capability_unavailable',
+  'interactive_launch_unproven',
 ]);
 
 export async function pickModelRouteDetailed(env: Hub2Env, input: PickInput, random = Math.random): Promise<ModelPick> {

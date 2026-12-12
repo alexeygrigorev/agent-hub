@@ -192,6 +192,8 @@ const HOST_FAILURE_DETAILS:Readonly<Record<string,string>> = {
 };
 type EngineHealthEntry={reason:string;detail?:string;session_id:string;failed_at:number;gated?:boolean;until?:number;engine?:string;mode?:'interactive'|'headless';count?:number};
 const LAUNCH_QUARANTINE_BASE_MS=15*60_000,LAUNCH_QUARANTINE_MAX_MS=4*60*60_000;
+// No native pane at all: the host has not shown it can launch this kind of session.
+const INTERACTIVE_NO_NATIVE_REASONS=new Set(['launch_timeout_no_native','launch_failed']);
 const HOST_EVENT_REASONS=new Set([...Object.keys(HOST_FAILURE_DETAILS),HOST_LAUNCH_QUEUED_REASON,"host_launch_refused","native_process_absent","launch_timeout_no_native","stop_confirmed","native_exit","stop_unconfirmed","host_inventory_lost","host_operation_failed","native_mail_outcome_uncertain","connected","dead","idle","host_no_response","host_inventory_stale","native_inventory_absent","legacy_launch_unobserved","machine_not_enrolled"]);
 function closedHostReason(value:unknown):string {
   return typeof value==='string' && HOST_EVENT_REASONS.has(value) ? value : 'host_operation_failed';
@@ -828,10 +830,29 @@ export class MachineDO {
     const until=now+Math.min(LAUNCH_QUARANTINE_MAX_MS,LAUNCH_QUARANTINE_BASE_MS*2**(count-1));
     const cleanDetail=typeof detail==='string'&&detail.trim()?detail.trim().slice(0,300):undefined;
     const health=await this.engineHealth(now);
-    health[key]={engine,mode,reason,...(cleanDetail?{detail:cleanDetail}:{}),session_id:sessionId,failed_at:now,until,count};
+    // Intake 5d958e2d: an interactive launch that never produced a native pane
+    // gates that engine's interactive starts here until one reaches running
+    // (clearInteractiveLaunchGate); the picker never lapses into it silently.
+    const gated=interactive&&INTERACTIVE_NO_NATIVE_REASONS.has(reason);
+    health[key]={engine,mode,reason,...(cleanDetail?{detail:cleanDetail}:{}),session_id:sessionId,failed_at:now,until,count,...(gated?{gated:true}:{})};
     await this.ctx.storage.put('engine_health',health);
     const machine=this.db.one<MachineRow>('SELECT * FROM machines LIMIT 1');
-    console.error('[hub2] LAUNCH_QUARANTINED',JSON.stringify({machine_id:machine?.machine_id??null,engine,mode,reason,session_id:sessionId,until,count}));
+    console.error('[hub2] LAUNCH_QUARANTINED',JSON.stringify({machine_id:machine?.machine_id??null,engine,mode,reason,session_id:sessionId,until,count,gated}));
+  }
+
+  /** A real interactive pane of this engine reached running here: the host can
+   * launch interactive sessions again, so lift its no-native interactive gate. */
+  private async clearInteractiveLaunchGate(engine:string,now:number,sessionId:string):Promise<void>{
+    if(typeof this.ctx.storage.get!=='function'||typeof this.ctx.storage.put!=='function')return;
+    const key=`${engine}#interactive`;
+    const stored=await this.ctx.storage.get<Record<string,EngineHealthEntry>>('engine_health')??{};
+    const entry=stored[key];
+    if(!entry||entry.gated!==true||!(now>entry.failed_at))return;
+    const health=await this.engineHealth(now);
+    delete health[key];
+    await this.ctx.storage.put('engine_health',health);
+    const machine=this.db.one<MachineRow>('SELECT * FROM machines LIMIT 1');
+    console.info('[hub2] ENGINE_HEALTH_RESTORED',JSON.stringify({machine_id:machine?.machine_id??null,engine,mode:'interactive',session_id:sessionId,previous_reason:entry.reason,restored_by:'interactive_running'}));
   }
 
   private async routingView(passive=false):Promise<Response>{
@@ -1399,6 +1420,7 @@ export class MachineDO {
         {operation_id:row.dispatch_id,attempt_operation_id:row.operation_id,session_id:row.id,machine_id:row.machine_id,epoch:row.epoch,native_id:body.native_id,
           ...(binding?{workspace_binding:binding}:{})},now);
     });
+    if(launch?.interactive===true&&typeof launch.engine==='string')await this.clearInteractiveLaunchGate(launch.engine,now,row.id);
     await this.ensureDeadline(now+30_000);
     const forwarded=await this.flushOne(`started:${row.operation_id}`);
     await this.scheduleNext();
@@ -3399,12 +3421,19 @@ export class MachineDO {
 
   private hostStartDiagnostic(row:SessionRow,reason:string):JsonRecord|null{
     if(row.evidence_digest!==null)return null;
+    // Intake 5d958e2d: a no-native launch timeout names the host's own typed
+    // cause for that exact attempt (e.g. native_goal_delivery_unverified),
+    // not only launch_timeout_no_native.
+    if(reason==='launch_timeout_no_native'||reason==='host_no_response'){
+      const cause=this.uncertainLaunchCause(row);
+      return cause?{stage:'host_launch_uncertain',host_cause:cause.reason,detail:cause.detail?`${cause.reason}: ${cause.detail}`:cause.reason}:null;
+    }
     const evidence=this.parse(row.evidence_json);
     const diagnostic=isJsonRecord(evidence)?evidence[HOST_START_DIAGNOSTIC_KEY]:null;
     if(!isJsonRecord(diagnostic)||diagnostic.operation_id!==row.operation_id||diagnostic.attempt!==row.attempt||diagnostic.epoch!==row.epoch
-      ||diagnostic.reason!==reason||diagnostic.stage!=='host_launch')return null;
+      ||diagnostic.reason!==reason||(diagnostic.stage!=='host_launch'&&diagnostic.stage!=='host_launch_uncertain'))return null;
     const detail=diagnostic.detail === undefined ? undefined : hostDetail(reason,diagnostic.detail);
-    return {stage:'host_launch',...(detail?{detail}:{})};
+    return {stage:diagnostic.stage,...(detail?{detail}:{})};
   }
 
   /** Hibernation attachments retain selection across eviction; prune legacy duplicates before RPCs. */

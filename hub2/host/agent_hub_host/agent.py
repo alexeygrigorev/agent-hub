@@ -29,6 +29,8 @@ from .git_salvage import salvage_branch
 
 # Keep the live native-session census fresh for the global Hub session limit.
 LIVE_SESSION_HEARTBEAT_SECONDS = 30
+# A failure frame whose dispatch socket died waits this long for a reconnect.
+HOST_ERROR_RESEND_SECONDS = 15
 LAUNCH_BACKLOG_MAX = 512
 # A queued start is re-reported to the Hub this often; the Hub leases it for 90s
 # per report, so a live host never has its queued starts reaped as dead.
@@ -2366,7 +2368,38 @@ class Bridge:
                 '%s session=%s operation=%s stage=%s reason=%s detail=%s',
                 'LAUNCH REFUSED' if frame['stage'] == 'host_launch' else 'HOST EVENT FAILED',
                 target.get('session_id'), target.get('operation_id'), frame['stage'], reason, detail)
-            socket.send(canonical(frame))
+            self.send_host_error(socket, canonical(frame))
+
+    def send_host_error(self, socket, frame, wait_seconds=HOST_ERROR_RESEND_SECONDS):
+        """Deliver a typed failure frame even when its dispatch socket was replaced.
+
+        A launch runs for minutes; if the Hub connection dropped and reconnected
+        meanwhile, the offer's socket is dead. Intake 5d958e2d: DESKTOP-FP4OP26
+        lost native_goal_delivery_unverified this way (websocket_send_unavailable)
+        and the Hub could only report launch_timeout_no_native. Resend once on
+        the current socket, waiting briefly for a reconnect.
+        """
+        try:
+            socket.send(frame)
+            return
+        except RuntimeError as error:
+            if str(error) != 'websocket_send_unavailable':
+                raise
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            current = getattr(self, '_managed_socket', None)
+            if current is not None and current is not socket:
+                try:
+                    current.send(frame)
+                    logging.getLogger(__name__).warning('Host error frame resent on the reconnected socket')
+                    return
+                except RuntimeError as error:
+                    if str(error) != 'websocket_send_unavailable':
+                        raise
+                    socket = current
+            if time.monotonic() >= deadline:
+                raise RuntimeError('websocket_send_unavailable')
+            time.sleep(0.5)
 
     def run_engine_update(self, job):
         job_id = job.get("id")

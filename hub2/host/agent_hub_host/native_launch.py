@@ -535,6 +535,12 @@ def interactive_argv(provider, argv, prompt, *, model, effort=None, with_goal=Fa
             raise ValueError('interactive_adapter_shape_unverified')
         result.remove('exec')
         result.remove('--json')
+        if 'check_for_update_on_startup=false' not in result:
+            # Intake 5d958e2d: an outdated native-login Codex (DESKTOP-FP4OP26,
+            # 0.171.0 -> 0.175.0) opens an "Update available" modal before the
+            # composer; the /goal send landed in it and the launch failed. Exec
+            # never shows it, so only the interactive pane needs the override.
+            result += ['-c', 'check_for_update_on_startup=false']
         if effort is not None:
             mapped = 'xhigh' if effort == 'max' else effort
             if mapped not in {'low', 'medium', 'high', 'xhigh'}:

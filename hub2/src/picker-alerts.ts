@@ -46,7 +46,8 @@ const DEGRADED_STREAK = 3;
 // goal advertisement) is the caller's choice and never makes a pick degraded.
 const HEALTH_REASONS = new Set(['codex_reserve','assistant_reserve','quota_below_minimum','quota_exhausted',
   'central_credentials_unavailable','local_credentials_missing','credential_missing','credential_unknown',
-  'credential_expired','credential_refresh_failed','credential_unavailable','engine_unhealthy','engine_auth_expired']);
+  'credential_expired','credential_refresh_failed','credential_unavailable','engine_unhealthy','engine_auth_expired',
+  'interactive_launch_unproven']);
 // Credential problems need a human relogin; they alert even when the pool stays wide.
 const CREDENTIAL_REASONS = new Set(['credential_expired','credential_refresh_failed','credential_missing',
   'credential_unavailable','local_credentials_missing','central_credentials_unavailable','engine_auth_expired']);
@@ -157,7 +158,7 @@ const DIAGNOSTIC_REASONS = new Set(['codex_reserve','assistant_reserve','quota_b
   'engine_not_advertised','capability_not_advertised','central_host_not_approved',
   'central_credentials_unavailable','local_credentials_missing','credential_missing','credential_unknown',
   'credential_expired','credential_refresh_failed','credential_unavailable','credential_ready','deep_prefers_strong_model','deep_prefers_high_effort',
-  'engine_unhealthy','engine_auth_expired']);
+  'engine_unhealthy','engine_auth_expired','interactive_launch_unproven']);
 const MAX_DRAW_JSON = 65536;
 function storedObject(raw: unknown): Record<string, any> | null {
   if(typeof raw!=='string')return null;

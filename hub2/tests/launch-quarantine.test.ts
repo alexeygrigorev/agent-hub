@@ -50,3 +50,42 @@ test('a lapsed quarantine restores the engine (the next placement is the canary)
   assert.deepEqual(engines(result), ['claude-sonnet-medium'], 'nothing else left: narrowed with an advisory, not refused');
   assert(result.diagnostics.advisories?.some(row => row.reason === 'engine_unhealthy'));
 });
+
+// Intake 5d958e2d: DESKTOP-FP4OP26 claimed an interactive codex /goal start (114ced21) and never
+// produced a native pane. Until an interactive start there reaches running, the picker must not
+// place interactive/--with-goal work on it, not even as a fallback; only an explicit --machine
+// start (the operator's canary) may still target it.
+function twoHosts(unhealthy: unknown[]) {
+  const held = snapshot([]);
+  held.accounts = new Map(['claude', 'codex'].map(id => [id, { account: { enabled: true }, credential_usable: true, hosts: ['h1', 'h2'],
+    fresh: true, quota: { remaining: 80, captured_at: Date.now(), valid_until: Date.now() + 900000 } }]));
+  held.machines = new Map([
+    ['h1', { connected: true, engines: ['claude', 'codex'], capabilities: ['headless', 'interactive', 'effort', 'goal:codex', 'goal:claude'], unhealthy_engines: unhealthy as any }],
+    ['h2', { connected: true, engines: ['claude', 'codex'], capabilities: ['headless', 'interactive', 'effort', 'goal:codex', 'goal:claude'], unhealthy_engines: [] }],
+  ]);
+  return held;
+}
+const gate = { engine: 'codex', mode: 'interactive', reason: 'launch_timeout_no_native', session_id: '114ced21', failed_at: Date.now() - 1, gated: true,
+  until: Date.now() - 1 };
+const hostsOf = (result: ReturnType<typeof buildRoutingPool>, policy: string) =>
+  [...new Set(result.options.filter(option => option.value.policy_id === policy).map(option => option.value.machine_id))].sort();
+
+test('a gated no-native interactive launch keeps interactive and --with-goal starts off that host even after its backoff lapses', () => {
+  const held = twoHosts([gate]);
+  for (const input of [{ interactive: true }, { interactive: true, with_goal: true }]) {
+    const result = buildRoutingPool(held, input as any);
+    assert.deepEqual(hostsOf(result, 'codex-sol-medium'), ['h2'], 'codex interactive goes to the host that can launch it');
+    assert.deepEqual(hostsOf(result, 'claude-sonnet-medium'), ['h1', 'h2'], 'other engines on that host are untouched');
+  }
+  assert.deepEqual(hostsOf(buildRoutingPool(held, { interactive: false }), 'codex-sol-medium'), ['h1', 'h2'], 'headless codex there still runs');
+});
+
+test('with no proven host left the interactive pick refuses loudly instead of silently placing on the gated host', () => {
+  const only = snapshot([gate]);
+  only.policy = { version: 1, candidates: [candidates[1]] };
+  only.machines.get('h1').capabilities.push('goal:codex');
+  assert.throws(() => buildRoutingPool(only, { interactive: true, with_goal: true } as any),
+    (error: any) => error?.code === 'interactive_launch_unproven' && JSON.parse(error.detail).machines.includes('h1'));
+  const pinned = buildRoutingPool(only, { interactive: true, with_goal: true, machine_id: 'h1' } as any);
+  assert.deepEqual(hostsOf(pinned, 'codex-sol-medium'), ['h1'], 'an explicit --machine start is the canary that can re-prove the host');
+});

@@ -601,6 +601,11 @@ test('an uncertain host launch refusal names its typed reason on the later launc
  assert.equal(receipt?.reason,'launch_timeout_no_native');assert.equal(receipt?.epoch,epoch);
  assert.equal(receipt?.failure_reason,'native_start_refused');
  assert.equal(receipt?.detail,'Launch preparation was refused. (reason=startup_containment_unconfirmed exit_code=1)');
+ // Intake 5d958e2d: the session itself (what `hub sessions start --wait` prints) names the host cause too.
+ const shown=await (await f.call('/api/sessions/'+sessionId,'GET',undefined,{'x-hub2-actor':JSON.stringify({id:'operator',kind:'operator',scopes:['operator:admin']})})).json() as any;
+ assert.equal(shown.session.attention.reason,'launch_timeout_no_native');
+ assert.equal(shown.session.attention.host_cause,'native_start_refused');
+ assert.equal(shown.session.attention.detail,'native_start_refused: Launch preparation was refused. (reason=startup_containment_unconfirmed exit_code=1)');
 });
 
 test('a launch timeout without a host diagnostic carries no invented cause',async()=>{
@@ -2654,4 +2659,28 @@ test('progress watchdog counts only silence the host observed, not time since it
  // Snapshot said 29 min silent; 80 s later (snapshot still fresh) is not 30 min of observed silence.
  const {result,stops}=await watchdogStop(29*60_000,false,false,80_000);
  assert.equal(result.stopped,false);assert.equal(result.reason,'recent_activity');assert.equal(stops.length,0);
+});
+
+test('intake 5d958e2d: an interactive no-native reap gates that engine interactive here until an interactive start reaches running',async()=>{
+ const f=fixture(),session='nn-interactive-114ced21',epoch=await startOffered(f,session,true);
+ const socket={readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:'c-nn'}),send:()=>{}};
+ f.sockets.push(socket);
+ const binding={version:1,requested_workspace:'relay',resolved_workspace:'/owned/enrolled/relay'};
+ await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'offer_ack',session_id:session,epoch,workspace_binding:binding}));
+ f.database.prepare('UPDATE sessions SET created_at=?,updated_at=? WHERE id=?').run(Date.now()-10*60_000,Date.now()-10*60_000,session);
+ assert.equal((await f.call('/_internal/reap','POST',{dry_run:false})).status,200);
+ assert.equal((f.database.prepare('SELECT state FROM sessions WHERE id=?').get(session) as any).state,'failed');
+ const gated=(await (await f.call('/_internal/routing')).json() as any).unhealthy_engines;
+ assert.deepEqual(gated?.map((row:any)=>[row.engine,row.mode,row.reason,row.session_id,row.gated]),
+  [['codex','interactive','launch_timeout_no_native',session,true]],'no time lapse: the host must re-prove interactive launch');
+ // A headless start reaching running there proves nothing about interactive panes.
+ const headless='nn-headless-ok',headlessEpoch=await startOffered(f,headless,false);
+ await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'offer_ack',session_id:headless,epoch:headlessEpoch,workspace_binding:binding}));
+ assert.equal((await f.call('/api/sessions/'+headless+'/started','POST',{operation_id:'op-'+headless,epoch:headlessEpoch,native_id:'11111111-2222-4333-8444-555555555591'})).status,201);
+ assert.equal((await (await f.call('/_internal/routing')).json() as any).unhealthy_engines?.length,1);
+ // An explicit --machine interactive canary reaching running lifts the gate.
+ const canary='nn-interactive-canary',canaryEpoch=await startOffered(f,canary,true);
+ await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'offer_ack',session_id:canary,epoch:canaryEpoch,workspace_binding:binding}));
+ assert.equal((await f.call('/api/sessions/'+canary+'/started','POST',{operation_id:'op-'+canary,epoch:canaryEpoch,native_id:'11111111-2222-4333-8444-555555555592'})).status,201);
+ assert.equal((await (await f.call('/_internal/routing')).json() as any).unhealthy_engines,undefined);
 });

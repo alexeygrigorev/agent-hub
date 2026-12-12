@@ -355,6 +355,24 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     return !denied;
   });
   if (!pool.length) throw new HttpError('model_policy_unavailable', 503);
+  // Intake 5d958e2d: a host whose interactive launch of an engine produced no
+  // native pane (launch_timeout_no_native / launch_failed) is gated for that
+  // engine's interactive starts until an interactive start there reaches
+  // running. Unlike a time-boxed quarantine this is not advisory: the picker
+  // never silently falls back to it. Only an explicit --machine start (the
+  // operator's canary) may still target it.
+  const interactiveUnproven = (id: string, engine: string) => mode === 'interactive' && input.machine_id !== id
+    && (machines.get(id)?.unhealthy_engines || []).some(entry =>
+      entry?.engine === engine && entry.mode === 'interactive' && entry.gated === true);
+  if (mode === 'interactive') {
+    const proven = pool.map(row => ({...row, hosts: row.hosts.filter(id => !interactiveUnproven(id, row.candidate.engine))}));
+    const gatedHosts = [...new Set(pool.flatMap(row => row.hosts.filter(id => interactiveUnproven(id, row.candidate.engine))))];
+    for (const [index, row] of pool.entries()) if (row.hosts.length > 0 && proven[index].hosts.length === 0)
+      dropped.push({policy_id:row.candidate.id,account_id:row.candidate.account_id,reason:'interactive_launch_unproven'});
+    pool = proven.filter((row, index) => !(pool[index].hosts.length > 0 && row.hosts.length === 0));
+    if (!pool.length) throw new HttpError('interactive_launch_unproven', 503, JSON.stringify({machines: gatedHosts,
+      detail: 'interactive launches on these hosts produced no native pane; start with --machine to re-prove one'}));
+  }
   // An engine that failed its auth/preflight check on a machine is unhealthy
   // there (intake 62ccfa1e): prefer another route. Recovery requires a healthy route.
   const isUnhealthyEntryActive = (entry: UnhealthyEngineEntry | undefined): boolean =>
