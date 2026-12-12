@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Validate the canonical Hub2 release contract; actionlint checks YAML semantics."""
+"""Validate Hub2 workflow policy; test_ci.py runs release integration tests."""
 from pathlib import Path
 import re
-import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,10 +36,6 @@ def validate_concurrency():
 
 def validate():
     validate_concurrency()
-    result = subprocess.run(["node", "--test", "test/release-contract.test.mjs"],
-                            cwd=ROOT, capture_output=True, text=True)
-    if result.returncode:
-        raise ValueError(result.stdout + result.stderr)
     for name in ("deploy.yml", "host-canary.yml", "rollback.yml"):
         content = (ROOT / ".github/workflows" / name).read_text()
         if "contents: read" not in content:

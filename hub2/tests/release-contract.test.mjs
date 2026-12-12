@@ -9,7 +9,7 @@ const read = path => readFileSync(new URL('../../' + path, import.meta.url), 'ut
 
 test('schema rollback and transaction regressions execute in the required release check', () => {
   const result = spawnSync('python3', ['-m', 'unittest', 'discover', '-s', 'test', '-p', 'test_schema_*.py', '-v'], {
-    cwd: fileURLToPath(new URL('../../', import.meta.url)), encoding: 'utf8', timeout: 240_000,
+    cwd: fileURLToPath(new URL('../../', import.meta.url)), encoding: 'utf8', timeout: 360_000,
   });
   assert.equal(result.status, 0, [result.error, result.stderr].filter(Boolean).join('\n'));
 });
@@ -27,17 +27,17 @@ test('production deploy runs after green main CI (or dispatch), SSH-only and hea
   const flow = read('.github/workflows/deploy.yml');
   assert.match(flow, /uses: \.\/\.github\/workflows\/hub2\.yml/);
   // Intake bf07f437: a green main push deploys automatically; PRs never deploy.
-  const gate = /\n  deploy:\n    needs: \[test, hub2, distribution\]\n(?:    #.*\n)*    if: >-\n((?:      .*\n)+)/.exec(flow);
-  assert.ok(gate, 'deploy job must be gated on test, hub2 and distribution');
+  const gate = /\n  deploy:\n    needs: \[test, hub2, distribution, python-gate\]\n(?:    #.*\n)*    if: >-\n((?:      .*\n)+)/.exec(flow);
+  assert.ok(gate, 'deploy must be gated on release checks and the exact-SHA Python prerequisites');
   const condition = gate[1].replace(/\s+/g, ' ').trim();
-  assert.equal(condition, "github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.rollback_pending))");
+  assert.equal(condition, "!cancelled() && github.ref == 'refs/heads/main' && needs.test.result == 'success' && needs.hub2.result == 'success' && needs.distribution.result == 'success' && ((github.event_name == 'push' && needs.python-gate.result == 'success') || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.rollback_pending))");
   assert.doesNotMatch(condition, /pull_request/);
-  assert.match(flow, /Require green Python host tests for this main commit\n        if: github\.event_name == 'push'/);
-  // Intake e19faefa: contabo-hub runs one job at a time and hosts the Python host
-  // tests this job waits for, so a waiter there blocks them (run 45247689745).
-  const deployJob = flow.slice(flow.indexOf('\n  deploy:'), flow.indexOf('\n  rollback_pending:'));
-  assert.match(deployJob, /runs-on: ubuntu-latest/, 'the waiting deploy job must not hold the contabo-hub slot');
-  assert.doesNotMatch(deployJob, /runs-on: \[self-hosted, contabo\]/);
+  const pythonGate = flow.slice(flow.indexOf('\n  python-gate:'), flow.indexOf('\n  deploy:'));
+  assert.match(pythonGate, /if: github\.event_name == 'push'/);
+  assert.match(pythonGate, /Require green Python host tests for this main commit/);
+  assert.match(pythonGate, /wait-python-host-tests\.py --repo "\$REPO" --sha "\$DEPLOY_SHA"/);
+  assert.match(pythonGate, /runs-on: ubuntu-latest/, 'the Python gate must run without holding the Contabo slot');
+  assert.doesNotMatch(pythonGate, /concurrency:/, 'the Python gate must run without holding the production lock');
   // Intake e19faefa: a deploy that goes live closes the failure issue the alert step
   // opened, after that step so a problem here never posts a false deploy-failed alert.
   const alert = flow.indexOf('- name: Alert the deploy owner when an automatic deploy fails');

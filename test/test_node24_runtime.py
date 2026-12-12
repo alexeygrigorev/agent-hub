@@ -808,13 +808,16 @@ class GuardContractTests(unittest.TestCase):
             self.assertIn('require_node24_runtime', source)
 
     def test_transaction_guard_runs_before_any_mutation(self):
+        apply_start = TRANSACTION_SOURCE.index('\napply_release() {')
         guard_idx = TRANSACTION_SOURCE.index(
-            'if [[ "${AGENT_HUB_DEPLOY_TEST_MODE:-0}" == 1 && -z "${AGENT_HUB_NODE24_TEST_SERVICE_NODE:-}" ]]; then')
+            'if [[ "${AGENT_HUB_DEPLOY_TEST_MODE:-0}" == 1 && -z "${AGENT_HUB_NODE24_TEST_SERVICE_NODE:-}" ]]; then', apply_start)
         for later in ('install -d -o root -g root -m 700 "$TRANSACTION_DIR"',
-                      'install_release_dependencies\n  if [[ "$cli_mode" == matched-cli ]]',
+                      'stage_candidate_slot "$candidate_port" "$deploy_sha"',
+                      'switch_slots "$previous_port" "$candidate_port"',
                       'git -C "$REPO" checkout --detach --force "$deploy_sha"',
+                      '    install_release_dependencies',
                       'install-hub2-node.sh" --release-mode'):
-            self.assertLess(guard_idx, TRANSACTION_SOURCE.index(later),
+            self.assertLess(guard_idx, TRANSACTION_SOURCE.index(later, apply_start),
                             f'runtime guard must precede: {later}')
 
     def test_transaction_guard_skips_in_test_mode_without_fixture(self):
@@ -1353,7 +1356,7 @@ class WorkflowIntegrationTests(unittest.TestCase):
     def test_single_deploy_lock_owner_spans_provisioning_and_application(self):
         # The transaction invocation carries the literal token and the
         # transaction derives the staged path from the validated deploy SHA.
-        self.assertIn('needs: [test, hub2, distribution]', self.DEPLOY,
+        self.assertIn('needs: [test, hub2, distribution, python-gate]', self.deploy_job(),
                       'the deploy gate must stay exactly on the release contract')
         self.assertNotIn('previous-release-compatibility]', self.DEPLOY)
         self.assertIn('provision_node24_runtime "$deploy_sha"', TRANSACTION_SOURCE)
@@ -1376,12 +1379,11 @@ class WorkflowIntegrationTests(unittest.TestCase):
         # The compatibility checkout must restore the candidate bytes before
         # any later stage transports provisioner or release artifacts.
         self.assertIn('git checkout --detach --force "$DEPLOY_SHA"', job)
-        # Rollout is gated on the proof: the compat steps run before the
-        # deploy step, ahead of even the Python host tests wait.
+        # The Python host tests wait outside the production lock. The
+        # compatibility proof still runs before the VM applies the candidate.
         rebuild_idx = job.index('- name: Rebuild and start the exact deployed previous release on Node24')
-        wait_idx = job.index('- name: Require green Python host tests for this main commit')
         deploy_step_idx = job.index('- name: Deploy validated revision through the fixed VM transaction script')
-        self.assertLess(rebuild_idx, wait_idx)
+        self.assertNotIn('- name: Require green Python host tests for this main commit', job)
         self.assertLess(rebuild_idx, deploy_step_idx)
         # Exactly one deploy-key install stays in the workflow (deploy job):
         # the release contract pins the private-key handling count.

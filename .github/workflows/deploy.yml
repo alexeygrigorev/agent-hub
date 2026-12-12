@@ -27,7 +27,7 @@ on:
         type: boolean
         default: false
       hub_only:
-        description: Deploy Hub2 service only without reloading Caddy
+        description: Legacy single-unit deploy before the first slot cutover
         type: boolean
         default: false
       oncall_recipient_public_key_b64:
@@ -56,6 +56,7 @@ jobs:
           bash -n deploy/vm/install-hub2-node.sh
           bash -n deploy/vm/provision-node24.sh
           test -s deploy/agent-hub-hub2.service
+          test -s deploy/agent-hub-hub2-slot.service
           test -s deploy/hub.caddy
           test -s deploy/vm/hub2-dns-update.sh
           test -s deploy/vm/agent-hub-dns-update.service
@@ -64,6 +65,7 @@ jobs:
           grep -Fq 'shared Caddyfile must import /etc/caddy/sites/*.caddy' deploy/vm/install-hub2-node.sh
           bash -n deploy/vm/deploy-release-transaction.sh deploy/vm/install-hub2-node.sh
           bash deploy/vm/test-deploy-guard.sh
+          bash deploy/vm/test-slot-switch.sh
           bash -n deploy/vm/test-hub-only-installer.sh
           bash deploy/vm/test-hub-only-installer.sh
           bash deploy/vm/test-hub-site-ownership.sh
@@ -101,21 +103,45 @@ jobs:
         with:
           version: '0.10.11'
       - run: npm ci
-      - run: npm test
+      - run: node --test deploy/vm/test-slot-listener.mjs
       - run: python3 scripts/ci/validate-workflow.py
+      # test_ci.py also runs the canonical release contract from npm test.
       - run: python3 scripts/ci/test_ci.py
       - run: npm run typecheck
       - run: python3 scripts/ci/test_root_distribution.py
       - run: npm run build
+  python-gate:
+    # Wait independently of production. A runner outage or a superseded SHA
+    # waiting for exact-SHA checks cannot reserve the production queue.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 242
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require green Python host tests for this main commit
+        # Preserve the fixed observation deadline through runner incidents.
+        # The outer minute is process-start/termination margin.
+        timeout-minutes: 241
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: python3 scripts/wait-python-host-tests.py --repo "$REPO" --sha "$DEPLOY_SHA"
   deploy:
-    needs: [test, hub2, distribution]
+    needs: [test, hub2, distribution, python-gate]
     # Intake bf07f437: a green push to main deploys automatically (release_mode
     # active, full Caddy), so a merged Hub host/server fix never sits
     # unpublished waiting for someone to dispatch. Pull requests never deploy;
     # workflow_dispatch stays the manual and bootstrap path.
     if: >-
-      github.ref == 'refs/heads/main'
-      && (github.event_name == 'push'
+      !cancelled() && github.ref == 'refs/heads/main'
+      && needs.test.result == 'success'
+      && needs.hub2.result == 'success'
+      && needs.distribution.result == 'success'
+      && ((github.event_name == 'push' && needs.python-gate.result == 'success')
           || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && !inputs.rollback_pending))
     permissions:
       contents: read
@@ -125,12 +151,8 @@ jobs:
       group: agent-hub-production
       cancel-in-progress: false
       queue: max
-    # Stay on GitHub-hosted runners so the exact-SHA wait cannot tie up a
-    # self-hosted runner needed by CI.
     runs-on: ubuntu-latest
-    # 4-hour Python wait + its 1-minute step margin + the existing 20-minute
-    # non-wait deploy budget.
-    timeout-minutes: 261
+    timeout-minutes: 20
     environment: production
     steps:
       - uses: actions/checkout@v4
@@ -221,16 +243,6 @@ jobs:
           npm run build
           # Return to the candidate so later stages transport its exact bytes.
           git checkout --detach --force "$DEPLOY_SHA"
-      - name: Require green Python host tests for this main commit
-        if: github.event_name == 'push' && steps.candidate.outputs.current == 'true'
-        # Preserve the fixed observation deadline through runner incidents.
-        # The outer minute is process-start/termination margin.
-        timeout-minutes: 241
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DEPLOY_SHA: ${{ github.sha }}
-          REPO: ${{ github.repository }}
-        run: python3 scripts/wait-python-host-tests.py --repo "$REPO" --sha "$DEPLOY_SHA"
       - name: Prepare and verify matched CLI release bundle
         if: steps.candidate.outputs.current == 'true' && (inputs.release_mode || 'active') == 'active'
         id: prepare_cli_bundle

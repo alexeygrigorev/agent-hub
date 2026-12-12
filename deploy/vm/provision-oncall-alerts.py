@@ -18,7 +18,18 @@ from urllib.request import Request, urlopen
 
 
 BOOTSTRAP_ENV = Path("/opt/agent-hub/.dev.vars")
-CONFIG_URL = "http://127.0.0.1:8787/api/oncall-alerts/config"
+ACTIVE_PORT = Path("/var/lib/agent-hub/deploy-slots/active-port")
+
+
+def config_url() -> str:
+    try:
+        port = ACTIVE_PORT.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        port = "8787"
+    if port not in {"8787", "8791", "8792"}:
+        raise RuntimeError("active Hub slot is invalid")
+    return f"http://127.0.0.1:{port}/api/oncall-alerts/config"
+
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32,256}\Z")
 ONCALL_TOKEN_RE = re.compile(r"[0-9a-f]{64}\Z")
 TOKEN_SIZE = 64  # Hub2 randomToken(32), lowercase hexadecimal.
@@ -39,7 +50,7 @@ def token_bundle(bootstrap: str, opener: Callable | None = None, rotate: bool = 
     opener = opener or urlopen
     body = b'{"rotate":true}' if rotate else b"{}"
     request = Request(
-        CONFIG_URL,
+        config_url(),
         data=body,
         headers={"Authorization": f"Bearer {bootstrap}", "Content-Type": "application/json"},
         method="POST",

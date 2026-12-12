@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 PROVISION_PATH = Path(__file__).with_name("provision-oncall-alerts.py")
 SPEC = importlib.util.spec_from_file_location("provision_oncall_alerts", PROVISION_PATH)
@@ -72,11 +72,19 @@ class ProvisionOncallAlertsTests(unittest.TestCase):
         bundle = provision.token_bundle(bootstrap, opener)
 
         request = opener.call_args.args[0]
-        self.assertEqual(request.full_url, provision.CONFIG_URL)
+        self.assertEqual(request.full_url, provision.config_url())
         self.assertEqual(request.get_method(), "POST")
         self.assertEqual(request.get_header("Authorization"), f"Bearer {bootstrap}")
         self.assertEqual(request.data, b"{}")
         self.assertEqual(json.loads(bundle), {"ingest_token": "1" * provision.TOKEN_SIZE, "poll_token": "2" * provision.TOKEN_SIZE})
+
+    def test_provisioning_follows_the_selected_slot(self):
+        with patch.object(provision, "ACTIVE_PORT") as marker:
+            marker.read_text.return_value = "8792\n"
+            self.assertEqual(provision.config_url(), "http://127.0.0.1:8792/api/oncall-alerts/config")
+            marker.read_text.return_value = "80"
+            with self.assertRaises(RuntimeError):
+                provision.config_url()
 
     def test_rotation_is_explicit(self):
         response = Mock(status=201)

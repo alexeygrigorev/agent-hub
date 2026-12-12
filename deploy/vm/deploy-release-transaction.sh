@@ -12,6 +12,9 @@ if [[ "${AGENT_HUB_DEPLOY_TEST_MODE:-0}" == 1 ]]; then
   CLI_RELEASE_ROOT="$REPO/.local/cli-releases"
   DB_DIR="${AGENT_HUB_TEST_DB_DIR:-$REPO/.local/hub2-db}"
   POLICY_URL="${AGENT_HUB_TEST_POLICY_URL:-http://127.0.0.1:8787}"
+  SLOT_ROOT="${AGENT_HUB_TEST_SLOT_ROOT:-}"
+  RUNTIME_ROOT="${AGENT_HUB_TEST_RUNTIME_ROOT:-}"
+  UNIT_ROOT="${AGENT_HUB_TEST_UNIT_ROOT:-}"
   POLICY_CREDENTIAL="${AGENT_HUB_TEST_POLICY_CREDENTIAL:-$REPO/.local/deploy-credentials/model-policy-admin.json}"
 else
   REPO=/opt/agent-hub
@@ -21,6 +24,9 @@ else
   CLI_RELEASE_ROOT=/var/lib/agent-hub/cli-releases
   DB_DIR=/var/lib/agent-hub/hub2-db
   POLICY_URL=http://127.0.0.1:8787
+  SLOT_ROOT=/var/lib/agent-hub/deploy-slots
+  RUNTIME_ROOT=/run/agent-hub-deploy
+  UNIT_ROOT=/etc/systemd/system
   POLICY_CREDENTIAL=/etc/agent-hub/deploy-credentials/model-policy-admin.json
 fi
 CADDY_BIN=caddy
@@ -30,8 +36,20 @@ CANDIDATE_CADDY=""
 SCHEMA_PREFLIGHT=""
 POLICY_TRANSACTION_TOKEN=""
 POLICY_SOURCE_SHA=""
+PROBE_DIR=""
+PROBE_PID=""
+
+cancel_public_probe() {
+  if [[ -n "$PROBE_PID" ]]; then
+    kill "$PROBE_PID" 2>/dev/null || true
+    wait "$PROBE_PID" 2>/dev/null || true
+    PROBE_PID=""
+  fi
+}
+
 
 cleanup_candidate() {
+  cancel_public_probe
   if [[ -n "$SCHEMA_PREFLIGHT" ]]; then
     rm -f -- "$SCHEMA_PREFLIGHT"
   fi
@@ -344,7 +362,7 @@ PY
     run_root env -u HUB2_TOKEN -u HUB_TOKEN -u HUB_CONFIG_FILE -u HUB2_CONFIG -u HUB2_SERVER \
       python3 -I -S - preflight --target-sha "$target_sha"
   else
-    tracked_service_exchange "$target_sha" "$script" "$script" exchange --target-sha "$target_sha" --post-health
+    tracked_service_exchange "$target_sha" "$script" "$script" exchange --target-sha "$target_sha" --post-health --port "${POLICY_URL##*:}"
   fi
 }
 
@@ -368,7 +386,7 @@ exchange_service_credential() {
 
 
 service_exchange_rollback_safe() {
-  local directory inspect
+  local directory inspect issuance_url="$POLICY_URL"
   # Older prepared transactions predate both tokens and credential exchange.
   if [[ -z "$POLICY_TRANSACTION_TOKEN" ]]; then return 0; fi
   directory="$(policy_directory)" || return 1
@@ -376,6 +394,12 @@ service_exchange_rollback_safe() {
   if ! run_root test -f "$directory/service-exchange-finished.json"; then
     printf 'ERROR: service exchange process outcome unconfirmed; retaining candidate and recovery state.\n' >&2
     return 1
+  fi
+  if run_root test -f "$TRANSACTION_DIR/candidate-port"; then
+    local candidate_port
+    candidate_port="$(read_root_file "$TRANSACTION_DIR/candidate-port")" || return 1
+    [[ "$candidate_port" == 8791 || "$candidate_port" == 8792 ]] || return 1
+    issuance_url="http://127.0.0.1:$candidate_port"
   fi
   inspect="$(cat <<'PY'
 import json, os, pathlib, re, sys
@@ -432,7 +456,7 @@ PY
   git -C "$REPO" show "$POLICY_SOURCE_SHA:scripts/prepare-model-policy-service-credential.py" | \
     run_root env -u HUB2_TOKEN -u HUB_TOKEN -u HUB_CONFIG_FILE -u HUB2_CONFIG -u HUB2_SERVER \
     python3 -I -S -c "$inspect" "$directory" "$POLICY_SOURCE_SHA" "$POLICY_TRANSACTION_TOKEN" \
-      "${AGENT_HUB_DEPLOY_TEST_MODE:-0}" "$(dirname "$POLICY_CREDENTIAL")" "$POLICY_URL"
+      "${AGENT_HUB_DEPLOY_TEST_MODE:-0}" "$(dirname "$POLICY_CREDENTIAL")" "$issuance_url"
 }
 
 policy_directory() {
@@ -468,6 +492,223 @@ apply_canonical_policy() {
 publisher_directory() {
   [[ "$1" =~ ^[0-9a-f]{32}$ ]] || return 1
   printf '%s/publisher-%s\n' "$TRANSACTION_DIR" "$1"
+}
+
+slot_unit() {
+  case "$1" in
+    8787) printf '%s\n' agent-hub-hub2.service ;;
+    8791|8792) printf 'agent-hub-hub2-slot-%s.service\n' "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+active_port() {
+  local port=8787
+  if [[ -n "$SLOT_ROOT" ]] && run_root test -f "$SLOT_ROOT/active-port"; then
+    port="$(read_root_file "$SLOT_ROOT/active-port")" || return 1
+  fi
+  slot_unit "$port" >/dev/null || return 1
+  printf '%s\n' "$port"
+}
+
+select_slot() {
+  local port="$1"
+  slot_unit "$port" >/dev/null || return 1
+  run_root install -d -o root -g root -m 755 "$SLOT_ROOT" || return 1
+  write_root_file "$SLOT_ROOT/.active-port" "$port" || return 1
+  run_root chmod 644 "$SLOT_ROOT/.active-port" || return 1
+  run_root mv -T -- "$SLOT_ROOT/.active-port" "$SLOT_ROOT/active-port" || return 1
+  run_root sync -f "$SLOT_ROOT" || return 1
+  POLICY_URL="http://127.0.0.1:$port"
+}
+
+ensure_legacy_boot_guard() {
+  local directory="$UNIT_ROOT/agent-hub-hub2.service.d"
+  run_root install -d -m 755 "$directory"
+  printf '[Service]\nExecCondition=/usr/bin/grep -qx 8787 %s/active-port\n' "$SLOT_ROOT" |
+    run_root tee "$directory/50-deploy-slot.conf" >/dev/null
+  run_root systemctl daemon-reload
+}
+
+wait_for_slot() {
+  local port="$1" goal="$2" attempt body started="$SECONDS" unit
+  unit="$(slot_unit "$port")" || return 1
+  for ((attempt=1; attempt<=45 && SECONDS-started<45; attempt++)); do
+    run_root systemctl is-active --quiet "$unit" || return 1
+    if [[ "$goal" == active ]]; then
+      if curl -fsS --max-time 2 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+        printf 'Hub slot %s is healthy.\n' "$port"
+        return 0
+      fi
+    elif body="$(curl -fsS --max-time 2 "http://127.0.0.1:$port/healthz" 2>/dev/null)" &&
+      [[ "$body" == "{\"state\":\"standby\",\"port\":$port}" ]]; then
+      printf 'Hub slot %s is ready for handoff.\n' "$port"
+      return 0
+    fi
+    sleep 1
+  done
+  printf 'ERROR: Hub slot %s did not become %s within 45 seconds.\n' "$port" "$goal" >&2
+  return 1
+}
+
+start_public_probe() {
+  PROBE_DIR="$(mktemp -d "$TMPDIR/hub-switch.XXXXXXXX")" || return 1
+  (
+    exec 9>&-
+    while :; do
+      status="$(curl -sS --max-time 25 --output /dev/null --write-out '%{http_code}'         -H 'Cache-Control: no-cache' "https://hub.dtcdev.click/health?deploy_probe=$(date +%s%N)" 2>/dev/null)" || status=000
+      printf '%s\n' "$status" >> "$PROBE_DIR/status"
+      [[ ! -f "$PROBE_DIR/finish" ]] || break
+      sleep 0.25
+    done
+  ) &
+  PROBE_PID=$!
+  local attempt
+  for ((attempt=1; attempt<=30; attempt++)); do
+    if [[ -s "$PROBE_DIR/status" ]]; then
+      [[ "$(head -n 1 "$PROBE_DIR/status")" == 200 ]]
+      return
+    fi
+    sleep 0.2
+  done
+  printf 'ERROR: public probe could not establish a healthy baseline.\n' >&2
+  return 1
+}
+
+finish_public_probe() {
+  local samples bad bad_gateway
+  touch "$PROBE_DIR/finish" || return 1
+  wait "$PROBE_PID" || return 1
+  PROBE_PID=""
+  samples="$(wc -l < "$PROBE_DIR/status")"
+  bad="$(awk '$0 != "200" { n++ } END { print n+0 }' "$PROBE_DIR/status")"
+  bad_gateway="$(awk '$0 == "502" { n++ } END { print n+0 }' "$PROBE_DIR/status")"
+  printf 'Public Hub switch probe: samples=%s HTTP_502=%s non_200=%s\n' "$samples" "$bad_gateway" "$bad"
+  [[ "$samples" -ge 2 && "$bad" == 0 ]]
+}
+
+load_slot_site() {
+  local site="$1" port="$2" fallback="$3" rendered upstream root_staged
+  slot_unit "$port" >/dev/null && slot_unit "$fallback" >/dev/null || return 1
+  rendered="$(mktemp "$TMPDIR/hub-slot-caddy.XXXXXXXX")" || return 1
+  upstream="127.0.0.1:$port 127.0.0.1:$fallback"
+  # A cold boot before ownership moves can use the enabled previous service.
+  # The inactive slot starts as standby only while its /run marker exists.
+  run_root cat "$site" | sed -E "s#reverse_proxy 127\.0\.0\.1:(8787|8791|8792)( 127\.0\.0\.1:(8787|8791|8792))? \{#reverse_proxy $upstream {#g" > "$rendered" || return 1
+  if ! grep -Fq 'lb_try_duration' "$rendered"; then
+    # The snapshot from the original single-unit deployment has no retry settings.
+    sed -i '/reverse_proxy 127\.0\.0\.1:/a\\	lb_try_duration 90s\n\tlb_try_interval 100ms\n\tlb_policy first\n\tfail_duration 1s' "$rendered" || return 1
+  fi
+  grep -Fq "reverse_proxy $upstream {" "$rendered" || return 1
+  run_root "$CADDY_BIN" validate --config "$rendered" --adapter caddyfile || return 1
+  root_staged="$(run_root mktemp "${CADDY_SITE}.pending.XXXXXXXX")" || return 1
+  if ! run_root install -o root -g root -m 644 "$rendered" "$root_staged" ||
+      ! run_root mv -T -- "$root_staged" "$CADDY_SITE"; then
+    run_root unlink "$root_staged" || true
+    return 1
+  fi
+  unlink "$rendered" || return 1
+  run_root sync -f "$(dirname "$CADDY_SITE")" || return 1
+  validate_shared_caddyfile || return 1
+  run_root systemctl reload caddy
+}
+
+start_standby_slot() {
+  local port="$1" unit="$2"
+  run_root install -d -o root -g root -m 755 "$RUNTIME_ROOT" || return 1
+  run_root touch "$RUNTIME_ROOT/slot-$port" || return 1
+  run_root systemctl start "$unit" || return 1
+  wait_for_slot "$port" standby
+}
+
+clear_standby_slot() {
+  local path="$RUNTIME_ROOT/slot-$1"
+  if run_root test -f "$path"; then run_root unlink "$path"; fi
+}
+
+switch_slots() {
+  local from="$1" to="$2" site="$3" from_unit to_unit
+  from_unit="$(slot_unit "$from")" || return 1
+  to_unit="$(slot_unit "$to")" || return 1
+  run_root systemctl enable "$to_unit" || return 1
+  load_slot_site "$site" "$to" "$from" || return 1
+  # Caddy's previous requests can drain while new arrivals wait at the next
+  # slot. Never let both Hub processes initialize or mutate the live databases.
+  run_root systemctl stop "$from_unit" || return 1
+  select_slot "$to" || return 1
+  clear_standby_slot "$from" && clear_standby_slot "$to" || return 1
+  if [[ "$to" == 8787 ]]; then run_root systemctl start "$to_unit" || return 1; fi
+  wait_for_slot "$to" active
+}
+
+stage_candidate_slot() {
+  local port="$1" sha="$2" token="$3" unit checkout old_file previous_checkout
+  shift 3
+  unit="$(slot_unit "$port")"
+  checkout="$REPO/.local/releases/$sha-$token"
+  old_file="$SLOT_ROOT/slot-$port.checkout"
+  run_root systemctl stop "$unit" 2>/dev/null || ! run_root test -f "$old_file" || return 1
+  if run_root test -f "$old_file"; then
+    previous_checkout="$(read_root_file "$old_file")" || return 1
+    [[ "${previous_checkout##*/}" =~ ^[0-9a-f]{40}-[0-9a-f]{32}$ &&
+       "$previous_checkout" == "$REPO/.local/releases/${previous_checkout##*/}" ]] || return 1
+    if [[ -d "$previous_checkout" ]]; then
+      python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$previous_checkout" || return 1
+    fi
+  fi
+  mkdir -p -m 750 "$REPO/.local/releases" || return 1
+  write_root_file "$old_file" "$checkout" || return 1
+  # The source-proof helpers require a real private .git directory and
+  # standalone objects. A linked worktree would give them a gitdir indirection.
+  (umask 022; git init --quiet "$checkout") || return 1
+  git -C "$checkout" fetch --quiet --no-tags --depth=1 "$REPO" "$sha" || return 1
+  git -C "$checkout" checkout --quiet --detach "$sha" || return 1
+  TMPDIR="$TMPDIR" npm --prefix "$checkout" ci --omit=dev || return 1
+  cp -p -- "$REPO/.dev.vars" "$checkout/.dev.vars" || return 1
+  (cd "$checkout" && run_root bash deploy/vm/install-hub2-node.sh --stage-slot "$port" "$@") || return 1
+  start_standby_slot "$port" "$unit"
+}
+
+rollback_slot_switch() {
+  local previous next current previous_unit next_unit
+  previous="$(read_root_file "$TRANSACTION_DIR/previous-port")" || return 1
+  next="$(read_root_file "$TRANSACTION_DIR/candidate-port")" || return 1
+  current="$(active_port)" || return 1
+  previous_unit="$(slot_unit "$previous")" || return 1
+  next_unit="$(slot_unit "$next")" || return 1
+  if [[ "$current" == "$next" ]]; then
+    if [[ "$previous" != 8787 ]]; then
+      start_standby_slot "$previous" "$previous_unit" || return 1
+    fi
+    # Rollback must still restore service if the candidate is already unhealthy.
+    cancel_public_probe
+    if start_public_probe; then :; else cancel_public_probe; fi
+    switch_slots "$next" "$previous" "$TRANSACTION_DIR/hub.caddy.previous" || return 1
+    if [[ -n "$PROBE_PID" ]]; then finish_public_probe || {
+      printf 'ERROR: rollback restored service but the public probe observed an interruption.\n' >&2
+      return 1
+    }; fi
+  elif [[ "$current" == "$previous" ]]; then
+    # Recovery after interruption before the active-port marker changed, including
+    # a crash after the old process stopped. Restore the selected service first.
+    if [[ "$previous" != 8787 ]] || ! run_root systemctl is-active --quiet "$previous_unit"; then
+      run_root systemctl start "$previous_unit" || return 1
+    fi
+    wait_for_slot "$previous" active || return 1
+    if run_root test -f "$TRANSACTION_DIR/edge-switch-started"; then
+      load_slot_site "$TRANSACTION_DIR/hub.caddy.previous" "$previous" "$next" || return 1
+    fi
+    if run_root test -f "$SLOT_ROOT/slot-$next.checkout"; then
+      run_root systemctl stop "$next_unit" 2>/dev/null || true
+    fi
+  else
+    printf 'ERROR: active slot does not belong to this transaction.\n' >&2
+    return 1
+  fi
+  clear_standby_slot "$next" || return 1
+  if run_root test -f "$SLOT_ROOT/slot-$next.checkout"; then
+    run_root systemctl disable "$next_unit" 2>/dev/null || ! run_root systemctl is-active --quiet "$next_unit"
+  fi
 }
 
 wait_for_hub_health() {
@@ -550,11 +791,12 @@ restore_previous_release() {
   run_root python3 "$TRANSACTION_DIR/schema-preflight.py" --repo "$REPO" \
     --previous "$previous_sha" --candidate "$previous_sha" --data-dir "$DB_DIR" --print-mode >/dev/null || return 1
 
-  if run_root test -f "$TRANSACTION_DIR/policy-apply-started"; then
+  if run_root test -f "$TRANSACTION_DIR/policy-apply-started"       && ! run_root test -f "$TRANSACTION_DIR/policy-rolled-back"; then
     policy_recovery rollback || {
       printf 'ERROR: policy rollback unconfirmed; retaining candidate code and protected recovery state.\n' >&2
       return 1
     }
+    write_root_file "$TRANSACTION_DIR/policy-rolled-back" yes || return 1
   fi
 
   if run_root test -f "$TRANSACTION_DIR/transaction-token"; then
@@ -574,8 +816,12 @@ restore_previous_release() {
   # guard) runs on the same provisioned Node24.
   printf 'Rollback runtime note: keeping the installed OS Node runtime; application rollback never restores or downgrades /usr/bin/node.\n'
   printf 'Rolling Hub2 back to %s\n' "$previous_sha"
-  git -C "$REPO" checkout --detach --force "$previous_sha" || return 1
-  install_release_dependencies || return 1
+  if run_root test -f "$TRANSACTION_DIR/candidate-port"; then
+    git -C "$REPO" checkout --detach "$previous_sha" || return 1
+  else
+    git -C "$REPO" checkout --detach --force "$previous_sha" || return 1
+    install_release_dependencies || return 1
+  fi
 
   caddy_mode=full
   if run_root test -f "$TRANSACTION_DIR/caddy-mode"; then
@@ -598,6 +844,13 @@ restore_previous_release() {
       ;;
     *) printf 'ERROR: rollback metadata for .dev.vars is invalid.\n' >&2; return 1 ;;
   esac
+
+  if run_root test -f "$TRANSACTION_DIR/candidate-port"; then
+    rollback_slot_switch || return 1
+    remove_transaction_state "${publication_token:-}" || return 1
+    printf 'Rollback completed: previous Hub slot and protected configuration restored.\n'
+    return 0
+  fi
 
   # Always suppress edge writes from old installers, which may own Caddyfile.
   run_root bash "$REPO/deploy/vm/install-hub2-node.sh" --hub-only || return 1
@@ -644,6 +897,7 @@ restore_previous_release() {
 apply_release() {
   local deploy_sha="$1" release_mode="$2" caddy_mode="$3" cli_mode="$4" provision_arg="${5:-}" qualified_previous_sha="${6:-}" previous_sha main_sha local_status publication_token schema_mode
   local -a asset_args=()
+  local previous_port="" candidate_port=""
   [[ "$deploy_sha" =~ ^[0-9a-f]{40}$ ]] || fail "deploy SHA must be a full lowercase Git commit SHA"
   [[ "$release_mode" == bootstrap || "$release_mode" == active ]] \
     || fail "release mode must be bootstrap or active"
@@ -672,6 +926,15 @@ apply_release() {
   fi
   run_root test ! -e "$TRANSACTION_DIR" \
     || fail "an earlier deploy transaction is still pending; resolve its rollback first"
+  if [[ -n "$SLOT_ROOT" ]]; then
+    if [[ "$caddy_mode" == full ]]; then
+      previous_port="$(active_port)"
+      if [[ "$previous_port" == 8791 ]]; then candidate_port=8792; else candidate_port=8791; fi
+      run_root test -f "$CADDY_SITE" || fail "staged deployment requires an existing Hub Caddy site"
+    elif run_root test -f "$SLOT_ROOT/active-port"; then
+      fail "the selected Hub slot requires a full deployment for the Caddy handoff"
+    fi
+  fi
   if [[ "$release_mode" == active ]]; then preflight_service_credential "$deploy_sha"; fi
   local_status="$(git -C "$REPO" status --porcelain --untracked-files=all)"
   [[ -z "$local_status" ]] \
@@ -745,6 +1008,10 @@ apply_release() {
   write_root_file "$TRANSACTION_DIR/previous.sha" "$previous_sha"
   write_root_file "$TRANSACTION_DIR/target.sha" "$deploy_sha"
   write_root_file "$TRANSACTION_DIR/caddy-mode" "$caddy_mode"
+  if [[ -n "$candidate_port" ]]; then
+    write_root_file "$TRANSACTION_DIR/previous-port" "$previous_port"
+    write_root_file "$TRANSACTION_DIR/candidate-port" "$candidate_port"
+  fi
   if [[ "$release_mode" == active ]]; then write_root_file "$TRANSACTION_DIR/policy-required" yes; fi
   if [[ -f "$REPO/.dev.vars" ]]; then
     run_root cp -p -- "$REPO/.dev.vars" "$TRANSACTION_DIR/dev.vars.previous"
@@ -790,16 +1057,41 @@ apply_release() {
   write_root_file "$TRANSACTION_DIR/prepared" yes
   if [[ "$cli_mode" == matched-cli ]]; then run_root sync -f "$TRANSACTION_DIR"; fi
 
-  git -C "$REPO" checkout --detach --force "$deploy_sha"
-  install_release_dependencies
   if [[ "$cli_mode" == matched-cli ]]; then asset_args+=(--keep-cli-assets); fi
-  if [[ "$caddy_mode" == full ]]; then
-    run_root bash "$REPO/deploy/vm/install-hub2-node.sh" --release-mode "$release_mode" --schema-migrations "$schema_mode" "${asset_args[@]}"
+  if [[ -n "$candidate_port" ]]; then
+    if ! run_root test -f "$SLOT_ROOT/active-port"; then
+      select_slot "$previous_port"
+      ensure_legacy_boot_guard
+    fi
+    stage_candidate_slot "$candidate_port" "$deploy_sha" "$publication_token" \
+      --release-mode "$release_mode" --schema-migrations "$schema_mode" "${asset_args[@]}"
+    git -C "$REPO" fetch --quiet --no-tags origin refs/heads/main
+    main_sha="$(git -C "$REPO" rev-parse --verify FETCH_HEAD)"
+    if [[ "$main_sha" != "$deploy_sha" ]]; then
+      printf 'Skipping superseded candidate %s (main is %s).\n' "$deploy_sha" "$main_sha"
+      trap - ERR
+      restore_previous_release || return 1
+      return 78
+    fi
+    start_public_probe
+    write_root_file "$TRANSACTION_DIR/edge-switch-started" yes
+    run_root sync -f "$TRANSACTION_DIR"
+    switch_slots "$previous_port" "$candidate_port" "$CANDIDATE_CADDY"
+    finish_public_probe
+    git -C "$REPO" checkout --detach "$deploy_sha"
+    run_root install -o alexey -g alexey -m 600 \
+      "$REPO/.local/releases/$deploy_sha-$publication_token/.dev.vars" "$REPO/.dev.vars"
   else
-    run_root bash "$REPO/deploy/vm/install-hub2-node.sh" --release-mode "$release_mode" --hub-only --schema-migrations "$schema_mode" "${asset_args[@]}"
+    git -C "$REPO" checkout --detach --force "$deploy_sha"
+    install_release_dependencies
+    if [[ "$caddy_mode" == full ]]; then
+      run_root bash "$REPO/deploy/vm/install-hub2-node.sh" --release-mode "$release_mode" --schema-migrations "$schema_mode" "${asset_args[@]}"
+    else
+      run_root bash "$REPO/deploy/vm/install-hub2-node.sh" --release-mode "$release_mode" --hub-only --schema-migrations "$schema_mode" "${asset_args[@]}"
+    fi
+    run_root systemctl is-active --quiet agent-hub-hub2.service
+    wait_for_hub_health
   fi
-  run_root systemctl is-active --quiet agent-hub-hub2.service
-  wait_for_hub_health
   run_root python3 "$TRANSACTION_DIR/schema-preflight.py" --repo "$REPO" \
     --previous "$previous_sha" --candidate "$deploy_sha" --data-dir "$DB_DIR" --print-mode >/dev/null
   if [[ "$release_mode" == active ]]; then
@@ -822,8 +1114,10 @@ publish_cli_release() {
   run_root test -f "$TRANSACTION_DIR/cli-assets-required" || fail "the applied deploy did not request matched CLI assets"
   [[ "$(read_root_file "$TRANSACTION_DIR/target.sha")" == "$deploy_sha" && "$(git -C "$REPO" rev-parse HEAD)" == "$deploy_sha" ]] \
     || fail "publication commit must match the applied Hub2 deploy"
-  run_root systemctl is-active --quiet agent-hub-hub2.service
-  curl -fsS --max-time 3 http://127.0.0.1:8787/health | python3 -c '
+  local port
+  port="$(active_port)"
+  run_root systemctl is-active --quiet "$(slot_unit "$port")"
+  curl -fsS --max-time 3 "http://127.0.0.1:$port/health" | python3 -c '
 import json, sys
 health = json.load(sys.stdin)
 sys.exit(0 if health.get("ok") is True and health.get("service") == "hub2" else 1)
@@ -876,6 +1170,11 @@ commit_release() {
       commit --receipt "$TRANSACTION_DIR/cli-assets.json" --transaction-token "$publication_token" \
       || fail "the matched CLI assets were not published or are no longer active"
   fi
+  if run_root test -f "$TRANSACTION_DIR/previous-port"; then
+    local previous_unit
+    previous_unit="$(slot_unit "$(read_root_file "$TRANSACTION_DIR/previous-port")")"
+    run_root systemctl disable "$previous_unit" || fail "could not retire the previous Hub slot"
+  fi
   remove_transaction_state "$publication_token"
   printf 'Public smokes passed; deploy rollback state released for %s.\n' "$target_sha"
 }
@@ -891,6 +1190,10 @@ if [[ "$operation" =~ ^(apply|publish|rollback|commit)$ ]]; then
   if run_root test -f "$TRANSACTION_DIR/transaction-token"; then
     POLICY_TRANSACTION_TOKEN="$(read_root_file "$TRANSACTION_DIR/transaction-token")"
     POLICY_SOURCE_SHA="$(read_root_file "$TRANSACTION_DIR/target.sha")"
+  fi
+  if [[ -n "$SLOT_ROOT" ]]; then
+    serving_port="$(active_port)" || fail "invalid active Hub slot"
+    POLICY_URL="http://127.0.0.1:$serving_port"
   fi
   # Bash defers these traps while waiting for a synchronous child. In
   # particular, an SSH disconnect must not release the lock while sudo's

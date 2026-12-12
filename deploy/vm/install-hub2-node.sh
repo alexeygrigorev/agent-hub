@@ -12,6 +12,7 @@ RELEASE_MODE=""
 SCHEMA_MIGRATIONS=""
 HUB_ONLY=false
 KEEP_CLI_ASSETS=false
+STAGE_SLOT=""
 while (($#)); do
   case "$1" in
     --release-mode)
@@ -33,6 +34,12 @@ while (($#)); do
     --hub-only)
       HUB_ONLY=true
       shift
+      ;;
+    --stage-slot)
+      [[ "${2:-}" == 8791 || "${2:-}" == 8792 ]] || { echo "invalid Hub deploy slot" >&2; exit 2; }
+      STAGE_SLOT="$2"
+      HUB_ONLY=true
+      shift 2
       ;;
     --keep-cli-assets)
       KEEP_CLI_ASSETS=true
@@ -57,6 +64,19 @@ fi
 DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VM_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO=/opt/agent-hub
+UNIT=agent-hub-hub2.service
+if [[ -n "$STAGE_SLOT" ]]; then
+  REPO="$(dirname "$DEPLOY_DIR")"
+  [[ "$REPO" =~ ^/opt/agent-hub/\.local/releases/[0-9a-f]{40}-[0-9a-f]{32}$ ]] || {
+    echo 'invalid Hub deployment checkout' >&2
+    exit 2
+  }
+  UNIT="agent-hub-hub2-slot-$STAGE_SLOT.service"
+elif [[ "${AGENT_HUB_DEPLOY_TEST_MODE:-0}" != 1 && -f /var/lib/agent-hub/deploy-slots/active-port ]]; then
+  # The transaction must own the handoff once it has installed deployment slots.
+  echo 'use the CI deploy transaction to update the selected Hub slot' >&2
+  exit 2
+fi
 STATE=/var/lib/agent-hub
 DB_DIR=$STATE/hub2-db
 CREDENTIAL_MONITOR_EVIDENCE_ROOT=$STATE/credential-monitor-evidence
@@ -106,9 +126,14 @@ require_node24_runtime() {
 require_node24_runtime
 
 echo "== systemd units"
+if [[ -n "$STAGE_SLOT" ]]; then
+  sed -e "s|@RELEASE@|$REPO|g" -e "s|@PORT@|$STAGE_SLOT|g"     "$DEPLOY_DIR/agent-hub-hub2-slot.service" > "/etc/systemd/system/$UNIT"
+  chmod 644 "/etc/systemd/system/$UNIT"
+else
 install -m 644 "$DEPLOY_DIR/agent-hub-hub2.service" /etc/systemd/system/agent-hub-hub2.service
 systemctl disable --now agent-hub-worker.service agent-hub-cron.timer agent-hub-cron.service 2>/dev/null || true
 rm -f /etc/systemd/system/agent-hub-worker.service /etc/systemd/system/agent-hub-cron.service /etc/systemd/system/agent-hub-cron.timer
+fi
 
 if [[ "$HUB_ONLY" != true ]]; then
   echo "== Hub edge site (shared Caddyfile is owned by aws-infra)"
@@ -156,7 +181,7 @@ fi
 
 if [[ -n "$RELEASE_MODE" || -n "$SCHEMA_MIGRATIONS" ]]; then
   echo "== release configuration"
-  python3 - "$REPO/.dev.vars" "$RELEASE_MODE" "$SCHEMA_MIGRATIONS" "$REPO" "$CREDENTIAL_MONITOR_EVIDENCE_ROOT" <<'PY'
+  python3 - "$REPO/.dev.vars" "$RELEASE_MODE" "$SCHEMA_MIGRATIONS" "$REPO" "$CREDENTIAL_MONITOR_EVIDENCE_ROOT" "${UNIT:-agent-hub-hub2.service}" <<'PY'
 import ctypes
 import json
 import hashlib
@@ -493,7 +518,7 @@ def service_environment():
         return result.stdout.decode("utf-8")
     systemctl("daemon-reload")
     names = ("Environment", "EnvironmentFiles", "PassEnvironment", "UnsetEnvironment", "NeedDaemonReload")
-    raw = systemctl("show", "agent-hub-hub2.service", *("--property=" + name for name in names))
+    raw = systemctl("show", sys.argv[7] if len(sys.argv) >= 8 else "agent-hub-hub2.service", *("--property=" + name for name in names))
     props, file_rows = {}, []
     for line in raw.splitlines():
         key, separator, value = line.partition("=")
@@ -727,12 +752,17 @@ install -m 750 "$VM_DIR/hub2-dns-update.sh" /usr/local/sbin/hub2-dns-update.sh
 install -m 644 "$VM_DIR/agent-hub-dns-update.service" /etc/systemd/system/agent-hub-dns-update.service
 systemctl enable agent-hub-dns-update.service
 
+if [[ -n "$STAGE_SLOT" ]]; then
+  systemctl daemon-reload
+  exit 0
+fi
+
 echo "== services"
 systemctl daemon-reload
 systemctl enable agent-hub-hub2.service
 systemctl restart agent-hub-hub2.service
 if [[ "$HUB_ONLY" != true ]]; then
-  systemctl reload caddy 2>/dev/null || systemctl restart caddy
+  systemctl reload caddy
 fi
 
 # Best-effort diagnostic only: bounded exact-unit/current-invocation projection.

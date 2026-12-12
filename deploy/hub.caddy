@@ -1,6 +1,14 @@
 # Hub owns this site only. aws-infra owns the shared Caddyfile and its import.
 :80 {
 	reverse_proxy 127.0.0.1:8787 {
+		# During rollback, connection attempts may wait for the prior service.
+		lb_try_duration 90s
+		lb_try_interval 100ms
+		lb_policy first
+		fail_duration 1s
+		transport http {
+			keepalive off
+		}
 		header_up X-Forwarded-Host {http.request.header.X-Forwarded-Host}
 	}
 }

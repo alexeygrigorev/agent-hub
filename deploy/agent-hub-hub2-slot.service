@@ -1,0 +1,25 @@
+[Unit]
+Description=Agent Hub Hub2 deployment slot @PORT@
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=alexey
+Group=alexey
+UMask=0077
+WorkingDirectory=@RELEASE@
+Environment=NODE_ENV=production
+Environment=TMPDIR=/opt/agent-hub/.local/tmp
+ExecCondition=/bin/sh -c 'grep -qx @PORT@ /var/lib/agent-hub/deploy-slots/active-port || test -f /run/agent-hub-deploy/slot-@PORT@'
+ExecStart=/usr/bin/node --experimental-transform-types hub2/node/main.ts --host 127.0.0.1 --port @PORT@ --data-dir /var/lib/agent-hub/hub2-db --dev-vars @RELEASE@/.dev.vars --cli-release-root /var/lib/agent-hub/cli-releases --activation-file /var/lib/agent-hub/deploy-slots/active-port
+Restart=on-failure
+RestartSec=10
+KillMode=mixed
+TimeoutStopSec=45
+MemoryMax=1200M
+TasksMax=512
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

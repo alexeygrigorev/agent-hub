@@ -12,7 +12,8 @@
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mkdirSync, readFileSync, lstatSync, constants, writeSync } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { open, readFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { registerTypeScriptResolveHook, installCompatGlobals } from './compat.ts';
 
@@ -64,6 +65,10 @@ const dataDir = resolve(args['data-dir'] ?? '/var/lib/agent-hub/hub2-db');
 const devVars = args['dev-vars'] ?? join(here, '../../.dev.vars');
 const publicDir = resolve(args.public ?? join(here, '../public'));
 const cliReleaseRoot = args['cli-release-root'];
+const activationFile = args['activation-file'];
+if (activationFile !== undefined && (!isAbsolute(activationFile) || host !== '127.0.0.1' || ![8791, 8792].includes(port))) {
+  throw new Error('deployment standby requires an absolute activation file and a Hub loopback slot');
+}
 if (cliReleaseRoot !== undefined && !isAbsolute(cliReleaseRoot)) {
   throw new Error('--cli-release-root requires an absolute path');
 }
@@ -110,99 +115,119 @@ const [{ default: entry, ControlDO, ProjectDO, MachineDO, AccountDO, MailboxDO }
 
 const envVars = await loadEnvironment(devVars === 'none' ? undefined : devVars, args['dev-vars'] !== undefined);
 startupMarker('imports_env');
-const classes = { CONTROL: ControlDO, PROJECTS: ProjectDO, MACHINES: MachineDO, ACCOUNTS: AccountDO, MAILBOXES: MailboxDO };
-// Optional observer code/config may be missing or broken without stopping the
-// primary server. A late bootstrap is never attached after primary ingress may
-// have begun: that incarnation stays unavailable, not retroactively complete.
-type BootstrapReason = 'not_configured' | 'source_measurement_unavailable' | 'directory_collision'
-  | 'load_failed' | 'load_after_ingress_cutoff';
-function unavailableObserver(reason: BootstrapReason): import('../src/types.ts').CredentialMonitorEvidence {
-  return {begin: () => null, finish: async () => {}, invalidate: () => {},
-    snapshot: async (nonce: string) => ({kind: 'hub_alert_evidence_unavailable_v1', available: false,
-      reason: 'coverage_unknown', nonce, unavailable_phase: 'bootstrap', unavailable_reason: reason})};
-}
-const bootstrapReasons: Record<string, BootstrapReason> = {credential_monitor: 'not_configured',
-  picker_excluded: 'not_configured', picker_quota_stale: 'not_configured'};
-let alertEvidence: import('../src/types.ts').CredentialMonitorEvidence | undefined;
-let acceptingObserver = true;
-const observerLoad = (async () => {
-  if (!envVars.HUB2_ALERT_EVIDENCE_DIR) return undefined;
-  if (!loadedPrimarySources) { bootstrapReasons.credential_monitor = 'source_measurement_unavailable'; return undefined; }
-  bootstrapReasons.credential_monitor = 'load_failed';
-  const observerPath = join(here, 'alert-evidence.ts');
-  const loadedArtifacts = { ...loadedPrimarySources, [observerPath]: await optionalObserverHash(observerPath) };
-  const { AlertEvidence } = await import('./alert-evidence.ts');
-  const observer = await AlertEvidence.load(envVars.HUB2_ALERT_EVIDENCE_DIR, { loadedArtifacts });
-  if (!acceptingObserver) { void observer.close().catch(() => {}); return undefined; }
-  return observer;
-})();
-// Attach a timely credential load independently of optional diagnostics.
-void observerLoad.then(value => { if (acceptingObserver) alertEvidence = value; }).catch(() => {});
-const diagnosticEvidence: Partial<Record<import('../src/types.ts').PickerDiagnosticProducer,
-  import('../src/types.ts').CredentialMonitorEvidence>> = {};
-const diagnosticSettled: Record<string, boolean> = {};
-const diagnosticLoad = Promise.all(([
-  ['picker_excluded', envVars.HUB2_PICKER_EXCLUDED_EVIDENCE_DIR],
-  ['picker_quota_stale', envVars.HUB2_PICKER_QUOTA_STALE_EVIDENCE_DIR],
-] as const).map(async ([producer, directory]) => {
-  try {
-  if (!directory) return;
-  if (!loadedPrimarySources || !loadedDiagnosticSources) { bootstrapReasons[producer] = 'source_measurement_unavailable'; return; }
-  bootstrapReasons[producer] = 'load_failed';
-  let observer: (import('../src/types.ts').CredentialMonitorEvidence & {close(): Promise<void>}) | undefined;
-  try {
-    // Sharing a state directory between producers is a configuration error,
-    // never permission to double-count one enrollment as another authority.
-    if (directory === envVars.HUB2_ALERT_EVIDENCE_DIR
-        || directory === (producer === 'picker_excluded' ? envVars.HUB2_PICKER_QUOTA_STALE_EVIDENCE_DIR : envVars.HUB2_PICKER_EXCLUDED_EVIDENCE_DIR)) { bootstrapReasons[producer] = 'directory_collision'; return; }
+async function initializeRuntime(): Promise<import('./runtime.ts').Hub2Runtime> {
+  const classes = { CONTROL: ControlDO, PROJECTS: ProjectDO, MACHINES: MachineDO, ACCOUNTS: AccountDO, MAILBOXES: MailboxDO };
+  // Optional observer code/config may be missing or broken without stopping the
+  // primary server. A late bootstrap is never attached after primary ingress may
+  // have begun: that incarnation stays unavailable, not retroactively complete.
+  type BootstrapReason = 'not_configured' | 'source_measurement_unavailable' | 'directory_collision'
+    | 'load_failed' | 'load_after_ingress_cutoff';
+  function unavailableObserver(reason: BootstrapReason): import('../src/types.ts').CredentialMonitorEvidence {
+    return {begin: () => null, finish: async () => {}, invalidate: () => {},
+      snapshot: async (nonce: string) => ({kind: 'hub_alert_evidence_unavailable_v1', available: false,
+        reason: 'coverage_unknown', nonce, unavailable_phase: 'bootstrap', unavailable_reason: reason})};
+  }
+  const bootstrapReasons: Record<string, BootstrapReason> = {credential_monitor: 'not_configured',
+    picker_excluded: 'not_configured', picker_quota_stale: 'not_configured'};
+  let alertEvidence: import('../src/types.ts').CredentialMonitorEvidence | undefined;
+  let acceptingObserver = true;
+  const observerLoad = (async () => {
+    if (!envVars.HUB2_ALERT_EVIDENCE_DIR) return undefined;
+    if (!loadedPrimarySources) { bootstrapReasons.credential_monitor = 'source_measurement_unavailable'; return undefined; }
+    bootstrapReasons.credential_monitor = 'load_failed';
     const observerPath = join(here, 'alert-evidence.ts');
-    const loadedArtifacts = {...loadedPrimarySources, ...loadedDiagnosticSources,
-      [observerPath]: await optionalObserverHash(observerPath)};
-    const {AlertEvidence} = await import('./alert-evidence.ts');
-    observer = await AlertEvidence.load(directory, {producer, loadedArtifacts});
-    if (!acceptingObserver) { void observer.close().catch(() => {}); return; }
-    diagnosticEvidence[producer] = observer;
-  } catch { /* Optional diagnostics never alter credential/primary availability. */ }
-  } finally { diagnosticSettled[producer] = true; }
-}));
-let observerTimer: ReturnType<typeof setTimeout> | undefined;
-let credentialSettled = false;
-void observerLoad.finally(() => { credentialSettled = true; }).catch(() => {});
-try {
-  await Promise.race([Promise.all([observerLoad.catch(() => undefined), diagnosticLoad]), new Promise<undefined>(resolve => {
-    observerTimer = setTimeout(() => {
-      if (!credentialSettled) bootstrapReasons.credential_monitor = 'load_after_ingress_cutoff';
-      for (const producer of ['picker_excluded', 'picker_quota_stale']) {
-        if (!diagnosticSettled[producer] && !diagnosticEvidence[producer as import('../src/types.ts').PickerDiagnosticProducer]
-            && bootstrapReasons[producer] === 'load_failed') bootstrapReasons[producer] = 'load_after_ingress_cutoff';
-      }
-      resolve(undefined);
-    }, 250);
-  })]);
-} catch { /* No raw error/config/path reaches logs or primary responses. */ }
-finally { acceptingObserver = false; clearTimeout(observerTimer); }
-void observerLoad.then(value => { if (value !== alertEvidence) void value?.close().catch(() => {}); }).catch(() => {});
-const runtimeEnv = { ...envVars, ASSETS: assetFetcher(publicDir, cliReleaseRoot),
-  CREDENTIAL_MONITOR_EVIDENCE: alertEvidence ?? unavailableObserver(bootstrapReasons.credential_monitor),
-  PICKER_DIAGNOSTIC_EVIDENCE: Object.fromEntries((['picker_excluded', 'picker_quota_stale'] as const)
-    .map(producer => [producer, diagnosticEvidence[producer] ?? unavailableObserver(bootstrapReasons[producer])])) };
-// Do not serve /health before existing object migrations and recovery finish.
-// This runs before Hub2Runtime starts its alarm sweep.
-mkdirSync(dataDir, { recursive: true });
-const { probeSchemaReadiness } = await import('./schema-readiness.ts');
-startupMarker('schema_probe_begin');
-const startupObjects = await probeSchemaReadiness({ classes: classes as never, env: runtimeEnv, dataDir });
-startupMarker('schema_probe_end', startupObjects);
-startupMarker('runtime');
-const runtime = new Hub2Runtime({
-  classes: classes as never,
-  entry,
-  env: runtimeEnv,
-  dataDir,
-});
+    const loadedArtifacts = { ...loadedPrimarySources, [observerPath]: await optionalObserverHash(observerPath) };
+    const { AlertEvidence } = await import('./alert-evidence.ts');
+    const observer = await AlertEvidence.load(envVars.HUB2_ALERT_EVIDENCE_DIR, { loadedArtifacts });
+    if (!acceptingObserver) { void observer.close().catch(() => {}); return undefined; }
+    return observer;
+  })();
+  // Attach a timely credential load independently of optional diagnostics.
+  void observerLoad.then(value => { if (acceptingObserver) alertEvidence = value; }).catch(() => {});
+  const diagnosticEvidence: Partial<Record<import('../src/types.ts').PickerDiagnosticProducer,
+    import('../src/types.ts').CredentialMonitorEvidence>> = {};
+  const diagnosticSettled: Record<string, boolean> = {};
+  const diagnosticLoad = Promise.all(([
+    ['picker_excluded', envVars.HUB2_PICKER_EXCLUDED_EVIDENCE_DIR],
+    ['picker_quota_stale', envVars.HUB2_PICKER_QUOTA_STALE_EVIDENCE_DIR],
+  ] as const).map(async ([producer, directory]) => {
+    try {
+    if (!directory) return;
+    if (!loadedPrimarySources || !loadedDiagnosticSources) { bootstrapReasons[producer] = 'source_measurement_unavailable'; return; }
+    bootstrapReasons[producer] = 'load_failed';
+    let observer: (import('../src/types.ts').CredentialMonitorEvidence & {close(): Promise<void>}) | undefined;
+    try {
+      // Sharing a state directory between producers is a configuration error,
+      // never permission to double-count one enrollment as another authority.
+      if (directory === envVars.HUB2_ALERT_EVIDENCE_DIR
+          || directory === (producer === 'picker_excluded' ? envVars.HUB2_PICKER_QUOTA_STALE_EVIDENCE_DIR : envVars.HUB2_PICKER_EXCLUDED_EVIDENCE_DIR)) { bootstrapReasons[producer] = 'directory_collision'; return; }
+      const observerPath = join(here, 'alert-evidence.ts');
+      const loadedArtifacts = {...loadedPrimarySources, ...loadedDiagnosticSources,
+        [observerPath]: await optionalObserverHash(observerPath)};
+      const {AlertEvidence} = await import('./alert-evidence.ts');
+      observer = await AlertEvidence.load(directory, {producer, loadedArtifacts});
+      if (!acceptingObserver) { void observer.close().catch(() => {}); return; }
+      diagnosticEvidence[producer] = observer;
+    } catch { /* Optional diagnostics never alter credential/primary availability. */ }
+    } finally { diagnosticSettled[producer] = true; }
+  }));
+  let observerTimer: ReturnType<typeof setTimeout> | undefined;
+  let credentialSettled = false;
+  void observerLoad.finally(() => { credentialSettled = true; }).catch(() => {});
+  try {
+    await Promise.race([Promise.all([observerLoad.catch(() => undefined), diagnosticLoad]), new Promise<undefined>(resolve => {
+      observerTimer = setTimeout(() => {
+        if (!credentialSettled) bootstrapReasons.credential_monitor = 'load_after_ingress_cutoff';
+        for (const producer of ['picker_excluded', 'picker_quota_stale']) {
+          if (!diagnosticSettled[producer] && !diagnosticEvidence[producer as import('../src/types.ts').PickerDiagnosticProducer]
+              && bootstrapReasons[producer] === 'load_failed') bootstrapReasons[producer] = 'load_after_ingress_cutoff';
+        }
+        resolve(undefined);
+      }, 250);
+    })]);
+  } catch { /* No raw error/config/path reaches logs or primary responses. */ }
+  finally { acceptingObserver = false; clearTimeout(observerTimer); }
+  void observerLoad.then(value => { if (value !== alertEvidence) void value?.close().catch(() => {}); }).catch(() => {});
+  const runtimeEnv = { ...envVars, ASSETS: assetFetcher(publicDir, cliReleaseRoot),
+    CREDENTIAL_MONITOR_EVIDENCE: alertEvidence ?? unavailableObserver(bootstrapReasons.credential_monitor),
+    PICKER_DIAGNOSTIC_EVIDENCE: Object.fromEntries((['picker_excluded', 'picker_quota_stale'] as const)
+      .map(producer => [producer, diagnosticEvidence[producer] ?? unavailableObserver(bootstrapReasons[producer])])) };
+  // Do not serve /health before existing object migrations and recovery finish.
+  // This runs before Hub2Runtime starts its alarm sweep.
+  mkdirSync(dataDir, { recursive: true });
+  const { probeSchemaReadiness } = await import('./schema-readiness.ts');
+  startupMarker('schema_probe_begin');
+  const startupObjects = await probeSchemaReadiness({ classes: classes as never, env: runtimeEnv, dataDir });
+  startupMarker('schema_probe_end', startupObjects);
+  startupMarker('runtime');
+  return new Hub2Runtime({
+    classes: classes as never,
+    entry,
+    env: runtimeEnv,
+    dataDir,
+  });
+
+}
 
 const publicOrigin = envVars.AUTH_CALLBACK_URL ? new URL(envVars.AUTH_CALLBACK_URL).origin : undefined;
-const listening = await startServer(runtime, { host, port, publicOrigin });
+// Standby imports and binds before the edge switches. All normal traffic waits
+// at the listener until systemd has stopped the previous database owner. The
+// passive process opens neither SQLite nor the observer's evidence files.
+let activate: (() => void) | undefined;
+const runtime = activationFile === undefined
+  ? await initializeRuntime()
+  : new Promise<void>(resolve => { activate = resolve; }).then(initializeRuntime);
+const listening = await startServer(runtime, { host, port, publicOrigin, standby: activationFile !== undefined });
+if (activationFile !== undefined) {
+  void (async () => {
+    while ((await readFile(activationFile, 'utf8')).trim() !== String(port)) await delay(50);
+    activate?.();
+    await runtime;
+  })().catch(() => {
+    startupFailure();
+    process.exit(1);
+  });
+}
 startupMarker('listening');
 process.removeListener('uncaughtExceptionMonitor', startupFailure);
 console.log(

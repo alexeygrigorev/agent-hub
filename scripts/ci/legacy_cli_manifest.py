@@ -13,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 
 SCHEMA = 1
-SHARD_COUNT = 4
+SHARD_COUNT = 6
 CANONICAL_DIR = "legacy-cli-canonical"
 SHARD_DIR = "legacy-cli-shard-{}"
 CANONICAL_FILES = {"canonical-collected.json", "manifest.json"}

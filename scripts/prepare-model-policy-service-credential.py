@@ -339,7 +339,7 @@ def prepare(fd, target, *, exchange=False, post_health=False, request=http, now=
 
 def run(target, *, directory=None, base_url=BASE_URL, owner_uid=0,
         action='preflight', post_health=False, request=None, now=None):
-    """Core adapter for owned offline/composed tests; CLI exposes no overrides.
+    """Core adapter for owned offline/composed tests and fixed production slots.
 
     A supplied directory is a trusted test root, checked for symlink traversal,
     private mode and injected ownership. Production walks every fixed ancestor.
@@ -376,9 +376,11 @@ def main(argv=None):
     parser.add_argument('action', choices=('preflight', 'exchange'), nargs='?', default='preflight')
     parser.add_argument('--target-sha', required=True)
     parser.add_argument('--post-health', action='store_true', help='caller verified candidate HEAD and post-start health')
+    parser.add_argument('--port', type=int, choices=(8787, 8791, 8792), default=8787)
     args = parser.parse_args(argv)
     try:
-        result = run(args.target_sha, action=args.action, post_health=args.post_health)
+        result = run(args.target_sha, action=args.action, post_health=args.post_health,
+                     base_url=f"http://127.0.0.1:{args.port}")
         print(json.dumps(result, sort_keys=True))
         return 0
     except Exception as error:

@@ -151,10 +151,10 @@ def test_real_flow_collects_original_selection_and_proves_union(good):
     assert not any("test_quarantined" in i for i in canonical)
     for selector in m.EXPLICIT_NODES:
         assert [i for i in canonical if i.startswith(selector + "[")] == [selector + "[1]", selector + "[2]"]
-    shards = [load(evidence / m.SHARD_DIR.format(k) / "collected.json")["node_ids"] for k in range(4)]
+    shards = [load(evidence / m.SHARD_DIR.format(k) / "collected.json")["node_ids"] for k in range(m.SHARD_COUNT)]
     assert sorted(i for ids in shards for i in ids) == sorted(canonical)
     assert all(shards)
-    skipped = sum(load(evidence / m.SHARD_DIR.format(k) / "evidence.json")["junit"]["skipped"] for k in range(4))
+    skipped = sum(load(evidence / m.SHARD_DIR.format(k) / "evidence.json")["junit"]["skipped"] for k in range(m.SHARD_COUNT))
     assert skipped == 1  # a legitimate in-test skip stays visible and does not fail coverage
     d = load(evidence / m.SHARD_DIR.format(0) / "durations.json")
     assert d["slowest"] and len(d["slowest"]) <= m.MAX_SLOWEST
@@ -355,7 +355,7 @@ def test_workflow_keeps_stable_gate_and_original_selector():
     assert canonical.count("--collect-only") == 1
     shard = WORKFLOW.split("  legacy-cli-shard:\n", 1)[1].split("  legacy-cli-python:\n", 1)[0]
     assert "--collect-only" not in shard and "needs: legacy-cli-canonical" in shard
-    assert "matrix:\n        shard: [0, 1, 2, 3]" in shard and "fail-fast: false" in shard
+    assert "matrix:\n        shard: [0, 1, 2, 3, 4, 5]" in shard and "fail-fast: false" in shard
     assert "host/tests/QUARANTINE-cli.md" in shard and 'mapfile -t selectors' in shard
     assert WORKFLOW.count("retention-days: 7") == WORKFLOW.count("upload-artifact@v4")
     # No expression is interpolated into a shell command line (selectors/ids stay data).

@@ -34,7 +34,7 @@ jobs:
           scripts/ci/run-python-tests.sh hub2/host/tests/QUARANTINE.md \
             "$PWD/hub2/host:$PWD/hub2/host/tests" -- hub2/host/tests
 
-  # GitHub-hosted runners let the four disjoint legacy CLI shards run in parallel. `legacy-cli-python` stays the stable
+  # GitHub-hosted runners let the six disjoint legacy CLI shards run in parallel. `legacy-cli-python` stays the stable
   # required status and fails closed unless the shards' independently collected node ids
   # equal the unpartitioned canonical collection exactly (scripts/ci/legacy_cli_shards.py).
   legacy-cli-canonical:
@@ -82,7 +82,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5]
     env:
       SHARD: ${{ matrix.shard }}
     steps:
