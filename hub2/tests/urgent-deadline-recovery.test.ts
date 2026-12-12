@@ -45,7 +45,7 @@ function fixture(routes = candidates) {
     }),
     MACHINES: namespace(async (id, r) => {
       const path = new URL(r.url).pathname;
-      if (path === '/_internal/routing') return Response.json({ machine_id: id, connected: true, engines: ['codex', 'claude', 'go'], capabilities: ['headless', 'interactive'], unhealthy_engines: [] });
+      if (path === '/_internal/routing') return Response.json({ machine_id: id, os: 'linux', connected: true, engines: ['codex', 'claude', 'go'], capabilities: ['headless', 'interactive'], unhealthy_engines: [] });
       const body = await r.json() as any;
       if (path === '/_internal/progress-stop') { progressStops.push(body); return Response.json(machine.progressReply); }
       if (path === '/_internal/reserve') { reservations.push(body); return Response.json({ state: 'staged', epoch: body.attempt + 1 }); }

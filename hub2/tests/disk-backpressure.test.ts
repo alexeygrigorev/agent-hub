@@ -33,7 +33,7 @@ test('disk_below_floor launch refusal queues/backpressures intake instead of fai
     }),
     MACHINES: namespace(async (id, r) => {
       const path = new URL(r.url).pathname;
-      if (path === '/_internal/routing') return Response.json({ machine_id: id, connected: true, engines: ['codex'], capabilities: ['headless'] });
+      if (path === '/_internal/routing') return Response.json({ machine_id: id, os: 'linux', connected: true, engines: ['codex'], capabilities: ['headless'] });
       const body = await r.json() as any;
       if (path === '/_internal/reserve') return Response.json({ state: 'staged', epoch: body.attempt + 1 });
       if (path === '/_internal/activate') { offers.push(body); return Response.json({ state: 'offered', epoch: body.attempt + 1 }); }

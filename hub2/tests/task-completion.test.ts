@@ -41,7 +41,7 @@ function fixture(routes=candidates){
     }),
     MACHINES:namespace(async(id,r)=>{
       const path=new URL(r.url).pathname;
-      if(path==='/_internal/routing')return Response.json({machine_id:id,connected:true,engines:['antigravity','codex','claude','go'],capabilities:['headless','interactive'],
+      if(path==='/_internal/routing')return Response.json({machine_id:id,os:'linux',connected:true,engines:['antigravity','codex','claude','go'],capabilities:['headless','interactive'],
         unhealthy_engines:unhealthyEngines.map(engine=>({engine,reason:'native_exit_127',until:Date.now()+1800000}))});
       const body=await r.json() as any;
       if(path==='/_internal/workspace-preflight'){

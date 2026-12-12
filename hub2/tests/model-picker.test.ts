@@ -63,7 +63,7 @@ function envFor(quota:Record<string,number>,credentialUsable=false){
   if(kind==='accounts'){
    return Response.json({account:{enabled:true},quota:id in quota?{remaining:quota[id],captured_at:Date.now(),valid_until:Date.now()+900000}:null,fresh:true,hosts:['h1'],credential_usable:credentialUsable});
   }
-  if(kind==='machines')return Response.json({machine_id:'h1',connected:true,engines:['codex','claude','zcodex']});
+  if(kind==='machines')return Response.json({machine_id:'h1',connected:true,os:'linux',engines:['codex','claude','zcodex']});
   return Response.json({}, {status:404});
  }})});
  return {env:{CONTROL:namespace('control'),ACCOUNTS:namespace('accounts'),MACHINES:namespace('machines')} as any,requests};
@@ -130,7 +130,7 @@ function poolEnv(usable:Record<string,boolean>,quota:Record<string,number>,engin
   if(kind==='control'&&parsed.pathname==='/_routing-policy')return Response.json({version:3,candidates:policy});
   if(kind==='control')return Response.json({items:[{id:'h1'}],next:null});
   if(kind==='accounts')return Response.json({account:{enabled:true},quota:id in quota?{remaining:quota[id],captured_at:Date.now(),valid_until:Date.now()+900000}:null,fresh:true,hosts:['h1'],credential_usable:usable[id]===true,credential_status:usable[id]?'ready':'expired'});
-  return Response.json({machine_id:'h1',connected:true,engines});
+  return Response.json({machine_id:'h1',connected:true,os:'linux',engines});
  }})});
  return {CONTROL:namespace('control'),ACCOUNTS:namespace('accounts'),MACHINES:namespace('machines')} as any;
 }
@@ -142,7 +142,7 @@ const missingMarker=(workspace=checkedWorkspace,mode='h',observed=Math.floor(Dat
 test('actual picker excludes known-missing LOCAL Claude despite installed engine, stale hint or healthy central account',async()=>{
  for(const centralReady of [false,true]){
   const env=poolEnv({codex:true,claude:centralReady},{codex:80,claude:80},['claude','codex'],pool.filter(row=>['codex-sol-medium','claude-sonnet-medium','claude-opus-medium'].includes(row.id)));
-  env.MACHINES={idFromName:(id:string)=>id,get:()=>({fetch:async()=>Response.json({machine_id:'h1',connected:true,engines:['claude','codex'],
+  env.MACHINES={idFromName:(id:string)=>id,get:()=>({fetch:async()=>Response.json({machine_id:'h1',connected:true,os:'linux',engines:['claude','codex'],
    capabilities:['headless','effort:claude','effort:codex','credentials:local:headless:claude:claude',
     missingMarker()]})})};
   const picked=await pickModelRouteDetailed(env,{interactive:false,workspace:checkedWorkspace},()=>0.9);
@@ -179,7 +179,7 @@ bridge=Bridge.__new__(Bridge);bridge.roots=[workspace];bridge.engines={'claude',
 # This fixture qualifies Claude auth observations, not a real Codex wrapper or
 # release-pinned profile. Keep unrelated installed-host readiness deterministic.
 bridge.launcher._codex_advertisable=lambda route:True
-def heartbeat(labels,engines,capabilities):print(json.dumps({'machine_id':'h1','connected':True,'engines':engines,'capabilities':capabilities,'workspace':str(workspace)}))
+def heartbeat(labels,engines,capabilities):print(json.dumps({'machine_id':'h1','connected':True,'os':'linux','engines':engines,'capabilities':capabilities,'workspace':str(workspace)}))
 bridge.client=types.SimpleNamespace(heartbeat=heartbeat)
 bridge.heartbeat([],include_native_sessions=False)
 (workspace/'.claude').mkdir(mode=0o700)
@@ -222,7 +222,7 @@ test('local negative is exact mode/account scoped; unknown and old hosts retain 
   [missingMarker(checkedWorkspace,'h',Math.floor(Date.now()/1000)+10)],
   [missingMarker().replace(':claude:',':other:')],['credentials:missing:local:headless:claude:claude']]){
   const env=poolEnv({codex:true,claude:false},{codex:80,claude:80},['claude','codex'],pool.filter(row=>['codex-sol-medium','claude-sonnet-medium'].includes(row.id)));
-  env.MACHINES={idFromName:(id:string)=>id,get:()=>({fetch:async()=>Response.json({machine_id:'h1',connected:true,engines:['claude','codex'],
+  env.MACHINES={idFromName:(id:string)=>id,get:()=>({fetch:async()=>Response.json({machine_id:'h1',connected:true,os:'linux',engines:['claude','codex'],
    capabilities:['headless','effort:claude','effort:codex','credentials:local:headless:claude:claude',...extra]})})};
   const result=await pickModelRouteDetailed(env,{interactive:false,workspace:checkedWorkspace},()=>0.99);
   assert(result.diagnostics.pool.some(row=>row.engine==='claude'));
@@ -233,7 +233,7 @@ test('local negative is exact mode/account scoped; unknown and old hosts retain 
 test('known missing local home cannot borrow central readiness but another approved host can serve Claude',async()=>{
  const env=poolEnv({claude:true},{claude:80},['claude'],pool.filter(row=>row.id==='claude-sonnet-medium'));
  env.ACCOUNTS={idFromName:(id:string)=>id,get:()=>({fetch:async()=>Response.json({account:{enabled:true},hosts:['h1','h2'],credential_usable:true})})};
- env.MACHINES={idFromName:(id:string)=>id,get:(id:string)=>({fetch:async()=>Response.json({machine_id:id,connected:true,engines:['claude'],
+ env.MACHINES={idFromName:(id:string)=>id,get:(id:string)=>({fetch:async()=>Response.json({machine_id:id,connected:true,os:'linux',engines:['claude'],
   capabilities:['headless','effort:claude',...(id==='h1'?[missingMarker()]:[])]})})};
  for(const draw of [0,0.99])assert.equal((await pickModelRoute(env,{interactive:false,workspace:checkedWorkspace},()=>draw)).machine_id,'h2');
  const explicit=await pickModelRouteDetailed(env,{interactive:false,model:'sonnet',machine_id:'h1',workspace:checkedWorkspace},()=>0);
@@ -244,7 +244,7 @@ test('scoped negatives never apply to absent, label, alternate or unknown worksp
  const now=Date.now();
  const snapshot={policy:{version:1,candidates:pool.filter(row=>['codex-sol-medium','claude-sonnet-medium'].includes(row.id))},
   accounts:new Map(['codex','claude'].map(id=>[id,{account:{enabled:true},credential_usable:true}])),
-  machines:new Map([['h1',{connected:true,engines:['claude','codex'],capabilities:['headless','effort:claude','effort:codex',missingMarker()]}]]),observed_at:now};
+  machines:new Map([['h1',{connected:true,os:'linux',engines:['claude','codex'],capabilities:['headless','effort:claude','effort:codex',missingMarker()]}]]),observed_at:now};
  for(const workspace of [undefined,'checked','/work/checked/','/work/cold']){
   const result=buildRoutingPool(snapshot,{interactive:false,workspace});
   assert(result.diagnostics.pool.some(row=>row.engine==='claude'));
@@ -442,7 +442,7 @@ test('a foreign-OS workspace path is never dispatched; recoveries relocate to th
   (e:any)=>e.code==='workspace_host_os_mismatch');
  const seen=new Set<string>();
  for(const draw of [0,0.4,0.6,0.999999])seen.add((await pickModelRoute(mixed,{interactive:false,workspace:'/home/user/work/task'},()=>draw)).machine_id);
- assert.deepEqual([...seen].sort(),['linux-box','unknown-os'],'a host with unknown OS stays eligible');
+ assert.deepEqual([...seen].sort(),['linux-box'],'a host with unknown OS is not eligible for an absolute path');
 });
 
 function capabilitySnapshot(capabilities: string[] | undefined) {
@@ -657,9 +657,9 @@ function managedClaudeSnapshot(ready=true,approved=['h1','h2']){
   policy:{version:1,candidates:[{id:'claude-opus',engine:'claude',model:'opus',effort:'medium',account_id:'claude',weight:1,enabled:true,capabilities:[]}]},
   accounts:new Map([['claude',{account:{enabled:true},credential_usable:ready,credential_status:ready?'ready':'unavailable',hosts:approved,
     fresh:true,quota:{remaining:80,captured_at:now,valid_until:now+600000}}]]),
-  machines:new Map([['h1',{machine_id:'h1',connected:true,last_seen:now,engines:['claude'],
+  machines:new Map([['h1',{machine_id:'h1',connected:true,os:'linux',last_seen:now,engines:['claude'],
     capabilities:[...caps,`auth:missing:l:h:claude:${context}:${Math.floor(now/1000)}`]}],
-    ['h2',{machine_id:'h2',connected:true,last_seen:now,engines:['claude'],capabilities:[...caps]}]])}};
+    ['h2',{machine_id:'h2',connected:true,os:'linux',last_seen:now,engines:['claude'],capabilities:[...caps]}]])}};
 }
 
 test('explicit managed Claude uses central readiness and approved hosts, not local missing markers',()=>{
@@ -1372,7 +1372,7 @@ test('a pinned desktop can only receive advertised engines',async()=>{
 
 test('intake 62ccfa1e: an engine that failed its preflight check on a machine is routed around there, never a refusal',async()=>{
  const policy=pool.filter(row=>['go-muse','claude-sonnet-medium'].includes(row.id));
- const view=(unhealthy:unknown[])=>({idFromName:(id:string)=>id,get:()=>({fetch:async()=>Response.json({machine_id:'h1',connected:true,
+ const view=(unhealthy:unknown[])=>({idFromName:(id:string)=>id,get:()=>({fetch:async()=>Response.json({machine_id:'h1',connected:true,os:'linux',
   engines:['claude','go'],capabilities:['headless'],unhealthy_engines:unhealthy})})});
  const env=poolEnv({'shared-go':true,claude:true},{'shared-go':90,claude:90},['claude','go'],policy);
  const failed={engine:'go',reason:'engine_auth_check_unavailable',session_id:'s',failed_at:Date.now(),until:Date.now()+60_000};
@@ -1421,7 +1421,7 @@ test('intake f488c75c AC7: go-orin is routable above its 25% assistant reserve a
 test('intake d3258fcc: claude engine_auth_expired routes around claude and refuses explicit opus/sonnet starts',async()=>{
  const policy=pool.filter(row=>['go-muse','claude-sonnet-medium','claude-opus-medium'].includes(row.id));
  const view=(unhealthy:unknown[],caps:string[]=['headless','effort'])=>({idFromName:(id:string)=>id,get:()=>({fetch:async()=>Response.json({
-  machine_id:'h1',connected:true,engines:['claude','go'],capabilities:caps,unhealthy_engines:unhealthy})})});
+  machine_id:'h1',connected:true,os:'linux',engines:['claude','go'],capabilities:caps,unhealthy_engines:unhealthy})})});
  const env=poolEnv({'shared-go':true,claude:true},{'shared-go':90,claude:72},['claude','go'],policy);
  const expired={engine:'claude',reason:'engine_auth_expired',session_id:'heartbeat',failed_at:Date.now(),until:Date.now()+60_000};
  env.MACHINES=view([expired]);

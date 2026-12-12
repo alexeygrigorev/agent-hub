@@ -211,7 +211,7 @@ function fixedHostDetail(reason:unknown):string {
 // Hosts may append closed facts to the fixed detail, e.g.
 // "Workspace git operation failed. (operation=rev-parse exit_code=128)".
 // Only these shapes pass; paths, argv and stderr never reach session detail.
-const HOST_DETAIL_FACT='(?:operation=(?:rev-parse|fetch|worktree|for-each-ref|symbolic-ref|ls-remote|other)|exit_code=-?[0-9]{1,6}|reason=[a-z][a-z_]{0,39}|status=[a-z][a-z_]{0,39}|error_class=(?:timeout|os_error|runtime_error|value_error|key_error|unclassified)|step=[a-z][a-z_]{0,39}|failure=[a-z][a-z_]{0,39}|available_mb=[0-9]{1,7}|floor_mb=[0-9]{1,7}|charged_mb=[0-9]{1,7}|allowance_mb=[0-9]{1,7}|remaining_mb=[0-9]{1,7}|total_mb=[0-9]{1,7}|shortfall_mb=[0-9]{1,7})';
+const HOST_DETAIL_FACT='(?:operation=(?:rev-parse|fetch|worktree|for-each-ref|symbolic-ref|ls-remote|other)|exit_code=-?[0-9]{1,6}|reason=[a-z][a-z_]{0,39}|status=[a-z][a-z_]{0,39}|error_class=(?:timeout|os_error|runtime_error|value_error|key_error|unclassified)|step=[a-z][a-z_]{0,39}|failure=[a-z][a-z_]{0,39}|available_mb=[0-9]{1,7}|floor_mb=[0-9]{1,7}|charged_mb=[0-9]{1,7}|allowance_mb=[0-9]{1,7}|remaining_mb=[0-9]{1,7}|total_mb=[0-9]{1,7}|shortfall_mb=[0-9]{1,7}|candidates=[A-Za-z0-9_.-]{1,40}(?:,[A-Za-z0-9_.-]{1,40}){0,7})';
 // At most seven facts (agent.py MAX_HOST_FAILURE_FACTS): RAM admission names
 // available/floor/charged/allowance/remaining plus total and shortfall.
 const HOST_DETAIL_FACTS=new RegExp(`^ \\(${HOST_DETAIL_FACT}(?: ${HOST_DETAIL_FACT}){0,6}\\)$`);
@@ -3242,6 +3242,10 @@ export class MachineDO {
     const attention = this.db.one<{reason:string;operation_id:string|null}>('SELECT reason,operation_id FROM attention WHERE session_id=?', id);
     if (!attention) return error('attention_not_found', 404);
     if (LIVE_SESSION_STATES.includes(row.state)) return error('session_live', 409);
+    // A lost/terminal row whose native process is still observed alive is a live session: never dismissible.
+    const native = row.native_id ? this.db.one<{row_json:string}>('SELECT row_json FROM native_inventory_rows WHERE native_id=?', row.native_id) : undefined;
+    const observed = native ? this.parse(native.row_json) as JsonRecord | null : null;
+    if (observed && observed.worker_alive === true && ['starting','running','exiting'].includes(String(observed.state))) return error('session_live', 409);
     this.closeAttention(row, attention, 'dismissed', actor?.id ?? 'operator', note);
     return json({ session_id: id, dismissed: true, attention_reason: projectedAttentionReason(attention.reason), note });
   }

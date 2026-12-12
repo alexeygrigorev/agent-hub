@@ -109,6 +109,7 @@ try {
   assert.equal((await call('/api/accounts/claude/api/account/quota', 'PUT', { remaining: 72, captured_at: now, valid_until: now + 60000, source: 'synthetic' })).status, 200);
   machineFetchOverride = async () => Response.json({
     machine_id: 'a-empty',
+    os: 'linux',
     connected: true,
     engines: ['claude'],
     capabilities: ['headless', 'auth:expired:l:claude'],
@@ -145,6 +146,7 @@ try {
     // 1. Without any host advertising local codex credentials, expired central credential still reports credential_expired.
     machineFetchOverride = async id => Response.json({
       machine_id: id.name,
+      os: 'linux',
       connected: true,
       engines: ['codex'],
       capabilities: ['headless'],
@@ -160,6 +162,7 @@ try {
     // 2. With a connected host advertising healthy local codex credentials, quota reports fresh (not auth_expired).
     machineFetchOverride = async id => Response.json({
       machine_id: id.name,
+      os: 'linux',
       connected: true,
       engines: ['codex'],
       capabilities: ['headless', 'credentials:local:headless:codex:codex'],
@@ -175,6 +178,7 @@ try {
     // 3. When all connected local-credential hosts report codex engine_auth_expired (gated), quota detects and reports auth_expired.
     machineFetchOverride = async id => Response.json({
       machine_id: id.name,
+      os: 'linux',
       connected: true,
       engines: ['codex'],
       capabilities: ['headless', 'credentials:local:headless:codex:codex'],
@@ -190,6 +194,7 @@ try {
     // 4. When all connected local-credential hosts report codex engine_auth_expired (active until), quota also reports auth_expired.
     machineFetchOverride = async id => Response.json({
       machine_id: id.name,
+      os: 'linux',
       connected: true,
       engines: ['codex'],
       capabilities: ['headless', 'credentials:local:interactive:codex:codex'],
@@ -205,6 +210,7 @@ try {
     // 5. When one host is expired and another host has healthy local codex credentials, fleet quota remains fresh.
     machineFetchOverride = async id => Response.json({
       machine_id: id.name,
+      os: 'linux',
       connected: true,
       engines: ['codex'],
       capabilities: ['headless', 'credentials:local:headless:codex:codex'],
@@ -322,8 +328,8 @@ try {
   assert.equal((await call('/api/model-policy', 'PUT', { candidates: [astra] })).status, 200);
   const astraDenied = await start({ ...base, key: 'start-astra-denied', model: 'review-route', engine_override_reason: 'Purpose guard test' });
   assert.equal(astraDenied.status, 400); assert.equal((await astraDenied.json()).error, 'astra_not_for_implementation');
-  const unplaced = await start({ ...base, purpose: 'review', model: 'review-route', engine_override_reason: 'Purpose guard test' }); const unplacedBody = await unplaced.json();
-  assert([201, 202].includes(unplaced.status), 'offline-host start status ' + unplaced.status);
+  const unplaced = await start({ ...base, workspace: 'ws', purpose: 'review', model: 'review-route', engine_override_reason: 'Purpose guard test' }); const unplacedBody = await unplaced.json();
+  assert([201, 202].includes(unplaced.status), 'offline-host start status ' + unplaced.status + JSON.stringify(unplacedBody));
   assert(unplacedBody.id && unplacedBody.engine && unplacedBody.model, 'accepted start reports the chosen engine+model');
   assert.equal(unplacedBody.model, 'gpt-6-astra', 'public start preserves explicit review purpose');
   assert.equal((await call('/api/model-policy', 'PUT', { candidates })).status, 200);

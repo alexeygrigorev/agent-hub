@@ -60,6 +60,21 @@ class AdvertisementTests(unittest.TestCase):
             observed.resolve_alias('home')
 
 
+    def test_unresolved_workspace_label_reports_candidate_names(self):
+        bridge = self.bridge(workspaces={}, capabilities=[])
+        (self.root / 'alpha').mkdir()
+        (self.root / 'beta').mkdir()
+        with self.assertRaises(ValueError) as caught:
+            bridge.resolve_workspace('nowhere')
+        message = caught.exception.args[0]
+        self.assertTrue(message.startswith('workspace_label_unavailable candidates='), message)
+        self.assertIn('alpha', message)
+        self.assertIn('beta', message)
+        from agent_hub_host.agent import closed_host_failure
+        reason, detail = closed_host_failure(caught.exception)
+        self.assertEqual(reason, 'workspace_label_unavailable')
+        self.assertIn('candidates=', detail)
+
     def test_missing_alias_directory_keeps_bridge_alive_and_refuses_only_that_alias(self):
         missing = self.root / 'deleted-alias'
         bridge = self.bridge(workspaces={'home': str(missing)}, capabilities=['browser:orin-chrome'])

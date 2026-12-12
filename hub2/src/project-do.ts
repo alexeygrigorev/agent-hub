@@ -2282,9 +2282,15 @@ export class ProjectDO {
     try {
       const machines = this.db.all<{machine_id: string}>('SELECT DISTINCT machine_id FROM dispatch_sagas WHERE intake_id=?', intakeId);
       for (const {machine_id} of machines) {
-        await this.env.MACHINES.get(this.env.MACHINES.idFromName(machine_id)).fetch('https://machine.internal/_internal/resolve-attention', {
-          method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({intake_id: intakeId, reason, ...(exceptSessionId ? {except_session_id: exceptSessionId} : {})})});
+        // Bounded retry: a failed cross-machine request must not leave the item stale until some later start.
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const response = await this.env.MACHINES.get(this.env.MACHINES.idFromName(machine_id)).fetch('https://machine.internal/_internal/resolve-attention', {
+              method: 'POST', headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({intake_id: intakeId, reason, ...(exceptSessionId ? {except_session_id: exceptSessionId} : {})})});
+            if (response.ok) break;
+          } catch { /* retry */ }
+        }
       }
     } catch (caught) { console.error('[hub2] attention auto-resolve failed', intakeId, caught instanceof Error ? caught.message : ''); }
   }
@@ -2449,6 +2455,7 @@ export class ProjectDO {
     });
     await this.scheduleNext();
     await this.releaseSessionCap(saga.operation_id,saga.session_id);
+    if(this.db.one<{status:string}>('SELECT status FROM intakes WHERE id=?',intake.id)?.status==='accepted')await this.resolveIntakeAttention(intake.id,'intake_closed');
     return json({ ok: true, intake_id: intake.id,...(duplicate?{duplicate:true}:{}) });
   }
 

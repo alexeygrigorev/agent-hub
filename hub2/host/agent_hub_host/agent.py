@@ -394,6 +394,8 @@ HOST_FAILURE_FACTS = {
     'remaining_mb': re.compile(r'[0-9]{1,7}'),
     'total_mb': re.compile(r'[0-9]{1,7}'),
     'shortfall_mb': re.compile(r'[0-9]{1,7}'),
+    # Workspace label candidates: comma-joined directory names, never paths.
+    'candidates': re.compile(r'[A-Za-z0-9_.-]{1,40}(?:,[A-Za-z0-9_.-]{1,40}){0,7}'),
 }
 # At most this many closed facts follow a typed refusal code; the Hub accepts
 # the same bound (machine-do.ts HOST_DETAIL_FACTS).
@@ -794,10 +796,22 @@ class Bridge:
                 continue
             if workspace.is_dir() and any(workspace.is_relative_to(root) for root in self.roots):
                 matches[str(workspace)] = workspace
+        def _names(paths):
+            names = sorted({p.name for p in paths if re.fullmatch(r'[A-Za-z0-9_.-]{1,40}', p.name or '')})
+            return ','.join(names[:8])
         if len(matches) > 1:
-            raise ValueError("workspace_label_ambiguous")
+            names = _names(matches.values())
+            raise ValueError("workspace_label_ambiguous" + (f" candidates={names}" if names else ""))
         if not matches:
-            raise ValueError("workspace_label_unavailable")
+            available = []
+            for root in self.roots:
+                available.append(root)
+                try:
+                    available.extend(child for child in sorted(root.iterdir()) if child.is_dir())
+                except OSError:
+                    pass
+            names = _names(available)
+            raise ValueError("workspace_label_unavailable" + (f" candidates={names}" if names else ""))
         return next(iter(matches.values()))
 
     def child_context(self,offer,launch):

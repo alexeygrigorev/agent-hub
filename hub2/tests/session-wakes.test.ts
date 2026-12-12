@@ -486,3 +486,14 @@ test('closing the intake auto-resolves terminal-session attention but never a li
  const record=(await(await f.call('/api/sessions/s1/events')).json() as any).events.find((e:any)=>e.kind==='attention_dismissed');
  assert.equal(record.how,'auto_resolved');assert.equal(record.note,'intake_closed');
 });
+
+test('a lost session whose native process is still observed alive is never dismissible',async()=>{
+ const f=fixture();await f.boot();
+ f.edit("INSERT OR REPLACE INTO attention(session_id,reason,operation_id,message_id,observed_at) SELECT id,'host_inventory_stale',operation_id,NULL,1 FROM sessions WHERE id='s1'");
+ f.edit("UPDATE sessions SET state='lost',native_id='nat-alive' WHERE id='s1'");
+ f.edit(`INSERT OR REPLACE INTO native_inventory_rows(native_id,row_json) VALUES('nat-alive','${JSON.stringify({id:'nat-alive',state:'running',worker_alive:true})}')`);
+ assert.equal((await f.call('/api/sessions/s1/dismiss-attention','POST',{note:'stale'})).status,409);
+ assert.equal((f.db.prepare("SELECT COUNT(*) AS n FROM attention WHERE session_id='s1'").get() as any).n,1);
+ f.edit(`UPDATE native_inventory_rows SET row_json='${JSON.stringify({id:'nat-alive',state:'exited',worker_alive:false})}' WHERE native_id='nat-alive'`);
+ assert.equal((await f.call('/api/sessions/s1/dismiss-attention','POST',{note:'gone'})).status,200);
+});

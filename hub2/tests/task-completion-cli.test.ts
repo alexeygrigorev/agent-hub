@@ -57,7 +57,7 @@ test('real Hub host CLI writes merge evidence and session-finished events throug
       return Response.json({registered:true,accepted:true});
     }),
     MACHINES:namespace(async(id,r)=>{
-      if(new URL(r.url).pathname==='/_internal/routing')return Response.json({machine_id:id,connected:true,engines:['codex'],capabilities:['headless']});
+      if(new URL(r.url).pathname==='/_internal/routing')return Response.json({machine_id:id,os:'linux',connected:true,engines:['codex'],capabilities:['headless']});
       return Response.json({state:'staged',epoch:1});
     }),
     ACCOUNTS:namespace(async()=>Response.json({account:{enabled:true,min_remaining:0},credential_usable:true,credential_status:'ready',quota:{remaining:80,captured_at:Date.now(),valid_until:Date.now()+900000},fresh:true,hosts:['h1']})),
