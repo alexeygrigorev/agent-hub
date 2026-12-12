@@ -577,16 +577,45 @@ test('advertising goal:claude admits Opus and Sonnet to the real weighted goal d
  assert.equal(result.diagnostics.excluded.filter(row=>row.reason==='goal_not_advertised').length,0);
 });
 
-test('explicit unsupported engine/model stays explicit with advisory capability observations',()=>{
+test('explicit unsupported engine/model stays explicit with advisory capability observations without --with-goal',()=>{
  const snapshot=capabilitySnapshot(['interactive:codex','interactive:claude','effort:codex','effort:claude','goal:codex']);
  for(const explicit of [{engine:'claude'},{model:'claude-opus-medium'}]){
-  const result=buildRoutingPool(snapshot,{interactive:true,with_goal:true,...explicit});
+  const result=buildRoutingPool(snapshot,{interactive:true,required_capabilities:['goal'],...explicit});
   assert.equal(result.options.length,1);
   assert.equal(result.options[0].value.engine,'claude');
   assert.equal(result.options[0].value.override_reason,'explicit_route');
   assert.deepEqual(result.diagnostics.excluded,[]);
   assert.ok(result.diagnostics.advisories?.some(row=>row.reason==='capability_not_advertised'));
  }
+});
+
+test('--with-goal holds an explicit engine/model to goal:<engine> on the host (intake baab076a)',()=>{
+ // The incident advertisement: the host runs Claude but advertises goal only for Codex and Z.ai.
+ const incident=['interactive:codex','interactive:claude','effort:codex','effort:claude','goal:codex','goal:zai'];
+ for(const explicit of [{engine:'claude'},{model:'opus'},{model:'claude-opus-medium'},{engine:'claude',effort:'medium'},
+  {engine:'claude',machine_id:'h1'},{model:'opus',machine_id:'h1',override_reason:'operator route'}]){
+  assert.throws(()=>buildRoutingPool(capabilitySnapshot(incident),{interactive:true,with_goal:true,...explicit}),
+   (caught:any)=>caught.code==='goal_capability_unavailable'&&caught.status===503,JSON.stringify(explicit));
+ }
+ // The refusal names the requested route and the host that lacks the advertisement.
+ assert.throws(()=>buildRoutingPool(capabilitySnapshot(incident),{interactive:true,with_goal:true,engine:'claude'}),(caught:any)=>{
+  assert.deepEqual(JSON.parse(caught.detail),{candidates:[{policy_id:'claude-opus-medium',engine:'claude',hosts:['h1']}]});
+  return true;
+ });
+ // A goal-capable host keeps the explicit route explicit; a host without the advertisement never takes it.
+ const split=capabilitySnapshot(incident);
+ for(const account of split.accounts.values())account.hosts.push('h2');
+ split.machines.set('h2',{connected:true,engines:['codex','claude'],capabilities:[...incident,'goal:claude']});
+ for(const explicit of [{engine:'claude'},{model:'opus'},{engine:'claude',machine_id:'h2'}]){
+  const result=buildRoutingPool(split,{interactive:true,with_goal:true,...explicit});
+  assert.deepEqual(result.options.map(row=>[row.value.policy_id,row.value.engine,row.value.machine_id]),[['claude-opus-medium','claude','h2']],
+   JSON.stringify(explicit));
+  assert.equal(result.options[0].value.override_reason,'explicit_route');
+  assert.ok(!result.diagnostics.excluded.some(row=>row.reason==='goal_not_advertised'));
+ }
+ for(const explicit of [{engine:'claude',machine_id:'h1'},{model:'opus',machine_id:'h1'}])
+  assert.throws(()=>buildRoutingPool(split,{interactive:true,with_goal:true,...explicit}),
+   (caught:any)=>caught.code==='goal_capability_unavailable'&&caught.status===503,JSON.stringify(explicit));
 });
 
 test('purpose orchestrate requires purpose:orchestrate:v1 or fails closed (intake 6b3b340c)',()=>{

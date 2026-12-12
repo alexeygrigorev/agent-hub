@@ -366,8 +366,10 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   // --with-goal is a launch requirement, not a preference (intake baab076a): a picked
   // engine must run where the host advertises goal:<engine>, or the host refuses it with
   // launcher_capability_unavailable. Filter before the advisory narrows so quota/credential
-  // preferences choose only among goal-capable routes. Explicit engine/model stay explicit.
-  if (input.with_goal === true && !input.engine && !input.model) {
+  // preferences choose only among goal-capable routes. An explicit engine or model narrows
+  // the candidates, not this rule: it keeps the goal-capable hosts of the requested route, or
+  // the start is refused here instead of by the host after placement.
+  if (input.with_goal === true) {
     const goalHosts = (row: typeof scored[number]) => row.hosts.filter(id => {
       const machine = machines.get(id);
       return machine?.engines?.includes(row.candidate.engine) === true
