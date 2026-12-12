@@ -198,6 +198,14 @@ test('task sessions receive the completion contract with intake, session and cri
     const saga=sagas(f,id)[0],launch=f.reservations.at(-1).launch;
     assert(launch.prompt.startsWith('Implement the requested feature end to end.'+CONTRACT_MARKER));
     for(const text of [id,saga.session_id,'1. '+AC[0],'2. '+AC[1],'"kind":"session_finished"','hub sessions finish '+saga.session_id])assert(launch.prompt.includes(text),text);
+    // Enforce-close contract (intake 77c4d069): direct-to-main default with a
+    // Hub-Task trailer, automatic merge-evidence recording, automatic close.
+    for(const text of ['push straight to origin/main with a fast-forward push (no PR)',
+      `'Hub-Task: ${id}' trailer in every commit message`,
+      'wait for green checks on the exact SHA',
+      'hub sessions finish records the merge evidence automatically',
+      'Hub closes the intake automatically',
+      'do not try to close it yourself'])assert(launch.prompt.includes(text),text);
     assert.equal(JSON.parse(saga.routing_json).completion_contract,true);
     assert.equal(basePrompt(launch.prompt),'Implement the requested feature end to end.');
     assert(new TextEncoder().encode(JSON.stringify(launch)).length<=12_000);
