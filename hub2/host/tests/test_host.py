@@ -538,6 +538,8 @@ class HostTests(unittest.TestCase):
         self.assertEqual(self.journal.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 1)
 
     def test_expired_unconfirmed_never_signals_live_or_conflicting_binding(self):
+        from agent_hub_host.launch_reaper import observation_thread
+
         self.bridge.offer(self.offer())
         with self.journal.db:
             self.journal.db.execute("UPDATE launches SET state='expired_unconfirmed',runtime_deadline=1")
@@ -553,9 +555,15 @@ class HostTests(unittest.TestCase):
         self.native.process.update(workspace=str(renamed), phase='exited', containment_empty=True,
                                    exit={'code': 0})
         self.bridge.reconcile()
-        # Read-only status probes only (bounded exiting probes may add one); never a signal.
-        self.assertEqual({args[1] for args, _ in self.native.calls}, {'status'})
-        self.assertGreaterEqual(len(self.native.calls), 2)
+        census = observation_thread(self.bridge)
+        if census is not None:
+            census.join(10)
+            self.assertFalse(census.is_alive())
+        # Both the registry census and status probes are read-only.
+        commands = [args[1] for args, _ in self.native.calls]
+        self.assertEqual(set(commands), {'status', 'list'})
+        self.assertGreaterEqual(commands.count('status'), 2)
+        self.assertTrue(self.journal.db.execute('SELECT 1 FROM resource_reservations').fetchone())
         self.assertFalse(self.journal.db.execute('SELECT 1 FROM exiting_windows').fetchone())
         self.assertEqual(self.journal.db.execute('SELECT state FROM launches').fetchone()[0], 'expired_unconfirmed')
         self.assertFalse(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
