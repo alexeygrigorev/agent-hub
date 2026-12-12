@@ -281,11 +281,16 @@ class World:
         name = url.rsplit('/', 1)[1]
         return json.dumps(self.manifest).encode() if name == 'host-release.json' else self.files[name]
 
-    def install(self, **kwargs):
+    @contextlib.contextmanager
+    def install_environment(self):
         with patch.object(updater, 'fetch', self.fetch), patch.object(updater, 'command', self.command), \
              patch.object(updater.time, 'sleep'), patch.object(Path, 'home', return_value=self.home), \
              patch.object(updater.subprocess, 'run', self.run), \
              patch.object(native_import_host, 'bind_managed_claude_repin', self.bind):
+            yield
+
+    def install(self, **kwargs):
+        with self.install_environment():
             updater.install(BASE, self.root, **kwargs)
 
 
@@ -323,6 +328,61 @@ def assert_rolled_back(world, old, original):
     assert not (world.root / updater.REPIN_JOURNAL).exists()
 
 
+def test_nonprivate_aplexer_profile_repaired_before_activation(world):
+    upgrade_world(world)
+    world.profile.chmod(0o664)
+    switch = updater.link
+
+    def link(target, destination):
+        if destination == world.root / 'current' and target.name == NEW:
+            assert world.profile.stat().st_mode & 0o777 == 0o600
+        return switch(target, destination)
+
+    with world.install_environment(), patch.object(updater, 'link', link):
+        result = updater.main(['--base-url', BASE, '--root', str(world.root), '--no-handoff'])
+
+    assert result == 0
+    assert (world.root / 'current').resolve().name == NEW
+    assert world.profile.stat().st_mode & 0o777 == 0o600
+
+
+def test_preflight_refuses_symlink_without_switching_release(world, capsys):
+    old = upgrade_world(world)
+    original = world.profile.with_name('original.toml')
+    world.profile.rename(original)
+    original.chmod(0o664)
+    world.profile.symlink_to(original)
+
+    with world.install_environment():
+        result = updater.main(['--base-url', BASE, '--root', str(world.root), '--no-handoff'])
+
+    assert result == 1
+    assert 'managed Claude re-pin not verified: profile_unreadable' in capsys.readouterr().err
+    assert (world.root / 'current').resolve() == old
+    assert world.helper_runs == []
+    assert original.stat().st_mode & 0o777 == 0o664
+
+
+def test_main_reports_real_repin_refusal_if_profile_mode_changes_after_preflight(world, capsys):
+    old = upgrade_world(world)
+    original = world.profile.read_text()
+    run_helper = world.run_helper
+
+    def change_mode_then_run_helper(*args, **kwargs):
+        world.profile.chmod(0o664)
+        return run_helper(*args, **kwargs)
+
+    with world.install_environment(), patch.object(world, 'run_helper', change_mode_then_run_helper):
+        result = updater.main(['--base-url', BASE, '--root', str(world.root), '--no-handoff'])
+
+    assert result == 1
+    assert world.helper_outputs == [{'reason': 'profile_unreadable', 'status': 'refused'}]
+    stderr = capsys.readouterr().err
+    assert 'managed Claude re-pin not verified: profile_unreadable' in stderr
+    assert str(world.profile) not in stderr
+    assert_rolled_back(world, old, original)
+
+
 def test_new_release_repins_same_generation_preserving_unrelated_bytes(world):
     old = upgrade_world(world)
     original = world.profile.read_text()
@@ -348,6 +408,50 @@ def test_new_release_repins_same_generation_preserving_unrelated_bytes(world):
         assert p.managed_exec_readiness(new / 'hub.pyz')['profile'] == 'hub-hub-claude'
     assert not (world.root / updater.REPIN_JOURNAL).exists()
     assert SECRET not in (world.root / 'releases' / NEW / 'release.json').read_text()
+
+
+def test_release_profile_writer_ignores_nonprivate_staging_residue(world):
+    upgrade_world(world)
+    stale = world.profile.with_name(world.profile.name + '.hub2-repin')
+    stale.write_text('stale staging file')
+    stale.chmod(0o664)
+
+    world.install()
+
+    assert world.profile.stat().st_mode & 0o777 == 0o600
+    assert stale.read_text() == 'stale staging file'
+
+
+def test_go_profile_migration_publishes_private_file_atomically(world):
+    world.profile.parent.mkdir(mode=0o700)
+    world.profile.write_text(OPERATOR_BEFORE + '\n[profiles.hub-shared-go]\n'
+                             'engine = "opencode"\ncommand = ["old-launcher"]\n')
+    world.profile.chmod(0o664)
+    original_inode = world.profile.stat().st_ino
+    (world.managed / 'opencode-device-shared-go').mkdir(parents=True)
+    binary = world.tmp / ('a' * 40) / 'bin/opencode'
+    binary.parent.mkdir(parents=True)
+    binary.write_text('#!/bin/sh\nexit 0\n')
+    binary.chmod(0o700)
+    launcher = world.managed / 'engine-launch/shared-go.sh'
+    world.monkeypatch.setenv('PATH', str(binary.parent) + os.pathsep + os.environ.get('PATH', ''))
+
+    assert updater.ensure_managed_go_in_config()
+
+    assert world.profile.stat().st_mode & 0o777 == 0o600
+    assert world.profile.stat().st_ino != original_inode
+    assert ('command = ' + json.dumps([str(launcher)])) in world.profile.read_text()
+    assert str(binary) in launcher.read_text()
+
+
+def test_go_profile_migration_preserves_operator_profile_without_replacement(world):
+    world.profile.parent.mkdir(mode=0o700)
+    original = (OPERATOR_BEFORE + '\n[profiles.hub-shared-go]\nengine = "opencode"\n'
+                'command = ["operator-opencode"]\n\n' + updater.MANAGED_BEGIN + updater.MANAGED_END)
+    world.profile.write_text(original)
+    with patch.object(updater, '_ensure_stable_go_launcher', return_value=None):
+        assert not updater.ensure_managed_go_in_config()
+    assert world.profile.read_text() == original
 
 
 def test_absent_profile_or_target_is_a_no_op_without_helper(world):

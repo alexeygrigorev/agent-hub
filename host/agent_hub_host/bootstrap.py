@@ -810,7 +810,8 @@ def configure_default_engine():
         raise ValueError('Refusing linked engine configuration')
     content = native.read_text(encoding="utf-8") if native.exists() else 'version = 1\n'
     if 'default_engine' not in tomllib.loads(content):
-        write_private(native, set_toml_top_level_keys(content, {'default_engine': 'claude'}))
+        updated = set_toml_top_level_keys(content, {'default_engine': 'claude'})
+        write_private(native, updated, mode=0o600 if os.name == 'posix' else None)
     data = json.loads(settings.read_text(encoding="utf-8")) if settings.exists() else {}
     if not isinstance(data, dict):
         raise ValueError('Invalid Claude settings; existing file preserved')

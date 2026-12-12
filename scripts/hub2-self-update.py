@@ -17,6 +17,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -650,6 +651,44 @@ def managed_profile_path():
     return Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'aplexer' / 'config.toml'
 
 
+REPIN_REFUSALS = frozenset({
+    'enrollment_unverified', 'generation_ack_unverified', 'generation_state_invalid',
+    'generation_unverified', 'invalid_arguments', 'journal_exists', 'local_credential_expired',
+    'local_credential_unverified', 'profile_foreign', 'profile_invalid', 'profile_malformed',
+    'profile_not_managed', 'profile_publication_failed', 'profile_unreadable', 'readiness_unverified',
+    'receipt_invalid', 'release_identity_unverified', 'repin_failed', 'state_ambiguous', 'state_invalid',
+})
+
+
+class ManagedClaudeRepinError(RuntimeError):
+    def __init__(self, reason):
+        safe_reason = reason if isinstance(reason, str) and reason in REPIN_REFUSALS else 'repin_failed'
+        super().__init__('managed Claude re-pin not verified: ' + safe_reason)
+
+
+def ensure_private_aplexer_profile():
+    """Repair an owned profile before switching the host release."""
+    path = managed_profile_path()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise ManagedClaudeRepinError('profile_unreadable') from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise ManagedClaudeRepinError('profile_unreadable')
+        if info.st_mode & 0o077:
+            os.fchmod(fd, 0o600)
+            os.fsync(fd)
+            print('Hub2 aplexer profile mode repaired to 0600')
+    except OSError:
+        raise ManagedClaudeRepinError('profile_unreadable') from None
+    finally:
+        os.close(fd)
+
+
 def managed_claude_configured():
     """Cheap local pre-check; the verified release helper decides strictly."""
     try:
@@ -1007,19 +1046,26 @@ def repin_managed_claude(target, base, root, updater):
     env = {key: value for key, value in os.environ.items()
            if key not in REPIN_ENV_DROP and not key.startswith('PYTHON')}
     lock_fd = UPDATE_LOCK_FD.get()
+    status = None
+    returncode = None
     try:
         result = subprocess.run([str(target / 'bin/python'), '-I', '-S', '-c', REPIN_BOOT, str(archive), 'repin',
                                  base, str(journal)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=REPIN_TIMEOUT, env=env, cwd=str(root),
                                 pass_fds=() if lock_fd is None else (lock_fd,))
-        status = json.loads(result.stdout) if result.returncode == 0 and len(result.stdout) <= 4096 else None
+        returncode = result.returncode
+        if returncode in (0, 3) and len(result.stdout) <= 4096:
+            status = json.loads(result.stdout)
     except (ValueError, OSError, subprocess.TimeoutExpired):
         status = None
     pending = journal.exists() or journal.is_symlink()
-    if (not isinstance(status, dict) or status.get('status') not in ('absent', 'current', 'repinned')
+    if (returncode != 0 or not isinstance(status, dict)
+            or status.get('status') not in ('absent', 'current', 'repinned')
             or pending != (status['status'] == 'repinned')):
         restore_managed_claude(root)
-        raise RuntimeError('managed Claude re-pin not verified')
+        reason = status.get('reason') if (returncode == 3 and isinstance(status, dict)
+                                          and status.get('status') == 'refused') else None
+        raise ManagedClaudeRepinError(reason)
     if pending:
         mark_repin_verified(root)
     return status['status']
@@ -1041,7 +1087,7 @@ CODEX_PROFILE = 'hub-shared-codex'
 GO_MANAGED_PROFILE = 'hub-shared-go'
 GO_MANAGED_LABEL = 'shared-go'
 GO_LAUNCHER_NAME = 'shared-go.sh'
-_GO_RELEASE_RE = re.compile(r'(?:releases/|[0-9a-f]{40})')
+_GO_RELEASE_RE = re.compile(r'(?:^|/)releases/[0-9a-f]{40}(?:/|$)')
 
 
 def _stable_go_binary():
@@ -1109,14 +1155,12 @@ def _ensure_stable_go_launcher(managed_dir=None):
     if not _go_credentials_present(managed):
         return None
     binary = _stable_go_binary()
-    if binary is None:
+    if binary is None or _GO_RELEASE_RE.search(str(binary)):
         return None
     launcher = managed / 'engine-launch' / GO_LAUNCHER_NAME
     try:
         body = _stable_go_launcher_body(binary)
     except Exception:
-        return None
-    if _GO_RELEASE_RE.search(body):
         return None
     try:
         if launcher.is_symlink():
@@ -1196,17 +1240,7 @@ def ensure_managed_go_in_config(path=None, managed_dir=None):
             block = '\n[profiles.' + GO_MANAGED_PROFILE + ']\nengine = "opencode"\ncommand = ' + json.dumps(command) + '\n'
             updated = text.rstrip() + '\n\n' + MANAGED_BEGIN + block + MANAGED_END
             tomllib.loads(updated)
-            fd, temporary = tempfile.mkstemp(prefix=cfg.name + '.', dir=cfg.parent)
-            try:
-                with os.fdopen(fd, 'wb') as stream:
-                    os.fchmod(stream.fileno(), 0o600)
-                    stream.write(updated.encode())
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, cfg)
-            finally:
-                Path(temporary).unlink(missing_ok=True)
-            sync_directory(cfg.parent)
+            durable_write(cfg, updated.encode(), 0o600)
             return True
         before, rest = text.split(MANAGED_BEGIN)
         block, after = rest.split(MANAGED_END)
@@ -1220,26 +1254,8 @@ def ensure_managed_go_in_config(path=None, managed_dir=None):
             return False
         command = _ensure_stable_go_launcher(managed_dir)
         if command is None:
-            # No Go credentials/binary: leave the block alone, but still drop
-            # a stale outside hand-added copy only when we manage the name? No:
-            # without credentials we do not own the name, so keep operator content.
-            if not removed_outside:
-                return False
-            # Persist only the outside removal.
-            updated = before + MANAGED_BEGIN + block + MANAGED_END + after
-            tomllib.loads(updated)
-            fd, temporary = tempfile.mkstemp(prefix=cfg.name + '.', dir=cfg.parent)
-            try:
-                with os.fdopen(fd, 'wb') as stream:
-                    os.fchmod(stream.fileno(), 0o600)
-                    stream.write(updated.encode())
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, cfg)
-            finally:
-                Path(temporary).unlink(missing_ok=True)
-            sync_directory(cfg.parent)
-            return True
+            # Preserve the operator profile until a replacement is ready.
+            return False
         existing = profiles_table.get(GO_MANAGED_PROFILE) if isinstance(profiles_table, dict) else None
         needs_block = not (isinstance(existing, dict) and existing.get('engine') == 'opencode'
                            and existing.get('command') == command)
@@ -1279,17 +1295,7 @@ def ensure_managed_go_in_config(path=None, managed_dir=None):
         with cfg.open('rb') as stream:
             if stream.read(262145) != raw:
                 return False
-        fd, temporary = tempfile.mkstemp(prefix=cfg.name + '.', dir=cfg.parent)
-        try:
-            with os.fdopen(fd, 'wb') as stream:
-                os.fchmod(stream.fileno(), 0o600)
-                stream.write(updated.encode())
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, cfg)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
-        sync_directory(cfg.parent)
+        durable_write(cfg, updated.encode(), 0o600)
         return True
     except (OSError, ValueError, TypeError, tomllib.TOMLDecodeError):
         return False
@@ -1468,17 +1474,7 @@ def repin_managed_profiles(target):
             with path.open('rb') as stream:
                 if stream.read(262145) != raw:
                     return []
-            temporary = path.with_name(path.name + '.hub2-repin')
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-            try:
-                with os.fdopen(fd, 'wb') as stream:
-                    stream.write(updated.encode())
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, path)
-            finally:
-                temporary.unlink(missing_ok=True)
-            sync_directory(path.parent)
+            durable_write(path, updated.encode(), 0o600)
         return (([GO_MANAGED_PROFILE] if go_changed else []) + changed)
     except (OSError, ValueError, TypeError, KeyError, UnicodeDecodeError, TimeoutError, tomllib.TOMLDecodeError) as exc:
         print('managed profile re-pin skipped: ' + type(exc).__name__, file=sys.stderr)
@@ -2174,6 +2170,7 @@ def install(base_url, root, *, install_service=False, restart=True, scheduled=Fa
             recover(root, releases)
             manifest = json.loads(fetch(base + 'host-release.json', MAX_MANIFEST))
             host_wheel = validate_manifest(manifest)
+        ensure_private_aplexer_profile()
         version = manifest['host_version']
         failures = root / 'failed-releases.json'
         record = json.loads(failures.read_text()).get(version, {}) if failures.exists() else {}
@@ -2387,7 +2384,8 @@ def main(argv=None):
         finally:
             HANDOFF_ARGV.reset(token)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
-        print(f'Hub2 release update failed ({type(exc).__name__}); inspect the current release and retry. No credentials logged.',
+        detail = str(exc) if isinstance(exc, ManagedClaudeRepinError) else type(exc).__name__
+        print(f'Hub2 release update failed ({detail}); inspect the current release and retry. No credentials logged.',
               file=sys.stderr)
         return 1
     return 0
