@@ -234,6 +234,16 @@ class NativeExitDiagnosticTests(unittest.TestCase):
         self.assertNotIn('abcdef123456789', diagnostic['native_error'])
         self.assertIn('NATIVE EXIT NONZERO session=s1', logs.output[0])
 
+    def test_deadline_kill_is_a_warning_not_a_native_exit_error(self):
+        bridge = Bridge.__new__(Bridge)
+        row = {'session_id': 's1', 'operation_id': 'op', 'native_id': 'n1', 'workspace': '/nonexistent', 'epoch': 1,
+               'tag': 't'}
+        with self.assertLogs('agent_hub_host.agent', level='WARNING') as logs:
+            diagnostic = bridge._exit_diagnostic(row, {}, -1, True)
+        self.assertEqual(diagnostic['detail'], 'native_deadline_exceeded')
+        self.assertIn('NATIVE EXIT AT DEADLINE', logs.output[0])
+        self.assertNotIn('NATIVE EXIT NONZERO', logs.output[0])
+
     def test_no_underlying_error_is_stated_explicitly_never_silent(self):
         bridge = Bridge.__new__(Bridge)
         row = {'session_id': 's1', 'operation_id': 'op', 'native_id': 'n1', 'workspace': '/nonexistent', 'epoch': 1,

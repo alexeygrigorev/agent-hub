@@ -1462,7 +1462,7 @@ class Bridge:
                     if isinstance(detailed, str) and detailed.startswith(payload['detail']):
                         payload['detail'] = detailed
             if code != 0:
-                diagnostic = self._exit_diagnostic(row, native, code)
+                diagnostic = self._exit_diagnostic(row, native, code, (payload['evidence'].get('native_deadline') or {}).get('exceeded') is True)
                 if diagnostic:
                     payload['evidence']['host_diagnostic'] = diagnostic
                     if len(canonical(payload['evidence']).encode('utf8')) > 8192:
@@ -1506,7 +1506,7 @@ class Bridge:
         encoded = text.encode('utf8')
         return text if len(encoded) <= limit else '...' + encoded[-limit:].decode('utf8', 'ignore')
 
-    def _exit_diagnostic(self, row, native, code):
+    def _exit_diagnostic(self, row, native, code, deadline_exceeded=False):
         """Real host/aplexer error for a non-zero native exit (fail loudly).
 
         A failed headless start used to reach Hub as a bare exit code with
@@ -1532,6 +1532,14 @@ class Bridge:
             diagnostic['output_unavailable'] = str(error) if re.fullmatch(r'[a-z_]{1,80}', str(error)) else 'task_output_unavailable'
             if 'interactive' in row.keys() and row['interactive'] == 1:
                 self._tombstone_evidence(row, diagnostic)
+        if deadline_exceeded:
+            # Hub's own hard-deadline kill ends the workload by signal (SIGHUP, exit_code -1).
+            # That is an expected stop, not a host failure: say so and do not log it as an error.
+            diagnostic['detail'] = 'native_deadline_exceeded'
+            logging.getLogger(__name__).warning(
+                'NATIVE EXIT AT DEADLINE session=%s operation=%s native=%s exit_code=%s diagnostic=%s',
+                row['session_id'], row['operation_id'], row['native_id'], code, canonical(diagnostic)[:1500])
+            return diagnostic
         if set(diagnostic) <= {'exit_code', 'output_unavailable'}:
             diagnostic['detail'] = 'no_native_error_reported'
         logging.getLogger(__name__).error(
