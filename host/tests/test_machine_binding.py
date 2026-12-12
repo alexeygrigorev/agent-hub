@@ -88,6 +88,21 @@ class TestMachineBinding(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(config.load_config(), self.old)
 
+    def assert_refresh_outcome_uncertain(self):
+        """Refresh journal (3b5b5bad): the marker is persisted before the
+        rotating refresh token is sent and stays whenever the server may have
+        consumed it. Credentials and the machine binding must be untouched, and
+        a later refresh must refuse without replaying the token over HTTP."""
+        expected = dict(self.old, refresh_pending=True)
+        self.assertEqual(config.load_config(), expected)
+        self.assertEqual(json.loads(self.path.read_bytes()), expected)
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        with patch("urllib.request.OpenerDirector.open") as opened:
+            with self.assertRaisesRegex(RuntimeError, "outcome uncertain"):
+                auth.refresh_token()
+            opened.assert_not_called()
+        self.assertEqual(config.load_config(), expected)
+
     def test_device_login_changed_null_and_absent_binding(self):
         for machine, expected in [("new-machine", "new-machine"), (None, ABSENT), (ABSENT, "old-machine")]:
             with self.subTest(machine=machine):
@@ -150,13 +165,20 @@ class TestMachineBinding(unittest.TestCase):
         for operation in (self.login, self.refresh):
             for payload in bad:
                 with self.subTest(operation=operation.__name__, payload=payload):
+                    config.save_config(self.old)
                     before = self.path.read_bytes()
                     with self.assertRaises((ValueError, RuntimeError)) as raised:
                         operation(payload)
                     self.assertNotIn("rejected", str(raised.exception))
-                    self.assert_unchanged(before)
-                    config.update_config(options={"keep": True})
-                    self.assert_unchanged(before)
+                    if operation == self.login:
+                        self.assert_unchanged(before)
+                        config.update_config(options={"keep": True})
+                        self.assert_unchanged(before)
+                    else:
+                        # The request was sent, so the outcome is uncertain.
+                        self.assert_refresh_outcome_uncertain()
+                        config.update_config(options={"keep": True})
+                        self.assert_refresh_outcome_uncertain()
 
     def test_foreign_login_origin_rejected_before_http(self):
         before = self.path.read_bytes()
@@ -279,10 +301,11 @@ class TestMachineBinding(unittest.TestCase):
         with patch.object(auth._device_flow(), "device_login", return_value=self.payload(None)):
             with self.assertRaisesRegex(ValueError, "response mismatch"):
                 auth.device_login(self.old["base_url"], "agent", "project:worker", "fixture", [])
+        self.assert_unchanged(before)
         with patch.object(api, "safe_http_json", return_value=self.payload("new-machine")):
             with self.assertRaisesRegex(ValueError, "response mismatch"):
                 auth.refresh_token()
-        self.assert_unchanged(before)
+        self.assert_refresh_outcome_uncertain()
 
     def test_refresh_http_network_json_and_content_type_failures_preserve_binding(self):
         errors = [urllib.error.HTTPError("fixture", code, "fixture", {}, io.BytesIO(b'{}'))
@@ -292,30 +315,33 @@ class TestMachineBinding(unittest.TestCase):
         errors.append(urllib.error.URLError("fixture"))
         for error in errors:
             with self.subTest(error=type(error).__name__, code=getattr(error, "code", None)):
-                before = self.path.read_bytes()
+                config.save_config(self.old)
                 with self.assertRaises(RuntimeError):
                     self.refresh(None, error)
-                self.assert_unchanged(before)
+                self.assert_refresh_outcome_uncertain()
         for body, content_type in [(b"not-json", "application/json"), (b"{}", "text/html")]:
-            before = self.path.read_bytes()
-            res = response(None)
-            res.headers = {"Content-Type": content_type}
-            res.read.return_value = body
-            with patch("urllib.request.OpenerDirector.open", return_value=res):
-                with self.assertRaises((RuntimeError, ValueError)):
-                    auth.refresh_token()
-            self.assert_unchanged(before)
+            with self.subTest(body=body, content_type=content_type):
+                config.save_config(self.old)
+                res = response(None)
+                res.headers = {"Content-Type": content_type}
+                res.read.return_value = body
+                with patch("urllib.request.OpenerDirector.open", return_value=res):
+                    with self.assertRaises((RuntimeError, ValueError)):
+                        auth.refresh_token()
+                self.assert_refresh_outcome_uncertain()
 
     def test_revoked_refresh_followed_by_failed_pairing_preserves_config(self):
         for code in (400, 401):
             with self.subTest(code=code):
-                before = self.path.read_bytes()
+                config.save_config(self.old)
                 error = urllib.error.HTTPError("fixture", code, "fixture", {}, io.BytesIO(b'{"error":"invalid_grant"}'))
                 self.addCleanup(error.close)
                 with patch.object(auth, "device_login", side_effect=RuntimeError("fixture pairing failure")), contextlib.redirect_stdout(io.StringIO()):
                     with self.assertRaisesRegex(RuntimeError, "pairing failure"):
                         self.refresh(None, error)
-                self.assert_unchanged(before)
+                # The revoked credential is kept (never replayed again) and
+                # the failed pairing leaves the binding untouched.
+                self.assert_refresh_outcome_uncertain()
 
     def test_login_save_failure_is_atomic_and_no_later_update_consumes_binding(self):
         before = self.path.read_bytes()
