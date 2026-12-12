@@ -5606,7 +5606,9 @@ class AdmissionTests(unittest.TestCase):
         launch = (ROOT / "hub2/host/agent_hub_host/native_launch.py").read_text()
         # One validated cap snapshot feeds both the admission transaction and
         # the native argv; the source must show that exact plumbing.
-        self.assertIn('caps = resource_admission.validate_worker_caps(self.config.get("memory_mb"), self.config.get("pids"))', launch)
+        self.assertRegex(launch, r'caps = resource_admission\.validate_worker_caps\('
+                         r'self\.config\.get\("memory_mb"\), self\.config\.get\("pids"\),\s*'
+                         r'PROVIDER_BINARIES\.get\(provider\)\)')
         self.assertIn('specification["admission_caps"] = caps', launch)
         self.assertIn('"--memory", f"{caps[\'memory_mb\']}M"', launch)
         self.assertIn('"--pids", str(caps[\'pids\'])', launch)
@@ -5620,7 +5622,8 @@ class AdmissionTests(unittest.TestCase):
         import ast
         admission = (ROOT / "hub2/host/agent_hub_host/resource_admission.py").read_text()
         wanted_functions = {"_validated_cap", "validate_worker_caps"}
-        wanted_constants = {"DEFAULT_MEMORY_MB", "MAX_MEMORY_MB", "DEFAULT_PIDS", "MAX_PIDS"}
+        wanted_constants = {"DEFAULT_MEMORY_MB", "MAX_MEMORY_MB", "DEFAULT_PIDS", "MAX_PIDS",
+                            "ENGINE_MEMORY_MB"}
         body = []
         for node in ast.parse(admission).body:
             if isinstance(node, ast.Assign):
