@@ -212,7 +212,16 @@ def cmd_update(args):
         target_path = install_dir / "hub"
     else:
         prog = Path(sys.argv[0]).resolve()
-        if prog.is_file() and prog.name == "hub" and os.access(prog.parent, os.W_OK):
+        # The Windows managed launcher (hub.cmd/hub.ps1 from install.ps1) runs
+        # the adjacent hub.pyz, so that archive is the active CLI. Accept it
+        # only on Windows and only beside its hub.cmd wrapper; elsewhere a
+        # stray hub.pyz keeps installing to the default hub path.
+        windows_managed = (
+            sys.platform == "win32"
+            and prog.name.lower() == "hub.pyz"
+            and (prog.parent / "hub.cmd").is_file()
+        )
+        if prog.is_file() and (prog.name == "hub" or windows_managed) and os.access(prog.parent, os.W_OK):
             target_path = prog
             install_dir = prog.parent
         else:

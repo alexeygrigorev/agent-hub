@@ -345,6 +345,81 @@ class TestCliUpdate(unittest.TestCase):
             self.assertEqual(installed.read_bytes(), dummy_binary)
             self.assertIn("Updated hub at", out.getvalue())
 
+    def _run_bare_update(self, argv0, platform, home, corrupt=False):
+        import hashlib
+        import io
+        from unittest.mock import patch, MagicMock
+        from agent_hub_host import cli
+
+        new_binary = b"NEW-ZIPAPP"
+        digest = hashlib.sha256(new_binary).hexdigest()
+        manifest = {"version": "0.1.0", "built_from_commit": "new_commit_abcdef123456",
+                    "sha256": "0" * 64 if corrupt else digest}
+
+        def fake_urlopen(req, timeout=10):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            resp = MagicMock()
+            resp.status = 200
+            resp.read.return_value = (json.dumps(manifest).encode() if "manifest.json" in url
+                                      else new_binary)
+            resp.__enter__.return_value = resp
+            return resp
+
+        args = MagicMock(url="https://hub.test", check=False, force=False, install_dir=None)
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen), \
+             patch("sys.argv", [str(argv0), "update"]), \
+             patch("sys.platform", platform), \
+             patch("pathlib.Path.home", return_value=home), \
+             patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+            cli.cmd_update(args)
+        return new_binary
+
+    def test_update_windows_managed_launcher_replaces_adjacent_pyz(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cli_dir = root / "agent-hub2" / "cli"
+            cli_dir.mkdir(parents=True)
+            (cli_dir / "hub.pyz").write_bytes(b"OLD-ZIPAPP")
+            (cli_dir / "hub.cmd").write_text('@echo off\r\npy -3 "%~dp0hub.pyz" %*\r\n')
+            home = root / "home"
+            home.mkdir()
+            new = self._run_bare_update(cli_dir / "hub.pyz", "win32", home)
+            self.assertEqual((cli_dir / "hub.pyz").read_bytes(), new)
+            self.assertEqual(sorted(p.name for p in cli_dir.iterdir()), ["hub.cmd", "hub.pyz"])
+            self.assertFalse((home / ".local" / "bin" / "hub").exists())
+
+    def test_update_windows_checksum_mismatch_keeps_adjacent_pyz(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "hub.pyz").write_bytes(b"OLD-ZIPAPP")
+            (root / "hub.cmd").write_text("@echo off\r\n")
+            with self.assertRaises(SystemExit):
+                self._run_bare_update(root / "hub.pyz", "win32", root / "home", corrupt=True)
+            self.assertEqual((root / "hub.pyz").read_bytes(), b"OLD-ZIPAPP")
+
+    def test_update_pyz_without_windows_launcher_keeps_default_target(self):
+        import tempfile
+        from pathlib import Path
+
+        for platform, with_cmd in (("win32", False), ("darwin", True)):
+            with self.subTest(platform=platform, with_cmd=with_cmd), \
+                    tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                (root / "hub.pyz").write_bytes(b"OLD-ZIPAPP")
+                if with_cmd:
+                    (root / "hub.cmd").write_text("@echo off\r\n")
+                home = root / "home"
+                home.mkdir()
+                new = self._run_bare_update(root / "hub.pyz", platform, home)
+                self.assertEqual((root / "hub.pyz").read_bytes(), b"OLD-ZIPAPP")
+                self.assertEqual((home / ".local" / "bin" / "hub").read_bytes(), new)
+
     def test_update_refuses_checksum_mismatch(self):
         import io
         import tempfile
