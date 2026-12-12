@@ -4690,6 +4690,26 @@ class AdmissionTests(unittest.TestCase):
         c.admit_past_young_holds(deadline)
         self.assertEqual(calls, [deadline] * 3)
 
+    def test_host_churn_refusals_are_repeated_as_fresh_admissions(self):
+        mod = self.mod()
+        for category in ("inflight_changed", "census_changed"):
+            c = mod.Canary("full", "adm-test")
+            c.poll = 0.001
+            churn = mod.StageFailure("admission", "resident_fallback_changed", admission_diagnostic={"category": category})
+            calls = self.scripted_admit(c, [churn, churn, None])
+            c.admit_past_young_holds(time.monotonic() + 5)
+            self.assertEqual(len(calls), 3)
+
+    def test_persistent_host_churn_reports_the_last_refusal_at_the_deadline(self):
+        mod = self.mod()
+        c = mod.Canary("full", "adm-test")
+        c.poll = 0.05
+        churn = mod.StageFailure("admission", "resident_fallback_changed", admission_diagnostic={"category": "inflight_changed"})
+        self.scripted_admit(c, [churn])
+        with self.assertRaises(mod.StageFailure) as caught:
+            c.admit_past_young_holds(time.monotonic() + 0.2)
+        self.assertIs(caught.exception, churn)
+
     def test_other_admission_refusals_are_not_repeated(self):
         mod = self.mod()
         refusals = [

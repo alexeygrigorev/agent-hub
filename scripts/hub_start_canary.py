@@ -191,6 +191,17 @@ def is_young_resident_hold(failure):
             and detail.get("age_class") == "young" and detail.get("cap_status") == "unavailable")
 
 
+def is_host_churn_hold(failure):
+    """True for a final-revalidation refusal caused only by other sessions starting/finishing during admission.
+
+    The refused attempt is a complete, fresh admission that saw a moving snapshot; repeating a whole fresh
+    admission (inside the same bounded deadline) is safe and keeps every other check enforced.
+    """
+    detail = failure.admission_diagnostic
+    return (failure.stage == "admission" and failure.reason == "resident_fallback_changed" and type(detail) is dict
+            and detail.get("category") in ("inflight_changed", "census_changed"))
+
+
 class CanaryTerminated(BaseException):
     def __init__(self, signum, sig_name):
         super().__init__(f"terminated by {sig_name}")
@@ -2657,7 +2668,7 @@ class Canary(PhysicalAdmission):
                     )
                 ):
                     raise held
-                if not is_young_resident_hold(failure) or time.monotonic() + self.poll >= deadline:
+                if not (is_young_resident_hold(failure) or is_host_churn_hold(failure)) or time.monotonic() + self.poll >= deadline:
                     raise
                 held = failure
             self.pause(deadline)
