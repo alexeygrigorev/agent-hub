@@ -30,8 +30,10 @@ require('--hub-only)' in installer and 'HUB_ONLY=true' in installer,
         "installer must recognize the fixed --hub-only flag")
 require(is_inside_hub_only_guard('install -m 644 "$DEPLOY_DIR/hub.caddy" "$CADDY_SITE"'),
         "Hub-only install must skip Hub site installation")
-require(is_inside_hub_only_guard('systemctl reload caddy 2>/dev/null || systemctl restart caddy'),
-        "Hub-only install must skip Caddy reload/restart")
+require(is_inside_hub_only_guard('systemctl reload caddy'),
+        "Hub-only install must skip the Caddy reload")
+require('systemctl restart caddy' not in installer,
+        "the installer must never restart Caddy")
 require('systemctl restart agent-hub-hub2.service' in installer,
         "Hub-only install must still restart Hub2")
 
