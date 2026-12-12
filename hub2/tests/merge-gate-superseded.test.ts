@@ -38,7 +38,7 @@ test('checks_superseded is an optional non-negative integer on either evidence p
   for (const evidence of [pull, pr]) {
     assert.equal(mergeGateAll(true, [evidence], 'org/project', () => true, true).ok, true);
     assert.equal(mergeGateAll(true, [{ ...evidence, checks_superseded: 3 }], 'org/project', () => true, true).ok, true);
-    for (const bad of [-1, 1.5, '2', true, Number.MAX_SAFE_INTEGER + 1])
+    for (const bad of [-1, 1.5, '2', true, null, {}, [], NaN, Infinity, Number.MAX_SAFE_INTEGER + 1] as const)
       assert.match(mergeEvidenceShapeError({ ...evidence, checks_superseded: bad }) ?? '', /checks_superseded must be a non-negative integer/, String(bad));
   }
 });

@@ -1,7 +1,7 @@
 import json
 import subprocess
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from agent_hub_host.merge_evidence import _checks, collect
@@ -242,12 +242,38 @@ def serving(routes, fail=()):
     return runner
 
 
-def check_run(id, name, conclusion="success", status="completed", suite=11, app=ACTIONS):
-    return {"id": id, "name": name, "status": status, "conclusion": conclusion, "check_suite": {"id": suite}, "app": {"id": app}}
+BASE = datetime(2026, 11, 13, 12, 0, tzinfo=timezone.utc)
 
 
-def workflow_run(id, suite, workflow=10):
-    return {"id": id, "workflow_id": workflow, "check_suite_id": suite, "head_sha": HEAD}
+def at(minutes, seconds=0):
+    """A GitHub timestamp this long after ``BASE``."""
+    return (BASE + timedelta(minutes=minutes, seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def check_run(id, name, conclusion="success", status="completed", suite=11, app=ACTIONS, started=None, completed=None):
+    """A check run of the workflow run that owns ``suite``. Unspecified times follow the suite:
+    suite N ran (N - 10) * 10 minutes after ``BASE`` and took a minute, so a higher suite number
+    is a later execution whatever the listing order or the ids say."""
+    offset = 10 * (suite - 10)
+    started = (at(offset) if status != "queued" else None) if started is None else started
+    completed = (at(offset + 1) if status == "completed" else None) if completed is None else completed
+    return {"id": id, "name": name, "status": status, "conclusion": conclusion, "check_suite": {"id": suite}, "app": {"id": app},
+            "started_at": started, "completed_at": completed}
+
+
+def workflow_run(id, suite, workflow=10, sha=HEAD, event="push", branch="main", created=None):
+    """The Actions run owning ``suite``, triggered a minute before its default check runs start."""
+    return {"id": id, "workflow_id": workflow, "check_suite_id": suite, "head_sha": sha, "event": event, "head_branch": branch,
+            "created_at": at(10 * (suite - 10) - 1) if created is None else created}
+
+
+REPEATED_REPO, REPEATED_SHA = "example-org/docs", "d4" * 20
+
+
+def repeated_workflows_fixture():
+    """The same synthetic GitHub responses as host/tests/test_hub2_merge_check.py, for the zipapp CLI."""
+    path = Path(__file__).resolve().parents[3] / "host/tests/fixtures/merge-check-repeated-workflows.json"
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def state(e):
@@ -257,9 +283,10 @@ def state(e):
 class SupersededRunsTests(unittest.TestCase):
     """Intake bd66a140, the same rule as the zipapp CLI (host/agent_hub_host/hub2_merge_evidence.py):
     GitHub keeps the check run of every workflow run on a commit, so a workflow dispatched
-    again on the same head left its older attempt red for good. Executions of one workflow
-    check are (producer app id, workflow id, check name) and the latest of them supersedes
-    the older ones. Nothing else is ever left out."""
+    again on the same head left its older attempt red for good. A workflow check is
+    (producer app id, workflow id, trigger event, head branch, check name). An execution of
+    it is left out only when one from another run began after it completed. Nothing else is
+    ever left out."""
 
     def checks(self, runs, *workflow_runs, **kw):
         routes = {f"repos/{REPO}/commits/{HEAD}/check-runs": [{"check_runs": runs}],
@@ -307,20 +334,86 @@ class SupersededRunsTests(unittest.TestCase):
             raise AssertionError(argv)
         return runner
 
+    def test_latest_is_the_execution_that_started_last_not_the_largest_run_id(self):
+        # Run 101 was dispatched first and run 102 later; then run 101 was re-run after 102 had
+        # finished, and GitHub lists that attempt alone. It is the latest execution, whatever its state.
+        for conclusion, status, expected in (("failure", "completed", ("failure", 1, 0, 0, 1, 1)),
+                                             ("in_progress", "in_progress", ("pending", 1, 0, 1, 0, 1)),
+                                             ("success", "completed", ("success", 1, 1, 0, 0, 1))):
+            with self.subTest(status=status, conclusion=conclusion):
+                rerun = check_run(11, "deploy", conclusion, status, suite=11, started=at(40), completed=at(41) if status == "completed" else None)
+                for runs in ([check_run(9, "deploy", suite=12), rerun], [rerun, check_run(9, "deploy", suite=12)]):
+                    e = self.checks(runs, workflow_run(101, 11), workflow_run(102, 12))
+                    self.assertEqual(state(e), expected)
+        # Within one trigger the later run wins whatever the check run ids and the listing order say.
+        e = self.checks([check_run(9, "deploy", suite=12), check_run(3, "deploy", "failure", suite=13)],
+                        workflow_run(102, 12), workflow_run(103, 13))
+        self.assertEqual(state(e), ("failure", 1, 0, 0, 1, 1))
+
     def test_newer_pending_or_failed_execution_supersedes_an_older_success(self):
         for status, conclusion, expected in (("in_progress", None, ("pending", 1, 0, 1, 0, 1)),
+                                             ("queued", None, ("pending", 1, 0, 1, 0, 1)),
                                              ("completed", "failure", ("failure", 1, 0, 0, 1, 1)),
-                                             ("completed", "cancelled", ("failure", 1, 0, 0, 1, 1))):
+                                             ("completed", "cancelled", ("failure", 1, 0, 0, 1, 1)),
+                                             ("completed", "timed_out", ("failure", 1, 0, 0, 1, 1)),
+                                             ("completed", "action_required", ("failure", 1, 0, 0, 1, 1))):
             with self.subTest(status=status, conclusion=conclusion):
                 e = self.checks([check_run(1, "deploy", suite=11), check_run(2, "deploy", conclusion, status, suite=12)],
                                 workflow_run(101, 11), workflow_run(102, 12))
                 self.assertEqual(state(e), expected)
+        # A queued execution has not started: it counts from the start of its run.
+        queued = {key: value for key, value in check_run(2, "deploy", None, "queued", suite=12).items() if key != "started_at"}
+        e = self.checks([check_run(1, "deploy", suite=11), queued], workflow_run(101, 11), workflow_run(102, 12))
+        self.assertEqual(state(e), ("pending", 1, 0, 1, 0, 1))
+
+    def test_an_execution_that_has_not_completed_is_never_superseded(self):
+        # A pending execution of an older run is a pending check next to the newer success.
+        for status in ("in_progress", "queued"):
+            with self.subTest(status=status):
+                e = self.checks([check_run(1, "deploy", None, status, suite=11), check_run(2, "deploy", suite=12)],
+                                workflow_run(101, 11), workflow_run(102, 12))
+                self.assertEqual(state(e), ("pending", 2, 1, 1, 0, 0))
+        # Even next to a completion time, when GitHub still reports a state that has not completed.
+        stamped = {**check_run(1, "deploy", None, "in_progress", suite=11), "completed_at": at(11)}
+        e = self.checks([stamped, check_run(2, "deploy", suite=12)], workflow_run(101, 11), workflow_run(102, 12))
+        self.assertEqual(state(e), ("pending", 2, 1, 1, 0, 0))
+
+    def test_overlapping_or_untimed_executions_both_count(self):
+        first, later = workflow_run(101, 11), workflow_run(102, 12)
+        red, green = check_run(1, "deploy", "failure", suite=11), check_run(2, "deploy", suite=12)
+        cases = {
+            # The newer run began before the older execution completed: which of them applies is not tellable.
+            "overlapping executions": ([{**red, "completed_at": at(25)}, green], (first, later)),
+            "the same second": ([{**red, "completed_at": at(20)}, {**green, "started_at": at(20)}], (first, later)),
+            "an unreadable completion time": ([{**red, "completed_at": "yesterday"}, green], (first, later)),
+            "no completion time": ([{k: v for k, v in red.items() if k != "completed_at"}, green], (first, later)),
+            "a newer run whose trigger time is unreadable": ([red, green], (first, workflow_run(102, 12, created=""))),
+        }
+        for name, (listed, workflow_runs) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(state(self.checks(listed, *workflow_runs)), ("failure", 2, 1, 0, 1, 0))
+
+    def test_a_different_trigger_or_branch_is_a_different_workflow_check(self):
+        red, green = check_run(1, "deploy", "failure", suite=11), check_run(2, "deploy", suite=12)
+        cases = {
+            "a failed push next to a green dispatch": workflow_run(102, 12, event="workflow_dispatch"),
+            "the same commit on another branch": workflow_run(102, 12, branch="release"),
+            "a run without its trigger": workflow_run(102, 12, event=None),
+            "a run without its branch": workflow_run(102, 12, branch=[]),
+        }
+        for name, later in cases.items():
+            with self.subTest(name):
+                self.assertEqual(state(self.checks([red, green], workflow_run(101, 11), later)), ("failure", 2, 1, 0, 1, 0))
+        # The reported blocker: a content sync dispatched again supersedes the failed dispatches before it.
+        dispatches = (workflow_run(101, 11, event="workflow_dispatch"), workflow_run(102, 12, event="workflow_dispatch"))
+        self.assertEqual(state(self.checks([red, green], *dispatches)), ("success", 1, 1, 0, 0, 1))
 
     def test_distinct_same_name_checks_are_never_superseded(self):
         cases = {
             "the same job name in two workflows": (
                 [check_run(1, "deploy", suite=11), check_run(2, "deploy", "failure", suite=12)],
                 (workflow_run(101, 11, 10), workflow_run(102, 12, 11)), ("failure", 2, 1, 0, 1, 0)),
+            # Which of two same-name jobs of one run a later run re-executed is not tellable.
             "distinct jobs of one workflow run": (
                 [check_run(1, "deploy", suite=11), check_run(2, "deploy", "failure", suite=11), check_run(3, "deploy", suite=12)],
                 (workflow_run(101, 11), workflow_run(102, 12)), ("failure", 3, 2, 0, 1, 0)),
@@ -331,12 +424,40 @@ class SupersededRunsTests(unittest.TestCase):
         for name, (runs, workflow_runs, expected) in cases.items():
             with self.subTest(name):
                 self.assertEqual(state(self.checks(runs, *workflow_runs)), expected)
+
+    def test_without_a_verifiable_workflow_every_check_run_counts(self):
         runs = [check_run(1, "deploy", "failure", suite=11), check_run(2, "deploy", suite=12)]
-        for name, kw in {"workflow runs unreadable": dict(fail=(RUNS,)), "no workflow run for the check suite": dict()}.items():
+        counted = ("failure", 2, 1, 0, 1, 0)
+        other_commit = "b2" * 40
+        cases = {
+            "workflow runs unreadable": ([], dict(fail=(RUNS,))),
+            "no workflow run for the check suite": ([workflow_run(103, 14)], {}),
+            "workflow run of another commit": ([workflow_run(101, 11, sha=other_commit), workflow_run(102, 12)], {}),
+            "check suite shared by two workflow runs": ([workflow_run(101, 11), workflow_run(102, 11), workflow_run(103, 12)], {}),
+            "workflow run without a workflow id": ([{key: value for key, value in workflow_run(run, suite).items() if key != "workflow_id"}
+                                                     for run, suite in ((101, 11), (102, 12))], {}),
+            "both workflow runs without a trigger": ([workflow_run(101, 11, event=None), workflow_run(102, 12, event=None)], {}),
+            "both workflow runs without a branch": ([workflow_run(101, 11, branch=[]), workflow_run(102, 12, branch=[])], {}),
+            "a second run of the red check suite without a readable start": (
+                [workflow_run(999, 11, created=""), workflow_run(101, 11), workflow_run(102, 12)], {}),
+            "the same, listed after the readable run": (
+                [workflow_run(101, 11), workflow_run(999, 11, created=""), workflow_run(102, 12)], {}),
+        }
+        for name, (workflow_runs, kw) in cases.items():
             with self.subTest(name):
-                self.assertEqual(state(self.checks(runs, *runs[:0], **kw)), ("failure", 2, 1, 0, 1, 0))
+                self.assertEqual(state(self.checks(runs, *workflow_runs, **kw)), counted)
+        # A check run without its check suite is nobody's execution of a workflow check.
+        bare = {"id": 1, "name": "deploy", "status": "completed", "conclusion": "failure"}
+        self.assertEqual(state(self.checks([bare, check_run(2, "deploy", suite=11)], workflow_run(101, 11))), counted)
+        # So are check runs without their producer app, whatever runs they belong to.
+        appless = [{**run, "app": None} for run in runs]
+        self.assertEqual(state(self.checks(appless, workflow_run(101, 11), workflow_run(102, 12))), counted)
+        # A check name that is not a string is not compared at all.
+        odd = {**check_run(1, "deploy", "failure", suite=11), "name": ["deploy"]}
+        self.assertEqual(state(self.checks([odd, check_run(2, "deploy", suite=12)], workflow_run(101, 11), workflow_run(102, 12))), counted)
 
     def test_legacy_commit_status_is_counted_next_to_the_current_check_runs(self):
+        # A combined status as the Statuses API reports it: codecov's two contexts.
         status = {"state": "success", "statuses": [
             {"context": "codecov/patch", "state": "success"},
             {"context": "codecov/project", "state": "success"},
@@ -344,28 +465,32 @@ class SupersededRunsTests(unittest.TestCase):
         runs = [check_run(1, "deploy", "failure", suite=11), check_run(2, "deploy", suite=12)]
         workflow_runs = (workflow_run(101, 11), workflow_run(102, 12))
         self.assertEqual(state(self.checks(runs, *workflow_runs, status=status)), ("success", 3, 3, 0, 0, 1))
-        for state_name, expected in (("error", ("failure", 3, 2, 0, 1, 1)), ("pending", ("pending", 3, 2, 1, 0, 1))):
+        # A status context is its own producer: a same-named check run never supersedes it.
+        same_named = [check_run(1, "codecov/patch", suite=11), check_run(2, "codecov/patch", suite=12)]
+        self.assertEqual(state(self.checks(same_named, *workflow_runs, status=status)), ("success", 3, 3, 0, 0, 1))
+        for state_name, expected in (("error", ("failure", 3, 2, 0, 1, 1)), ("failure", ("failure", 3, 2, 0, 1, 1)),
+                                     ("pending", ("pending", 3, 2, 1, 0, 1))):
             with self.subTest(state_name):
                 changed = {**status, "state": state_name, "statuses": [{**status["statuses"][0], "state": state_name}, status["statuses"][1]]}
                 self.assertEqual(state(self.checks(runs, *workflow_runs, status=changed)), expected)
 
-    def test_repeated_workflow_runs_count_exactly_as_the_zipapp_cli(self):
+    def test_exact_head_repeated_workflows_count_exactly_as_the_zipapp_cli(self):
         root = Path(__file__).resolve().parents[3]
-        fixture = json.loads((root / "host/tests/fixtures/merge-check-repeated-workflows.json").read_text(encoding="utf-8"))
-        repo, sha = "example-org/docs", "d4" * 20
-        self.assertEqual(sum(len(page["check_runs"]) for page in fixture["check_runs"]), 63)
+        fixture = repeated_workflows_fixture()
+        repo, sha = REPEATED_REPO, REPEATED_SHA
+        self.assertEqual((len([r for p in fixture["check_runs"] for r in p["check_runs"]]),
+                          len([r for p in fixture["workflow_runs"] for r in p["workflow_runs"]])), (63, 15))
         routes = {f"repos/{repo}/commits/{sha}/check-runs": fixture["check_runs"], f"repos/{repo}/commits/{sha}/status": fixture["status"],
                   f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100": fixture["workflow_runs"]}
         e = _checks(repo, sha, "/repo", serving(routes))
         self.assertEqual(state(e), ("success", 19, 19, 0, 0, 44))
-        # The evidence the zipapp CLI produced from the shared synthetic fixture, which the Hub2 gate accepts.
+        # The evidence the zipapp CLI produced from the same workflow runs, which the Hub2 gate accepts.
         gate = json.loads((root / "hub2/tests/fixtures/merge-gate-direct-main-repeated-workflows.json").read_text(encoding="utf-8"))
         self.assertEqual({k: e[k] for k in ("checks_state", "checks_total", "checks_successful", "checks_pending", "checks_failed", "checks_superseded")},
                          {k: gate[k] for k in ("checks_state", "checks_total", "checks_successful", "checks_pending", "checks_failed", "checks_superseded")})
-        # Without the workflow runs every one of the 63 check runs counts, including both stale failures.
+        # Without the workflow runs every one of the 63 check runs counts, the two stale failures included.
         self.assertEqual(state(_checks(repo, sha, "/repo", serving(routes, fail=(f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100",)))),
                          ("failure", 63, 61, 0, 2, 0))
-
 
 if __name__ == "__main__":
     unittest.main()

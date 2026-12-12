@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from agent_hub_host import hub2_merge_evidence as hme
@@ -24,12 +24,29 @@ ACTIONS = 15368  # GitHub App id on every GitHub Actions check run
 OTHER_APP = 42  # any other GitHub App that reports check runs
 
 
-def check_run(id, name, conclusion='success', status='completed', suite=11, app=ACTIONS):
-    return {'id': id, 'name': name, 'status': status, 'conclusion': conclusion, 'check_suite': {'id': suite}, 'app': {'id': app}}
+BASE = datetime(2026, 11, 13, 12, 0, tzinfo=timezone.utc)
 
 
-def workflow_run(id, suite, workflow=10, sha=HEAD):
-    return {'id': id, 'workflow_id': workflow, 'check_suite_id': suite, 'head_sha': sha}
+def at(minutes, seconds=0):
+    """A GitHub timestamp this long after ``BASE``."""
+    return (BASE + timedelta(minutes=minutes, seconds=seconds)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def check_run(id, name, conclusion='success', status='completed', suite=11, app=ACTIONS, started=None, completed=None):
+    """A check run of the workflow run that owns ``suite``. Unspecified times follow the suite:
+    suite N ran (N - 10) * 10 minutes after ``BASE`` and took a minute, so a higher suite number
+    is a later execution whatever the listing order or the ids say."""
+    offset = 10 * (suite - 10)
+    started = (at(offset) if status != 'queued' else None) if started is None else started
+    completed = (at(offset + 1) if status == 'completed' else None) if completed is None else completed
+    return {'id': id, 'name': name, 'status': status, 'conclusion': conclusion, 'check_suite': {'id': suite}, 'app': {'id': app},
+            'started_at': started, 'completed_at': completed}
+
+
+def workflow_run(id, suite, workflow=10, sha=HEAD, event='push', branch='main', created=None):
+    """The Actions run owning ``suite``, triggered a minute before its default check runs start."""
+    return {'id': id, 'workflow_id': workflow, 'check_suite_id': suite, 'head_sha': sha, 'event': event, 'head_branch': branch,
+            'created_at': at(10 * (suite - 10) - 1) if created is None else created}
 
 
 def workflow_pages(*runs):
@@ -40,7 +57,8 @@ REPEATED_REPO, REPEATED_SHA = 'example-org/docs', 'd4' * 20
 
 
 def repeated_workflows_fixture():
-    """Load synthetic GitHub responses shared by both collectors."""
+    """The synthetic GitHub responses of the reported exact-head runs: four workflow families
+    with fifteen executions and two stale failures, shared with the host wheel's tests."""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fixtures', 'merge-check-repeated-workflows.json')
     with open(path, encoding='utf-8') as fixture:
         return json.load(fixture)
@@ -394,13 +412,12 @@ class DirectMainRecheckTests(unittest.TestCase):
         direct.assert_not_called()
 
 
-
-
 class SupersededRunsTests(unittest.TestCase):
     """Intake bd66a140: GitHub keeps the check run of every workflow run on a commit, so
     a workflow dispatched again on the same head left its older attempt red for good.
-    Executions of one workflow check are (producer app id, workflow id, check name) and
-    the latest of them supersedes the older ones. Nothing else is ever left out."""
+    A workflow check is (producer app id, workflow id, trigger event, head branch, check
+    name). An execution of it is left out only when one from another run began after it
+    completed. Nothing else is ever left out."""
 
     def checks(self, runs, *workflow_runs, **kw):
         kw.setdefault('workflow_runs', workflow_pages(*workflow_runs) if workflow_runs else None)
@@ -421,7 +438,18 @@ class SupersededRunsTests(unittest.TestCase):
         e = hme.collect(REPO, PR, runner=FakeGh(check_runs=[{'check_runs': runs}], workflow_runs=workflow_pages(*workflow_runs)), now=NOW)
         self.assertEqual((e['checks_state'], e['checks_total'], e['checks_failed'], e['checks_superseded']), ('success', 2, 0, 4))
 
-    def test_latest_means_the_newest_workflow_run_not_the_last_listed_check_run(self):
+    def test_latest_is_the_execution_that_started_last_not_the_largest_run_id(self):
+        # Run 101 was dispatched first and run 102 later; then run 101 was re-run after 102 had
+        # finished, and GitHub lists that attempt alone. It is the latest execution, whatever its state.
+        for conclusion, status, expected in (('failure', 'completed', ('failure', 1, 0, 0, 1, 1)),
+                                             ('in_progress', 'in_progress', ('pending', 1, 0, 1, 0, 1)),
+                                             ('success', 'completed', ('success', 1, 1, 0, 0, 1))):
+            with self.subTest(status=status, conclusion=conclusion):
+                rerun = check_run(11, 'deploy', conclusion, status, suite=11, started=at(40), completed=at(41) if status == 'completed' else None)
+                for runs in ([check_run(9, 'deploy', suite=12), rerun], [rerun, check_run(9, 'deploy', suite=12)]):
+                    e = self.checks(runs, workflow_run(101, 11), workflow_run(102, 12))
+                    self.assertEqual(self.state(e), expected)
+        # Within one trigger the later run wins whatever the check run ids and the listing order say.
         e = self.checks([check_run(9, 'deploy', suite=12), check_run(3, 'deploy', 'failure', suite=13)],
                         workflow_run(102, 12), workflow_run(103, 13))
         self.assertEqual(self.state(e), ('failure', 1, 0, 0, 1, 1))
@@ -431,11 +459,58 @@ class SupersededRunsTests(unittest.TestCase):
                                              ('queued', None, ('pending', 1, 0, 1, 0, 1)),
                                              ('completed', 'failure', ('failure', 1, 0, 0, 1, 1)),
                                              ('completed', 'cancelled', ('failure', 1, 0, 0, 1, 1)),
-                                             ('completed', 'timed_out', ('failure', 1, 0, 0, 1, 1))):
+                                             ('completed', 'timed_out', ('failure', 1, 0, 0, 1, 1)),
+                                             ('completed', 'action_required', ('failure', 1, 0, 0, 1, 1))):
             with self.subTest(status=status, conclusion=conclusion):
                 e = self.checks([check_run(1, 'deploy', suite=11), check_run(2, 'deploy', conclusion, status, suite=12)],
                                 workflow_run(101, 11), workflow_run(102, 12))
                 self.assertEqual(self.state(e), expected)
+        # A queued execution has not started: it counts from the start of its run.
+        queued = {key: value for key, value in check_run(2, 'deploy', None, 'queued', suite=12).items() if key != 'started_at'}
+        e = self.checks([check_run(1, 'deploy', suite=11), queued], workflow_run(101, 11), workflow_run(102, 12))
+        self.assertEqual(self.state(e), ('pending', 1, 0, 1, 0, 1))
+
+    def test_an_execution_that_has_not_completed_is_never_superseded(self):
+        # A pending execution of an older run is a pending check next to the newer success.
+        for status in ('in_progress', 'queued'):
+            with self.subTest(status=status):
+                e = self.checks([check_run(1, 'deploy', None, status, suite=11), check_run(2, 'deploy', suite=12)],
+                                workflow_run(101, 11), workflow_run(102, 12))
+                self.assertEqual(self.state(e), ('pending', 2, 1, 1, 0, 0))
+        # Even next to a completion time, when GitHub still reports a state that has not completed.
+        stamped = {**check_run(1, 'deploy', None, 'in_progress', suite=11), 'completed_at': at(11)}
+        e = self.checks([stamped, check_run(2, 'deploy', suite=12)], workflow_run(101, 11), workflow_run(102, 12))
+        self.assertEqual(self.state(e), ('pending', 2, 1, 1, 0, 0))
+
+    def test_overlapping_or_untimed_executions_both_count(self):
+        first, later = workflow_run(101, 11), workflow_run(102, 12)
+        red, green = check_run(1, 'deploy', 'failure', suite=11), check_run(2, 'deploy', suite=12)
+        cases = {
+            # The newer run began before the older execution completed: which of them applies is not tellable.
+            'overlapping executions': ([{**red, 'completed_at': at(25)}, green], (first, later)),
+            'the same second': ([{**red, 'completed_at': at(20)}, {**green, 'started_at': at(20)}], (first, later)),
+            'an unreadable completion time': ([{**red, 'completed_at': 'yesterday'}, green], (first, later)),
+            'no completion time': ([{k: v for k, v in red.items() if k != 'completed_at'}, green], (first, later)),
+            'a newer run whose trigger time is unreadable': ([red, green], (first, workflow_run(102, 12, created=''))),
+        }
+        for name, (listed, workflow_runs) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.state(self.checks(listed, *workflow_runs)), ('failure', 2, 1, 0, 1, 0))
+
+    def test_a_different_trigger_or_branch_is_a_different_workflow_check(self):
+        red, green = check_run(1, 'deploy', 'failure', suite=11), check_run(2, 'deploy', suite=12)
+        cases = {
+            'a failed push next to a green dispatch': workflow_run(102, 12, event='workflow_dispatch'),
+            'the same commit on another branch': workflow_run(102, 12, branch='release'),
+            'a run without its trigger': workflow_run(102, 12, event=None),
+            'a run without its branch': workflow_run(102, 12, branch=[]),
+        }
+        for name, later in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.state(self.checks([red, green], workflow_run(101, 11), later)), ('failure', 2, 1, 0, 1, 0))
+        # The reported blocker: a content sync dispatched again supersedes the failed dispatches before it.
+        dispatches = (workflow_run(101, 11, event='workflow_dispatch'), workflow_run(102, 12, event='workflow_dispatch'))
+        self.assertEqual(self.state(self.checks([red, green], *dispatches)), ('success', 1, 1, 0, 0, 1))
 
     def test_distinct_same_name_checks_are_never_superseded(self):
         cases = {
@@ -456,25 +531,40 @@ class SupersededRunsTests(unittest.TestCase):
 
     def test_without_a_verifiable_workflow_every_check_run_counts(self):
         runs = [check_run(1, 'deploy', 'failure', suite=11), check_run(2, 'deploy', suite=12)]
+        counted = ('failure', 2, 1, 0, 1, 0)
         cases = {
             'workflow runs unreadable': dict(fail={'workflow-runs'}),
             'no workflow run for the check suite': dict(),
             'workflow run of another commit': dict(workflow_runs=workflow_pages(workflow_run(101, 11, sha=MERGE), workflow_run(102, 12))),
             'check suite shared by two workflow runs': dict(workflow_runs=workflow_pages(workflow_run(101, 11), workflow_run(102, 11), workflow_run(103, 12))),
-            'workflow run without a workflow id': dict(workflow_runs=workflow_pages({'id': 101, 'check_suite_id': 11, 'head_sha': HEAD}, workflow_run(102, 12))),
+            'workflow run without a workflow id': dict(workflow_runs=workflow_pages(
+                *[{key: value for key, value in workflow_run(run, suite).items() if key != 'workflow_id'} for run, suite in ((101, 11), (102, 12))])),
+            'both workflow runs without a trigger': dict(workflow_runs=workflow_pages(workflow_run(101, 11, event=None), workflow_run(102, 12, event=None))),
+            'both workflow runs without a branch': dict(workflow_runs=workflow_pages(workflow_run(101, 11, branch=[]), workflow_run(102, 12, branch=[]))),
+            'a second run of the red check suite without a readable start': dict(
+                workflow_runs=workflow_pages(workflow_run(999, 11, created=''), workflow_run(101, 11), workflow_run(102, 12))),
+            'the same, listed after the readable run': dict(
+                workflow_runs=workflow_pages(workflow_run(101, 11), workflow_run(999, 11, created=''), workflow_run(102, 12))),
         }
         for name, kw in cases.items():
             with self.subTest(name):
-                self.assertEqual(self.state(self.checks(runs, **kw)), ('failure', 2, 1, 0, 1, 0))
-        nameless = [{'id': 1, 'name': 'deploy', 'status': 'completed', 'conclusion': 'failure'}, check_run(2, 'deploy', suite=11)]
-        self.assertEqual(self.state(self.checks(nameless, workflow_run(101, 11))), ('failure', 2, 1, 0, 1, 0))
+                self.assertEqual(self.state(self.checks(runs, **kw)), counted)
+        bare = {'id': 1, 'name': 'deploy', 'status': 'completed', 'conclusion': 'failure'}
+        # A check run without its check suite is nobody's execution of a workflow check.
+        self.assertEqual(self.state(self.checks([bare, check_run(2, 'deploy', suite=11)], workflow_run(101, 11))), counted)
+        # So are check runs without their producer app, whatever runs they belong to.
+        appless = [{**run, 'app': None} for run in runs]
+        self.assertEqual(self.state(self.checks(appless, workflow_run(101, 11), workflow_run(102, 12))), counted)
+        # A check name that is not a string is not compared at all.
+        odd = {**check_run(1, 'deploy', 'failure', suite=11), 'name': ['deploy']}
+        self.assertEqual(self.state(self.checks([odd, check_run(2, 'deploy', suite=12)], workflow_run(101, 11), workflow_run(102, 12))), counted)
 
     def test_legacy_commit_status_is_counted_next_to_the_current_check_runs(self):
+        # A combined status as the Statuses API reports it: codecov's two contexts.
         status = {'state': 'success', 'statuses': [
             {'context': 'codecov/patch', 'state': 'success'},
             {'context': 'codecov/project', 'state': 'success'},
         ]}
-        self.assertEqual((status['state'], sorted(s['context'] for s in status['statuses'])), ('success', ['codecov/patch', 'codecov/project']))
         runs, workflow_runs = [check_run(1, 'deploy', 'failure', suite=11), check_run(2, 'deploy', suite=12)], (workflow_run(101, 11), workflow_run(102, 12))
         self.assertEqual(self.state(self.checks(runs, *workflow_runs, status=status)), ('success', 3, 3, 0, 0, 1))
         # A status context is its own producer: a same-named check run never supersedes it.
@@ -486,11 +576,10 @@ class SupersededRunsTests(unittest.TestCase):
                 changed = {**status, 'state': state, 'statuses': [{**status['statuses'][0], 'state': state}, status['statuses'][1]]}
                 self.assertEqual(self.state(self.checks(runs, *workflow_runs, status=changed)), expected)
 
-    def test_exact_head_passes_after_superseded_executions_are_omitted(self):
+    def test_exact_head_passes_once_the_superseded_executions_are_left_out(self):
         fixture = repeated_workflows_fixture()
         listed = [run for page in fixture['check_runs'] for run in page['check_runs']]
-        self.assertEqual((len(listed), sum(len(page['workflow_runs']) for page in fixture['workflow_runs'])),
-                         (63, 15))
+        self.assertEqual((len(listed), sum(len(page['workflow_runs']) for page in fixture['workflow_runs'])), (63, 15))
         e = hme.collect_direct(REPEATED_REPO, REPEATED_SHA, runner=replay_gh(fixture), now=NOW)
         self.assertEqual((e['checks_state'], e['checks_total'], e['checks_successful'], e['checks_failed'], e['checks_superseded']),
                          ('success', 19, 19, 0, 44))
@@ -498,7 +587,8 @@ class SupersededRunsTests(unittest.TestCase):
         self.assertNotIn('observation_error', e)
         with open(REPEATED_GATE_FIXTURE, encoding='utf-8') as f:
             self.assertEqual(e, json.load(f))  # the Hub2 gate reads this fixture (hub2/tests/merge-gate-superseded.test.ts)
-        # Without the workflow listing the collector must retain both older failures.
+        # The reported blocker, replayed: without the workflow runs the same exact-head check runs
+        # count the two stale failures of the first two executions.
         before = hme.collect_direct(REPEATED_REPO, REPEATED_SHA, runner=replay_gh(fixture, unreadable=('/actions/runs?',)), now=NOW)
         self.assertEqual((before['checks_state'], before['checks_total'], before['checks_successful'], before['checks_failed'], before['checks_superseded']),
                          ('failure', 63, 61, 2, 0))
@@ -507,7 +597,7 @@ class SupersededRunsTests(unittest.TestCase):
         current, _ = hme._current_runs(REPEATED_SHA, fixture['check_runs'], fixture['workflow_runs'])
         self.assertTrue(obsolete.isdisjoint({run['id'] for run in current}))
 
-    def test_cli_merge_check_sha_uses_current_exact_head_workflows(self):
+    def test_cli_merge_check_sha_uses_the_exact_head_workflows(self):
         # End to end through the supported command: `hub intake merge-check <id> --sha <sha>`.
         fixture = repeated_workflows_fixture()
         parser = argparse.ArgumentParser()
@@ -526,7 +616,6 @@ class SupersededRunsTests(unittest.TestCase):
         with open(REPEATED_GATE_FIXTURE, encoding='utf-8') as f:
             self.assertEqual(posted, [{'key': 'mc-repeated', 'evidence': json.load(f)}])
         self.assertEqual(result, {'merge_gate': {'ok': True}})
-
 
 if __name__ == '__main__':
     unittest.main()

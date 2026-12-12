@@ -148,52 +148,84 @@ def _id(value) -> Optional[int]:
 
 def _pages(items: list, key: str) -> list:
     """The dicts under ``key`` of every ``gh api --paginate --slurp`` page."""
+    if not isinstance(items, list):
+        return []
     return [item for page in items if isinstance(page, dict) and isinstance(page.get(key), list)
             for item in page[key] if isinstance(item, dict)]
 
 
+def _time(value) -> Optional[datetime]:
+    """A GitHub timestamp (``2026-12-12T00:03:49Z``); None when absent or unreadable."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
 def _suite_owners(sha: str, workflow_pages) -> dict:
-    """``check suite id -> (workflow run id, workflow id)`` of the Actions runs of this
-    exact SHA. A suite shared by several runs maps to None: which of them a check
-    run of that suite executed cannot be told."""
+    """``check suite id -> (workflow run id, (workflow id, event, head branch), created_at)``
+    of the Actions runs of this exact SHA. A suite shared by several runs maps to
+    None: which of them a check run of that suite executed cannot be told. So does
+    a run without the identity fields or without a readable ``created_at``: it
+    leaves its suite to no run."""
     owners, seen = {}, set()
-    for run in _pages(workflow_pages, 'workflow_runs') if isinstance(workflow_pages, list) else []:
-        run_id, suite, workflow = _id(run.get('id')), _id(run.get('check_suite_id')), _id(run.get('workflow_id'))
-        if run_id is None or run_id in seen or suite is None or workflow is None or str(run.get('head_sha') or '').lower() != sha:
+    for run in _pages(workflow_pages, 'workflow_runs'):
+        run_id, suite = _id(run.get('id')), _id(run.get('check_suite_id'))
+        if run_id is None or run_id in seen or suite is None or str(run.get('head_sha') or '').lower() != sha:
             continue
         seen.add(run_id)
-        owners[suite] = (run_id, workflow) if suite not in owners else None
+        workflow, created = _id(run.get('workflow_id')), _time(run.get('created_at'))
+        event, branch = run.get('event'), run.get('head_branch')
+        identified = (None if workflow is None or created is None or not isinstance(event, str) or not isinstance(branch, str)
+                      else (run_id, (workflow, event, branch), created))
+        owners[suite] = identified if suite not in owners else None
     return owners
 
 
 def _current_runs(sha: str, pages: list, workflow_pages) -> tuple:
-    """``(current check runs, number superseded)``: one execution per workflow check.
+    """``(current check runs, number superseded)``: the executions that still count.
 
     GitHub keeps every check run of every workflow run on a commit, so a workflow
     dispatched again on the same head (a retried content sync, say) leaves the older
-    attempt red next to the newer success. Executions of one workflow check are
-    identified by (producer app id, workflow id, check name): the workflow is the
-    one of the Actions run that owns the check run's check suite, never a guess
-    from the check name or URL. Only the latest execution counts, whatever its
-    state. Everything GitHub does not identify that exactly is kept: other
-    producers, a check suite with no matching Actions run on this exact SHA, and
-    same-name check runs inside one workflow run, which are distinct jobs of it.
+    attempt red next to the newer success. A workflow check is identified by
+    (producer app id, workflow id, trigger event, head branch, check name): the
+    workflow, event and branch are those of the Actions run that owns the check
+    run's check suite, never a guess from the check name or URL.
+
+    An execution is left out only when another one is demonstrably later: it has
+    completed, and an execution of the same check from a different workflow run
+    began strictly after that (its ``started_at``, or the start of its run when it
+    has none). Run ids are no execution order: a run re-run after a newer run is
+    the latest execution whatever its state, so it counts and supersedes. Nothing
+    else is left out: a pending execution, executions that overlap each other,
+    same-second or missing timestamps, other producers, a check suite with no
+    matching Actions run on this exact SHA, and a check name that occurs more than
+    once in one workflow run (distinct jobs of it: which a later run re-executed
+    is not tellable, so the whole group counts).
     """
     owners = _suite_owners(sha, workflow_pages)
     groups: dict = {}
     for run in _pages(pages, 'check_runs'):
         app = _id(run.get('app').get('id')) if isinstance(run.get('app'), dict) else None
         suite = _id(run.get('check_suite').get('id')) if isinstance(run.get('check_suite'), dict) else None
-        owner = owners.get(suite) if app is not None and suite is not None else None
-        groups.setdefault((app, owner[1], run.get('name')) if owner else None, []).append((owner, run))
+        owner = owners.get(suite) if app is not None and suite is not None and isinstance(run.get('name'), str) else None
+        groups.setdefault((app, *owner[1], run['name']) if owner else None, []).append((owner, run))
     current, superseded = [], 0
     for identity, group in groups.items():
-        runs_of = {owner for owner, _ in group}
-        if identity is None or None in runs_of or len(runs_of) != len(group):
+        if identity is None or len({owner[0] for owner, _ in group}) != len(group):
             current.extend(run for _, run in group)
             continue
-        current.append(max(group, key=lambda item: (item[0][0], _id(item[1].get('id')) or 0))[1])
-        superseded += len(group) - 1
+        for owner, run in group:
+            finished = _time(run.get('completed_at')) if run.get('status') == 'completed' else None
+            # When the executions of the other runs began: the start of the check run, or of its run.
+            began = [(_time(other.get('started_at')) or other_owner[2]) for other_owner, other in group
+                     if other_owner[0] != owner[0]]
+            if finished is not None and any(stamp is not None and stamp > finished for stamp in began):
+                superseded += 1
+            else:
+                current.append(run)
     return current, superseded
 
 
