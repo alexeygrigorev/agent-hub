@@ -160,6 +160,17 @@ def test_real_flow_collects_original_selection_and_proves_union(good):
     assert d["slowest"] and len(d["slowest"]) <= m.MAX_SLOWEST
 
 
+def test_slow_module_is_split_by_test_and_keeps_parameter_variants_together():
+    module = "host/tests/test_cli_hub_start_canary.py"
+    slow = f"{module}::CanaryTest::test_successful_capture_then_natural_exit_requires_positive_zero_exit_retirement"
+    parameterized = f"{module}::CanaryTest::test_stage_capture"
+    ids = [slow, f"{parameterized}[1]", f"{parameterized}[2]", "other.py::test_other"]
+    plan = m.plan(ids, shards=2)
+    assert plan[0]["units"] == [slow]
+    assert plan[1]["units"] == [parameterized, "other.py"]
+    assert plan[1]["planned_nodes"] == 3
+
+
 def test_plan_is_deterministic_and_keeps_units_whole():
     ids = ["host/tests/test_cli_%s.py::t%d" % (c, i) for c, n in zip("abcdefg", (9, 7, 5, 3, 3, 1, 1)) for i in range(n)]
     ids += [e + "[%d]" % i for e in m.EXPLICIT_NODES[:2] for i in range(2)]
