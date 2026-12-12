@@ -594,6 +594,11 @@ start() {
   else
     route=""; log "no allowlisted non-Claude Hub route has quota headroom; a new start is held"
   fi
+  # Intake 120ee511: the run worktree may have been deleted (disk hygiene)
+  # after the ledger was written. A missing --cwd makes Hub reject start
+  # with 400 workspace_unavailable, stranding the ledger as
+  # submitted-but-unbound. Recreate it before any managed start that may submit.
+  if [ ! -e "$RUNDIR/.git" ]; then prep_worktree || return 1; fi
   if [ -e "$STATE/managed/current.json" ] || [ -L "$STATE/managed/current.json" ]; then
     # A prior possible submission is reconciled only by its original exact ID;
     # start never repeats that POST or renews the generation's progress clock.
