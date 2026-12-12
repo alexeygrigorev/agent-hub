@@ -294,6 +294,10 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     const hosts = input.machine_id ? [input.machine_id] : approved.length
       ? managedCentral ? approved : [...new Set([...approved,...[...ids].filter(id=>local(candidate,id))])] : [...ids];
     const matching = hosts.filter(id => machines.get(id)?.engines?.includes(candidate.engine));
+    // An explicit --machine pin must not bless an engine the pinned host does
+    // not advertise: return the (possibly empty) matching set so the picker
+    // fails closed instead of sending engine_not_allowed to the host.
+    if (input.machine_id) return matching;
     return matching.length ? matching : hosts;
   };
   dropped.push(...reserveDropped);
@@ -408,6 +412,17 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     :'credential_' + (accounts.get(row.candidate.account_id)?.credential_status || 'unavailable'));
   pool = narrow(pool, row => row.left === null || row.left >= MIN_HEADROOM, () => 'quota_below_minimum');
   pool = narrow(pool, row => row.hosts.some(id => machines.get(id)?.engines?.includes(row.candidate.engine)), () => 'engine_not_advertised');
+  // An explicit routing intent (pinned machine, engine or model) must fail
+  // closed when no surviving route runs its engine where advertised. Without
+  // this, the advisory narrow above falls back and the host refuses with
+  // engine_not_allowed (e.g. zcodex/glm-5.4 sent to DESKTOP-FP4OP26, which
+  // only advertises antigravity/claude/codex/shell).
+  if ((input.machine_id || input.engine || input.model)
+    && !pool.some(row => row.hosts.some(id => machines.get(id)?.engines?.includes(row.candidate.engine)))) {
+    throw new HttpError('engine_not_advertised', 503, JSON.stringify({
+      machine_id: input.machine_id ?? null, engine: input.engine ?? null, model: input.model ?? null,
+    }));
+  }
   // Capability preference is global: a candidate without a capable host must not
   // survive its own advisory fallback when another candidate can satisfy launch.
   // Apply after the other eligibility observations, so capability hints cannot

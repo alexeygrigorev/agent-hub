@@ -194,6 +194,18 @@ test('local hint on another host never blesses a pinned host and duplicate hosts
  assert.ok(pinned.options.every(row=>row.value.machine_id==='h1'));
 });
 
+test('pinned machine with unadvertised engine fails closed instead of host refusal',async()=>{
+ const f=fixture();
+ // h1 advertises codex/claude/go/zai/antigravity but never zcodex; an explicit
+ // zcodex pin for that host must refuse at the picker (intake 4b6f6d3f:
+ // zcodex/glm-5.4 sent to DESKTOP-FP4OP26, which only advertises
+ // antigravity/claude/codex/shell, failed as engine_not_allowed on the host).
+ await assert.rejects(async()=>{
+  buildRoutingPool(await loadRoutingSnapshot(f.env,{interactive:false,machine_id:'h1',engine:'zcodex'},true),{interactive:false,machine_id:'h1',engine:'zcodex'});
+ },
+  (error:any)=>error?.code==='engine_not_advertised');
+});
+
 test('unhealthy observations retained by soft fallback are advisories, never claimed exclusions',async()=>{
  const f=fixture();f.machines.get('h1').capabilities=[];
  const {diagnostics}=buildRoutingPool(await loadRoutingSnapshot(f.env,{interactive:false},true),{interactive:false});
