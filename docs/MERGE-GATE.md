@@ -212,7 +212,23 @@ itself cites the intake ID (`Hub-Task:`, `Closes hub:` or bare UUID), so the
 routine re-check every verifier runs records the evidence even when the worker
 forgot `--sha` and even when the journal never names the SHA. SHA citations
 still win; collection still gates on default-branch ancestry plus green
-exact-SHA checks. The intake's own worker session
+exact-SHA checks.
+
+Commit-landing trigger (no CLI, no operator): a finished intake whose commit
+lands or turns green after the last CLI observation no longer waits for a
+re-check. The project alarm runs a landed-commit sweep over `failed` intakes
+whose verifier already passed every criterion and was held back only by the
+gate: it re-reads recorded direct SHAs (CI may be green now) and otherwise
+discovers the newest default-branch commit citing the intake ID, then journals
+a passing direct-to-main observation as Hub and lets post-finish auto-accept
+close the intake at once. The sweep only ever journals passing observations;
+red, pending or unreadable states only refresh a `landed_sweep` throttle marker
+in the intake's final evidence (one sweep per intake per 30 minutes, at most
+three intakes per alarm). It never touches terminal intakes, uses the public
+GitHub API (an optional `HUB2_GITHUB_TOKEN` upgrades the commit search; without
+it the sweep scans recent default-branch commits), and fails closed on rate
+limits: the gate still needs default-branch ancestry plus green exact-SHA
+checks, aggregated with the same supersede rules as the CLI collector. The intake's own worker session
 may also close its own intake (accepted with verified completion, or archive a
 non-code intake with a note); retirement evidence never reopens `archived` or
 `accepted` intakes. Canary and diagnostic probes default to

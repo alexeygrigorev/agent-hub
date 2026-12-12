@@ -39,6 +39,8 @@ import {buildStartPickerEvidence, normalizeStartPickerEvidence} from './start-pi
 import { isOrchestratorLaunch, sessionPurpose } from './session-purpose';
 import {inheritedModelConstraints,normalizeModelConstraint,remoteAncestors,type InheritedModelConstraint,type Parent as ConstraintAncestor} from './intake-model-constraints';
 import { codeTask, commitCitesIntake, directMainAllowed, mergeEvidenceShapeError, mergeGateAll, mergeGaps, prOnlyOrdered, readOnlyBrief } from './merge-gate';
+import { githubClient, hubGitHubToken, observeLandedCommit, readSweepMarker, sweepDue,
+  LANDED_SWEEP_MAX_INTAKES_PER_ALARM, LANDED_SWEEP_MIN_INTERVAL_MS, type FetchImpl, type LandedSweepMarker } from './landed-close';
 import { designReviewEvidenceShapeError, detectUiTask, ensureDesignAc, evaluateDesignGate, extractChangedFilesFromEvents, normalizePathList, type DesignGateEvent } from './design-gate';
 import { nativeReturncode } from './native-exit';
 import { HOST_INVENTORY_LOST_MS } from './session-liveness';
@@ -281,6 +283,7 @@ export class ProjectDO {
       }
       await this.runCompletionActions(now);
       await this.runFailedIntakeRetries(now);
+      await this.runLandedCommitSweep(now);
       await this.runProgressWatchdog(now);
     } catch (caught) {
       console.error('[hub2] project alarm failed:', caught);
@@ -826,8 +829,10 @@ export class ProjectDO {
     if(!this.canReadIntake(actor,intake)&&!(this.isWorkerParent(actor,intake)&&hasScope(actor,'intake:read')))return this.intakeReadDenied(intake);
     const gate=this.intakeMergeGate(intake);
     const completion=(this.parse(intake.final_evidence_json??'{}') as JsonRecord|null)?.completion as CompletionRecord|undefined;
+    const landedSweep=readSweepMarker(intake.final_evidence_json)??null;
     return json({intake_id:intake.id,project:intake.project,status:intake.status,code_task:gate.required,
       merge_gate:{required:gate.required,ok:gate.ok,problems:gate.problems,evidence:gate.evidence??null},
+      ...(landedSweep?{landed_sweep:landedSweep}:{}),
       verification:completion?.verification?{state:completion.verification.state,attempts:completion.verification.attempts,
         ...(completion.verification.gaps?{gaps:completion.verification.gaps}:{}),...(completion.verification.last_reason?{last_reason:completion.verification.last_reason}:{})}:null,
       next_step:!gate.required?'Not a code intake: no merge evidence is required.'
@@ -3277,6 +3282,107 @@ export class ProjectDO {
       await this.startFailedIntakeRetry(row,depth,reason,now);
     }
   }
+  /** Commit-landing trigger (AC1(b)): close finished intakes whose commit
+   * lands on the default branch and turns green after the last CLI
+   * observation. Nothing invokes a worker CLI then, so the project alarm
+   * itself discovers the trailer-cited landed commit through the GitHub API,
+   * journals a passing direct-to-main observation as Hub, and lets the
+   * existing post-finish auto-accept close the intake. Scope is deliberately
+   * narrow: failed intakes whose verifier already passed every criterion and
+   * was held back only by the merge gate (`onlyMergeBlocked`). Terminal
+   * intakes (accepted/archived) are never touched; red or unreadable
+   * observations only refresh the throttle marker, never the journal. */
+  private async runLandedCommitSweep(now: number): Promise<void> {
+    const rows = this.db.all<IntakeRow>(`SELECT * FROM intakes WHERE status='failed' ORDER BY updated_at DESC LIMIT 100`);
+    let swept = 0;
+    for (const row of rows) {
+      if (swept >= LANDED_SWEEP_MAX_INTAKES_PER_ALARM) break;
+      if (!codeTask(this.parse(row.source_json))) continue;
+      const evidence = (this.parse(row.final_evidence_json ?? '{}') as JsonRecord | null) ?? {};
+      const completion = evidence.completion as CompletionRecord | undefined;
+      if (!this.onlyMergeBlocked(row, completion)) continue;
+      if (!sweepDue(readSweepMarker(row.final_evidence_json), now)) continue;
+      swept++;
+      // Reconcile: evidence recorded after the verdict (or a race the accept
+      // path missed) may satisfy the gate already. No GitHub call needed.
+      if (this.intakeMergeGate(row).ok) {
+        this.autoAcceptMergeGateOnly(row.id);
+        const status = this.db.one<{ status: string }>('SELECT status FROM intakes WHERE id=?', row.id)?.status;
+        this.writeSweepMarker(row.id, { result: status === 'accepted' ? 'accepted' : 'gate_open' }, Date.now());
+        continue;
+      }
+      await this.sweepOneLandedCommit(row);
+    }
+  }
+
+  private async sweepOneLandedCommit(row: IntakeRow): Promise<void> {
+    const knownShas: string[] = [];
+    for (const rec of this.mergeEvidenceRecords(row.id)) {
+      const r = rec as Record<string, unknown>;
+      if (r.merge_path === 'direct_main' && typeof r.head_sha === 'string' && /^[0-9a-f]{40,64}$/i.test(r.head_sha))
+        knownShas.push(r.head_sha);
+    }
+    const token = hubGitHubToken();
+    const fetchImpl: FetchImpl = async (url, init) => {
+      const res = await fetch(url, init);
+      return {
+        ok: res.ok, status: res.status,
+        headers: { get: (name: string) => res.headers.get(name) },
+        json: () => res.json() as Promise<unknown>,
+      };
+    };
+    const gh = githubClient(fetchImpl, token);
+    let observation;
+    try {
+      observation = await Promise.race([
+        observeLandedCommit(gh, row.project, row.id, knownShas, token !== undefined),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('landed_sweep_timeout')), 45000)),
+      ]);
+    } catch {
+      observation = { marker: { result: 'observation_error' as const } };
+    }
+    if (!observation.evidence) {
+      this.writeSweepMarker(row.id, observation.marker, Date.now());
+      return;
+    }
+    const evidence = observation.evidence;
+    const digest = await sha256Hex(JSON.stringify([null, evidence]));
+    this.transaction(() => {
+      this.appendEvent(row.id, `landed-sweep:${row.id}:${String(evidence.head_sha ?? '').toLowerCase()}`,
+        COMPLETION_ACTOR, 'worker_append', { evidence, request_digest: digest },
+        Math.max(Date.now(), row.updated_at + 1));
+    });
+    this.autoAcceptMergeGateOnly(row.id);
+    const status = this.db.one<{ status: string }>('SELECT status FROM intakes WHERE id=?', row.id)?.status;
+    this.writeSweepMarker(row.id,
+      { result: status === 'accepted' ? 'accepted' : 'gate_open', ...(typeof evidence.head_sha === 'string' ? { sha: String(evidence.head_sha).toLowerCase() } : {}) },
+      Date.now());
+  }
+
+  private writeSweepMarker(intakeId: string, marker: Omit<LandedSweepMarker, 'at'>, now: number): void {
+    this.db.run(`UPDATE intakes SET final_evidence_json=json_set(COALESCE(final_evidence_json,'{}'),'$.landed_sweep',json(?)),updated_at=? WHERE id=?`,
+      JSON.stringify({ ...marker, at: now }), now, intakeId);
+  }
+
+  /** Next due sweep over merge-gate-blocked intakes whose throttle expired
+   * (or that were never swept). Keeps the alarm firing while such intakes
+   * exist, so the commit-landing trigger needs no CLI and no operator. */
+  private landedSweepNextDeadline(): number | undefined {
+    const now = Date.now();
+    let due: number | undefined;
+    const rows = this.db.all<IntakeRow>(`SELECT * FROM intakes WHERE status='failed' ORDER BY updated_at DESC LIMIT 100`);
+    for (const row of rows) {
+      if (!codeTask(this.parse(row.source_json))) continue;
+      const evidence = (this.parse(row.final_evidence_json ?? '{}') as JsonRecord | null) ?? {};
+      if (!this.onlyMergeBlocked(row, evidence.completion as CompletionRecord | undefined)) continue;
+      const marker = readSweepMarker(row.final_evidence_json);
+      const next = !marker ? now : marker.at + LANDED_SWEEP_MIN_INTERVAL_MS;
+      if (next <= now) return now;
+      due = due === undefined ? next : Math.min(due, next);
+    }
+    return due;
+  }
+
   /** One durable retry start. The snapshot point and exclusion inputs are
    * fixed before the first attempt so every resend of the same depth is
    * byte-identical and the start idempotency key collapses duplicates. */
@@ -3487,6 +3593,7 @@ export class ProjectDO {
       this.work.nextDeadline() ?? undefined,
       this.completionNextDeadline(),
       this.failedRetryNextDeadline(),
+      this.landedSweepNextDeadline(),
       this.watchdogNextDeadline(),
     ].filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value));
     const due = deadlines.length ? Math.min(...deadlines) : null;
