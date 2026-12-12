@@ -218,6 +218,7 @@
   "webhooks list",
   "webhooks show",
   "webhooks test",
+  "webhooks update",
   "workclaim-sync",
   "worktree list",
   "worktree refresh",

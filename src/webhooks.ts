@@ -69,6 +69,7 @@ CREATE INDEX IF NOT EXISTS session_deliveries_recent ON session_deliveries(sourc
 
 const HEADERS = { 'Cache-Control': 'private, no-store' };
 const MAX_SEND_BODY = 16000; // session-control send body limit; renders truncate honestly beyond it
+const MAX_TEMPLATE_CHARS = 16000;
 const MAX_ATTEMPTS = 5;             // transport/refusal failures
 const ABSENCE_MAX_ATTEMPTS = 96;    // target absent/unbound: ~24h at the 15-min backoff cap
 const BACKOFF_MS = [60_000, 120_000, 240_000, 480_000, 900_000];
@@ -435,6 +436,11 @@ export class WebhookService {
         "SELECT actor, action, target, detail, at FROM audit WHERE resource = 'webhook' AND target = ? ORDER BY at DESC, id DESC LIMIT 20", route.name).toArray();
       return json({ ...this.publicRoute(route), deliveries: deliveries.map(row => this.publicDelivery(row)), audit: audits });
     }
+    if (request.method === 'PATCH') {
+      let input: any;
+      try { input = await request.json(); } catch { return json({ error: 'malformed_json' }, 400); }
+      return this.update(route, input, actor);
+    }
     if (request.method === 'DELETE') {
       return this.txn(() => {
         this.sql.exec('DELETE FROM webhook_routes WHERE id = ?', route.id);
@@ -453,7 +459,7 @@ export class WebhookService {
     if (!NAME_RE.test(name)) return json({ error: 'invalid_name', detail: 'lowercase slug, 2-64 chars' }, 400);
     if (!targetLabel || targetLabel.length > 200) return json({ error: 'invalid_target_label' }, 400);
     const template = input.template === undefined || input.template === null ? null : input.template;
-    if (template !== null && (typeof template !== 'string' || template.length > 4096)) return json({ error: 'invalid_template' }, 400);
+    if (template !== null && (typeof template !== 'string' || template.length > MAX_TEMPLATE_CHARS)) return json({ error: 'invalid_template' }, 400);
     const promptId = input.prompt_id === undefined || input.prompt_id === null ? null : input.prompt_id;
     if (promptId !== null) {
       if (typeof promptId !== 'string' || !promptId.length || promptId.length > 100) return json({ error: 'invalid_prompt_id' }, 400);
@@ -496,6 +502,70 @@ export class WebhookService {
         enabled, created_at: at, secret,
         secret_note: 'shown once; store it now (private 0600 file, never logs/reports)',
       }, 201);
+    });
+  }
+
+  protected update(route: any, input: any, actor: string): Response {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return json({ error: 'invalid_request' }, 400);
+    const keys = Object.keys(input);
+    if (!keys.length) return json({ error: 'invalid_request', detail: 'no fields to update' }, 400);
+    const allowed = new Set(['template', 'prompt_id', 'prompt_vars', 'target_label', 'rate_limit_per_min', 'max_body_bytes', 'enabled']);
+    for (const key of keys) {
+      if (!allowed.has(key)) return json({ error: 'invalid_request', detail: 'unsupported or immutable field: ' + key }, 400);
+    }
+
+    const updates: Record<string, unknown> = {};
+    if ('target_label' in input) {
+      const targetLabel = typeof input.target_label === 'string' ? input.target_label.trim() : '';
+      if (!targetLabel || targetLabel.length > 200) return json({ error: 'invalid_target_label' }, 400);
+      updates.target_label = targetLabel;
+    }
+    if ('template' in input) {
+      const template = input.template === null ? null : input.template;
+      if (template !== null && (typeof template !== 'string' || template.length > MAX_TEMPLATE_CHARS)) return json({ error: 'invalid_template' }, 400);
+      updates.template = template;
+    }
+    if ('prompt_id' in input) {
+      const promptId = input.prompt_id === null ? null : input.prompt_id;
+      if (promptId !== null) {
+        if (typeof promptId !== 'string' || !promptId.length || promptId.length > 100) return json({ error: 'invalid_prompt_id' }, 400);
+        if (!this.promptResolver || !this.promptResolver(promptId)) return json({ error: 'prompt_not_found' }, 400);
+      }
+      updates.prompt_id = promptId;
+    }
+    if ('prompt_vars' in input) {
+      const promptVars = input.prompt_vars === null ? null : input.prompt_vars;
+      if (promptVars !== null && (typeof promptVars !== 'object' || Array.isArray(promptVars) || JSON.stringify(promptVars).length > 4096
+        || Object.values(promptVars).some(v => typeof v !== 'string'))) return json({ error: 'invalid_prompt_vars' }, 400);
+      updates.prompt_vars = promptVars === null ? null : JSON.stringify(promptVars);
+    }
+    if ('rate_limit_per_min' in input) {
+      const rate = Number(input.rate_limit_per_min);
+      if (!Number.isInteger(rate) || rate < 1 || rate > 600) return json({ error: 'invalid_rate_limit' }, 400);
+      updates.rate_limit_per_min = rate;
+    }
+    if ('max_body_bytes' in input) {
+      const maxBody = Number(input.max_body_bytes);
+      if (!Number.isInteger(maxBody) || maxBody < 1024 || maxBody > 262144) return json({ error: 'invalid_max_body_bytes' }, 400);
+      updates.max_body_bytes = maxBody;
+    }
+    if ('enabled' in input) {
+      if (typeof input.enabled !== 'boolean') return json({ error: 'invalid_enabled' }, 400);
+      updates.enabled = input.enabled ? 1 : 0;
+    }
+
+    return this.txn(() => {
+      const at = this.at();
+      const fields = Object.keys(updates);
+      const sets = fields.map(key => `${key} = ?`).join(', ');
+      this.sql.exec(
+        `UPDATE webhook_routes SET ${sets}, updated_at = ? WHERE id = ?`,
+        ...Object.values(updates), at, route.id);
+      const detail: Record<string, unknown> = { webhook_id: route.id, fields };
+      if (typeof updates.template === 'string') detail.template_bytes = updates.template.length;
+      this.audit('webhook.update', actor, route.name, detail);
+      const updated: any = this.sql.exec('SELECT * FROM webhook_routes WHERE id = ?', route.id).toArray()[0];
+      return json(this.publicRoute(updated), 200);
     });
   }
 

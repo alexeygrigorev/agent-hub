@@ -133,6 +133,35 @@ class WebhookCliSecretHygiene(unittest.TestCase):
         self.assertIn('a', out)
         self.assertIn('/webhooks/i1', out)
 
+    def test_update_template_file_sends_patch_and_supports_over_4096_chars(self):
+        import tempfile
+        calls = []
+        content = 'Prepare workshop {{payload.event_id}}\n' + ('x' * 5800)
+
+        def request(method, path, payload=None):
+            calls.append((method, path, payload))
+            return {'id': '98577128', 'name': 'aisl-workshop-preparation',
+                    'url_path': '/webhooks/98577128', 'template': payload['template']}
+
+        with tempfile.NamedTemporaryFile('w', encoding='utf-8', delete=False) as tmp:
+            tmp.write(content)
+            tmp_path = tmp.name
+        try:
+            out, err = self._run(['webhooks', 'update', '98577128', '--template-file', tmp_path, '--json'], request)
+        finally:
+            os.unlink(tmp_path)
+        self.assertEqual(err, '')
+        self.assertEqual(calls, [('PATCH', '/api/webhooks/98577128', {'template': content})])
+        data = json.loads(out)
+        self.assertEqual(data['id'], '98577128')
+        self.assertEqual(data['url_path'], '/webhooks/98577128')
+        self.assertEqual(data['url'], 'https://hub.example/webhooks/98577128')
+        self.assertNotIn('secret', data)
+
+    def test_update_requires_at_least_one_field(self):
+        out, err = self._run(['webhooks', 'update', '98577128'], lambda *a, **k: {})
+        self.assertIn('at least one field', err)
+
 
 if __name__ == '__main__':
     unittest.main()

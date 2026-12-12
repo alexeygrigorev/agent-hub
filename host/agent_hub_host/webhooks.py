@@ -17,6 +17,7 @@ from pathlib import Path
 from . import api, config, prompt_schedules, session_control
 
 TEST_INTERVAL = 3.0
+MAX_TEMPLATE_CHARS = 16000
 
 
 def _base_url():
@@ -88,9 +89,9 @@ def execute(args: argparse.Namespace):
             except json.JSONDecodeError:
                 raise session_control.SessionInputError('--launch-file must contain JSON') from None
         if args.template_file:
-            payload['template'] = session_control.read_file(args.template_file, max_chars=4096, field='Template')
+            payload['template'] = session_control.read_file(args.template_file, max_chars=MAX_TEMPLATE_CHARS, field='Template')
         elif args.template:
-            payload['template'] = session_control.read_prompt_text(args.template, max_chars=4096, field='Template')
+            payload['template'] = session_control.read_prompt_text(args.template, max_chars=MAX_TEMPLATE_CHARS, field='Template')
         if args.prompt_id:
             payload['prompt_id'] = args.prompt_id
             variables = prompt_schedules.parse_vars(args.var)
@@ -112,6 +113,32 @@ def execute(args: argparse.Namespace):
         return session_control.request('GET', '/api/webhooks')
     if cmd == 'show':
         return session_control.request('GET', '/api/webhooks/' + _resolve_ref(args))
+    if cmd == 'update':
+        ref = _resolve_ref(args)
+        payload = {}
+        if args.template_file:
+            payload['template'] = session_control.read_file(args.template_file, max_chars=MAX_TEMPLATE_CHARS, field='Template')
+        elif args.template:
+            payload['template'] = session_control.read_prompt_text(args.template, max_chars=MAX_TEMPLATE_CHARS, field='Template')
+        if args.prompt_id:
+            payload['prompt_id'] = args.prompt_id
+        variables = prompt_schedules.parse_vars(getattr(args, 'var', None))
+        if variables:
+            payload['prompt_vars'] = variables
+        if getattr(args, 'session', None):
+            payload['target_label'] = args.session
+        if args.rate_limit is not None:
+            payload['rate_limit_per_min'] = args.rate_limit
+        if args.max_body_bytes is not None:
+            payload['max_body_bytes'] = args.max_body_bytes
+        if getattr(args, 'enabled', None) is not None:
+            payload['enabled'] = args.enabled
+        if not payload:
+            raise session_control.SessionInputError('at least one field to update is required (e.g. --template-file)')
+        updated = session_control.request('PATCH', '/api/webhooks/' + ref, payload)
+        result = dict(updated)
+        result['url'] = _base_url() + result.get('url_path', '/webhooks/' + str(result.get('id')))
+        return result
     if cmd == 'delete':
         if not getattr(args, 'yes', False):
             raise session_control.SessionInputError('deleting a webhook route requires --yes')
@@ -217,7 +244,7 @@ def add_parser(sub) -> None:
                         help='Target session label (friendly name), qualified alias (workspace:tag) or Hub UUID')
     create.add_argument('--launch-file', help='Hub2 fixed draft-job target JSON: project, workspace, machine')
     template_src = create.add_mutually_exclusive_group()
-    template_src.add_argument('--template-file', help='UTF-8 template file (max 4096 chars)')
+    template_src.add_argument('--template-file', help='UTF-8 template file (max 16000 chars)')
     template_src.add_argument('--template', help='Inline template ({{payload}}, {{payload_json}}, {{payload.field}})')
     template_src.add_argument('--prompt-id', help='Library prompt id, slug or slug@version used as the template')
     prompt_schedules.add_vars_argument(create)
@@ -236,6 +263,22 @@ def add_parser(sub) -> None:
     show = commands.add_parser('show', help='Show one route with recent deliveries and audit entries')
     show.add_argument('id', help='Route id or name')
     show.add_argument('--json', action='store_true')
+
+    update = commands.add_parser('update', help='Update an existing route (keeps id, url_path and secret)')
+    update.add_argument('id', help='Route id or name')
+    update_template_src = update.add_mutually_exclusive_group()
+    update_template_src.add_argument('--template-file', help='UTF-8 template file (max 16000 chars)')
+    update_template_src.add_argument('--template', help='Inline template ({{payload}}, {{payload_json}}, {{payload.field}})')
+    update_template_src.add_argument('--prompt-id', help='Library prompt id, slug or slug@version used as the template')
+    prompt_schedules.add_vars_argument(update)
+    update.add_argument('--session', required=False, dest='session',
+                        help='Target session label (friendly name), qualified alias (workspace:tag) or Hub UUID')
+    update.add_argument('--rate-limit', type=int, default=None, help='Requests per minute (1-600)')
+    update.add_argument('--max-body-bytes', type=int, default=None, help='Payload size cap in bytes (1024-262144)')
+    enabled_grp = update.add_mutually_exclusive_group()
+    enabled_grp.add_argument('--enable', dest='enabled', action='store_true', default=None, help='Enable the route')
+    enabled_grp.add_argument('--disable', dest='enabled', action='store_false', help='Disable the route')
+    update.add_argument('--json', action='store_true')
 
     delete = commands.add_parser('delete', help='Delete a route (deliveries history is kept)')
     delete.add_argument('id', help='Route id or name')

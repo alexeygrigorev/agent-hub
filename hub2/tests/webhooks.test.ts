@@ -221,7 +221,8 @@ test('ops/workshop-preparation.prompt.md renders the no_transcript fixture witho
   assert.ok(rendered.text.includes('Treat task_id and edit_instructions_path in the payload/source response (when present)'));
 
   const f = fixture(), route = await create(f);
-  f.db.run('UPDATE webhook_routes SET template=? WHERE id=?', template, route.id);
+  const patched = await f.call('/api/webhooks/' + route.id, 'PATCH', { template });
+  assert.equal(patched?.status, 200);
   const response = await f.call('/webhooks/' + route.id, 'POST', payload, { 'X-Webhook-Token': route.secret, 'X-Delivery-Id': 'no-send-no-transcript-71' });
   assert.equal(response?.status, 202);
   assert.equal(f.calls.length, 1);
@@ -229,4 +230,34 @@ test('ops/workshop-preparation.prompt.md renders the no_transcript fixture witho
   assert.ok(brief.includes('branch on its no_transcript field (equivalently true) before requiring any transcript.'));
   assert.ok(brief.includes('Trusted Hub adapter footer: delivery UUID '));
   assert.ok(brief.includes('Do not publish or send email.'));
+});
+
+test('PATCH /api/webhooks/:id requires operator:admin, preserves id/url_path/secret, rejects immutable fields, and records route audit', async () => {
+  const f = fixture();
+  const route = await create(f);
+  const nonAdmin = { 'x-hub2-actor': JSON.stringify({ id: 'session:test', kind: 'agent', scopes: ['intake:write'] }) };
+  assert.equal((await f.call('/api/webhooks/' + route.id, 'PATCH', { template: 'new' }, nonAdmin))?.status, 403);
+  assert.equal((await f.call('/api/webhooks/' + route.id, 'PATCH', {}))?.status, 400);
+  for (const field of ['id', 'url_path', 'secret', 'auth_mode', 'name', 'unknown']) {
+    assert.equal((await f.call('/api/webhooks/' + route.id, 'PATCH', { [field]: 'x' }))?.status, 400);
+  }
+  const largeTemplate = readFileSync(new URL('../../ops/workshop-preparation.prompt.md', import.meta.url), 'utf8');
+  assert.ok(largeTemplate.length > 4096);
+  const res = await f.call('/api/webhooks/' + route.id, 'PATCH', { template: largeTemplate });
+  assert.equal(res?.status, 200);
+  const updated = await res!.json() as { id: string; url_path: string; template: string; secret?: string };
+  assert.equal(updated.id, route.id);
+  assert.equal(updated.url_path, route.url_path);
+  assert.equal(updated.template, largeTemplate);
+  assert.equal(updated.secret, undefined);
+
+  const shown = await (await f.call('/api/webhooks/' + route.id))!.json() as { audit: { action: string; actor: string; detail: string }[] };
+  const updateAudit = shown.audit.find(a => a.action === 'webhook.update');
+  assert.ok(updateAudit);
+  const detail = JSON.parse(updateAudit!.detail);
+  assert.equal(detail.webhook_id, route.id);
+  assert.deepEqual(detail.fields, ['template']);
+  assert.equal(detail.template_bytes, largeTemplate.length);
+  assert.equal(updateAudit!.detail.includes(route.secret), false);
+  assert.equal(updateAudit!.detail.includes('no_transcript'), false);
 });

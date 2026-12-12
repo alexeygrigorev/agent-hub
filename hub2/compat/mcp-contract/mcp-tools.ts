@@ -200,6 +200,7 @@ export const CLI_EXCLUSIONS: Record<string, string> = {
   'webhooks show': 'Route administration detail is operator-only product scope; operators use the CLI or dashboard.',
   'webhooks deliveries': 'Delivery inspection is operator-only product scope; operators use the CLI or dashboard.',
   'webhooks test': 'Injects payloads into live sessions; stays an explicit operator action in the CLI, not a model tool.',
+  'webhooks update': 'Operator-owned webhook route edits stay an explicit CLI/dashboard step, not a model tool.',
   'schedule create': 'Operator-owned cron configuration launches sessions on a timer; deliberate CLI/UI step, not a model tool.',
   'schedule delete': 'Operator-only destructive schedule administration stays in the explicit CLI workflow.',
   'schedule list': 'Schedule administration inventory is operator-only product scope; operators use the CLI or dashboard.',
