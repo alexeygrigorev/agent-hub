@@ -996,6 +996,14 @@ class OrdinaryInteractiveNativeEngineTests(unittest.TestCase):
                 self.assertEqual(got['native_engine'],engine);self.assertEqual(got['goal_calls'],1)
                 self.assertEqual(got['receipt']['goal_registration'],{'status':'active'})
                 self.assertNotIn('literal scoped task --with-goal is just text',got['child'])
+                # Claude takes /goal as its launch prompt (pasted /goal is
+                # <pasted_content> on 2.1.33x, intake ac5e1c39); codex never does.
+                goal_args=[arg for arg in got['child'] if arg.startswith('/goal ')]
+                if provider=='claude':
+                    self.assertEqual(goal_args,[got['child'][-1]])
+                    self.assertNotIn('\n',goal_args[0])
+                else:
+                    self.assertEqual(goal_args,[])
 
 if __name__ == '__main__':
     unittest.main()

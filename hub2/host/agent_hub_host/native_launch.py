@@ -1816,6 +1816,12 @@ class NativeLauncher:
                 objective = goal_prompt(goal, specification["workspace"], task_id, str(fa_path))
                 if provider == 'claude':
                     child = claude_goal.conversation_argv(child, task_id, specification.get('operation_id'), specification.get('epoch'))
+                    # Intakes ac5e1c39/5d958e2d: Claude Code 2.1.33x wraps a
+                    # pasted "/goal ..." in <pasted_content>, so it never runs
+                    # as a slash command. Claude does run a slash command given
+                    # as its initial prompt, so the goal rides the launch argv
+                    # and register_goal only reads the conversation's proof.
+                    child = [*child, '/goal ' + objective]
         elif not local:
             if specification.get("effort") is not None:
                 child = headless_effort_argv(provider, child, specification["effort"])
@@ -2114,6 +2120,17 @@ class NativeLauncher:
         proof = matching(read_goal(row))
         if proof:
             return proof
+        command = start_json.get('command')
+        if engine == 'claude' and isinstance(command, list) and command and command[-1] == '/goal ' + prompt:
+            # Launch-argv delivery (no paste): nothing to send, only the
+            # pinned conversation's goal_status can prove registration.
+            while time.time() < deadline:
+                time.sleep(0.5)
+                proof = matching(read_goal(row))
+                if proof:
+                    return proof
+            raise RuntimeError('native_goal_registration_unverified failure=' + self._goal_screen(
+                start_json["id"], specification["workspace"]))
         remaining = deadline - time.time()
         ready_timeout = min(GOAL_READY_TIMEOUT_SECONDS, max(1, int(remaining - GOAL_DELIVERY_ALLOWANCE_SECONDS) - 1))
         failure = None

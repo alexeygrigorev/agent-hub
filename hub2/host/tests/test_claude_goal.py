@@ -170,6 +170,56 @@ class ClaudeGoalStoreTest(unittest.TestCase):
                 self.assertEqual(str(error), 'native_goal_delivery_unverified %s failure=screen_ready' % facts)
                 self.assertEqual(len([1 for args, _ in calls if args[0] == 'send']), 1)
 
+    def launch_delivered(self, *events, deadline=2.0, screen='? for shortcuts'):
+        """register_goal for a pane whose launch argv already carries /goal."""
+        Path(self.workspace).mkdir(exist_ok=True)
+        command = [*self.command, '/goal finish objective']
+        start = {**self.row, 'command': command, 'id': 'd6cf9872-8597-48a5-be64-990cdef4db31',
+                 'tag': 'task-launch', 'engine': 'claude', 'phase': 'running'}
+        calls = []
+
+        def native(*args, **options):
+            calls.append(args[0])
+            if args[0] == 'capture':
+                return subprocess.CompletedProcess(args, 0, screen, '')
+            raise AssertionError('launch-delivered goals are never pasted')
+        adapter = nl.NativeLauncher({})
+        if events:
+            self.write(*events)
+        with mock.patch.object(adapter, 'status', return_value=start), \
+             mock.patch.object(adapter, 'native', side_effect=native):
+            try:
+                result = adapter.register_goal(start, {'workspace': self.workspace}, 'finish objective',
+                                               time.time() + deadline, claude_config_dir=self.root)
+            except RuntimeError as error:
+                result = error
+        return result, calls
+
+    def test_launch_argv_goal_is_proven_without_any_paste(self):
+        # Intake ac5e1c39: the goal rides Claude's initial prompt, so the host
+        # sends nothing and only the pinned conversation's goal_status counts.
+        result, calls = self.launch_delivered(self.event)
+        self.assertEqual(result, {'status': 'active', 'thread_id': self.thread,
+                                  'objective_hash': digest('finish objective')})
+        self.assertEqual(calls, [])
+
+    def test_pasted_content_transcript_never_proves_a_goal(self):
+        # Claude Code 2.1.33x wraps a pasted "/goal ..." in <pasted_content>; no
+        # goal_status is written, so the launch fails closed with screen facts.
+        pasted = {'type': 'user', 'isSidechain': False, 'sessionId': self.thread, 'cwd': self.workspace,
+                  'timestamp': datetime.now(timezone.utc).isoformat(),
+                  'message': {'role': 'user', 'content': '\n\n<pasted_content id="f155">\n/goal finish objective\n</pasted_content>'}}
+        error, calls = self.launch_delivered(pasted, deadline=0.6)
+        self.assertIsInstance(error, RuntimeError)
+        self.assertEqual(str(error), 'native_goal_registration_unverified failure=screen_ready')
+        self.assertEqual(calls, ['capture'])
+
+    def test_wrong_objective_from_launch_argv_is_a_conflict(self):
+        other = {**self.event, 'attachment': {**self.event['attachment'], 'condition': 'other objective'}}
+        error, calls = self.launch_delivered(other)
+        self.assertEqual(str(error), 'native_goal_objective_conflict')
+        self.assertEqual(calls, [])
+
     def test_attempt_identity_is_stable_but_never_shared_with_another_attempt(self):
         self.assertEqual(self.command, cg.conversation_argv(self.command[:-2], 'task', 'operation:0', 1))
         for task, operation, epoch in [('other', 'operation:0', 1), ('task', 'operation:1', 1), ('task', 'operation:0', 2)]:
@@ -234,7 +284,9 @@ class ClaudeGoalStoreTest(unittest.TestCase):
 
 
 class ClaudeGoalLaunchTest(unittest.TestCase):
-    def test_opus_and_sonnet_install_native_goal_with_one_guarded_send(self):
+    def test_opus_and_sonnet_install_native_goal_from_the_launch_prompt(self):
+        # Intake ac5e1c39: a pasted /goal is <pasted_content> on Claude Code
+        # 2.1.33x, so the goal is Claude's initial prompt and nothing is sent.
         parent = Path(__file__).resolve().parents[3] / '.local/tmp'
         parent.mkdir(parents=True, exist_ok=True)
         for model, private in itertools.product(['opus', 'sonnet'], [False, True]):
@@ -261,23 +313,23 @@ class ClaudeGoalLaunchTest(unittest.TestCase):
                         self.assertNotIn('-p', child)
                         self.assertEqual(child[child.index('--model') + 1], model)
                         self.assertIn('CLAUDE_CONFIG_DIR=' + str(config), prefix)
+                        self.assertTrue(child[-1].startswith('/goal '))
+                        self.assertEqual([arg for arg in child if arg.startswith('/goal ')], [child[-1]])
                         row.update(id=native_id, tag='task-launch', workspace=workspace,
                                    engine='claude', command=child, created_at_ms=int(time.time() * 1000), phase='running')
+                        # Claude runs the initial /goal itself and records goal_status.
+                        thread = child[child.index('--session-id') + 1]
+                        transcript = config / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', workspace) / (thread + '.jsonl')
+                        transcript.parent.mkdir(parents=True)
+                        transcript.write_text(json.dumps({'type': 'attachment', 'isSidechain': False,
+                            'cwd': workspace, 'sessionId': thread, 'timestamp': datetime.now(timezone.utc).isoformat(),
+                            'attachment': {'type': 'goal_status', 'met': False, 'sentinel': True, 'condition': child[-1][6:]}}) + '\n')
                         payload = row
                     elif argv[1] == 'status':
                         payload = row
                     elif argv[1] == 'send':
                         sends.append(argv)
-                        self.assertEqual(argv[2], native_id)
-                        self.assertTrue(argv[3].startswith('/goal '))
-                        thread = row['command'][row['command'].index('--session-id') + 1]
-                        transcript = config / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', workspace) / (thread + '.jsonl')
-                        transcript.parent.mkdir(parents=True)
-                        transcript.write_text(json.dumps({'type': 'attachment', 'isSidechain': False,
-                            'cwd': workspace, 'sessionId': thread, 'timestamp': datetime.now(timezone.utc).isoformat(),
-                            'attachment': {'type': 'goal_status', 'met': False, 'sentinel': True, 'condition': argv[3][6:]}}) + '\n')
-                        payload = {'id': native_id, 'delivery': {'engine': 'claude', 'ready': True, 'landed': True,
-                                   'submitted': True, 'status': 'submitted', 'sends': 1, 'enter_presses': 1}}
+                        payload = {}
                     else:
                         self.fail('unexpected native command')
                     return subprocess.CompletedProcess(argv, 0, json.dumps(payload), '')
@@ -289,9 +341,10 @@ class ClaudeGoalLaunchTest(unittest.TestCase):
                      mock.patch.object(nl, 'session_binding', return_value={'engine_binary_path': '/synthetic/claude',
                          'runtime_deadline': int(time.time() * 1000) + 500000}):
                     receipt = adapter.launch('launch', spec)
-                self.assertEqual(len(sends), 1)
+                self.assertEqual(sends, [])
                 self.assertEqual(receipt['goal_registration']['status'], 'active')
-                self.assertEqual(receipt['goal_registration']['objective_hash'], nl.objective_hash(sends[0][3][6:]))
+                self.assertEqual(receipt['goal_registration']['objective_hash'],
+                                 nl.objective_hash(row['command'][-1][6:]))
                 self.assertTrue(receipt['interactive_verified'])
                 self.assertEqual(receipt['model'], model)
 
