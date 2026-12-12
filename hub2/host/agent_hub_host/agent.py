@@ -799,15 +799,25 @@ class Bridge:
         def _names(paths):
             paths = list(paths)
             ok = lambda n: bool(re.fullmatch(r'[A-Za-z0-9_.-]{1,40}', n or ''))
-            counts = {}
-            for p in paths:
-                counts[p.name] = counts.get(p.name, 0) + 1
+            def label(p, depth):
+                parts = list(p.parts)[-(depth + 1):]
+                return '-'.join(parts)
+            # Distinct paths sharing a label gain parent components until unique; leftovers get an ordinal.
+            depth = 0
+            labels = {str(p): label(p, 0) for p in paths}
+            while depth < 4 and len(set(labels.values())) < len(labels):
+                depth += 1
+                dup = {v for v in labels.values() if list(labels.values()).count(v) > 1}
+                labels = {str(p): (label(p, depth) if labels[str(p)] in dup else labels[str(p)]) for p in paths}
+            seen = {}
             names = set()
-            for p in paths:
-                # Distinct paths sharing a basename are told apart by their parent directory.
-                label = p.name if counts[p.name] == 1 else f"{p.parent.name}-{p.name}"
-                if ok(p.name) and ok(p.parent.name) and ok(label):
-                    names.add(label)
+            for p in sorted(paths, key=str):
+                name = labels[str(p)]
+                if list(labels.values()).count(name) > 1:
+                    seen[name] = seen.get(name, 0) + 1
+                    name = f"{name}-{seen[name]}"
+                if ok(name):
+                    names.add(name)
             return ','.join(sorted(names)[:8])
         if len(matches) > 1:
             names = _names(matches.values())

@@ -1397,7 +1397,7 @@ export class ProjectDO {
     // limit instead of timing out mid-fix (intake 62f78b5d class).
     const timeoutSeconds = body.timeout_seconds === undefined
       ? (purpose === 'implement' || purpose === 'fix' || purpose === 'orchestrate' || isUrgentPriority(intake.priority) ? 7200 : 1800) : body.timeout_seconds;
-    const absoluteWorkspace = typeof workspace === 'string' && (workspace.startsWith('/') || /^[A-Za-z]:[\\/]/.test(workspace));
+    const absoluteWorkspace = typeof workspace === 'string' && (workspace.startsWith('/') || workspace.startsWith('\\\\') || /^[A-Za-z]:[\\/]/.test(workspace));
     const workspaceLabel = typeof workspace === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(workspace);
     if (typeof workspace !== 'string' || workspace.length > 1024
       || (!absoluteWorkspace && !workspaceLabel) || workspace.includes('\0')) return error('invalid_workspace', 400);
@@ -1545,7 +1545,7 @@ export class ProjectDO {
         ? shellHosts.filter(host => hostSupportsEngineMode(host, 'shell', 'interactive'))
         : shellHosts;
       // An absolute path exists only on hosts of its own path family; a host with an unknown OS never gets one.
-      const pathFamily = /^[A-Za-z]:[\\/]/.test(workspace) ? 'windows' : workspace.startsWith('/') ? 'posix' : null;
+      const pathFamily = (/^[A-Za-z]:[\\/]/.test(workspace) || /^(?:\/\/|\\\\)[^/\\]/.test(workspace)) ? 'windows' : workspace.startsWith('/') ? 'posix' : null;
       const eligible = pathFamily
         ? modeHosts.filter(host => { const os = host.os.toLowerCase().replace(/^unknown$/, ''); return !!os && (os === 'windows') === (pathFamily === 'windows'); })
         : modeHosts;

@@ -88,6 +88,17 @@ class AdvertisementTests(unittest.TestCase):
         self.assertIn('one-shared', message)
         self.assertIn('two-shared', message)
 
+    def test_ambiguous_label_candidates_same_parent_basename_stay_distinct(self):
+        for top in ('a', 'b'):
+            (self.root / top / 'p' / 'shared').mkdir(parents=True)
+        bridge = self.bridge(workspaces={}, capabilities=[])
+        bridge.roots = [self.root / 'a' / 'p', self.root / 'b' / 'p']
+        bridge.advertisement.roots = bridge.roots
+        with self.assertRaises(ValueError) as caught:
+            bridge.resolve_workspace('shared')
+        names = caught.exception.args[0].split('candidates=')[1].split(',')
+        self.assertEqual(len(names), 2, names)
+
     def test_missing_alias_directory_keeps_bridge_alive_and_refuses_only_that_alias(self):
         missing = self.root / 'deleted-alias'
         bridge = self.bridge(workspaces={'home': str(missing)}, capabilities=['browser:orin-chrome'])

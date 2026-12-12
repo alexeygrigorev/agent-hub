@@ -487,6 +487,22 @@ test('closing the intake auto-resolves terminal-session attention but never a li
  assert.equal(record.how,'auto_resolved');assert.equal(record.note,'intake_closed');
 });
 
+test('auto-resolve clears every terminal item, not just the first page of 100',async()=>{
+ const f=fixture();await f.boot();
+ const intake=(f.db.prepare("SELECT intake_id FROM sessions WHERE id='s1'").get() as any).intake_id;
+ const cols=(f.db.prepare("PRAGMA table_info(sessions)").all() as any[]).map(c=>c.name as string);
+ const unique=(f.db.prepare("PRAGMA index_list(sessions)").all() as any[]).filter(i=>i.unique).flatMap(i=>(f.db.prepare(`PRAGMA index_info(${JSON.stringify(i.name)})`).all() as any[]).map(c=>c.name as string));
+ f.edit("UPDATE sessions SET state='stopped' WHERE id='s1'");
+ for(let i=0;i<101;i++){
+  const sel=cols.map(c=>c==='id'?`'bulk-${i}'`:unique.includes(c)&&c!=='id'?`${c}||'-bulk-${i}'`:c).join(',');
+  f.edit(`INSERT INTO sessions(${cols.join(',')}) SELECT ${sel} FROM sessions WHERE id='s1'`);
+  f.edit(`INSERT INTO attention(session_id,reason,operation_id,message_id,observed_at) SELECT id,'missed_wake',operation_id,NULL,1 FROM sessions WHERE id='bulk-${i}'`);
+ }
+ const out=await(await f.call('/_internal/resolve-attention','POST',{intake_id:intake,reason:'intake_closed'})).json() as any;
+ assert.equal(out.resolved,101);
+ assert.equal((f.db.prepare("SELECT COUNT(*) AS n FROM attention").get() as any).n,0);
+});
+
 test('a lost session whose native process is still observed alive is never dismissible',async()=>{
  const f=fixture();await f.boot();
  f.edit("INSERT OR REPLACE INTO attention(session_id,reason,operation_id,message_id,observed_at) SELECT id,'host_inventory_stale',operation_id,NULL,1 FROM sessions WHERE id='s1'");

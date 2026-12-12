@@ -3256,14 +3256,20 @@ export class MachineDO {
     const reason = body.reason;
     if (typeof body.intake_id !== 'string' || (reason !== 'intake_closed' && reason !== 'later_session_running')
       || (body.except_session_id !== undefined && typeof body.except_session_id !== 'string')) return error('invalid_resolve_attention', 400);
-    const rows = this.db.all<SessionRow>(
-      `SELECT s.* FROM sessions s JOIN attention a ON a.session_id=s.id WHERE s.intake_id=? AND s.id<>? AND s.state NOT IN ('staged','offered','claimed','running') LIMIT 100`,
-      body.intake_id, typeof body.except_session_id === 'string' ? body.except_session_id : '');
-    for (const row of rows) {
-      const attention = this.db.one<{reason:string;operation_id:string|null}>('SELECT reason,operation_id FROM attention WHERE session_id=?', row.id);
-      if (attention) this.closeAttention(row, attention, 'auto_resolved', 'hub', reason);
+    let resolved = 0;
+    for (;;) {
+      const rows = this.db.all<SessionRow>(
+        `SELECT s.* FROM sessions s JOIN attention a ON a.session_id=s.id WHERE s.intake_id=? AND s.id<>? AND s.state NOT IN ('staged','offered','claimed','running') LIMIT 100`,
+        body.intake_id, typeof body.except_session_id === 'string' ? body.except_session_id : '');
+      let progress = 0;
+      for (const row of rows) {
+        const attention = this.db.one<{reason:string;operation_id:string|null}>('SELECT reason,operation_id FROM attention WHERE session_id=?', row.id);
+        if (attention) { this.closeAttention(row, attention, 'auto_resolved', 'hub', reason); progress++; }
+      }
+      resolved += progress;
+      if (rows.length < 100 || !progress) break;
     }
-    return json({ resolved: rows.length });
+    return json({ resolved });
   }
 
   private async sessionEvents(request: Request, id: string): Promise<Response> {

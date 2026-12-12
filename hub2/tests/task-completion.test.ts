@@ -2789,6 +2789,11 @@ test('a shell start never dispatches an absolute path to a host of another OS',a
     const body=(key:string,workspace:string)=>({key,engine:'shell',workspace,prompt:'ls',machine_id:'host-1'});
     const posix=await f.call('/api/intakes/'+id+'/start','POST',body('posix','/home/alexey/git/relay'));
     assert.equal(posix.status,409);assert.equal((await json(posix)).error,'workspace_host_os_mismatch');
+    f.setHostOs('linux');
+    for(const [k,w] of [['unc-fwd','//server/share/tree'],['unc-back','\\\\server\\share\\tree']]){
+      const unc=await f.call('/api/intakes/'+id+'/start','POST',body(k,w));
+      assert.equal(unc.status,409);assert.equal((await json(unc)).error,'workspace_host_os_mismatch');
+    }
     f.setHostOs('unknown');
     const unknown=await f.call('/api/intakes/'+id+'/start','POST',body('unknown','/home/alexey/git/relay'));
     assert.equal(unknown.status,409);
