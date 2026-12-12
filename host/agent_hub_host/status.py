@@ -52,7 +52,7 @@ def build_query(args):
 
 def fetch_status_get(args):
     """Single authenticated GET /api/status (readonly paginated projection)."""
-    return _call_status(args, 'GET', None)
+    return api.replay_get(lambda: _call_status(args, 'GET', None))
 
 
 def fetch_status_post(args):

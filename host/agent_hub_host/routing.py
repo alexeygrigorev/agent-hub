@@ -6,7 +6,7 @@ import re
 import uuid
 from pathlib import Path
 from urllib.parse import quote
-from . import bus
+from . import api, bus
 
 # Matches the Hub2 server bound (hub2/src/intake-relations.ts ARTIFACT_MAX_BYTES): 6 MiB keeps the
 # base64 download under the CLI's 10 MiB response cap; full-page screenshots fit.
@@ -166,7 +166,7 @@ def execute(args):
     if args.cmd == 'device-pending':
         return bus._do_request('GET', '/api/device/pending')
     if args.cmd in ('routing-machines', 'model-policy'):
-        return bus._do_request('GET', '/api/fleet/routing/' + ('machines' if args.cmd == 'routing-machines' else 'policy'))
+        return api.replay_get(lambda: bus._do_request('GET', '/api/fleet/routing/' + ('machines' if args.cmd == 'routing-machines' else 'policy')))
     if args.cmd == 'host-release':
         return host_release(args)
     if args.cmd == 'launcher-release':

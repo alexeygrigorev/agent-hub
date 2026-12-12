@@ -154,6 +154,20 @@ def replay_keyed(call, transient, *, delays=None, sleep=None, notify=None):
             (sleep or time.sleep)(delay)
 
 
+def transient_get_error(exc):
+    """Dropped connection, timeout or opaque Hub 5xx on an idempotent GET."""
+    status = getattr(exc, 'http_status', None) or getattr(exc, 'code', None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status in HUB_UNAVAILABLE_STATUS
+    return isinstance(exc, (urllib.error.URLError, ConnectionError, TimeoutError, socket.timeout))
+
+
+def replay_get(call):
+    """Replay an idempotent operator-CLI GET across a brief Hub restart/disconnect."""
+    return replay_keyed(call, transient_get_error, notify=lambda exc, delay: sys.stderr.write(
+        'Hub unavailable (%s); retrying GET in %ss\n' % (type(exc).__name__, delay)))
+
+
 # Connectivity guard: when every Hub call fails at the transport level for this
 # long, say once which local setting is the likely suspect. A dead engine proxy
 # (2026-11-02 desktop) otherwise looks exactly like an offline machine.
