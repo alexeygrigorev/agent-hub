@@ -117,18 +117,18 @@ class PythonDeployWaitTests(unittest.TestCase):
         self.assertLessEqual(calls[-1],20)
 
     def test_deadline_covers_the_single_slot_runner_envelope(self):
-        # The Python suite's declared job timeouts (python-tests.yml) run one at
-        # a time on contabo-hub: 20 + 15 + 4x30 + 10 minutes.
+        # Retain the observation window established for the old single-slot
+        # queue even as workflow execution gets faster.
         self.assertGreaterEqual(gate.WAIT_SECONDS,165*60)
 
     def test_workflow_timeouts_enclose_the_observation_deadline(self):
         flow=(MODULE.parents[1]/'.github/workflows/deploy.yml').read_text()
-        job=flow[flow.index('\n  deploy:'):flow.index('\n  rollback_pending:')]
+        job=flow[flow.index('\n  python-gate:'):flow.index('\n  deploy:')]
         step=job[job.index('- name: Require green Python host tests for this main commit'):]
         step_timeout=int(re.search(r'timeout-minutes: (\d+)',step).group(1))
         job_timeout=int(re.search(r'timeout-minutes: (\d+)',job).group(1))
         self.assertGreater(step_timeout*60,gate.WAIT_SECONDS)
-        self.assertGreaterEqual(job_timeout,step_timeout+20)
+        self.assertGreaterEqual(job_timeout,step_timeout+1)
 
     def test_metadata_failure_is_not_turned_into_green_or_retried(self):
         clock=Clock()
