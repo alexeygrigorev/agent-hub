@@ -269,7 +269,7 @@ try {
   // A heartbeat alone is not a connected host. Placement needs the real
   // authenticated socket, including in this CLI-route fixture.
   assert.equal((await fixture.fetch('/api/heartbeat',{method:'POST',headers:{Authorization:'Bearer '+machine,'Content-Type':'application/json'},
-    body:JSON.stringify({labels:[],engines:['codex'],capabilities:['headless'],native_sessions:[]})})).status,200);
+    body:JSON.stringify({os:'linux',labels:[],engines:['codex'],capabilities:['headless'],native_sessions:[]})})).status,200);
   hostSocket=new WebSocket(fixture.origin.replace('http:','ws:')+'/api/connect',{headers:{Authorization:'Bearer '+machine}});
   await new Promise((resolve,reject)=>{hostSocket.once('open',resolve);hostSocket.once('error',reject);});
   // A connected older host without canonical-origin advertisement must refuse repo-only placement.
@@ -278,7 +278,7 @@ try {
   const repositoryWorkspace = await qualifiedRepositoryWorkspace('https://github.com/owner/repo');
   assert(repositoryWorkspace);
   const heartbeat = capabilities => fixture.fetch('/api/heartbeat',{method:'POST',headers:{Authorization:'Bearer '+machine,'Content-Type':'application/json'},
-    body:JSON.stringify({labels:[],engines:['codex'],capabilities,native_sessions:[]})});
+    body:JSON.stringify({os:'linux',labels:[],engines:['codex'],capabilities,native_sessions:[]})});
   // A repo-identity host without the checkout and without repo-clone:v1 keeps refusing.
   assert.equal((await heartbeat(['headless',REPOSITORY_IDENTITY_CAPABILITY])).status,200);
   const noCheckout = await start({ ...base, key: 'start-no-checkout-01', workspace: undefined });
@@ -294,7 +294,7 @@ try {
   assert.equal(cloneOffer.launch.workspace, repositoryWorkspace);
   assert.equal(cloneOffer.launch.repository_clone_url, 'https://github.com/owner/repo');
   assert.equal((await fixture.fetch('/api/heartbeat',{method:'POST',headers:{Authorization:'Bearer '+machine,'Content-Type':'application/json'},
-    body:JSON.stringify({labels:[],engines:['codex'],capabilities:['headless',REPOSITORY_IDENTITY_CAPABILITY,
+    body:JSON.stringify({os:'linux',labels:[],engines:['codex'],capabilities:['headless',REPOSITORY_IDENTITY_CAPABILITY,
       'workspace:'+repositoryWorkspace],native_sessions:[]})})).status,200);
   // --repo owner/name supplies its repository workspace when --workspace is omitted.
   const repoOnly = await start({ ...base, key: 'start-repo-only-01', workspace: undefined });
@@ -328,7 +328,7 @@ try {
   assert.equal((await call('/api/model-policy', 'PUT', { candidates: [astra] })).status, 200);
   const astraDenied = await start({ ...base, key: 'start-astra-denied', model: 'review-route', engine_override_reason: 'Purpose guard test' });
   assert.equal(astraDenied.status, 400); assert.equal((await astraDenied.json()).error, 'astra_not_for_implementation');
-  const unplaced = await start({ ...base, workspace: 'ws', purpose: 'review', model: 'review-route', engine_override_reason: 'Purpose guard test' }); const unplacedBody = await unplaced.json();
+  const unplaced = await start({ ...base, purpose: 'review', model: 'review-route', engine_override_reason: 'Purpose guard test' }); const unplacedBody = await unplaced.json();
   assert([201, 202].includes(unplaced.status), 'offline-host start status ' + unplaced.status + JSON.stringify(unplacedBody));
   assert(unplacedBody.id && unplacedBody.engine && unplacedBody.model, 'accepted start reports the chosen engine+model');
   assert.equal(unplacedBody.model, 'gpt-6-astra', 'public start preserves explicit review purpose');
