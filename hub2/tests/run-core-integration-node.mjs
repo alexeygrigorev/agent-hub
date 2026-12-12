@@ -226,7 +226,7 @@ try{
   const target='synthetic-fault-machine';
   const pair=expect(await api('/api/enrollments/pair','POST',{machine_id:target,alias:'Synthetic lost-response fixture'}),201,'fault pairing');
   const machineToken=expect(await api('/api/enrollments/complete','POST',{code:pair.pairing_code},null),201,'fault enrollment').token;
-  expect(await api('/api/heartbeat','POST',{os:'synthetic',arch:'synthetic',labels:['fixture']},machineToken),200,'fault heartbeat');
+  expect(await api('/api/heartbeat','POST',{os:'synthetic',arch:'synthetic',labels:['fixture'],engines:['shell']},machineToken),200,'fault heartbeat');
   const disconnectedIntake=expect((await intake('intake-disconnected')).response,201,'disconnected intake').intake;
   const refused=await start(disconnectedIntake.id,'start-disconnected',target,'shell');
   expect(refused,503,'heartbeat without connected socket');assert.equal(refused.data.error,'no_connected_host');
@@ -247,7 +247,7 @@ try{
   const target='synthetic-expiry-machine';
   const pair=expect(await api('/api/enrollments/pair','POST',{machine_id:target,alias:'Synthetic expiry fixture'}),201,'expiry pairing');
   const expiryToken=expect(await api('/api/enrollments/complete','POST',{code:pair.pairing_code},null),201,'expiry enrollment').token;
-  expect(await api('/api/heartbeat','POST',{os:'synthetic',arch:'synthetic',labels:['fixture']},expiryToken),200,'expiry heartbeat');
+  expect(await api('/api/heartbeat','POST',{os:'synthetic',arch:'synthetic',labels:['fixture'],engines:['shell']},expiryToken),200,'expiry heartbeat');
   const connection=await socket(expiryToken);
   try{
   const created=expect((await intake('intake-expiry')).response,201,'expiry intake').intake;
@@ -264,7 +264,7 @@ try{
   const target='synthetic-legacy-machine';
   const pair=expect(await api('/api/enrollments/pair','POST',{machine_id:target,alias:'Synthetic legacy-path fixture'}),201,'legacy pairing');
   const legacyToken=expect(await api('/api/enrollments/complete','POST',{code:pair.pairing_code},null),201,'legacy enrollment').token;
-  expect(await api('/api/heartbeat','POST',{os:'synthetic',arch:'synthetic',labels:['fixture']},legacyToken),200,'legacy heartbeat');
+  expect(await api('/api/heartbeat','POST',{os:'synthetic',arch:'synthetic',labels:['fixture'],engines:['shell']},legacyToken),200,'legacy heartbeat');
   const connection=await socket(legacyToken);
   try{
   const created=expect((await intake('intake-legacy')).response,201,'legacy intake').intake;
@@ -311,7 +311,7 @@ try{
   const target='synthetic-rotation-machine';
   const pair=expect(await api('/api/enrollments/pair','POST',{machine_id:target,alias:'Synthetic rotation fixture'}),201,'rotation pairing');
   const old=expect(await api('/api/enrollments/complete','POST',{code:pair.pairing_code},null),201,'old token').token;
-  expect(await api('/api/heartbeat','POST',{os:'synthetic',arch:'synthetic',labels:['fixture']},old),200,'rotation heartbeat');
+  expect(await api('/api/heartbeat','POST',{os:'synthetic',arch:'synthetic',labels:['fixture'],engines:['shell']},old),200,'rotation heartbeat');
   const connection=await socket(old);
   try{
    const created=expect((await intake('intake-rotation')).response,201,'rotation intake').intake;
