@@ -141,14 +141,72 @@ def find_pr(repository: str, events: list, runner: Callable = subprocess.run) ->
     return None
 
 
+def _id(value) -> Optional[int]:
+    """A GitHub numeric id; anything else (including a bool) is not one."""
+    return value if type(value) is int else None
+
+
+def _pages(items: list, key: str) -> list:
+    """The dicts under ``key`` of every ``gh api --paginate --slurp`` page."""
+    return [item for page in items if isinstance(page, dict) and isinstance(page.get(key), list)
+            for item in page[key] if isinstance(item, dict)]
+
+
+def _suite_owners(sha: str, workflow_pages) -> dict:
+    """``check suite id -> (workflow run id, workflow id)`` of the Actions runs of this
+    exact SHA. A suite shared by several runs maps to None: which of them a check
+    run of that suite executed cannot be told."""
+    owners, seen = {}, set()
+    for run in _pages(workflow_pages, 'workflow_runs') if isinstance(workflow_pages, list) else []:
+        run_id, suite, workflow = _id(run.get('id')), _id(run.get('check_suite_id')), _id(run.get('workflow_id'))
+        if run_id is None or run_id in seen or suite is None or workflow is None or str(run.get('head_sha') or '').lower() != sha:
+            continue
+        seen.add(run_id)
+        owners[suite] = (run_id, workflow) if suite not in owners else None
+    return owners
+
+
+def _current_runs(sha: str, pages: list, workflow_pages) -> tuple:
+    """``(current check runs, number superseded)``: one execution per workflow check.
+
+    GitHub keeps every check run of every workflow run on a commit, so a workflow
+    dispatched again on the same head (a retried content sync, say) leaves the older
+    attempt red next to the newer success. Executions of one workflow check are
+    identified by (producer app id, workflow id, check name): the workflow is the
+    one of the Actions run that owns the check run's check suite, never a guess
+    from the check name or URL. Only the latest execution counts, whatever its
+    state. Everything GitHub does not identify that exactly is kept: other
+    producers, a check suite with no matching Actions run on this exact SHA, and
+    same-name check runs inside one workflow run, which are distinct jobs of it.
+    """
+    owners = _suite_owners(sha, workflow_pages)
+    groups: dict = {}
+    for run in _pages(pages, 'check_runs'):
+        app = _id(run.get('app').get('id')) if isinstance(run.get('app'), dict) else None
+        suite = _id(run.get('check_suite').get('id')) if isinstance(run.get('check_suite'), dict) else None
+        owner = owners.get(suite) if app is not None and suite is not None else None
+        groups.setdefault((app, owner[1], run.get('name')) if owner else None, []).append((owner, run))
+    current, superseded = [], 0
+    for identity, group in groups.items():
+        runs_of = {owner for owner, _ in group}
+        if identity is None or None in runs_of or len(runs_of) != len(group):
+            current.extend(run for _, run in group)
+            continue
+        current.append(max(group, key=lambda item: (item[0][0], _id(item[1].get('id')) or 0))[1])
+        superseded += len(group) - 1
+    return current, superseded
+
+
 def _checks(repository: str, sha: str, runner: Callable) -> dict:
     pages = _gh(runner, ['api', '--paginate', '--slurp', f'repos/{repository}/commits/{sha}/check-runs'])
     status = _gh(runner, ['api', f'repos/{repository}/commits/{sha}/status'])
     if not isinstance(pages, list) or not isinstance(status, dict):
         return {'checks_head_sha': sha, 'checks_state': 'unknown', 'checks_total': 0, 'checks_successful': 0,
-                'checks_pending': 0, 'checks_failed': 0, 'observation_error': 'GitHub exact-head checks could not be read'}
-    runs = [run for page in pages if isinstance(page, dict) and isinstance(page.get('check_runs'), list)
-            for run in page['check_runs'] if isinstance(run, dict)]
+                'checks_pending': 0, 'checks_failed': 0, 'checks_superseded': 0,
+                'observation_error': 'GitHub exact-head checks could not be read'}
+    # Unreadable: no execution is superseded and every check run counts.
+    workflow_pages = _gh(runner, ['api', '--paginate', '--slurp', f'repos/{repository}/actions/runs?head_sha={sha}&per_page=100'])
+    runs, superseded = _current_runs(sha, pages, workflow_pages)
     statuses = [item for item in (status.get('statuses') or []) if isinstance(item, dict)]
     succeeded = sum(1 for r in runs if r.get('status') == 'completed' and r.get('conclusion') == 'success')
     successful = sum(1 for r in runs if r.get('status') == 'completed' and r.get('conclusion') in {'success', 'skipped', 'neutral'})
@@ -165,7 +223,7 @@ def _checks(repository: str, sha: str, runner: Callable) -> dict:
     state = ('success' if total and succeeded and successful == total and combined_ok
              else 'pending' if pending or (statuses and status.get('state') == 'pending') else 'failure')
     return {'checks_head_sha': sha, 'checks_state': state, 'checks_total': total, 'checks_successful': successful,
-            'checks_pending': pending, 'checks_failed': failed}
+            'checks_pending': pending, 'checks_failed': failed, 'checks_superseded': superseded}
 
 
 def collect(repository: str, pr: Optional[str], runner: Callable = subprocess.run,
@@ -176,7 +234,7 @@ def collect(repository: str, pr: Optional[str], runner: Callable = subprocess.ru
                 'observation_error': 'the intake project is not a GitHub owner/name repository'}
     evidence = {'kind': 'merge_gate', 'repository': repository, 'checked_at': checked_at, 'base_ref': '',
                 'default_branch': '', 'merged_at': None, 'head_sha': '', 'checks_head_sha': '', 'checks_state': 'unknown',
-                'checks_total': 0, 'checks_successful': 0, 'checks_pending': 0, 'checks_failed': 0,
+                'checks_total': 0, 'checks_successful': 0, 'checks_pending': 0, 'checks_failed': 0, 'checks_superseded': 0,
                 'merge_commit_sha': '', 'main_head_sha': '', 'default_head_sha': '', 'merge_commit_in_main': False}
     errors = []
     pull = None
@@ -252,7 +310,7 @@ def collect_direct(repository: str, sha: str, runner: Callable = subprocess.run,
     sha = str(sha or '').lower()
     evidence = {'kind': 'merge_gate', 'merge_path': 'direct_main', 'repository': repository, 'checked_at': checked_at,
                 'base_ref': '', 'default_branch': '', 'merged_at': None, 'head_sha': sha, 'checks_head_sha': '', 'checks_state': 'unknown',
-                'checks_total': 0, 'checks_successful': 0, 'checks_pending': 0, 'checks_failed': 0,
+                'checks_total': 0, 'checks_successful': 0, 'checks_pending': 0, 'checks_failed': 0, 'checks_superseded': 0,
                 'merge_commit_sha': '', 'main_head_sha': '', 'default_head_sha': '', 'merge_commit_in_main': False, 'main_protected': True}
     errors = []
     default, default_error = default_branch(repository, runner)

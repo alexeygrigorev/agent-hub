@@ -17,6 +17,11 @@ export type MergeEvidence = {
   checks_successful?: number;
   checks_pending?: number;
   checks_failed?: number;
+  /** Older executions of one workflow check on this exact SHA that the collector
+   * left out of the counts because a later execution of the same check superseded
+   * them. Informational: the gate reads the four counts above, which already hold
+   * only the current executions. */
+  checks_superseded?: number;
   merge_commit_sha?: string;
   main_head_sha?: string;
   /** Same head as main_head_sha, named for the resolved default branch. */
@@ -56,7 +61,7 @@ export function mergeEvidenceShapeError(value: unknown): string | undefined {
   if (e.pr_url !== undefined && (typeof e.pr_url !== 'string' || e.pr_url.length > 500)) return 'pr_url must be bounded text';
   for (const field of ['base_ref','default_branch','merged_at','head_sha','checks_head_sha','checks_state','merge_commit_sha','main_head_sha','default_head_sha','observation_error'] as const)
     if (e[field] !== undefined && e[field] !== null && (typeof e[field] !== 'string' || e[field].length > 1000)) return `${field} must be bounded text`;
-  for (const field of ['checks_total','checks_successful','checks_pending','checks_failed'] as const)
+  for (const field of ['checks_total','checks_successful','checks_pending','checks_failed','checks_superseded'] as const)
     if (e[field] !== undefined && (!Number.isSafeInteger(e[field]) || Number(e[field]) < 0)) return `${field} must be a non-negative integer`;
   if (e.merge_commit_in_main !== undefined && typeof e.merge_commit_in_main !== 'boolean') return 'merge_commit_in_main must be boolean';
   if (e.merge_path !== undefined && e.merge_path !== 'direct_main') return 'merge_path must be direct_main';

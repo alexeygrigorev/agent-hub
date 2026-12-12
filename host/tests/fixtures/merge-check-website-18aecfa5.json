@@ -1,0 +1,2304 @@
+{
+ "branch": {
+  "commit": {
+   "sha": "18aecfa5138920c8b67c0a58cf430cedb502228c"
+  },
+  "name": "main",
+  "protected": false
+ },
+ "check_runs": [
+  {
+   "check_runs": [
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132226816830
+     },
+     "completed_at": "2026-12-12T01:13:53Z",
+     "conclusion": "skipped",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48911303397/job/150427392615",
+     "external_id": "d23fc2a4-9e87-5b68-8170-0ba47f96f810",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48911303397/job/150427392615",
+     "id": 150427392615,
+     "name": "Refresh Edge After Content Sync",
+     "node_id": "CR_kwDOTxGEx88AAAAjBivaZw",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150427392615/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T01:13:53Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150427392615"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132226816830
+     },
+     "completed_at": "2026-12-12T01:13:42Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48911303397/job/150427092478",
+     "external_id": "3afe7cb0-ced9-52e2-964e-ee3987f7dcd6",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48911303397/job/150427092478",
+     "id": 150427092478,
+     "name": "sync (dtc-docs, DataTalksClub/docs)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBidF_g",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150427092478/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T01:13:34Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150427092478"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132226816830
+     },
+     "completed_at": "2026-12-12T01:13:52Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48911303397/job/150427092465",
+     "external_id": "54d650fa-4e7a-5251-ac86-c5a9f900386c",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48911303397/job/150427092465",
+     "id": 150427092465,
+     "name": "sync (dtc-podwiki, DataTalksClub/podwiki)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBidF8Q",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150427092465/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T01:13:45Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150427092465"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132226816830
+     },
+     "completed_at": "2026-12-12T01:13:20Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48911303397/job/150427092356",
+     "external_id": "999b4143-30e6-5788-81af-472b5616c170",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48911303397/job/150427092356",
+     "id": 150427092356,
+     "name": "sync (dtc-content, DataTalksClub/content)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBidFhA",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150427092356/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T01:13:10Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150427092356"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132226816830
+     },
+     "completed_at": "2026-12-12T01:13:31Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48911303397/job/150427092060",
+     "external_id": "2617cf79-955c-53cf-a942-1779c593e12f",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48911303397/job/150427092060",
+     "id": 150427092060,
+     "name": "sync (dtc-faq, DataTalksClub/faq)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBidEXA",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150427092060/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T01:13:23Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150427092060"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132224998004
+     },
+     "completed_at": "2026-12-12T01:07:24Z",
+     "conclusion": "skipped",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48910624950/job/150424871460",
+     "external_id": "e1bda777-dcdc-534c-8dc5-4e139a147a6e",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48910624950/job/150424871460",
+     "id": 150424871460,
+     "name": "Refresh Edge After Promotion",
+     "node_id": "CR_kwDOTxGEx88AAAAjBgViJA",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150424871460/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T01:07:24Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150424871460"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132224998004
+     },
+     "completed_at": "2026-12-12T01:07:39Z",
+     "conclusion": "success",
+     "deployment": {
+      "created_at": "2026-12-12T01:07:24Z",
+      "description": null,
+      "environment": "coolify-staging",
+      "id": 8487313112,
+      "node_id": "DE_kwDOTxGEx88AAAAB-eIe2A",
+      "original_environment": "coolify-staging",
+      "repository_url": "https://api.github.com/repos/DataTalksClub/website",
+      "statuses_url": "https://api.github.com/repos/DataTalksClub/website/deployments/8487313112/statuses",
+      "task": "deploy",
+      "updated_at": "2026-12-12T01:07:40Z",
+      "url": "https://api.github.com/repos/DataTalksClub/website/deployments/8487313112"
+     },
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48910624950/job/150424870192",
+     "external_id": "ae2a17d5-d1ce-53c2-b9f0-d617f170a496",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48910624950/job/150424870192",
+     "id": 150424870192,
+     "name": "Verify Prod Does Not Lag Newest Green (>45m)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBgVdMA",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150424870192/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T01:07:26Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150424870192"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132224998004
+     },
+     "completed_at": "2026-12-12T01:07:24Z",
+     "conclusion": "success",
+     "deployment": {
+      "created_at": "2026-12-12T01:07:07Z",
+      "description": null,
+      "environment": "coolify-staging",
+      "id": 8487309109,
+      "node_id": "DE_kwDOTxGEx88AAAAB-eIPNQ",
+      "original_environment": "coolify-staging",
+      "repository_url": "https://api.github.com/repos/DataTalksClub/website",
+      "statuses_url": "https://api.github.com/repos/DataTalksClub/website/deployments/8487309109/statuses",
+      "task": "deploy",
+      "updated_at": "2026-12-12T01:07:25Z",
+      "url": "https://api.github.com/repos/DataTalksClub/website/deployments/8487309109"
+     },
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48910624950/job/150424764434",
+     "external_id": "ed3cbc7e-456d-579c-9fab-4eac546a4130",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48910624950/job/150424764434",
+     "id": 150424764434,
+     "name": "Promote Certified Image Digest to Production",
+     "node_id": "CR_kwDOTxGEx88AAAAjBgPAEg",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150424764434/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T01:07:09Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150424764434"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132223749601
+     },
+     "completed_at": "2026-12-12T01:03:40Z",
+     "conclusion": "skipped",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48910165490/job/150423415758",
+     "external_id": "d65b7549-a8f5-54da-b17b-b971e0fd5567",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48910165490/job/150423415758",
+     "id": 150423415758,
+     "name": "Refresh Edge After Content Sync",
+     "node_id": "CR_kwDOTxGEx88AAAAjBe8rzg",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150423415758/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T01:03:41Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150423415758"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132223749601
+     },
+     "completed_at": "2026-12-12T01:03:18Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48910165490/job/150423194504",
+     "external_id": "09484d6c-3570-530e-8ab4-2b7b86f5f322",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48910165490/job/150423194504",
+     "id": 150423194504,
+     "name": "sync (dtc-content, DataTalksClub/content)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBevLiA",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150423194504/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T01:03:10Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150423194504"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132223749601
+     },
+     "completed_at": "2026-12-12T01:03:40Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48910165490/job/150423194465",
+     "external_id": "631f9210-6678-5735-8f62-a1fa5cf7b6b8",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48910165490/job/150423194465",
+     "id": 150423194465,
+     "name": "sync (dtc-podwiki, DataTalksClub/podwiki)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBevLYQ",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150423194465/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T01:03:35Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150423194465"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132223749601
+     },
+     "completed_at": "2026-12-12T01:03:32Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48910165490/job/150423194434",
+     "external_id": "94324ee5-750e-5ffb-8885-a236ca820f34",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48910165490/job/150423194434",
+     "id": 150423194434,
+     "name": "sync (dtc-docs, DataTalksClub/docs)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBevLQg",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150423194434/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T01:03:27Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150423194434"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132223749601
+     },
+     "completed_at": "2026-12-12T01:03:24Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48910165490/job/150423194103",
+     "external_id": "e5694cfb-9235-50a1-975b-d35c05314480",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48910165490/job/150423194103",
+     "id": 150423194103,
+     "name": "sync (dtc-faq, DataTalksClub/faq)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBevJ9w",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150423194103/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T01:03:21Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150423194103"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132220502742
+     },
+     "completed_at": "2026-12-12T00:53:36Z",
+     "conclusion": "skipped",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48908986987/job/150419377084",
+     "external_id": "eb334dcd-c9cf-578a-b824-e77b3670a483",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48908986987/job/150419377084",
+     "id": 150419377084,
+     "name": "Refresh Edge After Content Sync",
+     "node_id": "CR_kwDOTxGEx88AAAAjBbGLvA",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150419377084/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:53:36Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150419377084"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132220502742
+     },
+     "completed_at": "2026-12-12T00:53:30Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48908986987/job/150419180456",
+     "external_id": "1bf80ab4-9f62-522f-8054-7fd67563a876",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48908986987/job/150419180456",
+     "id": 150419180456,
+     "name": "sync (dtc-docs, DataTalksClub/docs)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBa6LqA",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150419180456/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:53:26Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150419180456"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132220502742
+     },
+     "completed_at": "2026-12-12T00:53:36Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48908986987/job/150419180410",
+     "external_id": "30a6f9fc-e840-5271-bd50-df35f636a797",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48908986987/job/150419180410",
+     "id": 150419180410,
+     "name": "sync (dtc-podwiki, DataTalksClub/podwiki)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBa6Leg",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150419180410/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:53:32Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150419180410"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132220502742
+     },
+     "completed_at": "2026-12-12T00:53:23Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48908986987/job/150419180379",
+     "external_id": "7805e495-995c-5bb5-86ec-9c9cd71a11d3",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48908986987/job/150419180379",
+     "id": 150419180379,
+     "name": "sync (dtc-faq, DataTalksClub/faq)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBa6LWw",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150419180379/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:53:18Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150419180379"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132220502742
+     },
+     "completed_at": "2026-12-12T00:53:15Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48908986987/job/150419179979",
+     "external_id": "f9b2dcce-e95a-5f22-8c8e-ee28bf23fb47",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48908986987/job/150419179979",
+     "id": 150419179979,
+     "name": "sync (dtc-content, DataTalksClub/content)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBa6Jyw",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150419179979/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:53:09Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150419179979"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132217267381
+     },
+     "completed_at": "2026-12-12T00:43:35Z",
+     "conclusion": "skipped",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48907795446/job/150415327983",
+     "external_id": "2e95d9c9-0392-5fc8-bf7b-4b287b2530f9",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48907795446/job/150415327983",
+     "id": 150415327983,
+     "name": "Refresh Edge After Content Sync",
+     "node_id": "CR_kwDOTxGEx88AAAAjBXPC7w",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150415327983/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:43:35Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150415327983"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132217267381
+     },
+     "completed_at": "2026-12-12T00:43:12Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48907795446/job/150415124509",
+     "external_id": "3474ef97-6acd-53f0-9847-ed30f7abf022",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48907795446/job/150415124509",
+     "id": 150415124509,
+     "name": "sync (dtc-content, DataTalksClub/content)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBXCoHQ",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150415124509/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:43:08Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150415124509"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132217267381
+     },
+     "completed_at": "2026-12-12T00:43:35Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48907795446/job/150415124226",
+     "external_id": "9c96fbb2-0d61-5896-93f9-88e5c5cf8244",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48907795446/job/150415124226",
+     "id": 150415124226,
+     "name": "sync (dtc-podwiki, DataTalksClub/podwiki)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBXCnAg",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150415124226/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:43:30Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150415124226"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132217267381
+     },
+     "completed_at": "2026-12-12T00:43:27Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48907795446/job/150415124216",
+     "external_id": "94c3d682-0da7-505b-814b-d38dcb765cea",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48907795446/job/150415124216",
+     "id": 150415124216,
+     "name": "sync (dtc-docs, DataTalksClub/docs)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBXCm-A",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150415124216/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:43:23Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150415124216"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132217267381
+     },
+     "completed_at": "2026-12-12T00:43:20Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48907795446/job/150415124199",
+     "external_id": "418cd83c-cb30-569a-8562-97baf42b11f2",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48907795446/job/150415124199",
+     "id": 150415124199,
+     "name": "sync (dtc-faq, DataTalksClub/faq)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBXCm5w",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150415124199/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:43:16Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150415124199"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132215306275
+     },
+     "completed_at": "2026-12-12T00:37:21Z",
+     "conclusion": "skipped",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48907060957/job/150412739666",
+     "external_id": "30a84b13-ee91-5c96-bebb-3cda73fd5198",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48907060957/job/150412739666",
+     "id": 150412739666,
+     "name": "Refresh Edge After Promotion",
+     "node_id": "CR_kwDOTxGEx88AAAAjBUxEUg",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150412739666/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:37:22Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150412739666"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132215306275
+     },
+     "completed_at": "2026-12-12T00:37:36Z",
+     "conclusion": "success",
+     "deployment": {
+      "created_at": "2026-12-12T00:37:22Z",
+      "description": null,
+      "environment": "coolify-staging",
+      "id": 8486892772,
+      "node_id": "DE_kwDOTxGEx88AAAAB-du05A",
+      "original_environment": "coolify-staging",
+      "repository_url": "https://api.github.com/repos/DataTalksClub/website",
+      "statuses_url": "https://api.github.com/repos/DataTalksClub/website/deployments/8486892772/statuses",
+      "task": "deploy",
+      "updated_at": "2026-12-12T00:37:37Z",
+      "url": "https://api.github.com/repos/DataTalksClub/website/deployments/8486892772"
+     },
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48907060957/job/150412739276",
+     "external_id": "129f94bf-9808-540b-9835-081790942161",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48907060957/job/150412739276",
+     "id": 150412739276,
+     "name": "Verify Prod Does Not Lag Newest Green (>45m)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBUxCzA",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150412739276/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:37:24Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150412739276"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132215306275
+     },
+     "completed_at": "2026-12-12T00:37:21Z",
+     "conclusion": "success",
+     "deployment": {
+      "created_at": "2026-12-12T00:37:04Z",
+      "description": null,
+      "environment": "coolify-staging",
+      "id": 8486887708,
+      "node_id": "DE_kwDOTxGEx88AAAAB-duhHA",
+      "original_environment": "coolify-staging",
+      "repository_url": "https://api.github.com/repos/DataTalksClub/website",
+      "statuses_url": "https://api.github.com/repos/DataTalksClub/website/deployments/8486887708/statuses",
+      "task": "deploy",
+      "updated_at": "2026-12-12T00:37:22Z",
+      "url": "https://api.github.com/repos/DataTalksClub/website/deployments/8486887708"
+     },
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48907060957/job/150412615664",
+     "external_id": "d7139fdc-464d-5916-ae31-9dd004deeed0",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48907060957/job/150412615664",
+     "id": 150412615664,
+     "name": "Promote Certified Image Digest to Production",
+     "node_id": "CR_kwDOTxGEx88AAAAjBUpf8A",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150412615664/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:37:06Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150412615664"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132214043162
+     },
+     "completed_at": "2026-12-12T00:33:49Z",
+     "conclusion": "skipped",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48906580082/job/150411253919",
+     "external_id": "f7e50001-5196-50ab-91c1-2c7b96292905",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48906580082/job/150411253919",
+     "id": 150411253919,
+     "name": "Refresh Edge After Content Sync",
+     "node_id": "CR_kwDOTxGEx88AAAAjBTWYnw",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150411253919/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:33:50Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150411253919"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132214043162
+     },
+     "completed_at": "2026-12-12T00:33:49Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48906580082/job/150410943203",
+     "external_id": "afbea2b9-88f1-5568-bdd7-a2d7aa8ce0b3",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48906580082/job/150410943203",
+     "id": 150410943203,
+     "name": "sync (dtc-podwiki, DataTalksClub/podwiki)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBTDa4w",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150410943203/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:33:40Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150410943203"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132214043162
+     },
+     "completed_at": "2026-12-12T00:33:17Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48906580082/job/150410943193",
+     "external_id": "47d21bb0-cc79-5942-832d-4153b8a8125a",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48906580082/job/150410943193",
+     "id": 150410943193,
+     "name": "sync (dtc-content, DataTalksClub/content)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBTDa2Q",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150410943193/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:33:09Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150410943193"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132214043162
+     },
+     "completed_at": "2026-12-12T00:33:24Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48906580082/job/150410943100",
+     "external_id": "9fe73eab-d285-5841-9d3b-1326aa934099",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48906580082/job/150410943100",
+     "id": 150410943100,
+     "name": "sync (dtc-faq, DataTalksClub/faq)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBTDafA",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150410943100/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:33:19Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150410943100"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132214043162
+     },
+     "completed_at": "2026-12-12T00:33:37Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48906580082/job/150410942752",
+     "external_id": "689d1f45-09cf-513f-980d-b8a79a36eed3",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48906580082/job/150410942752",
+     "id": 150410942752,
+     "name": "sync (dtc-docs, DataTalksClub/docs)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBTDZIA",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150410942752/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:33:28Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150410942752"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132210690323
+     },
+     "completed_at": "2026-12-12T00:24:52Z",
+     "conclusion": "skipped",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48905327519/job/150407416051",
+     "external_id": "26608915-fdbf-59a6-9dc1-738d2746a3ee",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48905327519/job/150407416051",
+     "id": 150407416051,
+     "name": "Refresh Edge After Content Sync",
+     "node_id": "CR_kwDOTxGEx88AAAAjBPsI8w",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150407416051/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:24:52Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150407416051"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132210690323
+     },
+     "completed_at": "2026-12-12T00:24:31Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48905327519/job/150407146833",
+     "external_id": "030c1ebb-ac98-5e19-b3ba-32eb78fc03b2",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48905327519/job/150407146833",
+     "id": 150407146833,
+     "name": "sync (dtc-faq, DataTalksClub/faq)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBPbtUQ",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150407146833/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:24:28Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150407146833"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132210690323
+     },
+     "completed_at": "2026-12-12T00:24:52Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48905327519/job/150407146679",
+     "external_id": "fb7a4a4e-59c3-52ac-99d2-9a144217ba60",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48905327519/job/150407146679",
+     "id": 150407146679,
+     "name": "sync (dtc-podwiki, DataTalksClub/podwiki)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBPbstw",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150407146679/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:24:41Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150407146679"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132210690323
+     },
+     "completed_at": "2026-12-12T00:24:38Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48905327519/job/150407146669",
+     "external_id": "46a91a4d-d92d-578c-9656-d6cd67043b0d",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48905327519/job/150407146669",
+     "id": 150407146669,
+     "name": "sync (dtc-docs, DataTalksClub/docs)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBPbsrQ",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150407146669/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:24:34Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150407146669"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132210690323
+     },
+     "completed_at": "2026-12-12T00:24:26Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48905327519/job/150407146407",
+     "external_id": "d201b7ab-6643-5209-be6e-68e00bb43038",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48905327519/job/150407146407",
+     "id": 150407146407,
+     "name": "sync (dtc-content, DataTalksClub/content)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBPbrpw",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150407146407/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:24:17Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150407146407"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132206779783
+     },
+     "completed_at": "2026-12-12T00:24:12Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48903873544/job/150405087304",
+     "external_id": "b50d115f-5c07-5fde-af10-5523c6edd426",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48903873544/job/150405087304",
+     "id": 150405087304,
+     "name": "Refresh Edge After Content Sync / Warm The Refreshed Edge / Warm Edge From The Sitemaps",
+     "node_id": "CR_kwDOTxGEx88AAAAjBNeASA",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150405087304/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:19:32Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150405087304"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132206779783
+     },
+     "completed_at": "2026-12-12T00:19:29Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48903873544/job/150404790277",
+     "external_id": "92b82919-0834-5dab-a0a2-995063ec5227",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48903873544/job/150404790277",
+     "id": 150404790277,
+     "name": "Refresh Edge After Content Sync / Invalidate CloudFront Edge",
+     "node_id": "CR_kwDOTxGEx88AAAAjBNL4BQ",
+     "output": {
+      "annotations_count": 1,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150404790277/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:18:52Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150404790277"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132206779783
+     },
+     "completed_at": "2026-12-12T00:18:48Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48903873544/job/150401615463",
+     "external_id": "2ab74d79-547f-519d-acc2-6f396d8e23f3",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48903873544/job/150401615463",
+     "id": 150401615463,
+     "name": "sync (dtc-podwiki, DataTalksClub/podwiki)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBKKGZw",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150401615463/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:16:05Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150401615463"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132206779783
+     },
+     "completed_at": "2026-12-12T00:15:44Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48903873544/job/150401615396",
+     "external_id": "b3f517b8-b937-50f1-ae86-113e48988f23",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48903873544/job/150401615396",
+     "id": 150401615396,
+     "name": "sync (dtc-content, DataTalksClub/content)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBKKGJA",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150401615396/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:11:37Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150401615396"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132206779783
+     },
+     "completed_at": "2026-12-12T00:16:02Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48903873544/job/150401615370",
+     "external_id": "6439003e-16ec-5a10-bea4-6db6292cbaaf",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48903873544/job/150401615370",
+     "id": 150401615370,
+     "name": "sync (dtc-docs, DataTalksClub/docs)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBKKGCg",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150401615370/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:15:58Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150401615370"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132206779783
+     },
+     "completed_at": "2026-12-12T00:15:55Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48903873544/job/150401614986",
+     "external_id": "210a38d6-913a-5e1a-a4ca-c3761e78f13e",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48903873544/job/150401614986",
+     "id": 150401614986,
+     "name": "sync (dtc-faq, DataTalksClub/faq)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBKKEig",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150401614986/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:15:47Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150401614986"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132205256946
+     },
+     "completed_at": "2026-12-12T00:11:11Z",
+     "conclusion": "skipped",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48903311312/job/150401446046",
+     "external_id": "18904a7a-23b4-5109-ac7a-95320c97804c",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48903311312/job/150401446046",
+     "id": 150401446046,
+     "name": "Refresh Edge After Promotion / Warm The Refreshed Edge",
+     "node_id": "CR_kwDOTxGEx88AAAAjBJ_wng",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150401446046/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:11:12Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150401446046"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132205256946
+     },
+     "completed_at": "2026-12-12T00:11:04Z",
+     "conclusion": "success",
+     "deployment": {
+      "created_at": "2026-12-12T00:10:50Z",
+      "description": null,
+      "environment": "coolify-staging",
+      "id": 8486511323,
+      "node_id": "DE_kwDOTxGEx88AAAAB-dXi2w",
+      "original_environment": "coolify-staging",
+      "repository_url": "https://api.github.com/repos/DataTalksClub/website",
+      "statuses_url": "https://api.github.com/repos/DataTalksClub/website/deployments/8486511323/statuses",
+      "task": "deploy",
+      "updated_at": "2026-12-12T00:11:05Z",
+      "url": "https://api.github.com/repos/DataTalksClub/website/deployments/8486511323"
+     },
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48903311312/job/150401282048",
+     "external_id": "73de4f20-94be-58e8-b302-08eef60c4eab",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48903311312/job/150401282048",
+     "id": 150401282048,
+     "name": "Verify Prod Does Not Lag Newest Green (>45m)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBJ1wAA",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150401282048/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:10:52Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150401282048"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132205256946
+     },
+     "completed_at": "2026-12-12T00:11:11Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48903311312/job/150401281629",
+     "external_id": "f83c3eee-5020-5b96-ae0f-6a170d54f96d",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48903311312/job/150401281629",
+     "id": 150401281629,
+     "name": "Refresh Edge After Promotion / Invalidate CloudFront Edge",
+     "node_id": "CR_kwDOTxGEx88AAAAjBJ1uXQ",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150401281629/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:10:54Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150401281629"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132205889769
+     },
+     "completed_at": "2026-12-12T00:09:28Z",
+     "conclusion": "skipped",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48903543733/job/150400675395",
+     "external_id": "df5cceb7-c372-5760-99e2-74442674706f",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48903543733/job/150400675395",
+     "id": 150400675395,
+     "name": "Refresh Edge After Content Sync",
+     "node_id": "CR_kwDOTxGEx88AAAAjBJQuQw",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150400675395/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:09:28Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150400675395"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132205889769
+     },
+     "completed_at": "2026-12-12T00:09:28Z",
+     "conclusion": "failure",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48903543733/job/150400478303",
+     "external_id": "5870d875-e693-5c43-8657-fdd82c09aece",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48903543733/job/150400478303",
+     "id": 150400478303,
+     "name": "sync (dtc-podwiki, DataTalksClub/podwiki)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBJEsXw",
+     "output": {
+      "annotations_count": 1,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150400478303/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:09:24Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150400478303"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132205889769
+     },
+     "completed_at": "2026-12-12T00:09:08Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48903543733/job/150400478250",
+     "external_id": "3d6162ce-8d1d-52cd-b087-d6bd0469c6d2",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48903543733/job/150400478250",
+     "id": 150400478250,
+     "name": "sync (dtc-content, DataTalksClub/content)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBJEsKg",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150400478250/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:09:04Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150400478250"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132205889769
+     },
+     "completed_at": "2026-12-12T00:09:21Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48903543733/job/150400478229",
+     "external_id": "d010c545-4974-5eb6-a430-a7ba4295b5e6",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48903543733/job/150400478229",
+     "id": 150400478229,
+     "name": "sync (dtc-docs, DataTalksClub/docs)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBJEsFQ",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150400478229/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:09:17Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150400478229"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132205889769
+     },
+     "completed_at": "2026-12-12T00:09:14Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48903543733/job/150400477884",
+     "external_id": "b64db2e5-a039-5da2-bae1-ff7c3c06d979",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48903543733/job/150400477884",
+     "id": 150400477884,
+     "name": "sync (dtc-faq, DataTalksClub/faq)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBJEqvA",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150400477884/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:09:11Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150400477884"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132205256946
+     },
+     "completed_at": "2026-12-12T00:10:49Z",
+     "conclusion": "success",
+     "deployment": {
+      "created_at": "2026-12-12T00:07:08Z",
+      "description": null,
+      "environment": "coolify-staging",
+      "id": 8486457627,
+      "node_id": "DE_kwDOTxGEx88AAAAB-dURGw",
+      "original_environment": "coolify-staging",
+      "repository_url": "https://api.github.com/repos/DataTalksClub/website",
+      "statuses_url": "https://api.github.com/repos/DataTalksClub/website/deployments/8486457627/statuses",
+      "task": "deploy",
+      "updated_at": "2026-12-12T00:10:50Z",
+      "url": "https://api.github.com/repos/DataTalksClub/website/deployments/8486457627"
+     },
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48903311312/job/150399654890",
+     "external_id": "e0211007-71c5-55fb-9e9b-9ae2ed696ea0",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48903311312/job/150399654890",
+     "id": 150399654890,
+     "name": "Promote Certified Image Digest to Production",
+     "node_id": "CR_kwDOTxGEx88AAAAjBISb6g",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150399654890/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:07:10Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150399654890"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132202026335
+     },
+     "completed_at": "2026-12-12T00:05:55Z",
+     "conclusion": "success",
+     "deployment": {
+      "created_at": "2026-12-12T00:05:41Z",
+      "description": null,
+      "environment": "coolify-staging",
+      "id": 8486436693,
+      "node_id": "DE_kwDOTxGEx88AAAAB-dS_VQ",
+      "original_environment": "coolify-staging",
+      "repository_url": "https://api.github.com/repos/DataTalksClub/website",
+      "statuses_url": "https://api.github.com/repos/DataTalksClub/website/deployments/8486436693/statuses",
+      "task": "deploy",
+      "updated_at": "2026-12-12T00:05:56Z",
+      "url": "https://api.github.com/repos/DataTalksClub/website/deployments/8486436693"
+     },
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48902122875/job/150399013932",
+     "external_id": "61038383-0628-5b36-a617-fffaa40f3895",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48902122875/job/150399013932",
+     "id": 150399013932,
+     "name": "Certify Green Release Digest",
+     "node_id": "CR_kwDOTxGEx88AAAAjBHrULA",
+     "output": {
+      "annotations_count": 1,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150399013932/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:05:43Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150399013932"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132203865054
+     },
+     "completed_at": "2026-12-12T00:03:48Z",
+     "conclusion": "skipped",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48902802603/job/150398174039",
+     "external_id": "c44ab17f-2344-5de1-a6df-e85fcc528d37",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48902802603/job/150398174039",
+     "id": 150398174039,
+     "name": "Refresh Edge After Content Sync",
+     "node_id": "CR_kwDOTxGEx88AAAAjBG4DVw",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150398174039/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:03:49Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150398174039"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132203865054
+     },
+     "completed_at": "2026-12-12T00:03:35Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48902802603/job/150397893687",
+     "external_id": "72b51a3d-1aab-55c9-986f-5250a2bee680",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48902802603/job/150397893687",
+     "id": 150397893687,
+     "name": "sync (dtc-faq, DataTalksClub/faq)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBGm8Nw",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150397893687/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:03:27Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150397893687"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132203865054
+     },
+     "completed_at": "2026-12-12T00:03:24Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48902802603/job/150397893628",
+     "external_id": "e0231aa3-8fd4-51d2-b087-b9b665a5bb9d",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48902802603/job/150397893628",
+     "id": 150397893628,
+     "name": "sync (dtc-content, DataTalksClub/content)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBGm7_A",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150397893628/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:03:14Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150397893628"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132203865054
+     },
+     "completed_at": "2026-12-12T00:03:48Z",
+     "conclusion": "failure",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48902802603/job/150397893613",
+     "external_id": "e7472399-74ee-5878-9904-bee8251aa1a9",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48902802603/job/150397893613",
+     "id": 150397893613,
+     "name": "sync (dtc-podwiki, DataTalksClub/podwiki)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBGm77Q",
+     "output": {
+      "annotations_count": 1,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150397893613/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:03:44Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150397893613"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132203865054
+     },
+     "completed_at": "2026-12-12T00:03:42Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48902802603/job/150397893354",
+     "external_id": "cef0bcff-a269-5b52-86ef-a33f76f6d85e",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48902802603/job/150397893354",
+     "id": 150397893354,
+     "name": "sync (dtc-docs, DataTalksClub/docs)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBGm66g",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150397893354/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:03:38Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150397893354"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132202026335
+     },
+     "completed_at": "2026-12-11T23:58:32Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48902122875/job/150397038156",
+     "external_id": "b1153dc7-fb1f-5f11-b2b2-a6a353cdf9d1",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48902122875/job/150397038156",
+     "id": 150397038156,
+     "name": "Core Backend & Integration (shard 2/2)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBFyuTA",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150397038156/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-11T23:58:02Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150397038156"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132202026335
+     },
+     "completed_at": "2026-12-12T00:00:26Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48902122875/job/150397030114",
+     "external_id": "c303379c-3ff2-532e-9630-ef551777a437",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48902122875/job/150397030114",
+     "id": 150397030114,
+     "name": "Core PostgreSQL 16 Gate",
+     "node_id": "CR_kwDOTxGEx88AAAAjBFyO4g",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150397030114/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-11T23:58:02Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150397030114"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132202026335
+     },
+     "completed_at": "2026-12-11T23:58:40Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48902122875/job/150397017632",
+     "external_id": "6c3007c7-4654-572f-affa-578ad9356894",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48902122875/job/150397017632",
+     "id": 150397017632,
+     "name": "Core Static & Contract Checks",
+     "node_id": "CR_kwDOTxGEx88AAAAjBFxeIA",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150397017632/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-11T23:58:02Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150397017632"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132202026335
+     },
+     "completed_at": "2026-12-12T00:05:40Z",
+     "conclusion": "success",
+     "deployment": {
+      "created_at": "2026-12-12T00:01:09Z",
+      "description": null,
+      "environment": "coolify-staging",
+      "id": 8486368978,
+      "node_id": "DE_kwDOTxGEx88AAAAB-dO20g",
+      "original_environment": "coolify-staging",
+      "repository_url": "https://api.github.com/repos/DataTalksClub/website",
+      "statuses_url": "https://api.github.com/repos/DataTalksClub/website/deployments/8486368978/statuses",
+      "task": "deploy",
+      "updated_at": "2026-12-12T00:05:41Z",
+      "url": "https://api.github.com/repos/DataTalksClub/website/deployments/8486368978"
+     },
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48902122875/job/150396972566",
+     "external_id": "08ee13bb-3aea-5570-b965-9b51ffea6051",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48902122875/job/150396972566",
+     "id": 150396972566,
+     "name": "Build & Deploy Dev (<=1m)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBFuuFg",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150396972566/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-12T00:01:11Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150396972566"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132202026335
+     },
+     "completed_at": "2026-12-12T00:00:10Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48902122875/job/150396972085",
+     "external_id": "0b6bc485-c20f-5f5d-b460-24421c76a9bb",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48902122875/job/150396972085",
+     "id": 150396972085,
+     "name": "Core Playwright User Journeys",
+     "node_id": "CR_kwDOTxGEx88AAAAjBFusNQ",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150396972085/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-11T23:58:02Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150396972085"
+    },
+    {
+     "app": {
+      "id": 15368,
+      "name": "GitHub Actions",
+      "slug": "github-actions"
+     },
+     "check_suite": {
+      "id": 132202026335
+     },
+     "completed_at": "2026-12-11T23:58:33Z",
+     "conclusion": "success",
+     "details_url": "https://github.com/DataTalksClub/website/actions/runs/48902122875/job/150396971379",
+     "external_id": "39b70ba9-a46b-5588-a3d9-ceb9eba4c000",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "html_url": "https://github.com/DataTalksClub/website/actions/runs/48902122875/job/150396971379",
+     "id": 150396971379,
+     "name": "Core Backend & Integration (shard 1/2)",
+     "node_id": "CR_kwDOTxGEx88AAAAjBFupcw",
+     "output": {
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150396971379/annotations",
+      "summary": null,
+      "text": null,
+      "title": null
+     },
+     "pull_requests": [],
+     "started_at": "2026-12-11T23:58:03Z",
+     "status": "completed",
+     "url": "https://api.github.com/repos/DataTalksClub/website/check-runs/150396971379"
+    }
+   ],
+   "total_count": 63
+  }
+ ],
+ "commit": {
+  "commit": {
+   "committer": {
+    "date": "2026-12-11T23:55:36Z"
+   }
+  },
+  "sha": "18aecfa5138920c8b67c0a58cf430cedb502228c"
+ },
+ "compare": {
+  "ahead_by": 0,
+  "behind_by": 0,
+  "status": "identical",
+  "total_commits": 0
+ },
+ "provenance": {
+  "captured_at": "2026-12-12T01:14:51Z",
+  "note": "Read-only GitHub REST responses of this exact head, captured with `gh api` for intake bd66a140 (DataTalksClub/website content-sync runs 48902802603 and 48903543733 stayed red next to the same-head success 48903873544 and later dispatches). Unmodified except: each check run's `app` object keeps only id, slug and name; each workflow run keeps only the listed identity fields; the commit keeps its sha and committer date; the branch keeps its name, protection flag and head sha; the commit status keeps its scalars and statuses with the repository reduced to id and name; the repository keeps its id, name and default branch; the compare keeps its counts. raw_sha256 is the SHA-256 of each untrimmed response body.",
+  "raw_sha256": {
+   "branch": "dac9b09becfbbf5cfa18c90b1311945f78e98e5b14198fa7a3cdf81d827a0b60",
+   "check-runs": "387a563eeefcadf5f243b7bfcc67caab1021d41905b41a64a23f2e54d095a922",
+   "commit": "571ea204139e3f4afc1f8c3e4008f4fa3f9c1ed1dc8e01553bb295df030e2658",
+   "compare": "0c8b7d56d5a5103c3943a972b0b9b71e3313ffbf0888f055775961c0bfa3cf32",
+   "repository": "54009ded0736a723048771ec69af41374e508684cd51f1289fa141957be44ff1",
+   "status": "85dbda876b5c43f9acb4bf7a5ec6692eb5cc970a63c4f0226dea9dd7623f6360",
+   "workflow-runs": "a6bf3d80d5792b09477305d324a5122949c759807ed6c22a70fb5682d42163fb"
+  },
+  "repository": "DataTalksClub/website",
+  "sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+  "trimmed_app_objects": 63,
+  "workflow_run_fields": [
+   "id",
+   "workflow_id",
+   "check_suite_id",
+   "head_sha",
+   "name",
+   "path",
+   "event",
+   "status",
+   "conclusion",
+   "run_attempt",
+   "created_at",
+   "updated_at",
+   "head_branch"
+  ]
+ },
+ "repository": {
+  "default_branch": "main",
+  "full_name": "DataTalksClub/website",
+  "id": 1326548167
+ },
+ "status": {
+  "commit_url": "https://api.github.com/repos/DataTalksClub/website/commits/18aecfa5138920c8b67c0a58cf430cedb502228c",
+  "repository": {
+   "full_name": "DataTalksClub/website",
+   "id": 1326548167
+  },
+  "sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+  "state": "pending",
+  "statuses": [],
+  "total_count": 0,
+  "url": "https://api.github.com/repos/DataTalksClub/website/commits/18aecfa5138920c8b67c0a58cf430cedb502228c/status"
+ },
+ "workflow_runs": [
+  {
+   "total_count": 15,
+   "workflow_runs": [
+    {
+     "check_suite_id": 132226816830,
+     "conclusion": "success",
+     "created_at": "2026-12-12T01:13:05Z",
+     "event": "workflow_dispatch",
+     "head_branch": "main",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "id": 48911303397,
+     "name": "Content Sync",
+     "path": ".github/workflows/content-sync.yml",
+     "run_attempt": 1,
+     "status": "completed",
+     "updated_at": "2026-12-12T01:13:53Z",
+     "workflow_id": 425017854
+    },
+    {
+     "check_suite_id": 132224998004,
+     "conclusion": "success",
+     "created_at": "2026-12-12T01:07:04Z",
+     "event": "workflow_dispatch",
+     "head_branch": "main",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "id": 48910624950,
+     "name": "Promote Website Prod Coolify (Same Digest)",
+     "path": ".github/workflows/deploy-coolify-prod.yml",
+     "run_attempt": 1,
+     "status": "completed",
+     "updated_at": "2026-12-12T01:07:40Z",
+     "workflow_id": 444350322
+    },
+    {
+     "check_suite_id": 132223749601,
+     "conclusion": "success",
+     "created_at": "2026-12-12T01:03:05Z",
+     "event": "workflow_dispatch",
+     "head_branch": "main",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "id": 48910165490,
+     "name": "Content Sync",
+     "path": ".github/workflows/content-sync.yml",
+     "run_attempt": 1,
+     "status": "completed",
+     "updated_at": "2026-12-12T01:03:41Z",
+     "workflow_id": 425017854
+    },
+    {
+     "check_suite_id": 132220502742,
+     "conclusion": "success",
+     "created_at": "2026-12-12T00:53:05Z",
+     "event": "workflow_dispatch",
+     "head_branch": "main",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "id": 48908986987,
+     "name": "Content Sync",
+     "path": ".github/workflows/content-sync.yml",
+     "run_attempt": 1,
+     "status": "completed",
+     "updated_at": "2026-12-12T00:53:36Z",
+     "workflow_id": 425017854
+    },
+    {
+     "check_suite_id": 132217267381,
+     "conclusion": "success",
+     "created_at": "2026-12-12T00:43:03Z",
+     "event": "workflow_dispatch",
+     "head_branch": "main",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "id": 48907795446,
+     "name": "Content Sync",
+     "path": ".github/workflows/content-sync.yml",
+     "run_attempt": 1,
+     "status": "completed",
+     "updated_at": "2026-12-12T00:43:35Z",
+     "workflow_id": 425017854
+    },
+    {
+     "check_suite_id": 132215306275,
+     "conclusion": "success",
+     "created_at": "2026-12-12T00:37:02Z",
+     "event": "workflow_dispatch",
+     "head_branch": "main",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "id": 48907060957,
+     "name": "Promote Website Prod Coolify (Same Digest)",
+     "path": ".github/workflows/deploy-coolify-prod.yml",
+     "run_attempt": 1,
+     "status": "completed",
+     "updated_at": "2026-12-12T00:37:37Z",
+     "workflow_id": 444350322
+    },
+    {
+     "check_suite_id": 132214043162,
+     "conclusion": "success",
+     "created_at": "2026-12-12T00:33:04Z",
+     "event": "workflow_dispatch",
+     "head_branch": "main",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "id": 48906580082,
+     "name": "Content Sync",
+     "path": ".github/workflows/content-sync.yml",
+     "run_attempt": 1,
+     "status": "completed",
+     "updated_at": "2026-12-12T00:33:50Z",
+     "workflow_id": 425017854
+    },
+    {
+     "check_suite_id": 132210690323,
+     "conclusion": "success",
+     "created_at": "2026-12-12T00:23:01Z",
+     "event": "workflow_dispatch",
+     "head_branch": "main",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "id": 48905327519,
+     "name": "Content Sync",
+     "path": ".github/workflows/content-sync.yml",
+     "run_attempt": 1,
+     "status": "completed",
+     "updated_at": "2026-12-12T00:24:52Z",
+     "workflow_id": 425017854
+    },
+    {
+     "check_suite_id": 132207788110,
+     "conclusion": "cancelled",
+     "created_at": "2026-12-12T00:14:33Z",
+     "event": "workflow_dispatch",
+     "head_branch": "main",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "id": 48904251184,
+     "name": "Content Sync",
+     "path": ".github/workflows/content-sync.yml",
+     "run_attempt": 1,
+     "status": "completed",
+     "updated_at": "2026-12-12T00:23:04Z",
+     "workflow_id": 425017854
+    },
+    {
+     "check_suite_id": 132207315727,
+     "conclusion": "cancelled",
+     "created_at": "2026-12-12T00:13:08Z",
+     "event": "workflow_dispatch",
+     "head_branch": "main",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "id": 48904073612,
+     "name": "Content Sync",
+     "path": ".github/workflows/content-sync.yml",
+     "run_attempt": 1,
+     "status": "completed",
+     "updated_at": "2026-12-12T00:14:36Z",
+     "workflow_id": 425017854
+    },
+    {
+     "check_suite_id": 132206779783,
+     "conclusion": "success",
+     "created_at": "2026-12-12T00:11:33Z",
+     "event": "workflow_dispatch",
+     "head_branch": "main",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "id": 48903873544,
+     "name": "Content Sync",
+     "path": ".github/workflows/content-sync.yml",
+     "run_attempt": 1,
+     "status": "completed",
+     "updated_at": "2026-12-12T00:24:13Z",
+     "workflow_id": 425017854
+    },
+    {
+     "check_suite_id": 132205889769,
+     "conclusion": "failure",
+     "created_at": "2026-12-12T00:08:59Z",
+     "event": "workflow_dispatch",
+     "head_branch": "main",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "id": 48903543733,
+     "name": "Content Sync",
+     "path": ".github/workflows/content-sync.yml",
+     "run_attempt": 1,
+     "status": "completed",
+     "updated_at": "2026-12-12T00:09:28Z",
+     "workflow_id": 425017854
+    },
+    {
+     "check_suite_id": 132205256946,
+     "conclusion": "success",
+     "created_at": "2026-12-12T00:07:06Z",
+     "event": "workflow_dispatch",
+     "head_branch": "main",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "id": 48903311312,
+     "name": "Promote Website Prod Coolify (Same Digest)",
+     "path": ".github/workflows/deploy-coolify-prod.yml",
+     "run_attempt": 1,
+     "status": "completed",
+     "updated_at": "2026-12-12T00:11:12Z",
+     "workflow_id": 444350322
+    },
+    {
+     "check_suite_id": 132203865054,
+     "conclusion": "failure",
+     "created_at": "2026-12-12T00:03:08Z",
+     "event": "workflow_dispatch",
+     "head_branch": "main",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "id": 48902802603,
+     "name": "Content Sync",
+     "path": ".github/workflows/content-sync.yml",
+     "run_attempt": 1,
+     "status": "completed",
+     "updated_at": "2026-12-12T00:03:49Z",
+     "workflow_id": 425017854
+    },
+    {
+     "check_suite_id": 132202026335,
+     "conclusion": "success",
+     "created_at": "2026-12-11T23:57:59Z",
+     "event": "push",
+     "head_branch": "main",
+     "head_sha": "18aecfa5138920c8b67c0a58cf430cedb502228c",
+     "id": 48902122875,
+     "name": "Deploy Website Coolify (Contabo)",
+     "path": ".github/workflows/deploy-coolify.yml",
+     "run_attempt": 2,
+     "status": "completed",
+     "updated_at": "2026-12-12T00:05:56Z",
+     "workflow_id": 392367822
+    }
+   ]
+  }
+ ]
+}

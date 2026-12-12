@@ -17,14 +17,51 @@ MAIN = 'c3' * 20
 REPO = 'org/project'
 PR = f'https://github.com/{REPO}/pull/7'
 NOW = lambda: datetime(2026, 11, 13, 12, 0, tzinfo=timezone.utc)
-FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'hub2', 'tests', 'fixtures', 'merge-gate-direct-main-protected.json')
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'hub2', 'tests', 'fixtures')
+FIXTURE = os.path.join(FIXTURES, 'merge-gate-direct-main-protected.json')
+WIKI_GATE_FIXTURE = os.path.join(FIXTURES, 'merge-gate-direct-main-website-superseded.json')
+CAPTURED = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fixtures')
+ACTIONS = 15368  # GitHub App id on every GitHub Actions check run
+OTHER_APP = 42  # any other GitHub App that reports check runs
+
+
+def check_run(id, name, conclusion='success', status='completed', suite=11, app=ACTIONS):
+    return {'id': id, 'name': name, 'status': status, 'conclusion': conclusion, 'check_suite': {'id': suite}, 'app': {'id': app}}
+
+
+def workflow_run(id, suite, workflow=10, sha=HEAD):
+    return {'id': id, 'workflow_id': workflow, 'check_suite_id': suite, 'head_sha': sha}
+
+
+def workflow_pages(*runs):
+    return [{'workflow_runs': list(runs)}]
+
+
+def captured(name):
+    with open(os.path.join(CAPTURED, name), encoding='utf-8') as f:
+        return json.load(f)
+
+
+def replay_gh(fixture, unreadable=()):
+    """Serves a captured fixture's GitHub responses to the real collector, read-only."""
+    repo, sha = fixture['provenance']['repository'], fixture['provenance']['sha']
+    routes = {f'repos/{repo}/commits/{sha}/check-runs': fixture['check_runs'], f'repos/{repo}/commits/{sha}/status': fixture['status'],
+              f'repos/{repo}/actions/runs?head_sha={sha}&per_page=100': fixture['workflow_runs'],
+              f'repos/{repo}/commits/{sha}': fixture['commit'], f'repos/{repo}': fixture['repository'],
+              f'repos/{repo}/branches/main': fixture['branch'], f'repos/{repo}/compare/{sha}...{sha}': fixture['compare']}
+
+    def runner(argv, **kw):
+        out = None if any(part in argv[-1] for part in unreadable) else routes.get(argv[-1])
+        return subprocess.CompletedProcess(argv, 0 if out is not None else 1, stdout=json.dumps(out or ''), stderr='')
+    return runner
 
 
 class FakeGh:
     def __init__(self, merged=True, runs=(('completed', 'success'),), statuses=(), compare='ahead', pulls=None, fail=(), workflows=0,
-                 default_branch='main', repo_default=True):
+                 default_branch='main', repo_default=True, check_runs=None, workflow_runs=None, status=None):
         self.merged, self.runs, self.statuses, self.compare, self.pulls, self.fail = merged, runs, statuses, compare, pulls or [], set(fail)
         self.workflows, self.default_branch, self.repo_default = workflows, default_branch, repo_default
+        self.check_runs, self.workflow_runs, self.status = check_runs, workflow_runs, status
         self.calls = []
 
     def __call__(self, argv, **kw):
@@ -38,11 +75,12 @@ class FakeGh:
             out = self.pulls
         elif argv[-1].endswith('/check-runs'):
             key = 'check-runs'
-            out = [{'check_runs': [{'status': s, 'conclusion': c} for s, c in self.runs]}]
+            out = self.check_runs if self.check_runs is not None else [{'check_runs': [{'status': s, 'conclusion': c} for s, c in self.runs]}]
         elif argv[-1].endswith('/status'):
             key = 'status'
-            out = {'state': 'success' if all(s == 'success' for s in self.statuses) and self.statuses else 'pending',
-                   'statuses': [{'state': s} for s in self.statuses]}
+            out = self.status if self.status is not None else {
+                'state': 'success' if all(s == 'success' for s in self.statuses) and self.statuses else 'pending',
+                'statuses': [{'state': s} for s in self.statuses]}
         elif argv[-1] == f'repos/{REPO}':
             key = 'repo'
             out = {'default_branch': self.default_branch} if self.repo_default else None
@@ -56,6 +94,9 @@ class FakeGh:
         elif '/compare/' in argv[-1]:
             key = 'compare'
             out = {'status': self.compare}
+        elif '/actions/runs?' in argv[-1]:
+            key = 'workflow-runs'
+            out = self.workflow_runs
         if key in self.fail or out is None:
             return subprocess.CompletedProcess(argv, 1, stdout='', stderr='boom')
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(out), stderr='')
@@ -347,6 +388,139 @@ class DirectMainRecheckTests(unittest.TestCase):
             intake.execute(self.parse('merge-check', 'i-1', '--dry-run'))
         pr.assert_called_once_with(REPO, PR)
         direct.assert_not_called()
+
+
+WIKI, WIKI_SHA = 'DataTalksClub/website', '18aecfa5138920c8b67c0a58cf430cedb502228c'
+
+
+class SupersededRunsTests(unittest.TestCase):
+    """Intake bd66a140: GitHub keeps the check run of every workflow run on a commit, so
+    a workflow dispatched again on the same head left its older attempt red for good.
+    Executions of one workflow check are (producer app id, workflow id, check name) and
+    the latest of them supersedes the older ones. Nothing else is ever left out."""
+
+    def checks(self, runs, *workflow_runs, **kw):
+        kw.setdefault('workflow_runs', workflow_pages(*workflow_runs) if workflow_runs else None)
+        return hme._checks(REPO, HEAD, FakeGh(check_runs=[{'check_runs': runs}], **kw))
+
+    def state(self, e):
+        return (e['checks_state'], e['checks_total'], e['checks_successful'], e['checks_pending'], e['checks_failed'], e['checks_superseded'])
+
+    def test_older_failed_executions_are_superseded_by_the_latest_success(self):
+        # Content Sync dispatched three times on one head: the podwiki sync failed twice, then passed.
+        runs = [check_run(1, 'sync (dtc-podwiki, DataTalksClub/podwiki)', 'failure', suite=11), check_run(2, 'sync (dtc-content, DataTalksClub/content)', suite=11),
+                check_run(3, 'sync (dtc-podwiki, DataTalksClub/podwiki)', 'failure', suite=12), check_run(4, 'sync (dtc-content, DataTalksClub/content)', suite=12),
+                check_run(5, 'sync (dtc-podwiki, DataTalksClub/podwiki)', suite=13), check_run(6, 'sync (dtc-content, DataTalksClub/content)', suite=13)]
+        workflow_runs = (workflow_run(103, 13), workflow_run(101, 11), workflow_run(102, 12))  # in no particular order
+        self.assertEqual(self.state(self.checks(runs, *workflow_runs)), ('success', 2, 2, 0, 0, 4))
+        self.assertEqual(self.state(self.checks(runs[::-1], *workflow_runs[::-1])), ('success', 2, 2, 0, 0, 4))
+        # The pull request path counts the same way.
+        e = hme.collect(REPO, PR, runner=FakeGh(check_runs=[{'check_runs': runs}], workflow_runs=workflow_pages(*workflow_runs)), now=NOW)
+        self.assertEqual((e['checks_state'], e['checks_total'], e['checks_failed'], e['checks_superseded']), ('success', 2, 0, 4))
+
+    def test_latest_means_the_newest_workflow_run_not_the_last_listed_check_run(self):
+        e = self.checks([check_run(9, 'deploy', suite=12), check_run(3, 'deploy', 'failure', suite=13)],
+                        workflow_run(102, 12), workflow_run(103, 13))
+        self.assertEqual(self.state(e), ('failure', 1, 0, 0, 1, 1))
+
+    def test_newer_pending_or_failed_execution_supersedes_an_older_success(self):
+        for status, conclusion, expected in (('in_progress', None, ('pending', 1, 0, 1, 0, 1)),
+                                             ('queued', None, ('pending', 1, 0, 1, 0, 1)),
+                                             ('completed', 'failure', ('failure', 1, 0, 0, 1, 1)),
+                                             ('completed', 'cancelled', ('failure', 1, 0, 0, 1, 1)),
+                                             ('completed', 'timed_out', ('failure', 1, 0, 0, 1, 1))):
+            with self.subTest(status=status, conclusion=conclusion):
+                e = self.checks([check_run(1, 'deploy', suite=11), check_run(2, 'deploy', conclusion, status, suite=12)],
+                                workflow_run(101, 11), workflow_run(102, 12))
+                self.assertEqual(self.state(e), expected)
+
+    def test_distinct_same_name_checks_are_never_superseded(self):
+        cases = {
+            'the same job name in two workflows': (
+                [check_run(1, 'deploy', suite=11), check_run(2, 'deploy', 'failure', suite=12)],
+                (workflow_run(101, 11, 10), workflow_run(102, 12, 11)), ('failure', 2, 1, 0, 1, 0)),
+            # Which of two same-name jobs of one run a later run re-executed is not tellable.
+            'distinct jobs of one workflow run': (
+                [check_run(1, 'deploy', suite=11), check_run(2, 'deploy', 'failure', suite=11), check_run(3, 'deploy', suite=12)],
+                (workflow_run(101, 11), workflow_run(102, 12)), ('failure', 3, 2, 0, 1, 0)),
+            'the same name from two producers': (
+                [check_run(1, 'deploy', suite=11), check_run(2, 'deploy', 'failure', suite=12, app=OTHER_APP)],
+                (workflow_run(101, 11), workflow_run(102, 12)), ('failure', 2, 1, 0, 1, 0)),
+        }
+        for name, (runs, workflow_runs, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.state(self.checks(runs, *workflow_runs)), expected)
+
+    def test_without_a_verifiable_workflow_every_check_run_counts(self):
+        runs = [check_run(1, 'deploy', 'failure', suite=11), check_run(2, 'deploy', suite=12)]
+        cases = {
+            'workflow runs unreadable': dict(fail={'workflow-runs'}),
+            'no workflow run for the check suite': dict(),
+            'workflow run of another commit': dict(workflow_runs=workflow_pages(workflow_run(101, 11, sha=MERGE), workflow_run(102, 12))),
+            'check suite shared by two workflow runs': dict(workflow_runs=workflow_pages(workflow_run(101, 11), workflow_run(102, 11), workflow_run(103, 12))),
+            'workflow run without a workflow id': dict(workflow_runs=workflow_pages({'id': 101, 'check_suite_id': 11, 'head_sha': HEAD}, workflow_run(102, 12))),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.state(self.checks(runs, **kw)), ('failure', 2, 1, 0, 1, 0))
+        nameless = [{'id': 1, 'name': 'deploy', 'status': 'completed', 'conclusion': 'failure'}, check_run(2, 'deploy', suite=11)]
+        self.assertEqual(self.state(self.checks(nameless, workflow_run(101, 11))), ('failure', 2, 1, 0, 1, 0))
+
+    def test_real_existing_status_is_counted_next_to_the_current_check_runs(self):
+        real = captured('merge-status-real.json')['status']  # codecov reports through the legacy Statuses API
+        self.assertEqual((real['state'], sorted(s['context'] for s in real['statuses'])), ('success', ['codecov/patch', 'codecov/project']))
+        runs, workflow_runs = [check_run(1, 'deploy', 'failure', suite=11), check_run(2, 'deploy', suite=12)], (workflow_run(101, 11), workflow_run(102, 12))
+        self.assertEqual(self.state(self.checks(runs, *workflow_runs, status=real)), ('success', 3, 3, 0, 0, 1))
+        # A status context is its own producer: a same-named check run never supersedes it.
+        same_named = [check_run(1, 'codecov/patch', suite=11), check_run(2, 'codecov/patch', suite=12)]
+        self.assertEqual(self.state(self.checks(same_named, *workflow_runs, status=real)), ('success', 3, 3, 0, 0, 1))
+        for state, expected in (('pending', ('pending', 3, 2, 1, 0, 1)), ('error', ('failure', 3, 2, 0, 1, 1)),
+                                ('failure', ('failure', 3, 2, 0, 1, 1))):
+            with self.subTest(state):
+                changed = {**real, 'state': state, 'statuses': [{**real['statuses'][0], 'state': state}, real['statuses'][1]]}
+                self.assertEqual(self.state(self.checks(runs, *workflow_runs, status=changed)), expected)
+
+    def test_exact_head_wiki_runs_pass_once_the_superseded_executions_are_left_out(self):
+        fixture = captured('merge-check-website-18aecfa5.json')
+        listed = [run for page in fixture['check_runs'] for run in page['check_runs']]
+        self.assertEqual((len(listed), len([run for page in fixture['workflow_runs'] for run in page['workflow_runs']]), fixture['provenance']['sha']),
+                         (63, 15, WIKI_SHA))
+        e = hme.collect_direct(WIKI, WIKI_SHA, runner=replay_gh(fixture), now=NOW)
+        self.assertEqual((e['checks_state'], e['checks_total'], e['checks_successful'], e['checks_failed'], e['checks_superseded']),
+                         ('success', 19, 19, 0, 44))
+        self.assertEqual((e['merge_path'], e['merge_commit_in_main'], e['main_protected']), ('direct_main', True, False))
+        self.assertNotIn('observation_error', e)
+        with open(WIKI_GATE_FIXTURE, encoding='utf-8') as f:
+            self.assertEqual(e, json.load(f))  # the Hub2 gate reads this fixture (hub2/tests/merge-gate-superseded.test.ts)
+        # The reported blocker, replayed: without the workflow runs the same exact-head check runs count
+        # the two obsolete podwiki jobs (48902802603/job/150397893613, 48903543733/job/150400478303).
+        before = hme.collect_direct(WIKI, WIKI_SHA, runner=replay_gh(fixture, unreadable=('/actions/runs?',)), now=NOW)
+        self.assertEqual((before['checks_state'], before['checks_total'], before['checks_successful'], before['checks_failed'], before['checks_superseded']),
+                         ('failure', 63, 61, 2, 0))
+        obsolete = {150397893613, 150400478303}
+        self.assertEqual({run['id'] for run in listed if run['conclusion'] == 'failure'}, obsolete)
+        current, _ = hme._current_runs(WIKI_SHA, fixture['check_runs'], fixture['workflow_runs'])
+        self.assertTrue(obsolete.isdisjoint({run['id'] for run in current}))
+
+    def test_cli_merge_check_sha_replays_the_exact_head_wiki_runs(self):
+        # End to end through the supported command: `hub intake merge-check <id> --sha <sha>`.
+        fixture = captured('merge-check-website-18aecfa5.json')
+        parser = argparse.ArgumentParser()
+        intake.add_commands(parser.add_subparsers(dest='cmd', required=True))
+        args = parser.parse_args(['intake', 'merge-check', 'i-1', '--sha', WIKI_SHA, '--key', 'mc-wiki'])
+        calls = []
+
+        def fake(method, url, body=None):
+            calls.append((method, url, body))
+            return {'intake': {'id': 'i-1', 'project': WIKI}} if url.endswith('/tasks/i-1') else {'merge_gate': {'ok': True}}
+        real = hme.collect_direct
+        with patch.object(intake, 'request', side_effect=fake), \
+                patch.object(hme, 'collect_direct', side_effect=lambda repo, sha: real(repo, sha, runner=replay_gh(fixture), now=NOW)):
+            result = intake.execute(args)
+        posted = [b for m, u, b in calls if m == 'POST' and u.endswith('/tasks/i-1/merge-evidence')]
+        with open(WIKI_GATE_FIXTURE, encoding='utf-8') as f:
+            self.assertEqual(posted, [{'key': 'mc-wiki', 'evidence': json.load(f)}])
+        self.assertEqual(result, {'merge_gate': {'ok': True}})
 
 
 if __name__ == '__main__':
