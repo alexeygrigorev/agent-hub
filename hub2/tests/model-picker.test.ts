@@ -429,17 +429,21 @@ test('an absolute workspace path is placed only on hosts of its path family',asy
  assert.deepEqual([...byLabel].sort(),['linux-box','win-desktop'],'a label says nothing about the host');
 });
 
-test('workspace path narrowing never refuses a start and never overrides an explicit host',async()=>{
+test('a foreign-OS workspace path is never dispatched; recoveries relocate to the portable workspace',async()=>{
  const onlyWindows=fleetEnv({'win-desktop':{os:'windows'}});
- assert.equal((await pickModelRoute(onlyWindows,{interactive:false,workspace:'/home/user/work/task'},()=>0)).machine_id,'win-desktop');
+ await assert.rejects(pickModelRoute(onlyWindows,{interactive:false,workspace:'/home/user/work/task'},()=>0),
+  (e:any)=>e.code==='workspace_host_os_mismatch'&&e.status===409);
+ const fallback=await pickModelRouteDetailed(onlyWindows,{interactive:false,workspace:'/home/user/git/dtc-d12b-package',
+  host_fallback:{workspace:'dtc-d12b-package'}},()=>0);
+ assert.equal(fallback.route.machine_id,'win-desktop');
+ assert.equal(fallback.used_host_fallback,true,'the retry must switch to the label the Windows host resolves itself');
  const mixed=fleetEnv({'win-desktop':{os:'windows'},'linux-box':{os:'linux'},'unknown-os':{}});
- const explicit=await pickModelRoute(mixed,{interactive:false,workspace:'/home/user/work/task',machine_id:'win-desktop'},()=>0);
- assert.equal(explicit.machine_id,'win-desktop');
+ await assert.rejects(pickModelRoute(mixed,{interactive:false,workspace:'/home/user/work/task',machine_id:'win-desktop'},()=>0),
+  (e:any)=>e.code==='workspace_host_os_mismatch');
  const seen=new Set<string>();
  for(const draw of [0,0.4,0.6,0.999999])seen.add((await pickModelRoute(mixed,{interactive:false,workspace:'/home/user/work/task'},()=>draw)).machine_id);
  assert.deepEqual([...seen].sort(),['linux-box','unknown-os'],'a host with unknown OS stays eligible');
 });
-
 
 function capabilitySnapshot(capabilities: string[] | undefined) {
  const now=Date.now();

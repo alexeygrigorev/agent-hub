@@ -1124,7 +1124,9 @@ export class ProjectDO {
       this.appendEvent(row.id,'edit:'+row.id+':'+key,actor!.id,'intake_updated',{...next,...(body.note?{note:body.note}:{})},at);
       this.db.run('INSERT INTO idempotency(scope,request_key,request_digest,response_json,created_at,expires_at) VALUES(?,?,?,?,?,?)',scope,key,digest,JSON.stringify({id:row.id}),at,at+180*86400000);
       return json({intake:this.viewIntake({...row,...next,updated_at:at} as IntakeRow)});
-    });return result;
+    });
+    if(result.status<300&&typeof body.status==='string'&&['accepted','archived'].includes(body.status))await this.resolveIntakeAttention(intakeId,'intake_closed');
+    return result;
   }
 
   private async startIntake(request: Request, intakeId: string, recoveryLaunch?: JsonRecord): Promise<Response> {
@@ -1434,9 +1436,16 @@ export class ProjectDO {
       // the new host rather than carrying over a host-local checkout path.
       const recoveryRepo = typeof recoveryLaunch?.workspace === 'string' && QUALIFIED_REPOSITORY_WORKSPACE.test(recoveryLaunch.workspace)
         ? recoveryLaunch.workspace : undefined;
-      const hostFallback = recoveryLaunch && typeof machineInput === 'string' ? {
-        workspace: recoveryRepo ?? workspace,
+      // A retry/continuation inherits the previous host's resolved checkout path; the portable form is the
+      // requested qualified-repository token or workspace label, which each host resolves for itself.
+      const recoveryLabel = typeof recoveryLaunch?.workspace === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(recoveryLaunch.workspace)
+        && recoveryLaunch.workspace.toLowerCase() !== 'scratch' ? recoveryLaunch.workspace : undefined;
+      const portableWorkspace = recoveryRepo ?? recoveryLabel ?? (typeof machineInput === 'string' ? workspace : undefined);
+      const hostFallback = recoveryLaunch && portableWorkspace !== undefined && portableWorkspace !== workspace ? {
+        workspace: portableWorkspace,
         repository_clone_url: recoveryRepo ? repositoryCloneUrl(recoveryLaunch.repository_clone_url) : launchCloneUrl,
+      } : recoveryLaunch && typeof machineInput === 'string' ? {
+        workspace, repository_clone_url: launchCloneUrl,
       } : undefined;
       const pickInput:PickInput={
           ...(modelConstraints.length?{model_constraints:modelConstraints.map(row=>row.constraint)}:{}),
@@ -2133,7 +2142,21 @@ export class ProjectDO {
       this.appendEvent(intake.id, `started:${saga.attempt_operation_id}:${saga.epoch}`, `machine:${saga.machine_id}`, 'native_session_started',
         { session_id: saga.session_id, machine_id: saga.machine_id, epoch: saga.epoch, native_id: body.native_id }, now);
     });
+    await this.resolveIntakeAttention(intake.id, 'later_session_running', saga.session_id);
     return json({ started: true, session_id: saga.session_id, state: 'running' }, 201);
+  }
+
+  /** Best-effort AC2 auto-resolve: attention items of an intake's terminal sessions leave needs_attention when
+   * the intake closes or a later session on it is running. Never blocks or fails the triggering transition. */
+  private async resolveIntakeAttention(intakeId: string, reason: 'intake_closed' | 'later_session_running', exceptSessionId?: string): Promise<void> {
+    try {
+      const machines = this.db.all<{machine_id: string}>('SELECT DISTINCT machine_id FROM dispatch_sagas WHERE intake_id=?', intakeId);
+      for (const {machine_id} of machines) {
+        await this.env.MACHINES.get(this.env.MACHINES.idFromName(machine_id)).fetch('https://machine.internal/_internal/resolve-attention', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({intake_id: intakeId, reason, ...(exceptSessionId ? {except_session_id: exceptSessionId} : {})})});
+      }
+    } catch (caught) { console.error('[hub2] attention auto-resolve failed', intakeId, caught instanceof Error ? caught.message : ''); }
   }
 
   private async finishInternal(request: Request): Promise<Response> {

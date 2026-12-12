@@ -294,6 +294,7 @@ const RECOVERY_TURN = `CASE WHEN json_valid(launch_json) THEN CASE
    AND json_extract(launch_json,'$.${WORKSPACE_RECOVERY_TURN_FIELD}')=CAST(json_extract(launch_json,'$.${WORKSPACE_RECOVERY_TURN_FIELD}') AS INTEGER)
   THEN json_extract(launch_json,'$.${WORKSPACE_RECOVERY_TURN_FIELD}') ELSE 0 END ELSE 0 END`;
 
+const LIVE_SESSION_STATES = ['staged', 'offered', 'claimed', 'running'];
 const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS machine_capabilities(machine_id TEXT PRIMARY KEY,engines_json TEXT NOT NULL,capabilities_json TEXT NOT NULL,resources_json TEXT) WITHOUT ROWID',
   'CREATE TABLE IF NOT EXISTS machine_liveness(singleton INTEGER PRIMARY KEY CHECK(singleton=1),observed_at INTEGER NOT NULL)',
@@ -513,6 +514,7 @@ export class MachineDO {
       if (url.pathname === '/_internal/live-sessions' && request.method === 'GET') return this.liveSessionView();
       if (url.pathname === '/_internal/reap' && request.method === 'POST') return await this.reap(request);
       if (url.pathname === '/_internal/progress-stop' && request.method === 'POST') return await this.progressStop(request);
+      if (url.pathname === '/_internal/resolve-attention' && request.method === 'POST') return await this.resolveIntakeAttention(request);
       if (url.pathname === '/_internal/shell-grants/revoke' && request.method === 'POST') return await this.revokeShellGrantInternal(request);
       if (url.pathname === '/_metrics' && request.method === 'GET') return json({ counts: this.db.snapshot(), constructor_ms: this.constructorMs });
       if (url.pathname === '/api/connect' && request.method === 'GET') return await this.connect(request);
@@ -541,6 +543,8 @@ export class MachineDO {
       if (sessionView && request.method === 'GET') return await this.sessionDetail(request, decodeURIComponent(sessionView[1]));
       const wake=url.pathname.match(/^\/api\/sessions\/([^/]+)\/(wake|wakes)$/);
       if(wake)return await this.sessionWake(request,decodeURIComponent(wake[1]),wake[2]);
+      const dismissAttention = url.pathname.match(/^\/api\/sessions\/([^/]+)\/dismiss-attention$/);
+      if (dismissAttention && request.method === 'POST') return await this.dismissAttention(request, decodeURIComponent(dismissAttention[1]));
       const sessionEvents = url.pathname.match(/^\/api\/sessions\/([^/]+)\/events$/);
       if (sessionEvents && request.method === 'GET') return await this.sessionEvents(request, decodeURIComponent(sessionEvents[1]));
       const commandAck = url.pathname.match(/^\/api\/sessions\/([^/]+)\/commands\/([^/]+)\/ack$/);
@@ -3198,6 +3202,48 @@ export class MachineDO {
     return json({session:{...this.sessionView(row), ...(this.stopConfirmed(row) ? { stop_confirmed: true } : {})}});
   }
 
+  /** Durable, auditable close of one attention item: the row leaves needs_attention and a delivered
+   * `attention_dismissed` outbox row (surfaced by session events) records who closed it, why and what it was. */
+  private closeAttention(row: SessionRow, attention: {reason:string;operation_id:string|null}, how: 'dismissed'|'auto_resolved', actor: string, note: string): void {
+    const now = Date.now();
+    this.db.run('DELETE FROM attention WHERE session_id=? AND reason=?', row.id, attention.reason);
+    this.db.run(`INSERT OR IGNORE INTO machine_outbox(id,kind,operation_id,project_id,payload_json,state,attempt,next_action_at,created_at,updated_at)
+      VALUES(?,?,?,?,?,'delivered',0,?,?,?)`, `attention-${how}:${row.id}:${attention.reason}:${now}`, 'attention_dismissed', row.operation_id, row.project_id,
+      JSON.stringify({session_id: row.id, how, attention_reason: attention.reason, actor, note}), now, now, now);
+  }
+
+  /** Operator dismissal of a terminal session's attention item. Live sessions' warnings are never dismissible here. */
+  private async dismissAttention(request: Request, id: string): Promise<Response> {
+    const actor = actorFrom(request);
+    if (!hasScope(actor, 'operator:admin')) return error('forbidden', 403);
+    const body = await bodyObject(request, 4096);
+    const note = typeof body.note === 'string' ? body.note.trim() : '';
+    if (Object.keys(body).some(key => key !== 'note') || !note || note.length > 500) return error('invalid_dismissal_note', 400);
+    const row = this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=?', id);
+    if (!row) return error('session_not_found', 404);
+    const attention = this.db.one<{reason:string;operation_id:string|null}>('SELECT reason,operation_id FROM attention WHERE session_id=?', id);
+    if (!attention) return error('attention_not_found', 404);
+    if (LIVE_SESSION_STATES.includes(row.state)) return error('session_live', 409);
+    this.closeAttention(row, attention, 'dismissed', actor?.id ?? 'operator', note);
+    return json({ session_id: id, dismissed: true, attention_reason: closedHostReason(attention.reason), note });
+  }
+
+  /** Project-driven auto-resolve: the intake closed (accepted/archived) or a later session on it is running. */
+  private async resolveIntakeAttention(request: Request): Promise<Response> {
+    const body = await bodyObject(request, 4096);
+    const reason = body.reason;
+    if (typeof body.intake_id !== 'string' || (reason !== 'intake_closed' && reason !== 'later_session_running')
+      || (body.except_session_id !== undefined && typeof body.except_session_id !== 'string')) return error('invalid_resolve_attention', 400);
+    const rows = this.db.all<SessionRow>(
+      `SELECT s.* FROM sessions s JOIN attention a ON a.session_id=s.id WHERE s.intake_id=? AND s.id<>? AND s.state NOT IN ('staged','offered','claimed','running') LIMIT 100`,
+      body.intake_id, typeof body.except_session_id === 'string' ? body.except_session_id : '');
+    for (const row of rows) {
+      const attention = this.db.one<{reason:string;operation_id:string|null}>('SELECT reason,operation_id FROM attention WHERE session_id=?', row.id);
+      if (attention) this.closeAttention(row, attention, 'auto_resolved', 'hub', reason);
+    }
+    return json({ resolved: rows.length });
+  }
+
   private async sessionEvents(request: Request, id: string): Promise<Response> {
     const actor=actorFrom(request),row=this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=?',id);
     const shellAllowed = row ? await this.shellSessionAllowed(actor, row, 'session:read') : undefined;
@@ -3217,7 +3263,13 @@ export class MachineDO {
         ...(queuedAdmission?{admission:queuedAdmission,detail:formatQueuedAdmissionDetail(queuedAdmission)}:{}),
       });
     }
-    const outbox = this.db.all<OutboxRow>("SELECT * FROM machine_outbox WHERE operation_id=? ORDER BY created_at ASC, id ASC LIMIT 20", row.operation_id);
+    const outbox = this.db.all<OutboxRow>("SELECT * FROM machine_outbox WHERE operation_id=? AND kind<>'attention_dismissed' ORDER BY created_at ASC, id ASC LIMIT 20", row.operation_id);
+    for (const item of this.db.all<OutboxRow>("SELECT * FROM machine_outbox WHERE operation_id=? AND kind='attention_dismissed' ORDER BY created_at ASC, id ASC LIMIT 50", row.operation_id)) {
+      const payload = this.parse(item.payload_json) as JsonRecord | null;
+      if (payload?.session_id !== row.id) continue;
+      events.push({kind: 'attention_dismissed', how: payload.how, actor: payload.actor, note: payload.note,
+        attention_reason: closedHostReason(String(payload.attention_reason ?? '')), created_at: new Date(item.created_at).toISOString()});
+    }
     for (const item of outbox) {
       const payload = this.parse(item.payload_json) as JsonRecord | null;
       if (payload?.session_id !== row.id) continue;

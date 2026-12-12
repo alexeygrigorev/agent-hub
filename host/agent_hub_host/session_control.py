@@ -879,6 +879,10 @@ def add_commands(sub):
     ack.add_argument('--snooze', help='Duration, e.g. 3h (default: threshold)')
     ack.add_argument('--threshold')
     ack.add_argument('--json', action='store_true')
+    dismiss = commands.add_parser('dismiss', help="Dismiss a terminal session's attention item with a reason note (never a live session's warning)")
+    dismiss.add_argument('id')
+    dismiss.add_argument('--note', required=True, help='Why the item is stale or resolved')
+    dismiss.add_argument('--json', action='store_true')
     events = commands.add_parser('events', help='Show durable warning acknowledgement events')
     events.add_argument('id')
     history = commands.add_parser('commands', help='List durable commands with recorded/transported/acked states')
@@ -1284,6 +1288,8 @@ def _execute(args):
         return request('GET', threshold_path(args, '/api/sessions/' + args.id))
     if cmd == 'events':
         return request('GET', '/api/sessions/' + args.id + '/events')
+    if cmd == 'dismiss':
+        return request('POST', '/api/sessions/' + args.id + '/dismiss-attention', {'note': args.note})
     if cmd == 'ack':
         payload = {'snooze': duration_seconds(args.snooze)} if args.snooze else {}
         return request('POST', threshold_path(args, '/api/sessions/' + args.id + '/ack'), payload)

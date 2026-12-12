@@ -454,3 +454,35 @@ test('different inbox command cannot reuse another completed envelope UUID',asyn
  await create(f,'second');const second=f.db.prepare("SELECT * FROM session_commands WHERE kind='wake_send' AND id<>?").get(first.id) as any;
  assert.ok(second);assert.equal((await ack(f,second,await inboxProof(second))).status,409);assert.equal(second.state,'wake_pending');
 });
+
+test('attention dismissal needs a note, is refused for live sessions, and is durable in session events',async()=>{
+ const f=fixture();await f.boot();
+ const put=()=>f.edit("INSERT OR REPLACE INTO attention(session_id,reason,operation_id,message_id,observed_at) SELECT id,'host_operation_failed',operation_id,NULL,1 FROM sessions WHERE id='s1'");
+ const count=()=>(f.db.prepare("SELECT COUNT(*) AS n FROM attention WHERE session_id='s1'").get() as any).n;
+ put();
+ assert.equal((await f.call('/api/sessions/s1/dismiss-attention','POST',{note:'stale'})).status,409,'a live session warning is never dismissible');
+ assert.equal(count(),1);
+ f.edit("UPDATE sessions SET state='failed' WHERE id='s1'");
+ assert.equal((await f.call('/api/sessions/s1/dismiss-attention','POST',{})).status,400);
+ assert.equal((await f.call('/api/sessions/s1/dismiss-attention','POST',{note:'stale'},{id:'agent:x',kind:'agent',scopes:['session:read']})).status,403);
+ assert.equal(count(),1);
+ const done=await f.call('/api/sessions/s1/dismiss-attention','POST',{note:'owned by someone else; intake archived'});
+ assert.equal(done.status,200);assert.equal(count(),0);
+ const events=(await(await f.call('/api/sessions/s1/events')).json() as any).events;
+ const record=events.find((e:any)=>e.kind==='attention_dismissed');
+ assert.equal(record.note,'owned by someone else; intake archived');assert.equal(record.how,'dismissed');
+ assert.equal((await f.call('/api/sessions/s1/dismiss-attention','POST',{note:'again'})).status,404);
+});
+
+test('closing the intake auto-resolves terminal-session attention but never a live session',async()=>{
+ const f=fixture();await f.boot();
+ const intake=(f.db.prepare("SELECT intake_id FROM sessions WHERE id='s1'").get() as any).intake_id;
+ f.edit("INSERT OR REPLACE INTO attention(session_id,reason,operation_id,message_id,observed_at) SELECT id,'missed_wake',operation_id,NULL,1 FROM sessions WHERE id='s1'");
+ const resolve=()=>f.call('/_internal/resolve-attention','POST',{intake_id:intake,reason:'intake_closed'});
+ assert.equal((await(await resolve()).json() as any).resolved,0);
+ f.edit("UPDATE sessions SET state='stopped' WHERE id='s1'");
+ assert.equal((await(await resolve()).json() as any).resolved,1);
+ assert.equal((f.db.prepare("SELECT COUNT(*) AS n FROM attention").get() as any).n,0);
+ const record=(await(await f.call('/api/sessions/s1/events')).json() as any).events.find((e:any)=>e.kind==='attention_dismissed');
+ assert.equal(record.how,'auto_resolved');assert.equal(record.note,'intake_closed');
+});

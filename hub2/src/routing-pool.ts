@@ -218,14 +218,19 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     throw new HttpError('no_connected_host', 503, JSON.stringify({machines:[...machines].map(([id,machine])=>({machine_id:id,connected:machine.connected===true,last_seen:machine.last_seen??null,age_ms:typeof machine.last_seen==='number'?Math.max(0,snapshot.observed_at-machine.last_seen):null}))}));
 
   // An absolute workspace path exists only on hosts of its own path family: never offer /home/... to a
-  // Windows host or C:\... to a Linux one. Like the other observations this narrows and never refuses.
+  // Windows host or C:\... to a Linux one. A host with a known foreign OS is never a candidate, pinned or not;
+  // hosts that advertise no OS stay eligible. With no compatible host the start refuses (a recovery with a
+  // portable workspace relocates instead) rather than sending a path the host rejects as invalid_workspace.
   const family = !input.workspace ? null : /^[A-Za-z]:[\\/]/.test(input.workspace) ? 'windows' : input.workspace.startsWith('/') ? 'posix' : null;
-  if (family && !input.machine_id) {
+  if (family) {
     const fits = [...ids].filter(id => {
       const os = (machines.get(id)?.os || '').toLowerCase();
       return !os || (os === 'windows') === (family === 'windows');
     });
-    if (fits.length) for (const id of [...ids]) if (!fits.includes(id)) ids.delete(id);
+    if (!fits.length || (input.machine_id && !fits.includes(input.machine_id)))
+      throw new HttpError('workspace_host_os_mismatch', 409,
+        `workspace path is a ${family} path and no eligible host runs that OS: ${[...ids].map(id => `${id}=${machines.get(id)?.os || 'unknown'}`).join(', ')}`);
+    for (const id of [...ids]) if (!fits.includes(id)) ids.delete(id);
   }
 
   // Headroom weight per candidate; luna is one option among many, so it never outweighs the mean of the others.

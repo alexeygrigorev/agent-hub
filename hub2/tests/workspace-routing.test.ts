@@ -131,3 +131,16 @@ test('repository clone source accepts only credential-free public HTTPS GitHub o
     'https://github.com/owner/..', 'https://github.com/owner/-repo', 'file:///tmp/repo', 42, undefined])
     assert.equal(repositoryCloneUrl(value), undefined, String(value));
 });
+
+test('a Linux checkout path carried over from a retry is never offered to the Windows host (invalid_workspace regression)', () => {
+  const snapshot = fixture();
+  snapshot.machines.delete('linux');
+  const path = '/home/alexey/git/dtc-d12b-package';
+  assert.throws(() => buildRoutingPool(snapshot, {interactive: false, workspace: path}),
+    (err: any) => err?.code === 'workspace_host_os_mismatch' && err?.status === 409);
+  assert.throws(() => buildRoutingPool(snapshot, {interactive: false, workspace: path, machine_id: 'desktop'}),
+    (err: any) => err?.code === 'workspace_host_os_mismatch');
+  // The retry's portable label is what a Windows host resolves for itself.
+  const retried = buildRoutingPool(snapshot, {interactive: false, workspace: 'home'});
+  assert.ok(retried.options.length > 0 && retried.options.every(row => row.value.machine_id === 'desktop'));
+});

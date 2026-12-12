@@ -112,7 +112,7 @@ export function pickerExclusionsNeedAlert(excluded: PickDiagnostics['excluded'])
 
 const HOST_REPICK_ERRORS = new Set([
   'no_connected_host', 'engine_not_advertised', 'engine_unhealthy', 'engine_auth_expired', 'model_policy_unavailable',
-  'repository_workspace_unavailable', 'repository_checkout_missing', 'goal_capability_unavailable', 'orchestrate_capability_unavailable',
+  'repository_workspace_unavailable', 'repository_checkout_missing', 'workspace_host_os_mismatch', 'goal_capability_unavailable', 'orchestrate_capability_unavailable',
 ]);
 
 export async function pickModelRouteDetailed(env: Hub2Env, input: PickInput, random = Math.random): Promise<ModelPick> {
@@ -128,7 +128,7 @@ export async function pickModelRouteDetailed(env: Hub2Env, input: PickInput, ran
     try {
       pool = buildRoutingPool(snapshot, input);
     } catch (caught) {
-      if (!input.machine_id || !input.host_fallback || !(caught instanceof HttpError) || !HOST_REPICK_ERRORS.has(caught.code))
+      if (!input.host_fallback || (!input.machine_id && (caught as HttpError)?.code !== 'workspace_host_os_mismatch') || !(caught instanceof HttpError) || !HOST_REPICK_ERRORS.has(caught.code))
         throw caught;
       // Select from the same observation set and commit one draw for the start.
       // A transport retry then replays the chosen host and workspace together.
