@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from agent_hub_host.agent import Journal
 from agent_hub_host.launch_reaper import initialize, remember, reap_expired_launches, observation_thread
+from agent_hub_host.native_inventory import collect_native_inventory
 
 
 class LaunchReaperTests(unittest.TestCase):
@@ -266,7 +267,7 @@ class LaunchReaperTests(unittest.TestCase):
         self.assertTrue(self.receipt()['no_dispatch'])
         self.assertEqual(self.reservations(), {'operation-held'})
 
-    def test_expired_unconfirmed_settlement_never_releases_the_reservation(self):
+    def test_expiry_with_absence_evidence_releases_only_the_exact_reservation(self):
         self.row('aborting',deadline=100,native='native',dispatch=1)
         self.reserve()
         self.reserve('operation-held', 'session-held', 3)
@@ -274,7 +275,45 @@ class LaunchReaperTests(unittest.TestCase):
         self.bridge.launcher=SimpleNamespace(inventory=lambda:SimpleNamespace(fresh=lambda:True,absence_evidence=lambda *_, **kw:evidence))
         self.settle()
         self.assertEqual(self.state(),'expired_unconfirmed')
-        self.assertEqual(self.reservations(), {'operation','operation-held'})  # uncertain custody stays held
+        self.assertEqual(self.reservations(), {'operation-held'})
+        self.assertTrue(self.receipt()['launch_expired'])
+
+    def test_startup_reconcile_releases_stuck_reservation_after_post_deadline_census(self):
+        from agent_hub_host.agent import Bridge
+
+        self.row('expired_unconfirmed', deadline=100, dispatch=1)
+        self.reserve()
+        # Reopen an existing journal and use the same reconciliation entry
+        # point as daemon startup.
+        journal = Journal(self.journal.path)
+        self.addCleanup(journal.db.close)
+        self.bridge = Bridge(SimpleNamespace(), journal, [self.temp.name], ['codex'], executable='python3')
+        calls = self.sequenced([99, 101])
+        self.bridge.reconcile()
+        self.wait_census()
+        self.assertEqual(self.reservations(), {'operation'})
+        self.bridge.reconcile()
+        self.wait_census()
+        self.assertEqual(calls, [99, 101])
+        self.assertEqual(self.reservations(), set())
+        self.assertEqual(self.state(), 'expired_unconfirmed')
+        self.assertIsNone(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
+        self.bridge.reconcile()
+        self.wait_census()
+        self.assertEqual(calls, [99, 101])
+
+    def test_stuck_reservation_stays_held_while_native_is_alive(self):
+        native_id = '11111111-1111-4111-8111-111111111111'
+        self.row('expired_unconfirmed', deadline=100, native=native_id, dispatch=1)
+        self.reserve(native=native_id)
+        native = {'id': native_id, 'tag': 'task-hub2-session', 'workspace': '/renamed',
+                  'schema_version': 1, 'phase': 'running', 'state': 'running', 'worker_alive': True}
+        self.bridge.launcher = SimpleNamespace(inventory=lambda: collect_native_inventory(
+            lambda: subprocess.CompletedProcess(['a'], 0, json.dumps([native]), '')))
+        self.settle()
+        self.assertEqual(self.reservations(), {'operation'})
+        self.assertEqual(self.state(), 'expired_unconfirmed')
+        self.assertIsNone(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
 
     def test_legacy_reported_replay_writes_no_reservation_rows(self):
         payload={'operation_id':'operation','epoch':1,'native_outcome':'unconfirmed','evidence':{'frozen':True}}

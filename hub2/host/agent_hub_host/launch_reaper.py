@@ -1,4 +1,4 @@
-"""Expire undispatched admission waits and retire already-reported failures.
+"""Expire admission waits, settle overdue launches and reclaim their RAM.
 
 Native process death is still qualified by Bridge.reconcile; elapsed time never
 stands in for containment evidence.
@@ -15,6 +15,7 @@ ADMISSION_WINDOW_MS = 60_000
 CENSUS_RETRY_SECONDS = 5
 _OBSERVER_LOCK = threading.Lock()
 _CENSUS_ERRORS = (RuntimeError, OSError, AttributeError, subprocess.SubprocessError)
+_CENSUS_STATES = {'aborting', 'deadline_stopping', 'launching', 'running', 'expired_unconfirmed'}
 
 
 def initialize(journal):
@@ -112,12 +113,20 @@ def _sweep(bridge, now, inventory):
     rows = db.execute("SELECT launches.*, launch_windows.admission_expires_at FROM launches JOIN launch_windows USING(operation_id) "
                       "WHERE state IN ('pending_admission','launch_failed_unconfirmed','aborting','deadline_stopping','launching','running') "
                       "AND COALESCE(runtime_deadline,admission_expires_at)<=? LIMIT 1000", (now,)).fetchall()
+    # Startup and periodic reconciliation both find reservations left by older
+    # daemons. Start with the reservation table so settled history is skipped.
+    rows += db.execute(
+        "SELECT l.* FROM resource_reservations r CROSS JOIN launches l "
+        "ON l.operation_id=r.operation_id AND l.session_id=r.session_id AND l.epoch=r.epoch "
+        "AND l.digest=r.digest AND (r.native_id IS NULL OR r.native_id=l.native_id) "
+        "WHERE l.state='expired_unconfirmed' AND l.runtime_deadline<=? LIMIT 1000", (now,)
+    ).fetchall()
     requested = inventory is not None
     unusable_logged = False
     refreshed = False
     for row in rows:
         evidence = None
-        needs_census = (row['state'] in {'aborting','deadline_stopping','launching','running'}
+        needs_census = (row['state'] in _CENSUS_STATES
                         and type(row['runtime_deadline']) is int and row['runtime_deadline'] <= now)
         if needs_census:
             if not requested:
@@ -159,7 +168,7 @@ def _sweep(bridge, now, inventory):
                            'launch_expired': True, 'native_outcome': 'unconfirmed',
                            'runtime_deadline': row['runtime_deadline'], 'evidence': evidence}
                 state, key = 'expired_unconfirmed', f"launch-expired:{row['operation_id']}:{row['epoch']}"
-            elif row['state'] in {'aborting','deadline_stopping','launching','running'}:
+            elif row['state'] in _CENSUS_STATES:
                 continue
             else:
                 if not row['legacy_failure_json']:
@@ -167,11 +176,16 @@ def _sweep(bridge, now, inventory):
                 payload = json.loads(row['legacy_failure_json'])
                 state, key = 'launch_failed_reported', f"legacy-unobserved:{row['operation_id']}:{row['epoch']}"
             with db:
-                changed = db.execute('UPDATE launches SET state=? WHERE operation_id=? AND epoch=? AND state=?',
-                                     (state, row['operation_id'], row['epoch'], row['state']))
+                changed = db.execute(
+                    'UPDATE launches SET state=? WHERE operation_id=? AND session_id=? AND epoch=? AND state=? '
+                    'AND digest=? AND workspace=? AND tag=? AND native_id IS ? AND runtime_deadline IS ?',
+                    (state, row['operation_id'], row['session_id'], row['epoch'], row['state'],
+                     row['digest'], row['workspace'], row['tag'], row['native_id'], row['runtime_deadline']),
+                )
                 if changed.rowcount:
-                    # Only the evidence-qualified no-dispatch expiry releases the
-                    # exact reservation; expired/uncertain custody stays held.
-                    if state == 'stopped_before_dispatch':
+                    if state in {'stopped_before_dispatch', 'expired_unconfirmed'}:
                         resource_admission.release_reservation(db, row['operation_id'], row['session_id'], row['epoch'])
-                    bridge.journal.enqueue(key, f"/api/sessions/{row['session_id']}/finish", payload)
+                    # The expiry was already reported for historical rows.
+                    # Keep the original outcome and allow later verified exits.
+                    if row['state'] != 'expired_unconfirmed':
+                        bridge.journal.enqueue(key, f"/api/sessions/{row['session_id']}/finish", payload)
