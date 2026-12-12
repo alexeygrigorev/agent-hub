@@ -531,6 +531,10 @@ def add_commands(sub):
     reevaluate.add_argument('id')
     reevaluate.add_argument('--reason', default=None, help='Why the intake is re-evaluated (shown to the verifier)')
     reevaluate.add_argument('--key', help='Stable retry key; generated automatically when omitted')
+    rearm = commands.add_parser('rearm', help='Operator: re-arm a refused Hub continuation on an open intake without a live session')
+    rearm.add_argument('id')
+    rearm.add_argument('--reason', default=None, help='Why the continuation is being re-armed (recorded in intake history)')
+    rearm.add_argument('--key', help='Stable retry key; generated automatically when omitted')
     event = commands.add_parser('append', help='Append a note in one command (--note TEXT or --note-file F; key and version are automatic), or an intake/note/session/report/commit/followup/blocker/decision/rule reference as JSON with --event-file; approval decisions require operator')
     event.add_argument('id')
     event.add_argument('--version', type=int, help='CAS version for --event-file appends; not needed for a plain note')
@@ -970,13 +974,13 @@ def execute(args):
         if 'acceptance_criteria' not in payload and 'note' not in payload:
             raise IntakeInputError('amend requires at least one --ac/--acceptance-criteria-file or --note')
         return request('POST', BASE + '/tasks/' + safe_id(args.id) + '/amend', payload)
-    if command == 'reevaluate':
-        key = args.key or 'reevaluate-' + _random_hex()
+    if command in ('reevaluate', 'rearm'):
+        key = args.key or command + '-' + _random_hex()
         valid_key(key)
         payload = {'key': key}
         if args.reason:
             payload['reason'] = args.reason
-        return request('POST', BASE + '/tasks/' + safe_id(args.id) + '/reevaluate', payload)
+        return request('POST', BASE + '/tasks/' + safe_id(args.id) + '/' + command, payload)
     if command == 'merge-check':
         from . import merge_evidence
         shown = request('GET', BASE + '/tasks/' + safe_id(args.id))

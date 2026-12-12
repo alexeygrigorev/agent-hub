@@ -407,6 +407,72 @@ test('a refused continuation start retries with backoff, then reports the unfini
   }finally{f.close();}
 });
 
+test('operator re-arms a retired-policy refusal and Hub starts it on the current policy',async()=>{
+  const routes=[candidates[0]],f=fixture(routes);
+  try{
+    const id=await createIntake(f,'rearm-retired');
+    assert.equal((await start(f,id,'first')).status,201);
+    const binding=await run(f,id);
+    const retiredPolicy='antigravity-argon-medium',retiredModel='gemini-4-argon-medium';
+    f.db().run(`UPDATE dispatch_sagas
+      SET launch_spec_json=json_set(launch_spec_json,'$.engine','antigravity','$.model',?),
+          routing_json=json_set(routing_json,'$.policy_id',?,'$.engine','antigravity','$.model',?,'$.policy_version',28)
+      WHERE session_id=?`,retiredModel,retiredPolicy,retiredModel,binding.session_id);
+    routes.splice(0,1,candidates[2]); // Luna requires an explicit model and is unavailable to the ordinary picker.
+    await finish(f,binding,1);
+    for(let i=0;i<3;i++){
+      f.db().run("UPDATE intakes SET final_evidence_json=json_set(final_evidence_json,'$.completion.continuation.next_action_at',0) WHERE id=?",id);
+      await f.project.alarm();
+    }
+    assert.equal(intakeRow(f,id).status,'failed');
+    const refused=completion(f,id).continuation;
+    assert.equal(refused.state,'refused');
+    assert.equal(refused.tries,3);
+    assert(events(f,id).some(e=>e.kind==='task_continuation_refused'&&e.body.reason==='model_policy_unavailable'));
+    routes.push(candidates[3]);
+    await f.project.alarm();
+    assert.equal(sagas(f,id).length,1,'policy recovery alone leaves it refused');
+
+    const path='/api/intakes/'+id+'/rearm',payload={key:'operator-rearm',reason:'Current picker is available'};
+    const worker={id:'session:'+binding.session_id,kind:'agent',resource_id:id,scopes:['intake:read','intake:append']};
+    assert.equal((await f.call(path,'POST',payload,worker)).status,403);
+    assert.equal((await f.call(path,'POST',{...payload,force:true})).status,400);
+    assert.equal((await json(await f.call(path,'POST',payload))).error,'continuation_rearm_not_open');
+    assert.equal((await f.call('/api/intakes/'+id,'PATCH',{key:'operator-reopen',status:'open'})).status,200);
+    f.db().run("UPDATE dispatch_sagas SET state='running' WHERE session_id=?",binding.session_id);
+    assert.equal((await json(await f.call(path,'POST',payload))).error,'continuation_rearm_session_active');
+    f.db().run("UPDATE dispatch_sagas SET state='complete' WHERE session_id=?",binding.session_id);
+
+    const rearmed=await f.call(path,'POST',payload);
+    assert.equal(rearmed.status,202);
+    const {continuation_key:key}=await json(rearmed);
+    const pending=completion(f,id).continuation;
+    assert.deepEqual(pending,{state:'pending',tries:0,key,next_action_at:pending.next_action_at});
+    assert.notEqual(key,refused.key);
+    assert(pending.next_action_at<=Date.now());
+    assert.equal(sagas(f,id).length,1,'the operator request only schedules work');
+    assert.equal((await json(await f.call(path,'POST',{key:'another-key'}))).error,'continuation_rearm_not_refused');
+    assert.equal((await json(await f.call(path,'POST',{...payload,reason:'Different reason'}))).error,'idempotency_conflict');
+    // Reload durable state, then drive the alarm, with no explicit start request.
+    f.reopen();
+    await f.project.alarm();
+    assert.equal(sagas(f,id).length,2);
+    const next=activeSaga(f,id),started=events(f,id).find(e=>e.kind==='task_continuation_started');
+    assert.notEqual(next.session_id,binding.session_id);
+    assert.equal(started.event_key,key);
+    assert.equal(started.body.session_id,next.session_id);
+    assert.equal(started.body.previous_session_id,binding.session_id);
+    assert.equal(started.body.policy_id,candidates[3].id);
+    assert.equal(started.body.route,'claude/sonnet/medium');
+    assert.equal((await json(await f.call(path,'POST',payload))).duplicate,true);
+    const operatorEvents=events(f,id).filter(e=>e.kind==='task_continuation_rearmed');
+    assert.equal(operatorEvents.length,1);
+    assert.equal(operatorEvents[0].actor_id,admin.id);
+    assert.equal(operatorEvents[0].body.previous_key,refused.key);
+    assert.equal(operatorEvents[0].body.previous_reason,'model_policy_unavailable');
+  }finally{f.close();}
+});
+
 for(const pinned of [false,true]){
   test(`f9c6076a: a retired Argon route ${pinned?'refuses an explicit pin':'repicks an inherited model'}`,async()=>{
     const f=fixture([candidates[0],candidates[3]]);

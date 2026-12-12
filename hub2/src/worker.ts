@@ -240,10 +240,10 @@ const router = {
         path === '/api/schedules' ||
         /^\/api\/schedules\/[^/]+(?:\/(?:pause|resume|cancel|occurrences))?$/.test(path) ||
         path === '/api/intakes' ||
-        /^\/api\/intakes\/[^/]+(?:\/(?:start|history|append|amend|events|context|audit|depend|links|artifacts|finished|merge-evidence|merge-state|reevaluate|stats|promote))?$/.test(path) ||
+        /^\/api\/intakes\/[^/]+(?:\/(?:start|history|append|amend|events|context|audit|depend|links|artifacts|finished|merge-evidence|merge-state|reevaluate|rearm|stats|promote))?$/.test(path) ||
         /^\/api\/intakes\/[^/]+\/artifacts\/[^/]+$/.test(path) ||
         path === '/api/intake/tasks' ||
-        /^\/api\/intake\/tasks\/[^/]+(?:\/(?:start|history|append|amend|events|context|audit|depend|links|artifacts|finished|merge-evidence|merge-state|reevaluate|stats|promote))?$/.test(path) ||
+        /^\/api\/intake\/tasks\/[^/]+(?:\/(?:start|history|append|amend|events|context|audit|depend|links|artifacts|finished|merge-evidence|merge-state|reevaluate|rearm|stats|promote))?$/.test(path) ||
         /^\/api\/intake\/tasks\/[^/]+\/artifacts\/[^/]+$/.test(path);
       if (projectPath) {
         const url = requestUrl(request);
@@ -290,12 +290,19 @@ const router = {
             const relation = await relationForward(request, env, control, actor, internalPath);
             if (relation instanceof Response) return relation;
             const forwarded = await env.PROJECTS.get(env.PROJECTS.idFromName(route.owner)).fetch(await forwardRequest(request,'https://project.internal'+internalPath+url.search,actor,undefined,undefined,undefined,relation));
-            // Not the worker's own or parent intake: a GET of an intake its own intake text cites as
-            // evidence is read-only granted; otherwise report Control's named refusal, not the project miss.
-            if (routeDenied && intakeId && (forwarded.status === 404 || forwarded.status === 403)) {
-              const sub = internalPath.match(/^\/api\/intakes\/[^/]+(?:\/(history))?$/);
+            // Cited intake evidence uses a one-object read actor even if Control
+            // could route the id via an ACL but the Project rejected the read.
+            if (intakeId && (forwarded.status === 403 || forwarded.status === 404)) {
+              const sub = internalPath.match(/^\/api\/intakes\/[^/]+(?:\/(history|audit|context))?$/);
               if (request.method === 'GET' && sub) {
-                const grant = await evidenceGrant(env, control, actor, 'intake', decodeURIComponent(intakeId), routeDenied);
+                const ref = decodeURIComponent(intakeId);
+                const fallback = routeDenied ?? forwarded;
+                const denied = fallback.status === 403 && /^[0-9a-f-]{6,36}$/i.test(ref)
+                  ? json({ error: 'intake_evidence_read_unavailable', missing_scope: 'intake:read',
+                      operator_command: `hub intake ${sub[1] ?? 'show'} ${ref}`,
+                      detail: `This worker can read cited intakes in its own project. Ask an operator to run \`hub intake ${sub[1] ?? 'show'} ${ref}\` and append the relevant evidence to your intake.` }, 403)
+                  : fallback;
+                const grant = await evidenceGrant(env, control, actor, 'intake', ref, denied);
                 if (grant instanceof Response) return grant;
                 const evidencePath = '/api/intakes/' + encodeURIComponent(grant.route.id) + (sub[1] ? '/' + sub[1] : '');
                 // Keep the read's own paging (history after/limit); the project is always the worker's own.
@@ -659,7 +666,7 @@ function secureStatic(response: Response): Response {
 }
 
 // Sanctioned least-privilege evidence read (intake 37e34dcd): a bound worker session may read a
-// session or intake that its own requester-authored intake text names as evidence. Control
+// session or intake that its own intake cites through a trusted requester or operator. Control
 // resolves the id with a routing-only service identity, the target must be in the worker's own
 // project, the worker's Project object decides and audits, and the edge then forwards exactly one
 // GET with an actor whose only scope is reading that one object. Anything else keeps the denial.

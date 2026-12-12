@@ -58,11 +58,13 @@ test('evidence references: full ids and 8-hex short ids only, bounded, never com
 test('bound worker reads sessions and intakes its own intake cites, read-only and audited; all else is a typed refusal',async t=>{
  const f=fixture();t.after(f.close);
  const {default:worker}=await import('../src/worker');
- const create=async(owner:string,key:string,text:string,actor:unknown=admin)=>{const r=await f.direct(owner,'/api/intakes?project='+owner,'POST',{key,title:'T '+key,text,acceptance_criteria:['A']},actor);assert.equal(r.status,201,key);return(await data(r)).intake;};
+ const create=async(owner:string,key:string,text:string,actor:unknown=admin,criteria=['A'])=>{const r=await f.direct(owner,'/api/intakes?project='+owner,'POST',{key,title:'T '+key,text,acceptance_criteria:criteria},actor);assert.equal(r.status,201,key);return(await data(r)).intake;};
  const evidence=await create(PROJECT,'evidence','prior run');
+ const amendedEvidence=await create(PROJECT,'amended-evidence','prior run');
  const uncited=await create(PROJECT,'uncited','not mentioned');
  const foreign=await create(OTHER,'foreign','other project');
- const fix=await create(PROJECT,'fix',`Sessions 4027e3ec and ${S_FULL} on intake ${evidence.id.slice(0,8)} failed; also ${S_FOREIGN.slice(0,8)} and intake ${foreign.id.slice(0,8)}.`);
+ const fix=await create(PROJECT,'fix',`Sessions 4027e3ec and ${S_FULL} failed; also ${S_FOREIGN.slice(0,8)} and intake ${foreign.id.slice(0,8)}.`,admin,
+  [`Verify the history of intake ${evidence.id.slice(0,8)}.`]);
  await f.registerSession(S_CITED,PROJECT,evidence.id);await f.registerSession(S_FULL,PROJECT,evidence.id);
  await f.registerSession(S_UNCITED,PROJECT,uncited.id);await f.registerSession(S_FOREIGN,OTHER,foreign.id);
  const token='synthetic-fix-worker-'+'f'.repeat(32);f.tokens.set(token,workerActor(WORKER,fix.id));
@@ -98,13 +100,15 @@ test('bound worker reads sessions and intakes its own intake cites, read-only an
  // Cited intake: show and history by short and full id; never append, edit or start.
  for(const ref of [evidence.id,evidence.id.slice(0,8)]){
   const shown=await call('/api/intake/tasks/'+ref);assert.equal(shown.status,200,'show '+ref);assert.equal((await data(shown)).intake.id,evidence.id);
-  assert.equal((await call('/api/intakes/'+ref+'/history')).status,200,'history '+ref);
-  for(const [path,method,body] of [['/events','POST',{key:'n-'+ref,note:'x'}],['/append','POST',{key:'a-'+ref,note:'x'}],['','PATCH',{key:'e-'+ref,title:'x'}],['/start','POST',{key:'s-'+ref}]] as const){
+  for(const suffix of ['history','audit','context']){
+   assert.equal((await call('/api/intakes/'+ref+'/'+suffix)).status,200,suffix+' '+ref);
+  }
+  for(const [path,method,body] of [['/events','POST',{key:'n-'+ref,note:'x'}],['/append','POST',{key:'a-'+ref,note:'x'}],['','PATCH',{key:'e-'+ref,title:'x'}],['/start','POST',{key:'s-'+ref}],['/rearm','POST',{key:'r-'+ref}]] as const){
    const r=await call('/api/intakes/'+ref+path,method,body);assert.ok([403,404].includes(r.status),path+' '+r.status);
   }
  }
  // Other reads of a cited intake are not part of the evidence path.
- for(const path of ['/context','/audit','/merge-state','/links']){
+ for(const path of ['/merge-state','/links']){
   const r=await call('/api/intakes/'+evidence.id+path);assert.ok([403,404,405].includes(r.status),path+' '+r.status);
  }
  // History paging survives the evidence forward (after/limit are honoured, not reset to page one).
@@ -115,15 +119,23 @@ test('bound worker reads sessions and intakes its own intake cites, read-only an
  const page2=await data(await call('/api/intakes/'+evidence.id.slice(0,8)+'/history?after='+page1.next+'&limit=2'));
  assert.equal(page2.events.length,2);assert.ok(page2.events[0].seq>page1.next,'second page starts after the cursor');
  const uncitedIntake=await call('/api/intake/tasks/'+uncited.id.slice(0,8));assert.equal(uncitedIntake.status,403);
- const ub=await data(uncitedIntake);assert.equal(ub.error,'evidence_not_referenced');assert.equal(ub.operator_command,'hub intake show '+uncited.id.slice(0,8));assert.doesNotMatch(JSON.stringify(ub),new RegExp(uncited.id),'uncited full id never disclosed');
+ const ub=await data(uncitedIntake);assert.equal(ub.error,'evidence_not_referenced');assert.equal(ub.operator_command,'hub intake history '+uncited.id.slice(0,8));assert.doesNotMatch(JSON.stringify(ub),new RegExp(uncited.id),'uncited full id never disclosed');
  const foreignIntake=await call('/api/intake/tasks/'+foreign.id.slice(0,8));assert.equal(foreignIntake.status,403);
- assert.notEqual((await data(foreignIntake)).error,'evidence_not_referenced');
+ const fb=await data(foreignIntake);assert.equal(fb.error,'intake_evidence_read_unavailable');
+ assert.equal(fb.operator_command,'hub intake show '+foreign.id.slice(0,8));
+
+ // Worker notes can propose evidence, but only an operator amendment can grant access.
+ const note=`Verify intake ${amendedEvidence.id} for its continuation events.`;
+ assert.equal((await call('/api/intakes/'+fix.id+'/append','POST',{key:'worker-note',note})).status,201);
+ assert.equal((await call('/api/intakes/'+amendedEvidence.id+'/history')).status,403);
+ assert.equal((await f.direct(PROJECT,'/api/intakes/'+fix.id+'/amend','POST',{key:'operator-amend',note},admin)).status,200);
+ assert.equal((await call('/api/intakes/'+amendedEvidence.id+'/history')).status,200);
 
  // Audited once per target on the reader's own intake, read-only, attributed to the worker session.
  const history=await data(await f.direct(PROJECT,'/api/intakes/'+fix.id+'/history','GET',undefined,admin));
  const audits=(history.events as any[]).filter(e=>e.kind==='evidence_read');
  // Exactly one audit record per target, however many reads.
- assert.deepEqual(audits.map(e=>(e.body??e.payload??e).target_id).sort(),[S_CITED,S_FULL,evidence.id].sort());
+ assert.deepEqual(audits.map(e=>(e.body??e.payload??e).target_id).sort(),[S_CITED,S_FULL,evidence.id,amendedEvidence.id].sort());
  const text=JSON.stringify(history);
  for(const id of [S_CITED,S_FULL,evidence.id])assert.match(text,new RegExp(id));
  assert.doesNotMatch(text,new RegExp(S_UNCITED));assert.match(text,new RegExp('session:'+WORKER));

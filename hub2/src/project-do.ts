@@ -239,7 +239,7 @@ export class ProjectDO {
       }
       const prerequisites = url.pathname.match(/^\/_internal\/prerequisites\/([^/]+)$/);
       if (prerequisites && request.method === 'GET') return this.relations.internalPrerequisites(decodeURIComponent(prerequisites[1]));
-      const match = url.pathname.match(/^\/api\/intakes\/([^/]+)(?:\/(start|history|append|amend|events|context|audit|discard|finished|merge-evidence|merge-state|reevaluate|stats|promote))?$/);
+      const match = url.pathname.match(/^\/api\/intakes\/([^/]+)(?:\/(start|history|append|amend|events|context|audit|discard|finished|merge-evidence|merge-state|reevaluate|rearm|stats|promote))?$/);
       if (!match) return error('not_found', 404);
       const intakeId = this.resolveIntakeRef(actorFrom(request), decodeURIComponent(match[1]));
       if (match[2] === 'start' && request.method === 'POST') return await this.startIntake(request, intakeId);
@@ -251,6 +251,7 @@ export class ProjectDO {
       if(match[2]==='merge-evidence'&&request.method==='POST')return await this.mergeEvidence(request,intakeId);
       if(match[2]==='merge-state'&&request.method==='GET')return this.mergeState(request,intakeId);
       if(match[2]==='reevaluate'&&request.method==='POST')return await this.reevaluate(request,intakeId);
+      if(match[2]==='rearm')return request.method==='POST'?await this.rearmContinuation(request,intakeId):error('method_not_allowed',405);
       if(match[2]==='stats')return request.method==='GET'?this.statsIntake(request,intakeId):error('method_not_allowed',405);
       if(match[2]==='promote')return request.method==='POST'?await this.promoteIntake(request,intakeId):error('method_not_allowed',405);
       if(match[2]==='events'&&request.method==='POST')return await this.eventsCompat(request,intakeId);
@@ -936,6 +937,48 @@ export class ProjectDO {
       return json({reevaluation:'requested',intake_id:intake.id,...view},202);
     });
     await this.scheduleNext();
+    return result;
+  }
+
+  private async rearmContinuation(request:Request,intakeId:string):Promise<Response>{
+    const actor=actorFrom(request);
+    if(actor?.kind!=='operator'||!hasScope(actor,'operator:admin'))return error('forbidden',403,'Re-arming a continuation requires operator:admin');
+    const body=await bodyObject(request,4096),key=this.idempotencyKey(request,body);
+    if(!key||Object.keys(body).some(k=>!['key','reason'].includes(k))
+      ||(body.reason!==undefined&&(typeof body.reason!=='string'||body.reason.length>500)))return error('invalid_continuation_rearm',400);
+    const reason=typeof body.reason==='string'&&body.reason.trim()?body.reason.trim():null;
+    const eventKey='continuation-rearm:'+intakeId+':'+key;
+    const continuationKey='continue:rearm:'+await sha256Hex(eventKey);
+    const result=this.transaction(()=>{
+      const intake=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',intakeId);
+      if(!intake)return error('intake_not_found',404);
+      const previous=this.db.one<{body_json:string}>('SELECT body_json FROM intake_events WHERE event_key=?',eventKey);
+      if(previous){
+        const receipt=this.parse(previous.body_json) as JsonRecord;
+        if(receipt.reason!==reason)return error('idempotency_conflict',409);
+        return json({rearmed:true,duplicate:true,intake_id:intakeId,...receipt});
+      }
+      if(intake.status!=='open')return error('continuation_rearm_not_open',409,`intake is ${intake.status}; re-arm requires an open intake`+
+        (intake.status==='failed'?`. Reopen it with hub intake update ${intakeId} --status open, then re-arm.`:''));
+      if(this.db.one("SELECT 1 FROM dispatch_sagas WHERE intake_id=? AND state!='complete' LIMIT 1",intakeId))
+        return error('continuation_rearm_session_active',409,'the intake has a live or pending session');
+      const evidence=(this.parse(intake.final_evidence_json??'{}') as JsonRecord|null)??{};
+      const record=evidence.completion as CompletionRecord|undefined;
+      const saga=intake.session_id?this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE session_id=? AND intake_id=?',intake.session_id,intakeId):undefined;
+      const refused=record?.continuation;
+      if(record?.controlled!==true||record.session_id!==intake.session_id||refused?.state!=='refused'||!this.completionControlled(saga))
+        return error('continuation_rearm_not_refused',409,'the current completed session has no refused Hub continuation');
+      const now=Date.now();
+      const at=Math.max(now,intake.updated_at+1);
+      record.continuation={state:'pending',key:continuationKey,tries:0,next_action_at:now};
+      if(record.delivery?.state==='pending')delete record.delivery;
+      this.db.run('UPDATE intakes SET final_evidence_json=?,updated_at=? WHERE id=?',JSON.stringify({...evidence,completion:record}),at,intakeId);
+      const receipt={session_id:record.session_id,continuation_key:continuationKey,previous_key:refused.key,
+        previous_reason:refused.last_reason??null,previous_tries:refused.tries,reason};
+      this.appendEvent(intakeId,eventKey,actor.id,'task_continuation_rearmed',receipt,at);
+      return json({rearmed:true,intake_id:intakeId,...receipt},202);
+    });
+    if(result.ok)await this.scheduleNext();
     return result;
   }
 
@@ -2958,7 +3001,7 @@ export class ProjectDO {
     const fixingVerification=record.verification?.state==='failed';
     const saga=fixingVerification?this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE session_id=? AND intake_id=?',record.verification!.original_session_id,intake.id):previousSaga;
     const launch=saga?this.parse(saga.launch_spec_json) as JsonRecord:undefined;
-    let outcome:{state:'started'|'superseded'|'retry'|'refused';reason?:string;detail?:string;session_id?:string};
+    let outcome:{state:'started'|'superseded'|'retry'|'refused';reason?:string;detail?:string;session?:JsonRecord};
     if(!previousSaga||!saga||!launch||intake.session_id!==record.session_id)outcome={state:'superseded',reason:'attempt_replaced'};
     else try{
       const route=this.parse(saga.routing_json) as JsonRecord|null;
@@ -3031,7 +3074,7 @@ export class ProjectDO {
         headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify(body)}),intake.id,launch);
       const result=await response.json().catch(()=>({})) as JsonRecord;
       const detail=typeof result.detail==='string'&&result.detail.trim()?result.detail.trim():undefined;
-      if(response.ok)outcome={state:'started',session_id:String((result.session as JsonRecord|undefined)?.id??'')};
+      if(response.ok)outcome={state:'started',session:result.session as JsonRecord|undefined};
       else if(result.error==='intake_already_assigned')outcome={state:'superseded',reason:'intake_already_assigned'};
       else outcome={state:response.status>=500||response.status===429?'retry':'refused',reason:String(result.error??response.status),...(detail?{detail}:{})};
     }catch(caught){outcome=caught instanceof HttpError
@@ -3040,7 +3083,8 @@ export class ProjectDO {
     if(outcome.state==='started'){
       // The start transaction replaced the intake's terminal record; the event keeps it.
       this.transaction(()=>this.appendEvent(intake.id,action.key,COMPLETION_ACTOR,'task_continuation_started',
-        {previous_session_id:record.session_id,session_id:outcome.session_id??null,depth:record.reason===ENGINE_AUTH_REJECTED_REASON?record.depth:record.depth+1,reason:record.reason,snapshot_seq:action.snapshot_seq??null,...(record.reason===ENGINE_AUTH_REJECTED_REASON?{credential_relaunch:true}:{})},Date.now()));
+        {previous_session_id:record.session_id,session_id:outcome.session?.id??null,route:outcome.session?.route??null,policy_id:outcome.session?.policy_id??null,
+          depth:record.reason===ENGINE_AUTH_REJECTED_REASON?record.depth:record.depth+1,reason:record.reason,snapshot_seq:action.snapshot_seq??null,...(record.reason===ENGINE_AUTH_REJECTED_REASON?{credential_relaunch:true}:{})},Date.now()));
       return;
     }
     const tries=action.tries+1,exhausted=outcome.state==='refused'||(outcome.state==='retry'&&tries>=MAX_CONTINUATION_TRIES);
@@ -3657,8 +3701,8 @@ export class ProjectDO {
 
   /**
    * Edge-only check (worker.ts) for a bound worker session reading a session or intake that is not
-   * its own. Granted only when the worker's own intake was authored by a requester (not a worker
-   * session) and its original title/text names the target by full id or 8+ hex prefix. Read-only:
+   * its own. The original ask can cite evidence. For an intake read, original acceptance criteria
+   * and operator amendments can also cite evidence. A reference is a full id or 8-hex prefix. Read-only:
    * the edge forwards exactly one GET with an actor scoped to that one object. Each first grant per
    * target is audited on the reader's intake; refusals are typed and name the operator command.
    */
@@ -3670,7 +3714,7 @@ export class ProjectDO {
       return error('invalid_evidence_read', 400);
     // A refusal echoes only the caller's own reference: an uncited target's full id is never disclosed.
     const shown = typeof b.ref === 'string' && /^[0-9a-f-]{6,36}$/.test(b.ref) && target.startsWith(b.ref) ? b.ref : target.slice(0, 8);
-    const command = `hub ${kind === 'session' ? 'sessions' : 'intake'} show ${shown}`;
+    const command = `hub ${kind === 'session' ? 'sessions show' : 'intake history'} ${shown}`;
     const refuse = (reason: string, why: string) => json({
       error: 'evidence_not_referenced', reason, missing_scope: 'intake:read', operator_command: command,
       detail: `${kind} ${shown} is outside this worker's intake (missing scope intake:read): ${why}; ask an operator to run \`${command}\` and append the facts to your intake`,
@@ -3681,10 +3725,26 @@ export class ProjectDO {
     // so the parent's author must also be a requester.
     const parent = row.schedule_id && row.parent_intake_id ? this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?', row.parent_intake_id) : undefined;
     const authors = [row.owner_actor_id, ...(row.schedule_id ? [parent?.owner_actor_id] : [])];
-    if (authors.some(a => !a || a.startsWith('session:')))
-      return refuse('intake_authored_by_worker', 'only a requester-authored intake grants evidence reads');
-    const reference = evidenceReferences(`${row.original_title ?? row.title}\n${row.original_text ?? row.text}`).find(ref => target.startsWith(ref));
-    if (!reference) return refuse('not_referenced', 'the intake text does not name it');
+    const requesterAuthored = authors.every(a => a && !a.startsWith('session:'));
+    const citation = (text:string) => evidenceReferences(text).find(ref => target.startsWith(ref));
+    let reference = requesterAuthored ? citation(`${row.original_title ?? row.title}\n${row.original_text ?? row.text}`) : undefined;
+    if (!reference && kind==='intake') {
+      if (requesterAuthored) {
+        const created = this.db.one<{body_json:string}>("SELECT body_json FROM intake_events WHERE task_id=? AND kind='created' ORDER BY seq LIMIT 1",row.id);
+        const criteria = created && (this.parse(created.body_json) as JsonRecord|null)?.acceptance_criteria;
+        reference = citation(JSON.stringify(criteria ?? []));
+      }
+      if (!reference) {
+        const amendments = this.db.all<{note:string|null;criteria:string|null}>(`SELECT json_extract(body_json,'$.note') AS note,
+          json_extract(body_json,'$.added_criteria') AS criteria FROM intake_events
+          WHERE task_id=? AND kind='intake_amended' AND json_extract(body_json,'$.provenance.actor_kind')='operator'
+          ORDER BY seq DESC LIMIT 100`,row.id);
+        reference = amendments.map(a => citation(`${a.note ?? ''}\n${a.criteria ?? ''}`)).find(Boolean);
+      }
+    }
+    if (!reference && !requesterAuthored)
+      return refuse('intake_authored_by_worker', kind==='intake'?'a worker-authored citation needs an operator amendment':'only a requester-authored intake grants session evidence reads');
+    if (!reference) return refuse('not_referenced', kind==='intake'?'the original ask, original criteria and operator amendments do not cite it':'the intake text does not name it');
     this.transaction(() => this.appendEvent(row.id, `intake:${row.id}:evidence_read:${kind}:${target}`, actorId, 'evidence_read',
       { kind: kind as string, target_id: target, reference, read_only: true }, Date.now()));
     return json({ granted: true, kind, target_id: target, reference });

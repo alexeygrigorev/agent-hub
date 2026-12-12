@@ -9,6 +9,20 @@ from unittest.mock import patch
 from agent_hub_host import __main__ as entrypoint
 from agent_hub_host import cli, intake
 
+class TestRearmCli(unittest.TestCase):
+    def test_rearm_posts_operator_request(self):
+        args = ['hub', 'intake', 'rearm', 'f9c6076a', '--reason', 'Current policy is deployed', '--key', 'rearm-1']
+        with patch('sys.argv', args), patch('sys.stdout', io.StringIO()), patch.object(intake, 'request', return_value={'rearmed': True}) as request:
+            cli.main()
+        request.assert_called_once_with('POST', '/api/intake/tasks/f9c6076a/rearm', {'key': 'rearm-1', 'reason': 'Current policy is deployed'})
+
+    def test_rearm_does_not_accept_force(self):
+        with patch('sys.argv', ['hub', 'intake', 'rearm', 'f9c6076a', '--force']), patch('sys.stderr', io.StringIO()), patch.object(intake, 'request') as request:
+            with self.assertRaises(SystemExit) as raised:
+                cli.main()
+        self.assertEqual(raised.exception.code, 2)
+        request.assert_not_called()
+
 class TestArchiveCli(unittest.TestCase):
     def test_archived_history_cursor_and_limit(self):
         output = io.StringIO()
