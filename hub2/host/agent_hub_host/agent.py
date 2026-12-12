@@ -1540,6 +1540,19 @@ class Bridge:
                 'NATIVE EXIT AT DEADLINE session=%s operation=%s native=%s exit_code=%s diagnostic=%s',
                 row['session_id'], row['operation_id'], row['native_id'], code, canonical(diagnostic)[:1500])
             return diagnostic
+        stopped = False
+        try:
+            stopped = self.journal.db.execute(
+                'SELECT 1 FROM stop_fences WHERE session_id=? AND epoch>=?', (row['session_id'], row['epoch'])).fetchone() is not None
+        except (AttributeError, KeyError, TypeError, sqlite3.Error):
+            stopped = False
+        if stopped and (code in (-1, 129) or diagnostic.get('exit_signal') in ('1', 'SIGHUP', 'HUP')):
+            # Operator/Hub STOP is implemented by SIGHUP: expected end, not a host failure.
+            diagnostic['detail'] = 'native_stopped_by_request'
+            logging.getLogger(__name__).warning(
+                'NATIVE EXIT AFTER STOP session=%s operation=%s native=%s exit_code=%s diagnostic=%s',
+                row['session_id'], row['operation_id'], row['native_id'], code, canonical(diagnostic)[:1500])
+            return diagnostic
         if set(diagnostic) <= {'exit_code', 'output_unavailable'}:
             diagnostic['detail'] = 'no_native_error_reported'
         logging.getLogger(__name__).error(

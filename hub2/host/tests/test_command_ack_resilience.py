@@ -244,6 +244,20 @@ class NativeExitDiagnosticTests(unittest.TestCase):
         self.assertIn('NATIVE EXIT AT DEADLINE', logs.output[0])
         self.assertNotIn('NATIVE EXIT NONZERO', logs.output[0])
 
+    def test_hangup_after_stop_is_a_warning_not_a_native_exit_error(self):
+        import sqlite3, types
+        bridge = Bridge.__new__(Bridge)
+        db = sqlite3.connect(':memory:')
+        db.execute('CREATE TABLE stop_fences(session_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL)')
+        db.execute("INSERT INTO stop_fences VALUES('s1', 1)")
+        bridge.journal = types.SimpleNamespace(db=db)
+        row = {'session_id': 's1', 'operation_id': 'op', 'native_id': 'n1', 'workspace': '/nonexistent', 'epoch': 1,
+               'tag': 't'}
+        with self.assertLogs('agent_hub_host.agent', level='WARNING') as logs:
+            diagnostic = bridge._exit_diagnostic(row, {}, -1)
+        self.assertEqual(diagnostic['detail'], 'native_stopped_by_request')
+        self.assertIn('NATIVE EXIT AFTER STOP', logs.output[0])
+
     def test_no_underlying_error_is_stated_explicitly_never_silent(self):
         bridge = Bridge.__new__(Bridge)
         row = {'session_id': 's1', 'operation_id': 'op', 'native_id': 'n1', 'workspace': '/nonexistent', 'epoch': 1,
