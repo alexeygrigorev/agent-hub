@@ -300,7 +300,7 @@ const router = {
                 const denied = fallback.status === 403 && /^[0-9a-f-]{6,36}$/i.test(ref)
                   ? json({ error: 'intake_evidence_read_unavailable', missing_scope: 'intake:read',
                       operator_command: `hub intake ${sub[1] ?? 'show'} ${ref}`,
-                      detail: `This worker can read cited intakes in its own project. Ask an operator to run \`hub intake ${sub[1] ?? 'show'} ${ref}\` and append the relevant evidence to your intake.` }, 403)
+                      detail: `Missing scope intake:read for this intake. This worker can read cited intakes in its own project. Ask an operator to run \`hub intake ${sub[1] ?? 'show'} ${ref}\` and append the relevant evidence to your intake.` }, 403)
                   : fallback;
                 const grant = await evidenceGrant(env, control, actor, 'intake', ref, denied);
                 if (grant instanceof Response) return grant;
