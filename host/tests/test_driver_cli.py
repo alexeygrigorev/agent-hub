@@ -68,6 +68,15 @@ class DriverCliTests(unittest.TestCase):
         self.assertNotIn('private-token', str(error.exception))
         self.assertNotIn('private-token', driver.diagnostic(RuntimeError('private-token')))
 
+    def test_hub2_unsupported_status_surfaces_session_cause(self):
+        # Intake 120ee511: `hub driver status` on Hub2 raised SessionInputError
+        # (not_supported_on_hub2) but driver.diagnostic collapsed it to a
+        # generic "Intake client error". The Hub2 cause must survive.
+        cause = session_control.SessionInputError(
+            'not_supported_on_hub2; /api/driver is not served by Hub2')
+        self.assertIn('not_supported_on_hub2', driver.diagnostic(cause))
+        self.assertNotIn('Intake client error', driver.diagnostic(cause))
+
     def test_invalid_wait_or_engine_rejected_before_network(self):
         for args in [('start', '--engine', 'unknown'), ('restart', '--wait', 'nan'),
                      ('restart', '--wait', 'inf'), ('restart', '--wait', '-1'), ('restart', '--wait', '601')]:

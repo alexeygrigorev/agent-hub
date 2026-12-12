@@ -975,10 +975,22 @@ try:
         r=load()
         if r['retired']:sys.exit(0)
         s=view(r);require(r.get('binding') is not None or s.get('native_id') is None)
+        already_terminal=s.get('state') in ('failed','stopped','completed','expired') or s.get('stop_confirmed') is True
         r['stop_requested']=True;save(r)
         # Hub2 refuses to stop a session with activity in the last 10 minutes unless a reason is
         # given (409 stop_reason_required); a role recovery stop always states one.
-        result=call(['sessions','stop',r['id'],'--key',r['key']+'-stop','--reason','ops role recovery: '+name+' restart by session-ctl','--wait','--timeout',str(max(0.01,deadline-time.monotonic()))],60)
+        # Already-terminal sessions cannot take a fresh STOP: Hub refuses with
+        # 409 session_not_running (intake 120ee511). Tolerate exactly that
+        # refusal and retire the durable native outcome; any other failure
+        # retains custody for reconcile.
+        try:result=call(['sessions','stop',r['id'],'--key',r['key']+'-stop','--reason','ops role recovery: '+name+' restart by session-ctl','--wait','--timeout',str(max(0.01,deadline-time.monotonic()))],60)
+        except Unknown:
+            if not already_terminal:raise
+            try:after=view(r)
+            except Unknown:raise
+            if after.get('state') in ('failed','stopped','completed','expired') or after.get('stop_confirmed') is True:
+                r['retired']=True;r['stopped_native']=after.get('native_id');save(r);sys.exit(0)
+            raise
         stopped=result.get('stop_wait') or {};require(stopped.get('id')==r['id'] and (stopped.get('state')=='stopped' or stopped.get('stop_confirmed') is True))
         after=view(r);require((after.get('state')=='stopped' or after.get('stop_confirmed') is True) and after.get('state') in ('stopped','failed'))
         r['retired']=True;r['stopped_native']=after.get('native_id');save(r)

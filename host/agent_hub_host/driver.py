@@ -84,6 +84,12 @@ def execute(args):
 def diagnostic(exc):
     # The intake helper only exposes fixed-label or explicitly safe errors;
     # arbitrary exception messages may contain request credentials.
-    if isinstance(exc, session_control.SessionHTTPError):
+    # All Session errors (HTTP, transport, input including Hub2
+    # not_supported_on_hub2 for /api/driver) must surface via the Session
+    # diagnostic so `hub driver status` never collapses to a generic
+    # "Intake client error" (intake 120ee511).
+    if isinstance(exc, (session_control.SessionHTTPError,
+                        session_control.SessionTransportError,
+                        session_control.SessionInputError)):
         return session_control.diagnostic(exc)
     return intake.diagnostic(exc)

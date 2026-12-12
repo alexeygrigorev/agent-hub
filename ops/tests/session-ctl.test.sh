@@ -378,9 +378,18 @@ class ManagedOps(unittest.TestCase):
   calls=[a[:2] for a in self.calls() if a[:2] in (['sessions','start'],['sessions','stop'])]
   self.assertEqual(calls,[['sessions','start'],['sessions','stop'],['sessions','start']]);self.assert_no_native_mutations()
  def test_watchdog_terminal_unknown_stop_retains_original_custody(self):
-  self.ctl();old=self.record();p=self.fake/'session.json';s=json.loads(p.read_text());s['state']='stopped';s['stop_confirmed']=False;p.write_text(json.dumps(s))
+  # Running sessions with an unconfirmed STOP retain custody (no replacement).
+  self.ctl();old=self.record();p=self.fake/'session.json';s=json.loads(p.read_text());s['state']='running';s.pop('stop_confirmed',None);p.write_text(json.dumps(s))
   self.ctl('check',success=False,extra={'FAKE_STOP_FAIL':'1'})
   self.assertEqual(self.count('stop'),1);self.assertEqual(self.count('start'),1);self.assertEqual(self.record()['key'],old['key']);self.assertFalse(self.record()['retired'])
+ def test_watchdog_terminal_stop_refused_still_retires(self):
+  # Intake 120ee511: Hub refuses STOP on already-terminal sessions with 409
+  # session_not_running. The durable terminal outcome retires so the watchdog
+  # can open a fresh generation instead of deadlocking on managed_outcome_unconfirmed.
+  self.ctl();old=self.record();p=self.fake/'session.json';s=json.loads(p.read_text());s['state']='failed';p.write_text(json.dumps(s))
+  self.ctl('check',extra={'FAKE_STOP_FAIL':'1'});self.assertEqual(self.count('stop'),1);self.assertEqual(self.count('start'),2)
+  self.assertNotEqual(old['key'],self.record()['key'])
+  history=self.state()/'managed'/(old['key']+'.retired.json');self.assertTrue(json.loads(history.read_text())['retired']);self.assert_no_native_mutations()
  def test_watchdog_unknown_transport_foreign_and_brief_ack_never_replace(self):
   self.ctl()
   for extra in ({'FAKE_SHOW_FAIL':'1'},{'FAKE_FOREIGN':'project'},{'FAKE_FOREIGN':'digest'}):
