@@ -1533,7 +1533,7 @@ class Bridge:
             # All verified exits (normal, deadline and explicit stop) converge
             # here. Preserve committed work before journaling the finish, so a
             # continuation cannot race ahead of its salvage receipt.
-            salvage = salvage_branch(row['workspace']) if workspace_available else None
+            salvage = salvage_branch(row['workspace'], holds_fn=self._push_holds) if workspace_available else None
             if salvage is not None:
                 payload['evidence']['git_salvage'] = salvage
             if native.get('retirement') == 'verified_origin' and len(canonical(payload['evidence']).encode('utf8')) > 8192:
@@ -1556,6 +1556,11 @@ class Bridge:
                 self.journal.db.execute("INSERT OR REPLACE INTO outbox VALUES(?,?,?)",
                                        (f'finish:{row["operation_id"]}', f'/api/sessions/{row["session_id"]}/finish', canonical(payload)))
             getattr(self, '_runtime_failure_reasons', {}).pop((row['operation_id'], row['epoch']), None)
+
+    def _push_holds(self):
+        """Owner push holds from Hub (intake 925137a1); None when unreadable (callers fail closed)."""
+        items = self.client.request('GET', '/api/push-holds').get('items')
+        return items if isinstance(items, list) else None
 
     _DIAGNOSTIC_NATIVE_KEYS = ('error', 'last_error', 'failure', 'message', 'reason', 'stderr', 'stderr_tail')
     _DIAGNOSTIC_SECRET = re.compile(

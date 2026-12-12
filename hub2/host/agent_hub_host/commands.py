@@ -1,12 +1,13 @@
 """Typed compatibility commands over the same bounded public API."""
 import json
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
 
 ACTIONS = {
-    "repos": "list show edit", "intake": "create list show history context append amend update assign depend blocker forgotten merge-check",
+    "repos": "list show edit hold release holds", "intake": "create list show history context append amend update assign depend blocker forgotten merge-check",
     "sessions": "start list show send commands capture stop wake finish count tree",
     "msg": "send inbox show reply ack status readdress", "quota": "show banked",
     "auth": "status login refresh logout", "schedules": "list create pause resume", "driver": "start status",
@@ -69,6 +70,20 @@ def execute(client, args, config):
             method = "PATCH"
         elif action == "show" and not identity:
             raise ValueError("repo required")
+        elif action == "holds":
+            path = "/api/push-holds"
+        elif action in {"hold", "release"}:
+            # Per-project owner push hold (intake 925137a1): stored in the repo's
+            # metadata.push_hold; launcher salvage and push paths honour it.
+            if not identity:
+                raise ValueError("repo required")
+            repo = client.request("GET", path)["repo"]
+            metadata = dict(repo.get("metadata") or {})
+            if action == "hold":
+                metadata["push_hold"] = {"held": True, "reason": args.reason or "", "set_at": int(time.time() * 1000)}
+            else:
+                metadata.pop("push_hold", None)
+            method, body = "PATCH", {"metadata": metadata}
         elif action == "list":
             query["status"] = args.status or "active"
             if args.after:

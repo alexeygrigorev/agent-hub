@@ -222,6 +222,8 @@ const router = {
 
       if (path === '/api/enrollments/pair' && request.method === 'POST')
         return control.fetch(await forwardRequest(request, `${CONTROL}${path}`, actor));
+      if (path === '/api/push-holds')
+        return control.fetch(await forwardRequest(request, CONTROL + path, actor));
       if (path === '/api/repos' || /^\/api\/repos\/[^/]+$/.test(path))
         return control.fetch(
           await forwardRequest(

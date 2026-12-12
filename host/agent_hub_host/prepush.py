@@ -5,6 +5,7 @@ worktrees. No environment variable or cached pass can skip verification of a
 main update.
 """
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import re
@@ -216,6 +217,35 @@ def verify(root, candidate, base):
     print(f'push-main: verified {candidate} against advertised main {base}', flush=True)
 
 
+def push_hold_refusal(root, remote_url, run=subprocess.run):
+    """Reason string when the Hub holds pushes for this remote's project (intake 925137a1).
+
+    Only an explicit hold refuses. An unreadable hold list is reported on stderr
+    and not treated as a hold, so a Hub outage cannot block every release.
+    """
+    try:
+        url = (remote_url if re.search(r'[:/]', remote_url)
+               else git(root, 'remote', 'get-url', '--push', remote_url))
+        match = re.fullmatch(r'(?:[a-z][a-z0-9+.-]*://(?:[^/@]*@)?[^/]+/|[^/@:\s]+@[^/:\s]+:)'
+                             r'([^/\s]+)/([^/\s]+?)(?:\.git)?/?', url.strip(), re.IGNORECASE)
+        if not match:
+            return None
+        slug = f'{match.group(1)}/{match.group(2)}'.lower()
+        out = run(['hub', 'repos', 'holds', '--json'], capture_output=True, text=True, timeout=20, check=True).stdout
+        data = json.loads(out)
+        items = data.get('items') if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            raise ValueError('no items')
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        print('push-main: warning: could not read Hub push holds (' + type(exc).__name__ + ')', file=sys.stderr)
+        return None
+    for item in items:
+        names = [item.get('project', ''), *item.get('aliases', [])]
+        if slug in (str(name).lower() for name in names):
+            return f"Hub push hold on {item.get('project')}: {item.get('reason') or 'owner has not released pushes'}"
+    return None
+
+
 def hook(root, lines, remote_url='origin'):
     updates = []
     for line in lines:
@@ -229,6 +259,9 @@ def hook(root, lines, remote_url='origin'):
     if len(updates) != 1:
         raise RuntimeError('multiple main updates refused')
     _, candidate, _, base = updates[0]
+    held = push_hold_refusal(root, remote_url)
+    if held:
+        raise RuntimeError(held + '; nothing pushed (clear with `hub repos release`)')
     # Verification may wait for admission or run arbitrary tests. Never hold
     # the repository release lock during it (including BROAD fallback).
     verify(root, candidate, base)

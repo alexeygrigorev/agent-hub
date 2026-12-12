@@ -517,3 +517,16 @@ test('revokeMachine enforces 64-grant success and 65-grant typed 503 with zero m
  const fenced=await f.call('/_worker/issue','POST',{session_id:absentSess,epoch:1,operation_id:'op-absent',machine_id:'host-65',intake_id:absentIntake,project_id:'org/a',deadline:Date.now()+60_000,machine_generation:h65Gen});
  assert.equal(fenced.status,409);
 });
+
+test('push holds (intake 925137a1): set via repo metadata, listed for machine actors, cleared on release',async()=>{
+ const {call}=fixture();const name='DataTalksClub/website',path='/api/repos/'+encodeURIComponent(name);
+ const machine={id:'machine:host1',kind:'machine',resource_id:'host1',scopes:[],family_id:'f',client_id:'c'};
+ assert.equal((await call(path,'PATCH',{canonical_url:'https://github.com/DataTalksClub/website',purpose:'site',aliases:['website']})).status,200);
+ assert.deepEqual((await data(await call('/api/push-holds','GET',undefined,machine))).items,[]);
+ assert.equal((await call(path,'PATCH',{metadata:{push_hold:{held:true,reason:'queue',set_at:5}}})).status,200);
+ const held=(await data(await call('/api/push-holds','GET',undefined,machine))).items;
+ assert.deepEqual(held,[{project:name,aliases:['website'],reason:'queue',set_at:5}]);
+ assert.equal((await call('/api/push-holds','GET',undefined,{scopes:[]} as any)).status,403);
+ assert.equal((await call(path,'PATCH',{metadata:{}})).status,200);
+ assert.deepEqual((await data(await call('/api/push-holds','GET',undefined,machine))).items,[]);
+});

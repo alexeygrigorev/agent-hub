@@ -224,6 +224,7 @@ export class ControlDO {
       if (url.pathname === '/api/enrollments/complete' && request.method === 'POST') return await this.completePairing(request);
       if (url.pathname === '/_metrics' && request.method === 'GET') return json({ counts: this.db.snapshot() });
       if (url.pathname === '/api/repos' && request.method === 'GET') return this.listRepos(request);
+      if (url.pathname === '/api/push-holds' && request.method === 'GET') return this.pushHolds(request);
       const repoMatch = url.pathname.match(/^\/api\/repos\/([^/]+)$/);
       if (repoMatch && request.method === 'GET') return this.showRepo(request, decodeURIComponent(repoMatch[1]));
       if (repoMatch && request.method === 'PATCH') return await this.editRepo(request, decodeURIComponent(repoMatch[1]));
@@ -1306,6 +1307,32 @@ export class ControlDO {
     const page = rows.slice(0, limit);
     const next = hasMore ? String(page[page.length - 1]?.canonical_name || '') : null;
     return json({ items: page.map(row => this.repoView(row)), next });
+  }
+
+  /**
+   * Per-project owner push holds (intake 925137a1). A hold lives in the repo's
+   * `metadata.push_hold` ({held, reason, set_at}); it is set/cleared with
+   * `hub repos hold|release`. Host launchers and worker pre-push gates read this
+   * projection (machine/worker actors cannot read /api/repos) and must not push to a held project.
+   */
+  private pushHolds(request: Request): Response {
+    const actor = actorFrom(request);
+    // Holds are not secret and every authenticated launcher/worker pre-push gate must read them.
+    if (!actor?.id) return error('forbidden', 403);
+    const items: Array<{ project: string; aliases: string[]; reason: string; set_at: number | null }> = [];
+    for (const row of this.db.all<Record<string, unknown>>(
+      "SELECT canonical_name, metadata_json FROM repos WHERE status != 'archived' ORDER BY canonical_name")) {
+      const hold = (this.parseObject(row.metadata_json) as Record<string, unknown>).push_hold as Record<string, unknown> | undefined;
+      if (!hold || hold.held !== true) continue;
+      const name = String(row.canonical_name);
+      items.push({
+        project: name,
+        aliases: this.db.all<{ alias: string }>('SELECT alias FROM repo_aliases WHERE canonical_name = ?', name).map(a => a.alias),
+        reason: typeof hold.reason === 'string' ? hold.reason : '',
+        set_at: typeof hold.set_at === 'number' ? hold.set_at : null,
+      });
+    }
+    return json({ items });
   }
 
   private showRepo(request: Request, name: string): Response {

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_hub_host.git_salvage import salvage_branch
+from agent_hub_host.git_salvage import project_slug, push_held, salvage_branch
 import test_host
 
 
@@ -31,6 +31,37 @@ class GitSalvageTests(unittest.TestCase):
         self.base = self.git('rev-parse', 'HEAD')
         self.git('checkout', '-b', 'task/work')
         self.sha = self.commit('work')
+
+    def remote_refs(self):
+        return subprocess.check_output(['git', '-C', str(self.remote), 'for-each-ref', '--format=%(refname)'], text=True).split()
+
+    def test_held_project_is_kept_local_and_not_pushed(self):
+        result = salvage_branch(self.repo, holds_fn=lambda: [{'project': 'org/repo', 'aliases': []}])
+        self.assertEqual(result['status'], 'held_local')
+        self.assertEqual(result['reason'], 'push_hold')
+        self.assertEqual(self.git('rev-parse', 'refs/hub-salvage/task/work'), self.sha)
+        self.assertNotIn('refs/heads/task/work', self.remote_refs())
+
+    def test_unreadable_holds_fail_closed(self):
+        def boom():
+            raise RuntimeError('hub down')
+        for fn in (boom, lambda: None):
+            result = salvage_branch(self.repo, holds_fn=fn)
+            self.assertEqual((result['status'], result['reason']), ('held_local', 'push_hold_unknown'))
+        self.assertNotIn('refs/heads/task/work', self.remote_refs())
+
+    def test_no_hold_still_pushes(self):
+        self.assertEqual(salvage_branch(self.repo, holds_fn=lambda: [])['status'], 'pushed')
+        self.assertIn('refs/heads/task/work', self.remote_refs())
+
+    def test_slug_matching(self):
+        for url in ('https://github.com/DataTalksClub/website.git', 'git@github.com:DataTalksClub/website.git',
+                    'ssh://git@github.com/datatalksclub/website'):
+            self.assertEqual(project_slug(url), 'datatalksclub/website')
+        hold = [{'project': 'DataTalksClub/website', 'aliases': []}]
+        self.assertTrue(push_held(hold, 'git@github.com:datatalksclub/website.git'))
+        self.assertFalse(push_held(hold, 'https://github.com/alexeygrigorev/agent-hub'))
+        self.assertTrue(push_held(None, 'https://github.com/x/y'))
 
     def git(self, *args):
         return subprocess.check_output(['git', '-C', str(self.repo), *args], stderr=subprocess.DEVNULL, text=True).strip()
@@ -139,7 +170,7 @@ class SalvageExitTests(unittest.TestCase):
                     with patch('agent_hub_host.agent.salvage_branch', return_value=proof) as salvage:
                         fixture.bridge.reconcile()
                         fixture.bridge.reconcile()
-                        salvage.assert_called_once_with(str(fixture.root))
+                        salvage.assert_called_once_with(str(fixture.root), holds_fn=fixture.bridge._push_holds)
                     payload = json.loads(fixture.journal.db.execute("SELECT payload FROM outbox WHERE path LIKE '%/finish'").fetchone()['payload'])
                     self.assertEqual(payload['evidence']['git_salvage'], proof)
                 finally:

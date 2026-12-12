@@ -6,12 +6,34 @@ import time
 from pathlib import Path
 
 
-def salvage_branch(workspace, timeout=30):
+def project_slug(url):
+    """Lower-cased `owner/name` of a Git remote URL (https, ssh or scp form), else None."""
+    match = re.fullmatch(r'(?:[a-z][a-z0-9+.-]*://(?:[^/@]*@)?[^/]+/|[^/@:\s]+@[^/:\s]+:|[^/:\s]+:)'
+                         r'([^/\s]+)/([^/\s]+?)(?:\.git)?/?', url.strip(), re.IGNORECASE)
+    return f'{match.group(1)}/{match.group(2)}'.lower() if match else None
+
+
+def push_held(holds, destination):
+    """True when a hold covers the destination. `holds` is None when unknown (fail closed)."""
+    if holds is None:
+        return True
+    slug = project_slug(destination)
+    if slug is None:
+        return bool(holds)  # cannot identify the project: refuse while any hold exists
+    return any(slug == name.lower() for item in holds
+               for name in [item.get('project', ''), *item.get('aliases', [])])
+
+
+def salvage_branch(workspace, timeout=30, holds_fn=None):
     """Push only the pinned current branch tip. Never commit or change checkout.
 
     Discover the destination's default branch live, failing closed when it is
     unknown. Do not put remote URLs, Git stderr or credentials in receipts.
     The total command budget also bounds authentication/network failures.
+
+    `holds_fn` returns the Hub push-hold list (or None when it cannot be read).
+    A held (or unknown-while-checking) project is never pushed: the tip is kept
+    locally under refs/hub-salvage/ and the receipt says `held_local`.
     """
     deadline = time.monotonic() + timeout
     evidence = None
@@ -58,6 +80,16 @@ def salvage_branch(workspace, timeout=30):
         if urls.returncode or len(destinations) != 1:
             return {**evidence, 'reason': 'ambiguous_push_destination'}
         destination = destinations[0]
+        if holds_fn is not None:
+            try:
+                holds = holds_fn()
+            except Exception:
+                holds = None
+            if push_held(holds, destination):
+                keep = git('update-ref', 'refs/hub-salvage/' + branch, sha)
+                return {**evidence, 'status': 'held_local',
+                        'reason': 'push_hold' if holds is not None else 'push_hold_unknown',
+                        'local_ref': 'refs/hub-salvage/' + branch if keep.returncode == 0 else None}
         refs = git('ls-remote', '--symref', '--', destination, 'HEAD', 'refs/heads/' + branch)
         if refs.returncode:
             return {**evidence, 'reason': 'remote_unavailable'}
