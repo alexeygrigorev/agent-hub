@@ -653,7 +653,11 @@ stage_candidate_slot() {
     [[ "${previous_checkout##*/}" =~ ^[0-9a-f]{40}-[0-9a-f]{32}$ &&
        "$previous_checkout" == "$REPO/.local/releases/${previous_checkout##*/}" ]] || return 1
     if [[ -d "$previous_checkout" ]]; then
-      python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$previous_checkout" || return 1
+      # The staged installer runs privileged (run_root) and leaves root-owned
+      # build output inside the slot checkout; remove as root so one stale
+      # checkout can never brick all future deploys. The path above is
+      # strictly validated to a single $REPO/.local/releases/<sha>-<token> dir.
+      run_root python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$previous_checkout" || return 1
     fi
   fi
   mkdir -p -m 750 "$REPO/.local/releases" || return 1
