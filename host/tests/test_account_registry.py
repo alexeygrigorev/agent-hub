@@ -158,8 +158,12 @@ class AplexerTest(unittest.TestCase):
                 self.assertIn("hub-shared-codex", res["managed"])
                 self.assertTrue(res["changes"])
                 self.assertFalse(res["wrote"])
+                original_inode = cfg.stat().st_ino
                 res = account_registry.sync_aplexer_profiles(None, accounts, write=True)
                 self.assertTrue(res["wrote"])
+                if os.name == 'posix':
+                    self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
+                    self.assertNotEqual(cfg.stat().st_ino, original_inode)
                 text = cfg.read_text()
                 self.assertIn("[profiles.hub-shared-codex]", text)
                 self.assertIn('engine = "codex"', text)

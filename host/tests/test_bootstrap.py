@@ -595,6 +595,11 @@ class BootstrapTests(unittest.TestCase):
         profile = self.root / '.profile'
         profile.write_text('# existing profile\n')
         profile.chmod(0o644)
+        native = self.root / '.config/aplexer/config.toml'
+        native.parent.mkdir(parents=True)
+        native.write_text('version = 1\n')
+        native.chmod(0o664)
+        original_inode = native.stat().st_ino
         with patch.object(b.sys, 'platform', 'linux'), \
              patch.object(b.Path, 'home', return_value=self.root), \
              patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.root / '.config')}):
@@ -605,7 +610,10 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(profile.stat().st_mode & 0o777, 0o644)
         self.assertEqual(profile.read_text().count('# Agent Hub'), 1)
         self.assertEqual(json.loads((self.root / '.claude/settings.json').read_text())['model'], 'opus')
-        self.assertIn('default_engine = "claude"', (self.root / '.config/aplexer/config.toml').read_text())
+        self.assertIn('default_engine = "claude"', native.read_text())
+        if os.name == 'posix':
+            self.assertEqual(native.stat().st_mode & 0o777, 0o600)
+            self.assertNotEqual(native.stat().st_ino, original_inode)
 
     def test_package_matches_supervisor_workspace_import_contract(self):
         install_root = self.root / 'install'
