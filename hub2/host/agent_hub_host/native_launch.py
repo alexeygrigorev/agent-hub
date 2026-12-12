@@ -967,6 +967,16 @@ def read_tombstone_output(native_id, expected_tag, expected_workspace, state_dir
         raise TombstoneOutputError('tombstone_incomplete')
     if output is None or output == '' or output == []:
         raise TombstoneOutputError('tombstone_output_absent')
+    if isinstance(output, dict):
+        # Aplexer marks retained PTY that exceeded its limit with
+        # {"status": "oversize", "limit_bytes": N, "observed_bytes": M} and no
+        # output body (live Dec 11-12 go/interactive failures, ~630KB observed
+        # vs 64KB limit). Name it distinctly instead of folding into
+        # tombstone_invalid so host_operation_failed evidence shows the real
+        # cause (oversize exit output, not a corrupt tombstone).
+        if output.get('status') == 'oversize':
+            raise TombstoneOutputError('tombstone_oversize')
+        raise TombstoneOutputError('tombstone_invalid')
     if isinstance(output, str):
         encoded = output.encode('utf-8', errors='replace')
     elif (isinstance(output, list) and len(output) <= TOMBSTONE_ENVELOPE_BYTES

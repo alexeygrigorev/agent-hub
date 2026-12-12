@@ -357,17 +357,38 @@ def request(method, path, payload=None):
             recovery = '; mutation outcome unknown; inspect before retrying with the same key and payload' if method != 'GET' else ''
             raise SessionTransportError(reason + recovery) from None
 
-    try:
-        return send(token)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 401 and not cfg.get('_hub2_worker') and not env_token and _request_deadline.get() is None:
+    def attempt(access_token):
+        try:
+            return send(access_token)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and not cfg.get('_hub2_worker') and not env_token and _request_deadline.get() is None:
+                try:
+                    auth.refresh_token(expected_token=access_token) if cfg.get('worker_launch_id') else auth.refresh_token()
+                    return send(auth.get_access_token())
+                except urllib.error.HTTPError as retry:
+                    raise http_error(retry, key=payload_key) from None
+                except Exception as refresh_exc:
+                    raise SessionTransportError(diagnostic(refresh_exc)) from None
+            raise http_error(exc, key=payload_key) from None
+
+    # GETs are safe to replay: Hub DO restarts return opaque 500/502/503/504
+    # or drop connections for ~40s (intake c206f556) and every main-churn
+    # deploy recurs it (Dec 11-12: host disconnects + CLI transport
+    # failures on list/routing-machines/status). POST mutations keep their
+    # existing keyed-replay path; only retry idempotent GETs here, outside
+    # request deadlines (poll loops are the retry there).
+    if method == 'GET' and _request_deadline.get() is None:
+        for delay in (*api.KEYED_REPLAY_DELAYS, None):
             try:
-                auth.refresh_token(expected_token=token) if cfg.get('worker_launch_id') else auth.refresh_token()
-                return send(auth.get_access_token())
-            except urllib.error.HTTPError as retry:
-                raise http_error(retry, key=payload_key) from None
-            except Exception as refresh_exc:
-                raise SessionTransportError(diagnostic(refresh_exc)) from None
+                return attempt(token)
+            except Exception as exc:
+                if delay is None or not hub_unavailable(exc):
+                    raise
+                replay_notice(exc, delay)
+                time.sleep(delay)
+    try:
+        return attempt(token)
+    except urllib.error.HTTPError as exc:
         raise http_error(exc, key=payload_key) from None
 
 
