@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { MachineDO } from '../src/machine-do.ts';
-import { HOST_INVENTORY_LOST_MS, LIVE_SNAPSHOT_TTL_MS, CLAIMED_WITHOUT_NATIVE_GRACE_MS, isLiveActiveSession } from '../src/session-liveness.ts';
+import { HOST_INVENTORY_LOST_MS, HOST_LAUNCH_QUEUE_MAX_MS, LIVE_SNAPSHOT_TTL_MS, CLAIMED_WITHOUT_NATIVE_GRACE_MS, isLiveActiveSession } from '../src/session-liveness.ts';
 
 const machineActor={id:'machine:h1',kind:'machine',resource_id:'h1',generation:'1',scopes:['machine:heartbeat','session:report']};
 const header={'Content-Type':'application/json','x-hub2-actor':JSON.stringify(machineActor)};
@@ -581,7 +581,7 @@ test('stale host snapshots still time out a claimed launch without a native iden
  assert.equal((await f.call('/_internal/live-sessions')).status,200);
 });
 
-test('a claimed launch snapshot with no native id times out instead of queuing an unacknowledgeable stop',async()=>{
+test('a fresh launching snapshot holds the no-native reap until progress goes stale (DHOE-126)',async()=>{
  const f=fixture();await startClaimed(f,'launching-without-native',null);
  const now=Date.now();assert.equal((await f.call('/api/heartbeat','POST',{labels:[],engines:['codex'],capabilities:['headless'],native_sessions:[{
   session_id:'launching-without-native',native_id:null,phase:'launching',last_activity_at:now,exit_code:null,containment_empty:false,
@@ -589,6 +589,12 @@ test('a claimed launch snapshot with no native id times out instead of queuing a
  f.database.prepare("INSERT INTO session_commands(id,session_id,machine_id,epoch,request_key,request_digest,kind,text,state,result_json,created_at,updated_at) VALUES('expired-capture','launching-without-native','h1',1,'capture-old','capture-digest','capture',NULL,'pending',NULL,?,?)").run(now-10_000,now-10_000);
  f.database.prepare("INSERT INTO session_commands(id,session_id,machine_id,epoch,request_key,request_digest,kind,text,state,result_json,created_at,updated_at) VALUES('expired-stop','launching-without-native','h1',1,'stop-old','stop-digest','stop',NULL,'pending',NULL,?,?)").run(now-5_000,now-5_000);
  f.database.prepare('UPDATE sessions SET created_at=?,updated_at=? WHERE id=?').run(now-3*60_000,now-3*60_000,'launching-without-native');
+ // Fresh launching evidence: the host is still spawning, so the reap holds and queues no unacknowledgeable stop.
+ const held=await f.call('/_internal/reap','POST',{dry_run:false}),heldReport=await held.json() as any;
+ assert.equal(held.status,200);assert.equal(heldReport.reaped,0);assert.equal(heldReport.stop_requested,0);
+ assert.equal((f.database.prepare('SELECT state FROM sessions WHERE id=?').get('launching-without-native') as any).state,'claimed');
+ // Once the snapshot goes stale the timeout still fires and settles the commands.
+ f.database.prepare('UPDATE native_sessions SET observed_at=? WHERE session_id=?').run(now-LIVE_SNAPSHOT_TTL_MS-1,'launching-without-native');
  const response=await f.call('/_internal/reap','POST',{dry_run:false}),report=await response.json() as any;
  assert.equal(response.status,200);assert.equal(report.reaped,1);assert.equal(report.stop_requested,0);
  assert.equal(report.actions[0].action,'marked_failed');assert.equal(report.actions[0].reason,'launch_timeout_no_native');
@@ -597,6 +603,17 @@ test('a claimed launch snapshot with no native id times out instead of queuing a
  assert.equal((f.database.prepare("SELECT state FROM session_commands WHERE id=?").get('expired-stop') as any).state,'failed');
  assert.equal(JSON.parse((f.database.prepare('SELECT result_json FROM session_commands WHERE id=?').get('expired-stop') as any).result_json).error,'stop_unconfirmed');
  assert.equal(f.events.at(-1)?.path,'/_internal/reaped');assert.equal(f.events.at(-1)?.body.launch_failed,true);
+});
+
+test('a launching snapshot past the queue cap still times out (DHOE-126)',async()=>{
+ const f=fixture();await startClaimed(f,'launching-past-cap',null);
+ const now=Date.now();assert.equal((await f.call('/api/heartbeat','POST',{labels:[],engines:['codex'],capabilities:['headless'],native_sessions:[{
+  session_id:'launching-past-cap',native_id:null,phase:'launching',last_activity_at:now,exit_code:null,containment_empty:false,
+ }]})).status,200);
+ f.database.prepare('UPDATE sessions SET created_at=?,updated_at=? WHERE id=?').run(now-HOST_LAUNCH_QUEUE_MAX_MS-1000,now-3*60_000,'launching-past-cap');
+ const response=await f.call('/_internal/reap','POST',{dry_run:false}),report=await response.json() as any;
+ assert.equal(response.status,200);assert.equal(report.reaped,1);
+ assert.equal((f.database.prepare('SELECT state FROM sessions WHERE id=?').get('launching-past-cap') as any).state,'failed');
 });
 
 test('stop bypasses a pending fenced capture and settles it after terminal confirmation',async()=>{

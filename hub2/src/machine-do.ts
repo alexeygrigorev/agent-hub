@@ -2674,6 +2674,7 @@ export class MachineDO {
       if(!session.native_id){
         const starting=live&&['launching','starting'].includes(live.phase);
         if(starting&&now-session.updated_at<CLAIMED_WITHOUT_NATIVE_GRACE_MS)continue;
+        if(this.launchProgressHold(live,session.created_at,now))continue;
         if(now-session.updated_at>=CLAIMED_WITHOUT_NATIVE_GRACE_MS)candidates.push({session,reason:'dead',live});
         continue;
       }
@@ -2903,6 +2904,16 @@ export class MachineDO {
     return applied;
   }
 
+  /** Fresh host evidence of an in-flight launch (launching/starting, no native
+   * yet) holds the no-native reap, bounded like a queue lease. A slow native
+   * spawn under load must bind late instead of orphaning; a wedged host ages
+   * out through the snapshot freshness and the overall cap. */
+  private launchProgressHold(live:{phase:string;observed_at:number;native_id:string|null}|undefined|null,createdAt:number,now:number):boolean{
+    if(now-createdAt>=HOST_LAUNCH_QUEUE_MAX_MS)return false;
+    return !!live&&live.native_id===null&&(live.phase==='launching'||live.phase==='starting')
+      &&Number.isSafeInteger(live.observed_at)&&live.observed_at<=now+5_000&&now-live.observed_at<=LIVE_SNAPSHOT_TTL_MS;
+  }
+
   private async recordReaped(session:SessionRow,reason:'dead'|'idle',observedAt:number):Promise<boolean>{
     const now=Date.now(),payload={operation_id:session.dispatch_id,attempt_operation_id:session.operation_id,session_id:session.id,
       intake_id:session.intake_id,machine_id:session.machine_id,epoch:session.epoch,native_id:session.native_id,
@@ -2939,6 +2950,11 @@ export class MachineDO {
         ||!['staged','offered','claimed'].includes(current.state)||current.native_id!==null||Date.now()-current.created_at<CLAIMED_WITHOUT_NATIVE_GRACE_MS)return false;
       // Host-queued starts wait under backpressure until their lease lapses.
       if(Date.now()<launchDeadline(current,this.db.one<{reason:string;operation_id:string|null;observed_at:number}>('SELECT reason,operation_id,observed_at FROM attention WHERE session_id=?',current.id)))return false;
+      // The host's fresh snapshot shows the launch still in flight (slow native
+      // spawn under load, not a dead host): hold the reap, bounded like a
+      // queue lease, so the late native binds instead of orphaning (DHOE-126).
+      if(this.launchProgressHold(this.db.one<{phase:string;observed_at:number;native_id:string|null}>(
+        'SELECT phase,observed_at,native_id FROM native_sessions WHERE session_id=?',current.id),current.created_at,Date.now()))return false;
       this.db.run("UPDATE sessions SET state='failed',updated_at=? WHERE id=? AND state IN ('staged','offered','claimed') AND native_id IS NULL",now,session.id);
       this.db.run("UPDATE machine_session_operations SET state='failed' WHERE operation_id=? AND session_id=? AND epoch=?",session.operation_id,session.id,session.epoch);
       this.settlePendingCommands(session,now,reason,null);

@@ -8,7 +8,10 @@ export const CLAIMED_WITHOUT_NATIVE_GRACE_MS = 2 * 60_000;
 // headroom) is backpressure, not a dead host: each report leases the start for
 // HOST_LAUNCH_QUEUE_LEASE_MS (the host re-reports every 30s), bounded overall
 // by HOST_LAUNCH_QUEUE_MAX_MS from creation. Without reports the ordinary
-// 2 minute grace applies.
+// 2 minute grace applies. The same bound covers a fresh host snapshot that
+// still shows the launch in flight (phase launching/starting, no native yet):
+// a slow native spawn under load holds the no-native reap instead of
+// orphaning; see MachineDO.launchProgressHold.
 export const HOST_LAUNCH_QUEUED_REASON = 'host_launch_queued';
 export const HOST_LAUNCH_QUEUE_LEASE_MS = 90_000;
 export const HOST_LAUNCH_QUEUE_MAX_MS = 30 * 60_000;
