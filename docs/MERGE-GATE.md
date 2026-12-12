@@ -206,9 +206,13 @@ after the gate already turned green, Hub accepts at once instead of waiting for
 another evidence POST. Bare `hub intake merge-check <id>` (no `--sha`, no
 `--pr`) discovers the trigger itself: after re-observing recorded direct SHAs
 and the intake's PR, it collects the newest journal-cited commit SHA (notes,
-DONE records, completion proofs) that has landed in the default branch, so the
+DONE records, completion proofs) that has landed in the default branch, and
+when no cited SHA has landed, the newest default-branch commit whose message
+itself cites the intake ID (`Hub-Task:`, `Closes hub:` or bare UUID), so the
 routine re-check every verifier runs records the evidence even when the worker
-forgot `--sha`. The intake's own worker session
+forgot `--sha` and even when the journal never names the SHA. SHA citations
+still win; collection still gates on default-branch ancestry plus green
+exact-SHA checks. The intake's own worker session
 may also close its own intake (accepted with verified completion, or archive a
 non-code intake with a note); retirement evidence never reopens `archived` or
 `accepted` intakes. Canary and diagnostic probes default to
