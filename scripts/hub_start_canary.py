@@ -3675,6 +3675,10 @@ class Canary(PhysicalAdmission):
         if self.prompt and self.marker in self.prompt:
             return False
         eng = engine if engine is not None else self.engine
+        # Hub reports GLM sessions on zai-central as engine "zcodex" (since
+        # 2026-11-23); they emit the same native Z.ai return stream as "zai".
+        if eng == "zcodex":
+            eng = "zai"
         if eng not in ("codex", "zai", "go", "claude", "antigravity"):
             return False
         if eng in ("claude", "antigravity"):

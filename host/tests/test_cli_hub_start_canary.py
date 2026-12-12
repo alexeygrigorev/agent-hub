@@ -4347,6 +4347,31 @@ class FirstCallCanaryProofTests(unittest.TestCase):
             self.assertTrue(proof['proven']);self.assertFalse(proof['invalidated'])
             self.assertTrue(c.output_has_marker('\n'.join(json.dumps(e)for e in packet),engine='zai'))
 
+    def test_zcodex_session_engine_uses_the_native_return_proof_from_the_failed_live_stream(self):
+        # Live run 48947004159 (session 65dad643, engine "zcodex"): the marker
+        # arrived as a native_tool_result followed by an incomplete tool_call_error
+        # for `sleep 60`; the canary wrongly reported no_output_beyond_prompt.
+        c=self.canary();marker=c.marker
+        first=self.packet("aplexer whoami --json > /private/first-action.json 2>/dev/null && printf '%s\\n' 'CANARY-''OK:''x'",marker)
+        hold={'type':'item.completed','item':{'id':'item_1','type':'native_tool_result','thread_id':'source-thread',
+              'turn_id':'source-turn','observation':{'kind':'result','native_event':'tool_call_error',
+              'native_session_id':'native-source-session','native_turn_id':'native-source-turn','call_id':'call-2',
+              'tool':'Bash','command':'sleep 60','content':'','native_success':None,'exit_code':None,'status':None,
+              'timed_out':None,'native_truncated':None,'native_original_bytes':None,'native_returned_bytes':None,
+              'local_truncated':False,'observation_complete':False}}}
+        stream='\n'.join(json.dumps(e)for e in first+[hold])
+        for engine in ('zai','zcodex'):
+            with self.subTest(engine=engine):
+                self.assertTrue(self.canary().output_has_marker(stream,engine=engine))
+        c.engine='zcodex'
+        self.assertTrue(c.output_has_marker(stream))
+        # Unknown engines and prompt-only/echoed streams still never qualify.
+        self.assertFalse(self.canary().output_has_marker(stream,engine='mystery'))
+        prompt_only='\n'.join(json.dumps(e)for e in first[:1]+[{'type':'turn.started'}])
+        self.assertFalse(self.canary().output_has_marker(prompt_only,engine='zcodex'))
+        wrong=self.packet('printf x','CANARY-OK:other:token')
+        self.assertFalse(self.canary().output_has_marker('\n'.join(json.dumps(e)for e in wrong),engine='zcodex'))
+
     def test_first_action_failure_cannot_print_marker_or_qualify(self):
         from scripts import hub_start_canary as mod
         with self.temporary()as directory:
