@@ -57,7 +57,7 @@ if not (verify_idx < canary_idx < finalize_idx < rollback_idx):
     raise SystemExit(1)
 canary_block = text[canary_idx:finalize_idx]
 for required in (
-    "if: (inputs.release_mode || 'active') == 'active'",
+    "if: steps.deploy_vm.outputs.applied == 'true' && (inputs.release_mode || 'active') == 'active'",
     "test -f \"$BUNDLE_DIR/hub2-self-update.py\"",
     "updater_sha256=\"$(python3 -I -S - \"$BUNDLE_DIR/hub2-self-update.py\"",
     "--print-helper-sha256",
@@ -395,6 +395,14 @@ git -C "$TEST_ROOT/seed" add deploy/hub.caddy
 git -C "$TEST_ROOT/seed" commit -qm 'invalid candidate without Hub upstream'
 git -C "$TEST_ROOT/seed" push -q origin main
 BAD_SHA="$(git -C "$TEST_ROOT/seed" rev-parse HEAD)"
+result=0
+run_transaction apply "$CANDIDATE_SHA" active >"$TEST_ROOT/stale.log" || result=$?
+[[ "$result" == 78 ]] || fail 'superseded candidate did not return the skip status'
+grep -Fq 'Skipping superseded candidate' "$TEST_ROOT/stale.log" || fail 'stale deploy reason missing'
+[[ "$(git -C "$TEST_ROOT/work" rev-parse HEAD)" == "$PREVIOUS_SHA" ]] || fail 'stale candidate changed checkout'
+[[ ! -e "$TEST_ROOT/state" ]] || fail 'stale candidate created rollback state'
+pass 'a superseded candidate skips deployment without mutation'
+
 if run_transaction apply "$BAD_SHA" active >/dev/null 2>&1; then
   fail 'candidate without Hub upstream passed pre-deploy validation'
 fi
@@ -404,8 +412,11 @@ pass 'bad Caddy candidate is rejected before changing the live release'
 
 cmp -s "$TEST_ROOT/etc/Caddyfile" "$TEST_ROOT/shared.original" \
   || fail 'Hub transaction changed shared Caddyfile'
+git -C "$TEST_ROOT/seed" revert --no-edit "$BAD_SHA" >/dev/null
+git -C "$TEST_ROOT/seed" push -q origin main
+VALID_TIP="$(git -C "$TEST_ROOT/seed" rev-parse HEAD)"
 printf '# missing import\n' > "$TEST_ROOT/etc/Caddyfile"
-if run_transaction apply "$CANDIDATE_SHA" active >/dev/null 2>&1; then
+if run_transaction apply "$VALID_TIP" active >/dev/null 2>&1; then
   fail 'shared config without sites import passed pre-deploy validation'
 fi
 [[ "$(git -C "$TEST_ROOT/work" rev-parse HEAD)" == "$PREVIOUS_SHA" ]] || fail 'missing import changed checkout'
