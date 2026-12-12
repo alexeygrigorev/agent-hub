@@ -4423,8 +4423,7 @@ def apply_drill(result, *, _attempt=None):
     """[DRILL] isolation (Chunk 6, t4280u): exactly one ``[DRILL]`` log line,
     never mailed (not even to dev@), incident fields (failures / successes /
     incident_open) never mutated. Records ``drill_at`` plus ``last`` so a real
-    episode in the following window is not deduped away. Re-run without the
-    drill flag to clear the marker."""
+    episode in the following window is not deduped away."""
     if _attempt is None:
         _attempt = _CanaryAttempt(None)
     sdir = state_dir()

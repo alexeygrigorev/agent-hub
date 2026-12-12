@@ -43,7 +43,7 @@ for ip in ("127.0.0.1/32", "135.181.114.209/32", "169.58.119.163/32", "169.58.12
     assert ip in site, f"allowlist missing {ip}"
 assert "reverse_proxy 127.0.0.1:9100" in site, "missing loopback proxy to node_exporter"
 assert "uri replace /node-metrics /metrics" in site, "missing metrics path rewrite"
-assert "9100" not in site.split("handle /node-metrics")[0].split(":80")[0] or True
+# Only the loopback proxy may mention :9100: no public listener is exposed.
 assert ":9100" not in site.replace("127.0.0.1:9100", ""), "no public :9100 listener may be exposed"
 PY
 

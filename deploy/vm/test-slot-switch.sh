@@ -43,7 +43,10 @@ run_root() {
       ;;
     'systemctl reload')
       [[ "$3" == caddy ]]
-      awk '/reverse_proxy/ {print $2,$3}' "$CADDY_SITE" >> "$FIXTURE/events"
+      # Only the Hub slot upstream is tracked here: the site also proxies the
+      # loopback node_exporter (Chunk 6 GAP-13 /node-metrics handle), which
+      # must survive slot switches untouched.
+      awk '/reverse_proxy 127\.0\.0\.1:(8787|8791|8792)/ {print $2,$3}' "$CADDY_SITE" >> "$FIXTURE/events"
       ;;
     'systemctl restart') return 1 ;;
     'systemctl enable'|'systemctl disable'|'systemctl stop'|'systemctl start')
