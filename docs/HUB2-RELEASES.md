@@ -175,16 +175,20 @@ traffic; measure both counts over the same 24-hour window after deployment.
 
 ## Automatic production deploy after green main CI (intake bf07f437)
 
-Every push to `main` deploys itself: the `deploy` job of the "Hub 2 production"
-workflow (`.github/workflows/deploy.yml`) runs once its `test`, `hub2` and
-`distribution` jobs pass, after it confirms that the same commit's Python host
-tests and release-tooling run are green. It publishes `/cli/host-release.json`
-for that commit, starts the Hetzner host updater immediately (the six-hour
-timer batching does not apply), and accepts the deploy only when the canary sees
-hetzner-aplexer report that `host_version`. Pull requests never deploy. Newer
-pushes queue behind the `agent-hub-production` concurrency group, so the newest
-pending commit wins. Manual `gh workflow run deploy.yml --ref main -f dry_run=false`
-remains for bootstrap mode, retries and rollback.
+Every push to `main` gets its own check runs. For production, the `deploy` job
+of the "Hub 2 production" workflow (`.github/workflows/deploy.yml`) requires
+its `test`, `hub2` and `distribution` jobs plus green Python host tests and
+release tooling for the same SHA. Deploy and rollback jobs share the
+`agent-hub-production` queue. Deploys check that the candidate is still the
+tip of `main` when they get the queue slot and again under the VM lock before
+starting the transaction.
+
+The workflow publishes `/cli/host-release.json` for that commit, starts the
+Hetzner host updater immediately (the six-hour timer batching does not apply),
+and accepts the deploy only when the canary sees hetzner-aplexer report that
+`host_version`. Pull requests never deploy. Manual
+`gh workflow run deploy.yml --ref main -f dry_run=false` remains available for
+bootstrap mode, retries and rollback.
 
 The deploy canary's explicit `systemctl --user start` must not be mistaken
 for a timer run. systemd (verified on 255) keeps the previous timer
