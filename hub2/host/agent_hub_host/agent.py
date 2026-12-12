@@ -255,6 +255,7 @@ HOST_FAILURE_DETAILS = {'access_lifetime_insufficient': 'Provider credential pre
  'host_identity_required': 'Host identity is required.',
  'host_launch_queue_full': 'Physical RAM headroom is below the launch admission floor.',
  'disk_below_floor': 'Disk free space is below the configured admission floor.',
+ 'host_gh_auth_timeout': 'The local GitHub CLI authentication check timed out.',
  'host_gh_auth_unavailable': 'GitHub CLI authentication is unavailable: the host has no GitHub token or login for managed workers.',
  'host_not_approved': 'Provider credential preparation was refused.',
  'host_operation_failed': 'Host operation failed.',

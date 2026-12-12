@@ -4,6 +4,7 @@ serve.log stayed empty, the refusal reason was a bare `forbidden`, and the host
 had no supported install/update path or reported release identity.
 """
 import contextlib
+import csv
 import hashlib
 import io
 import re
@@ -11,13 +12,14 @@ import json
 import logging
 import os
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
-from agent_hub_host import windows_host
+from agent_hub_host import client, windows_host
 from agent_hub_host.agent import Bridge
 from agent_hub_host.cli import main
 from agent_hub_host.client import ApiError
@@ -368,6 +370,81 @@ Move-Item -LiteralPath (Join-Path $T 'stage') -Destination (Join-Path $T 'venv')
                     with self.assertRaises(release.Refused) as refused:
                         release.PinnedFile(str(path), 64 * 1024 * 1024, False).close()
                     self.assertEqual(str(refused.exception), 'code_writer')
+
+
+class PrivateFileTests(unittest.TestCase):
+    def test_windows_acl_is_applied_once_to_each_requested_target(self):
+        sid = "S-1-5-21-1-2-3-1001"
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / ".local"
+            checkout = local / "hub-worktrees" / "existing"
+            checkout.mkdir(parents=True)
+            (checkout / "existing.txt").touch()
+            private = local / "private.json"
+            private.touch()
+
+            advapi, kernel = Mock(), Mock()
+            with (patch.object(client, "os", SimpleNamespace(name="nt")),
+                  patch.object(client.ctypes, "WinDLL", create=True,
+                                    side_effect=[advapi, kernel, advapi, kernel]),
+                  patch.object(client.subprocess, "check_output",
+                                    return_value=f'"test\\worker","{sid}"\n') as whoami):
+                client.private_file(local)
+                client.private_file(private)
+
+            self.assertEqual(whoami.call_args_list, [
+                call(["whoami", "/user", "/fo", "csv", "/nh"], text=True, timeout=10),
+            ] * 2)
+            self.assertEqual([call.args[0] for call in
+                              advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.call_args_list],
+                             [f"D:P(A;OICI;FA;;;{sid})", f"D:P(A;;FA;;;{sid})"])
+            self.assertEqual([call.args[:2] for call in advapi.SetFileSecurityW.call_args_list],
+                             [(str(local), 4), (str(private), 4)])
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows filesystem ACLs")
+    def test_populated_directory_preserves_existing_acls_and_protects_new_files(self):
+        def security(path):
+            output = subprocess.check_output(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                 "$acl = Get-Acl -LiteralPath $env:HUB_TEST_ACL_TARGET; "
+                 "$acl.GetSecurityDescriptorSddlForm('Access'); "
+                 "$acl.GetAccessRules($true, $true, "
+                 "[System.Security.Principal.SecurityIdentifier]) | "
+                 "ForEach-Object { $_.IdentityReference.Value }"],
+                env={**os.environ, "HUB_TEST_ACL_TARGET": str(path)}, text=True, timeout=20)
+            return output.splitlines()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / ".local"
+            local.mkdir()
+            everyone = "S-1-1-0"
+            subprocess.run(["icacls", str(local), "/grant", f"*{everyone}:(OI)(CI)R"],
+                           check=True, capture_output=True, timeout=10)
+            checkout = local / "hub-worktrees" / "existing"
+            checkout.mkdir(parents=True)
+            existing = checkout / "existing.txt"
+            existing.write_text("existing", encoding="utf-8")
+            descendants = list(local.rglob("*"))
+            before = {path: security(path) for path in descendants}
+            self.assertIn(everyone, before[existing][1:])
+
+            client.private_file(local)
+
+            self.assertEqual({path: security(path) for path in descendants}, before)
+            identity = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"],
+                                               text=True, timeout=10)
+            _, sid = next(csv.reader(identity.strip().splitlines()))
+            directory_acl, *directory_sids = security(local)
+            self.assertTrue(directory_acl.startswith("D:P"), directory_acl)
+            self.assertEqual(directory_sids, [sid])
+            new_file = local / "new.txt"
+            new_file.write_text("private", encoding="utf-8")
+            self.assertEqual(security(new_file)[1:], [sid])
+
+            client.private_file(existing)
+            file_acl, *file_sids = security(existing)
+            self.assertTrue(file_acl.startswith("D:P"), file_acl)
+            self.assertEqual(file_sids, [sid])
 
 
 if __name__ == '__main__':

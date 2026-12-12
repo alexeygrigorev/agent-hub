@@ -136,7 +136,7 @@ def worker_env(env: Mapping[str, str] | None = None, runner: Callable = subproce
     git push work without any login in the session, plus the `gh`-backed git
     credential helper and non-interactive git flags. Raises
     `RuntimeError('host_gh_auth_unavailable')` when no usable identity exists,
-    so the start refuses loudly instead of failing mid-task on push/gh.
+    or `RuntimeError('host_gh_auth_timeout')` when the local probe times out.
     """
     source = dict(os.environ if env is None else env)
     gh = find_gh(source)
@@ -151,6 +151,8 @@ def worker_env(env: Mapping[str, str] | None = None, runner: Callable = subproce
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             stdin=subprocess.DEVNULL, timeout=timeout, check=False,
                             env=source)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("host_gh_auth_timeout") from None
         except (OSError, ValueError, subprocess.SubprocessError):
             raise RuntimeError("host_gh_auth_unavailable") from None
         if result.returncode:

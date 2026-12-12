@@ -188,6 +188,7 @@ const HOST_FAILURE_DETAILS:Readonly<Record<string,string>> = {
   "provider_sdk_native_binary_missing": "Launch preparation was refused.",
   "provider_fable_smoke_failed": "Launch preparation was refused.",
   "provider_sdk_install_refused": "Launch preparation was refused.",
+  "host_gh_auth_timeout": "The local GitHub CLI authentication check timed out.",
   "host_gh_auth_unavailable": "GitHub CLI authentication is unavailable: the host has no GitHub token or login for managed workers."
 };
 type EngineHealthEntry={reason:string;detail?:string;session_id:string;failed_at:number;gated?:boolean;until?:number;engine?:string;mode?:'interactive'|'headless';count?:number};

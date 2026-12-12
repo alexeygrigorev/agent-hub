@@ -150,6 +150,17 @@ class GithubAuthWorkerEnvTests(unittest.TestCase):
         self.assertEqual(entries["GITHUB_TOKEN"], TOKEN)
         self.assertNotIn("GH_TOKEN", entries)
 
+    def test_auth_probe_timeout_is_distinct_and_reportable(self):
+        def timed_out(argv, *, timeout, **_):
+            self.assertEqual(timeout, 2)
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        with mock.patch.object(github_auth, "find_gh", return_value="/synthetic/gh"):
+            with self.assertRaisesRegex(RuntimeError, "^host_gh_auth_timeout$") as caught:
+                github_auth.worker_env({}, runner=timed_out, timeout=2)
+        self.assertEqual(host_agent.closed_host_failure(caught.exception, "native_dispatch_not_started"),
+                         ("host_gh_auth_timeout", "The local GitHub CLI authentication check timed out."))
+
 
 class GithubAuthLaunchGateTests(unittest.TestCase):
     def setUp(self):

@@ -1,4 +1,6 @@
 """Bounded authenticated HTTPS client; secrets never enter error messages."""
+import csv
+import ctypes
 import json
 import os
 import platform
@@ -33,13 +35,45 @@ def _capture_ack(path, body):
     return len(json.dumps({k:v for k,v in result.items() if k != 'output'}).encode()) <= 1024
 
 
+def _private_windows_file(path):
+    from ctypes import wintypes
+
+    identity = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"],
+                                       text=True, timeout=10)
+    _, sid = next(csv.reader(identity.strip().splitlines()))
+    if not re.fullmatch(r"S-1-(?:[0-9]+-)*[0-9]+", sid):
+        raise ValueError("Invalid Windows user SID")
+    inherit = "OICI" if path.is_dir() else ""
+    # A protected DACL with one full-access ACE. Newly created descendants
+    # inherit it, while SetFileSecurityW does not rewrite existing children.
+    sddl = f"D:P(A;{inherit};FA;;;{sid})"
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(wintypes.DWORD)]
+    convert.restype = wintypes.BOOL
+    set_security = advapi.SetFileSecurityW
+    set_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+    set_security.restype = wintypes.BOOL
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+
+    descriptor = ctypes.c_void_p()
+    if not convert(sddl, 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        dacl_security_information = 0x00000004
+        if not set_security(str(path), dacl_security_information, descriptor):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.LocalFree(descriptor)
+
+
 def private_file(path):
     path = Path(path)
     if os.name == "nt":
-        user = subprocess.check_output(["whoami"], text=True).strip()
-        permission = "(OI)(CI)F" if path.is_dir() else "F"
-        subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:{permission}"],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _private_windows_file(path)
     else:
         path.chmod(0o700 if path.is_dir() else 0o600)
 
