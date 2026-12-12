@@ -124,7 +124,7 @@ def _time(value) -> Optional[datetime]:
 
 
 def _suite_owners(sha: str, workflow_pages) -> dict:
-    """``check suite id -> (workflow run id, (workflow id, event, head branch), created_at)``
+    """``check suite id -> (workflow run id, (workflow id, event, head branch), created_at, display title)``
     of the Actions runs of this exact SHA. A suite shared by several runs maps to
     None: which of them a check run of that suite executed cannot be told. So does
     a run without the identity fields or without a readable ``created_at``: it
@@ -138,12 +138,46 @@ def _suite_owners(sha: str, workflow_pages) -> dict:
         workflow, created = _id(run.get('workflow_id')), _time(run.get('created_at'))
         event, branch = run.get('event'), run.get('head_branch')
         identified = (None if workflow is None or created is None or not isinstance(event, str) or not isinstance(branch, str)
-                      else (run_id, (workflow, event, branch), created))
+                      else (run_id, (workflow, event, branch), created, run.get('display_title')))
         owners[suite] = identified if suite not in owners else None
     return owners
 
 
-def _current_runs(sha: str, pages: list, workflow_pages) -> tuple:
+CHECK_RUN_URL = re.compile(r'/check-runs/([0-9]+)$')
+
+
+def _job_records(sha: str, job_pages) -> Optional[dict]:
+    """``check run id -> job`` of one workflow run's jobs listing (every attempt), or None when
+    it could not be read. A check run claimed by two jobs maps to None."""
+    if not isinstance(job_pages, list):
+        return None
+    records: dict = {}
+    for job in _pages(job_pages, 'jobs'):
+        url = job.get('check_run_url')
+        match = CHECK_RUN_URL.search(url) if isinstance(url, str) else None
+        if match and str(job.get('head_sha') or '').lower() == sha:
+            check = int(match.group(1))
+            records[check] = job if check not in records else None
+    return records
+
+
+def _definition(owner: tuple, run: dict, records: Optional[dict]) -> Optional[tuple]:
+    """What GitHub recorded that an execution ran: the title of its run, the job name, the
+    runner labels and the names of the steps, from the job record of exactly this check run.
+    None when that record is missing or incomplete, or shows no step (a job that failed before
+    its first step, or one skipped by its ``if:``): nothing then shows what it ran."""
+    job = (records or {}).get(_id(run.get('id')))
+    if not isinstance(job, dict) or _id(job.get('run_id')) != owner[0] or job.get('name') != run.get('name'):
+        return None
+    title, labels, steps = owner[3], job.get('labels'), job.get('steps')
+    if (not isinstance(title, str) or not isinstance(labels, list) or not all(isinstance(label, str) for label in labels)
+            or not isinstance(steps, list) or not steps
+            or not all(isinstance(step, dict) and isinstance(step.get('name'), str) for step in steps)):
+        return None
+    return title, run['name'], tuple(sorted(labels)), tuple(step['name'] for step in steps)
+
+
+def _current_runs(sha: str, pages: list, workflow_pages, read_jobs: Optional[Callable] = None) -> tuple:
     """``(current check runs, number superseded)``: the executions that still count.
 
     GitHub keeps every check run of every workflow run on a commit, so a workflow
@@ -153,12 +187,18 @@ def _current_runs(sha: str, pages: list, workflow_pages) -> tuple:
     workflow, event and branch are those of the Actions run that owns the check
     run's check suite, never a guess from the check name or URL.
 
-    An execution is left out only when another one is demonstrably later: it has
-    completed, and an execution of the same check from a different workflow run
-    began strictly after that (its ``started_at``, or the start of its run when it
-    has none). Run ids are no execution order: a run re-run after a newer run is
-    the latest execution whatever its state, so it counts and supersedes. Nothing
-    else is left out: a pending execution, executions that overlap each other,
+    An execution is left out only when another one demonstrably replaces it: it
+    has completed, and a completed execution of the same check from a different
+    workflow run began strictly after that (its ``started_at``, or the start of its
+    run when it has none) and ran the same thing. The same thing is what GitHub
+    recorded for both: the run's title, the job name, the runner labels and the
+    step names of each job record (``read_jobs(run id)`` returns a run's jobs
+    listing). The inputs of a ``workflow_dispatch`` are not recorded, so a dispatch
+    that picks another runner or steps is another check, and an unreadable or
+    incomplete job record supersedes nothing. Run ids are no execution order: a run
+    re-run after a newer run is the latest execution whatever its state, so it
+    counts and supersedes. Nothing else is left out: a pending execution, one
+    replaced only by a pending execution, executions that overlap each other,
     same-second or missing timestamps, other producers, a check suite with no
     matching Actions run on this exact SHA, and a check name that occurs more than
     once in one workflow run (distinct jobs of it: which a later run re-executed
@@ -172,6 +212,13 @@ def _current_runs(sha: str, pages: list, workflow_pages) -> tuple:
         suite = _id(run.get('check_suite').get('id')) if isinstance(run.get('check_suite'), dict) else None
         owner = owners.get(suite) if app is not None and suite is not None and isinstance(run.get('name'), str) else None
         groups.setdefault((app, *owner[1], run['name']) if owner else None, []).append((owner, run))
+    jobs: dict = {}
+
+    def definition(owner: tuple, run: dict) -> Optional[tuple]:
+        if owner[0] not in jobs:  # one jobs listing per workflow run, read only when needed
+            jobs[owner[0]] = _job_records(sha, read_jobs(owner[0])) if read_jobs else None
+        return _definition(owner, run, jobs[owner[0]])
+
     current, superseded = [], 0
     for identity, group in groups.items():
         if identity is None or len({owner[0] for owner, _ in group}) != len(group):
@@ -179,10 +226,15 @@ def _current_runs(sha: str, pages: list, workflow_pages) -> tuple:
             continue
         for owner, run in group:
             finished = _time(run.get('completed_at')) if run.get('status') == 'completed' else None
-            # When the executions of the other runs began: the start of the check run, or of its run.
-            began = [(_time(other.get('started_at')) or other_owner[2]) for other_owner, other in group
-                     if other_owner[0] != owner[0]]
-            if finished is not None and any(stamp is not None and stamp > finished for stamp in began):
+            # Completed executions of the other runs that began after this one completed: the start
+            # of the check run, or of its run.
+            later = [] if finished is None else [
+                (other_owner, other) for other_owner, other in group
+                if other_owner[0] != owner[0] and other.get('status') == 'completed'
+                and (_time(other.get('started_at')) or other_owner[2]) is not None
+                and (_time(other.get('started_at')) or other_owner[2]) > finished]
+            ran = definition(owner, run) if later else None
+            if ran is not None and any(definition(other_owner, other) == ran for other_owner, other in later):
                 superseded += 1
             else:
                 current.append(run)
@@ -202,7 +254,9 @@ def _checks(repo: str, sha: str, cwd: str, runner: Callable) -> dict:
     # Unreadable: no execution is superseded and every check run counts.
     workflow_pages = _json(_run(runner, ['gh', 'api', '--paginate', '--slurp',
                                          f'repos/{repo}/actions/runs?head_sha={sha}&per_page=100'], cwd, 90))
-    runs, superseded = _current_runs(sha, runs_page, workflow_pages)
+    # One jobs listing per workflow run whose execution may be superseded; unreadable supersedes nothing.
+    runs, superseded = _current_runs(sha, runs_page, workflow_pages, lambda run_id: _json(_run(
+        runner, ['gh', 'api', '--paginate', '--slurp', f'repos/{repo}/actions/runs/{run_id}/jobs?filter=all&per_page=100'], cwd, 90)))
     statuses = status_doc.get('statuses')
     statuses = statuses if isinstance(statuses, list) else []
     combined_state = status_doc.get('state')

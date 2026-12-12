@@ -132,23 +132,33 @@ of the exact SHA and leave out the executions that a later one demonstrably
 replaces. A workflow check is (producer app id, workflow id, trigger event,
 head branch, check name): the workflow, event and branch are those of the run
 that owns the check run's check suite, never a guess from the check name or
-URL. An execution is left out only when it has completed and an execution of
-the same check from another run began strictly after that. Run ids are no
-execution order: a run re-run after a newer run is the latest execution and
-counts, whatever its state, and so does a newer pending, failed or cancelled
-one. Everything GitHub does not demonstrate that exactly is still counted in
-full: a pending execution, executions that overlap each other or have no usable
-timestamps, other triggers and branches, other producers, a check suite with no
-matching run on that SHA, an unreadable run listing, and a check name that
-occurs more than once in one workflow run (distinct jobs of it). Legacy commit
+URL. An execution is left out only when it has completed and a completed
+execution of the same check from another run began strictly after that and ran
+the same thing: GitHub's job records of both (the run's jobs listing, every
+attempt) show the same run title, job name, runner labels and step names. Run
+ids are no execution order: a run re-run after a newer run is the latest
+execution and counts, whatever its state, and so does a newer failed or
+cancelled one; a newer pending one blocks next to the older result until it
+completes. Everything GitHub does not demonstrate that exactly is still counted
+in full: a pending execution, executions that overlap each other or have no
+usable timestamps, other triggers and branches, other producers, a check suite
+with no matching run on that SHA, an unreadable run listing, an unreadable,
+missing or incomplete job record or one without any step (a job that failed
+before its first step, or one skipped by its `if:`), and a check name that occurs more than once in
+one workflow run (distinct jobs of it). Legacy commit
 statuses are separate producers and are never superseded; GitHub already
 returns only the latest status per context. The evidence records how many
 older executions were left out as `checks_superseded`. The four `checks_*`
 counts hold the current executions only, and the gate reads only those.
 
-Two limits are deliberate. Runs of one workflow, trigger and branch count as
-executions of the same check; the inputs of a `workflow_dispatch` are not
-compared. An execution counts from the start of its check run, or from the
+GitHub does not record the inputs of a `workflow_dispatch`, so they are never
+assumed equal. Two dispatches whose single job is displayed as `Verify`, one
+that picked Linux and failed and a later one that picked Windows and passed,
+ran on other runners: both count and the gate stays red. An input that changes
+neither the run title, the runner nor the step names leaves the two job records
+identical, and the later execution replaces the older one. A workflow that must
+keep such dispatches apart names them, for example with a `run-name` that shows
+the inputs. An execution counts from the start of its check run, or from the
 creation of its run while it has not started, and that creation time does not
 move when the run is re-run: a queued re-run of an older run therefore counts
 next to the newer result until it starts.

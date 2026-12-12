@@ -43,10 +43,31 @@ def check_run(id, name, conclusion='success', status='completed', suite=11, app=
             'started_at': started, 'completed_at': completed}
 
 
-def workflow_run(id, suite, workflow=10, sha=HEAD, event='push', branch='main', created=None):
+def workflow_run(id, suite, workflow=10, sha=HEAD, event='push', branch='main', created=None, title='CI'):
     """The Actions run owning ``suite``, triggered a minute before its default check runs start."""
     return {'id': id, 'workflow_id': workflow, 'check_suite_id': suite, 'head_sha': sha, 'event': event, 'head_branch': branch,
-            'created_at': at(10 * (suite - 10) - 1) if created is None else created}
+            'created_at': at(10 * (suite - 10) - 1) if created is None else created, 'display_title': title}
+
+
+STEPS = ('Set up job', 'Run the check', 'Complete job')
+
+
+def jobs_listing(run_id, check_runs, workflow_runs, records=None, repo=REPO):
+    """GitHub's jobs listing of one workflow run, every attempt: the job behind each check run of
+    its check suite, on the same runner with the same steps unless ``records`` (check run id ->
+    job fields) says otherwise."""
+    owned = [run for run in workflow_runs if run.get('id') == run_id]
+    suites = {run.get('check_suite_id') for run in owned}
+    jobs = []
+    for check in check_runs:
+        if isinstance(check.get('check_suite'), dict) and check['check_suite'].get('id') in suites and 'id' in check:
+            job = {'id': check['id'], 'run_id': run_id, 'head_sha': owned[0].get('head_sha'), 'name': check.get('name'),
+                   'status': check.get('status'), 'conclusion': check.get('conclusion'),
+                   'check_run_url': f'https://api.github.com/repos/{repo}/check-runs/{check["id"]}',
+                   'labels': ['ubuntu-24.04'], 'steps': [{'name': step, 'number': n} for n, step in enumerate(STEPS, 1)]}
+            job.update((records or {}).get(check['id'], {}))
+            jobs.append(job)
+    return [{'total_count': len(jobs), 'jobs': jobs}]
 
 
 def workflow_pages(*runs):
@@ -71,6 +92,7 @@ def replay_gh(fixture, unreadable=()):
               f'repos/{repo}/actions/runs?head_sha={sha}&per_page=100': fixture['workflow_runs'],
               f'repos/{repo}/commits/{sha}': fixture['commit'], f'repos/{repo}': fixture['repository'],
               f'repos/{repo}/branches/main': fixture['branch'], f'repos/{repo}/compare/{sha}...{sha}': fixture['compare']}
+    routes.update({f'repos/{repo}/actions/runs/{run}/jobs?filter=all&per_page=100': pages for run, pages in fixture['jobs'].items()})
 
     def runner(argv, **kw):
         out = None if any(part in argv[-1] for part in unreadable) else routes.get(argv[-1])
@@ -80,10 +102,10 @@ def replay_gh(fixture, unreadable=()):
 
 class FakeGh:
     def __init__(self, merged=True, runs=(('completed', 'success'),), statuses=(), compare='ahead', pulls=None, fail=(), workflows=0,
-                 default_branch='main', repo_default=True, check_runs=None, workflow_runs=None, status=None):
+                 default_branch='main', repo_default=True, check_runs=None, workflow_runs=None, status=None, jobs=None):
         self.merged, self.runs, self.statuses, self.compare, self.pulls, self.fail = merged, runs, statuses, compare, pulls or [], set(fail)
         self.workflows, self.default_branch, self.repo_default = workflows, default_branch, repo_default
-        self.check_runs, self.workflow_runs, self.status = check_runs, workflow_runs, status
+        self.check_runs, self.workflow_runs, self.status, self.jobs = check_runs, workflow_runs, status, jobs
         self.calls = []
 
     def __call__(self, argv, **kw):
@@ -119,6 +141,11 @@ class FakeGh:
         elif '/actions/runs?' in argv[-1]:
             key = 'workflow-runs'
             out = self.workflow_runs
+        elif '/jobs?' in argv[-1]:
+            key = 'jobs'
+            run_id = int(argv[-1].split('/actions/runs/', 1)[1].split('/', 1)[0])
+            out = jobs_listing(run_id, [run for page in self.check_runs or [] for run in page['check_runs']],
+                               [run for page in self.workflow_runs or [] for run in page['workflow_runs']], self.jobs)
         if key in self.fail or out is None:
             return subprocess.CompletedProcess(argv, 1, stdout='', stderr='boom')
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(out), stderr='')
@@ -442,7 +469,8 @@ class SupersededRunsTests(unittest.TestCase):
         # Run 101 was dispatched first and run 102 later; then run 101 was re-run after 102 had
         # finished, and GitHub lists that attempt alone. It is the latest execution, whatever its state.
         for conclusion, status, expected in (('failure', 'completed', ('failure', 1, 0, 0, 1, 1)),
-                                             ('in_progress', 'in_progress', ('pending', 1, 0, 1, 0, 1)),
+                                             # Not completed yet: nothing shows what it ran, so the older success counts beside it.
+                                             ('in_progress', 'in_progress', ('pending', 2, 1, 1, 0, 0)),
                                              ('success', 'completed', ('success', 1, 1, 0, 0, 1))):
             with self.subTest(status=status, conclusion=conclusion):
                 rerun = check_run(11, 'deploy', conclusion, status, suite=11, started=at(40), completed=at(41) if status == 'completed' else None)
@@ -454,9 +482,10 @@ class SupersededRunsTests(unittest.TestCase):
                         workflow_run(102, 12), workflow_run(103, 13))
         self.assertEqual(self.state(e), ('failure', 1, 0, 0, 1, 1))
 
-    def test_newer_pending_or_failed_execution_supersedes_an_older_success(self):
-        for status, conclusion, expected in (('in_progress', None, ('pending', 1, 0, 1, 0, 1)),
-                                             ('queued', None, ('pending', 1, 0, 1, 0, 1)),
+    def test_newer_pending_or_failed_execution_blocks_an_older_success(self):
+        # A newer pending execution blocks: the older success counts next to it until it completes.
+        for status, conclusion, expected in (('in_progress', None, ('pending', 2, 1, 1, 0, 0)),
+                                             ('queued', None, ('pending', 2, 1, 1, 0, 0)),
                                              ('completed', 'failure', ('failure', 1, 0, 0, 1, 1)),
                                              ('completed', 'cancelled', ('failure', 1, 0, 0, 1, 1)),
                                              ('completed', 'timed_out', ('failure', 1, 0, 0, 1, 1)),
@@ -468,7 +497,7 @@ class SupersededRunsTests(unittest.TestCase):
         # A queued execution has not started: it counts from the start of its run.
         queued = {key: value for key, value in check_run(2, 'deploy', None, 'queued', suite=12).items() if key != 'started_at'}
         e = self.checks([check_run(1, 'deploy', suite=11), queued], workflow_run(101, 11), workflow_run(102, 12))
-        self.assertEqual(self.state(e), ('pending', 1, 0, 1, 0, 1))
+        self.assertEqual(self.state(e), ('pending', 2, 1, 1, 0, 0))
 
     def test_an_execution_that_has_not_completed_is_never_superseded(self):
         # A pending execution of an older run is a pending check next to the newer success.
@@ -559,6 +588,73 @@ class SupersededRunsTests(unittest.TestCase):
         odd = {**check_run(1, 'deploy', 'failure', suite=11), 'name': ['deploy']}
         self.assertEqual(self.state(self.checks([odd, check_run(2, 'deploy', suite=12)], workflow_run(101, 11), workflow_run(102, 12))), counted)
 
+    def test_dispatches_that_ran_something_else_are_never_superseded(self):
+        # The verifier's case: two workflow_dispatch runs of one workflow, producer, branch and SHA,
+        # each with a single job displayed as Verify. The first dispatch selected Linux and failed;
+        # the second selected Windows and passed after it. The inputs are not recorded, so the
+        # Windows run does not show that it re-executed the Linux check: both count.
+        dispatches = (workflow_run(101, 11, event='workflow_dispatch'), workflow_run(102, 12, event='workflow_dispatch'))
+        linux, windows = check_run(1, 'Verify', 'failure', suite=11), check_run(2, 'Verify', suite=12)
+        cases = {
+            'Linux then Windows': {1: {'labels': ['ubuntu-latest']}, 2: {'labels': ['windows-latest']}},
+            'the same runner, other steps': {2: {'steps': [{'name': 'Set up job'}, {'name': 'Run the Windows check'}, {'name': 'Complete job'}]}},
+            'the same runner, fewer steps': {2: {'steps': [{'name': 'Set up job'}, {'name': 'Complete job'}]}},
+            'an extra runner label': {2: {'labels': ['ubuntu-24.04', 'gpu']}},
+        }
+        for name, records in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.state(self.checks([linux, windows], *dispatches, jobs=records)), ('failure', 2, 1, 0, 1, 0))
+        # A run-name that shows the inputs tells the dispatches apart as well.
+        titled = (workflow_run(101, 11, event='workflow_dispatch', title='Verify linux'),
+                  workflow_run(102, 12, event='workflow_dispatch', title='Verify windows'))
+        self.assertEqual(self.state(self.checks([linux, windows], *titled)), ('failure', 2, 1, 0, 1, 0))
+        # The other order of the same dispatches: the newer Linux failure counts, and so does the Windows success.
+        self.assertEqual(self.state(self.checks([check_run(1, 'Verify', suite=11), check_run(2, 'Verify', 'failure', suite=12)], *dispatches,
+                                                jobs={1: {'labels': ['windows-latest']}})), ('failure', 2, 1, 0, 1, 0))
+        # The same job on the same runner with the same steps is the same check executed again.
+        self.assertEqual(self.state(self.checks([linux, windows], *dispatches, jobs={1: {'labels': ['windows-latest']}, 2: {'labels': ['windows-latest']}})),
+                         ('success', 1, 1, 0, 0, 1))
+        self.assertEqual(self.state(self.checks([linux, windows], *dispatches, jobs={2: {'labels': ['ubuntu-24.04'], 'runner_name': 'other'}})),
+                         ('success', 1, 1, 0, 0, 1))
+        # Linux failed, Windows passed, then Linux passed: only the Linux failure is replaced.
+        third = check_run(3, 'Verify', suite=13)
+        runs = (*dispatches, workflow_run(103, 13, event='workflow_dispatch'))
+        records = {1: {'labels': ['ubuntu-latest']}, 2: {'labels': ['windows-latest']}, 3: {'labels': ['ubuntu-latest']}}
+        self.assertEqual(self.state(self.checks([linux, windows, third], *runs, jobs=records)), ('success', 2, 2, 0, 0, 1))
+
+    def test_an_unreadable_or_incomplete_job_record_supersedes_nothing(self):
+        runs, workflow_runs = [check_run(1, 'deploy', 'failure', suite=11), check_run(2, 'deploy', suite=12)], (workflow_run(101, 11), workflow_run(102, 12))
+        counted = ('failure', 2, 1, 0, 1, 0)
+        self.assertEqual(self.state(self.checks(runs, *workflow_runs)), ('success', 1, 1, 0, 0, 1))
+        self.assertEqual(self.state(self.checks(runs, *workflow_runs, fail={'jobs'})), counted)
+        cases = {
+            'no job behind the check run': {1: {'check_run_url': 'https://api.github.com/repos/org/project/check-runs/77'}},
+            'a job without its check run': {2: {'check_run_url': None}},
+            'a job of another run': {1: {'run_id': 102}},
+            'a job of another commit': {2: {'head_sha': MERGE}},
+            'a job under another name': {1: {'name': 'deploy (old)'}},
+            'a job without runner labels': {1: {'labels': None}},
+            'both jobs without runner labels': {1: {'labels': None}, 2: {'labels': None}},
+            'a runner label that is not text': {2: {'labels': [7]}},
+            'a job without its steps': {2: {'steps': None}},
+            'both jobs without their steps': {1: {'steps': None}, 2: {'steps': None}},
+            'a step without its name': {1: {'steps': [{'number': 1}]}},
+            # A job that failed before its first step, then one skipped by its job-level if: neither ran anything.
+            'a failure without steps, then a skip without steps': {1: {'steps': []}, 2: {'steps': [], 'labels': ['ubuntu-24.04']}},
+            'a later execution without steps': {2: {'steps': []}},
+        }
+        for name, records in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.state(self.checks(runs, *workflow_runs, jobs=records)), counted)
+        with self.subTest('a run without its title'):
+            self.assertEqual(self.state(self.checks(runs, workflow_run(101, 11, title=None), workflow_run(102, 12, title=None))), counted)
+        with self.subTest('a check run claimed by two jobs'):
+            pages = jobs_listing(101, runs, list(workflow_runs))
+            twice = [{'jobs': pages[0]['jobs'] * 2}]
+            current, superseded = hme._current_runs(HEAD, [{'check_runs': runs}], workflow_pages(*workflow_runs),
+                                                    lambda run: twice if run == 101 else jobs_listing(run, runs, list(workflow_runs)))
+            self.assertEqual((len(current), superseded), (2, 0))
+
     def test_legacy_commit_status_is_counted_next_to_the_current_check_runs(self):
         # A combined status as the Statuses API reports it: codecov's two contexts.
         status = {'state': 'success', 'statuses': [
@@ -594,8 +690,13 @@ class SupersededRunsTests(unittest.TestCase):
                          ('failure', 63, 61, 2, 0))
         obsolete = {1, 5}
         self.assertEqual({run['id'] for run in listed if run['conclusion'] == 'failure'}, obsolete)
-        current, _ = hme._current_runs(REPEATED_SHA, fixture['check_runs'], fixture['workflow_runs'])
+        current, _ = hme._current_runs(REPEATED_SHA, fixture['check_runs'], fixture['workflow_runs'],
+                                       lambda run: fixture['jobs'].get(str(run)))
         self.assertTrue(obsolete.isdisjoint({run['id'] for run in current}))
+        # Without the job records nothing shows what the executions ran: every check run counts.
+        nojobs = hme.collect_direct(REPEATED_REPO, REPEATED_SHA, runner=replay_gh(fixture, unreadable=('/jobs?',)), now=NOW)
+        self.assertEqual((nojobs['checks_state'], nojobs['checks_total'], nojobs['checks_failed'], nojobs['checks_superseded']),
+                         ('failure', 63, 2, 0))
 
     def test_cli_merge_check_sha_uses_the_exact_head_workflows(self):
         # End to end through the supported command: `hub intake merge-check <id> --sha <sha>`.
