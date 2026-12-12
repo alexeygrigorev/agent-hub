@@ -1298,6 +1298,19 @@ test('the completion contract tells sessions how to record a blocker with its ca
   assert.equal(taskBlocker({kind:'task_blocked',session_id:'s-1',cause:'bogus'},'s-1')!.cause,'other');
 });
 
+test('the completion contract says finish records merge evidence automatically (post-finish auto-close)',async()=>{
+  const text=completionContract('i-1','s-1',AC,6000);
+  for(const part of ['hub sessions finish records the merge evidence automatically','post-finish auto-close',
+    'hub intake merge-check i-1 --sha <full commit SHA> only to record it earlier',
+    "'Hub-Task: i-1'",'fast-forward push (no PR)','wait for green checks on the exact SHA'])assert(text.includes(part),part);
+});
+
+test('the verification prompt runs the bare merge-check first for auto-discovery',async()=>{
+  const text=verificationPrompt('i-1','v-1','o-1',1,'did the work',AC);
+  for(const part of ['bare hub intake merge-check i-1','auto-discovers','hub intake merge-state i-1',
+    'List every merge-state problem as a gap'])assert(text.includes(part),part);
+});
+
 test('a permission blocker is not continued: Hub alerts the developer at once and the alert names the cause',async()=>{
   const f=fixture();
   try{

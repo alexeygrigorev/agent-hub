@@ -21,6 +21,11 @@ class SessionFinishedCliTests(unittest.TestCase):
         self.record={'kind':'session_finished','session_id':SID,'summary':'Bounded completion claim.',
                      'acceptance':[{'status':'met','proof':'actual synthetic fixture proof'}]}
         self.file.write_text(json.dumps(self.record))
+        # Post-finish auto-close is covered in test_cli_finish_merge_evidence.py;
+        # these parser/payload tests record no merge evidence.
+        auto=patch('agent_hub_host.intake.record_finish_merge_evidence',return_value=None)
+        self.addCleanup(auto.stop)
+        self.auto=auto.start()
 
     def parse(self,*extra):
         p=argparse.ArgumentParser();sub=p.add_subparsers(dest='cmd',required=True);C.add_commands(sub)

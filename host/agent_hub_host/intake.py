@@ -601,6 +601,71 @@ def _hub2_events(intake_id, pages=20):
     return events
 
 
+def _hub2_bare_target(repository, events):
+    """What the routine re-check collects without --pr/--sha, or None.
+
+    Newest recorded direct-to-main SHA is re-observed first, else the newest
+    cited/salvaged PR is collected, else a journal-cited commit is collected
+    once it has landed in the default branch (commit-based discovery). None
+    means nothing collectable was found: callers that must not journal noise
+    (post-finish auto-close) record nothing instead of a "no pull request"
+    observation.
+    """
+    from . import hub2_merge_evidence
+    direct = hub2_merge_evidence.recorded_direct_main(events)
+    if direct:
+        return ('direct',) + direct
+    pr = hub2_merge_evidence.find_pr(repository, events)
+    if pr:
+        return ('pr', repository, pr)
+    landed = hub2_merge_evidence.discover_landed_commit(repository, events)
+    if landed:
+        return ('direct', repository, landed)
+    return None
+
+
+def record_finish_merge_evidence(intake_id, session_id):
+    """Post-finish auto-close: collect and record merge evidence, then finish.
+
+    `hub sessions finish` runs this before posting the session_finished claim:
+    the routine re-check above runs without an explicit --sha/--pr, so a
+    worker that pushed straight to main never needs a manual merge-check step.
+    Returns the recorded merge-state, or None when there was nothing to
+    collect (non-code or legacy intake, no cited PR or landed commit) or
+    collection failed. Never raises: the finish claim is posted either way and
+    Hub verification surfaces merge-gate gaps as before.
+    """
+    try:
+        return _record_finish_merge_evidence(intake_id, session_id)
+    except Exception:
+        return None
+
+
+def _record_finish_merge_evidence(intake_id, session_id):
+    from . import hub2_merge_evidence
+    shown = request('GET', BASE + '/tasks/' + safe_id(intake_id))
+    if not isinstance(shown, dict) or not isinstance(shown.get('intake'), dict):
+        return None
+    intake = shown['intake']
+    if not isinstance(intake.get('project'), str) or not hub2_merge_evidence.REPO.fullmatch(intake['project']):
+        return None
+    provenance = intake.get('provenance')
+    if isinstance(provenance, dict) and provenance.get('code_task') is False:
+        return None
+    repository = intake['project']
+    target = _hub2_bare_target(repository, _hub2_events(safe_id(intake_id)))
+    if target is None:
+        return None
+    if target[0] == 'direct':
+        evidence = hub2_merge_evidence.collect_direct(target[1], target[2])
+    else:
+        evidence = hub2_merge_evidence.collect(target[1], target[2])
+    key = 'finish-merge-' + str(session_id) + '-' + _random_hex()[:12]
+    valid_key(key)
+    request('POST', BASE + '/tasks/' + safe_id(intake_id) + '/merge-evidence', {'key': key, 'evidence': evidence})
+    return request('GET', BASE + '/tasks/' + safe_id(intake_id) + '/merge-state')
+
+
 def _hub2_merge_check(args, intake):
     """Hub2: collect GitHub evidence for the intake's PR and record it (merge gate)."""
     from . import hub2_merge_evidence
@@ -627,23 +692,19 @@ def _hub2_merge_check(args, intake):
         if len(shas) != 1:
             raise IntakeInputError('direct-to-main merge-check takes exactly one --sha')
         evidence = hub2_merge_evidence.collect_direct(repository, shas[0])
+    elif pr:
+        evidence = hub2_merge_evidence.collect(repository, pr)
     else:
-        direct = None
-        if not pr:
-            events = _hub2_events(intake_id)
-            # Direct-to-main work already evidenced by exact SHA: re-observe that SHA.
-            direct = hub2_merge_evidence.recorded_direct_main(events)
-            if not direct:
-                pr = hub2_merge_evidence.find_pr(repository, events)
-            if not pr and not direct:
-                # Commit-based discovery: a journal-cited commit the worker
-                # never evidenced is collected once it has landed in the
-                # default branch, so Hub's auto-close fires on the routine
-                # re-check without an explicit --sha.
-                landed = hub2_merge_evidence.discover_landed_commit(repository, events)
-                if landed:
-                    direct = (repository, landed)
-        evidence = hub2_merge_evidence.collect_direct(*direct) if direct else hub2_merge_evidence.collect(repository, pr)
+        # Bare re-check (every verifier and `hub sessions finish` run it):
+        # re-observe the recorded direct SHA, else the cited/salvaged PR,
+        # else a journal-cited commit once it has landed.
+        target = _hub2_bare_target(repository, _hub2_events(intake_id))
+        if target is None:
+            evidence = hub2_merge_evidence.collect(repository, None)
+        elif target[0] == 'direct':
+            evidence = hub2_merge_evidence.collect_direct(target[1], target[2])
+        else:
+            evidence = hub2_merge_evidence.collect(target[1], target[2])
     if args.dry_run:
         return {'dry_run': True, 'intake_id': intake_id, 'evidence': evidence}
     key = args.key or 'merge-check-' + _random_hex()

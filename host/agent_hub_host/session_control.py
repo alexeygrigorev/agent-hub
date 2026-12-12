@@ -1091,7 +1091,19 @@ def _execute(args):
         return request('GET', '/api/sessions?view=lifecycle')
     if cmd == 'finish':
         payload = completion_claim_payload(args)
-        return request('POST', '/api/intakes/' + args.intake_task_id + '/finished', payload)
+        # Post-finish auto-close: record merge evidence before the claim, so a
+        # worker that pushed straight to main never needs a manual merge-check
+        # step. Best effort: collection failure still posts the claim and Hub
+        # verification surfaces merge-gate gaps as before.
+        try:
+            from . import intake as intake_client
+            recorded = intake_client.record_finish_merge_evidence(args.intake_task_id, args.id)
+        except Exception:
+            recorded = None
+        result = request('POST', '/api/intakes/' + args.intake_task_id + '/finished', payload)
+        if isinstance(result, dict) and recorded is not None:
+            result = {**result, 'merge_evidence': recorded}
+        return result
     if cmd == 'link':
         from urllib.parse import quote
         return request('POST', '/api/sessions/' + quote(args.session, safe='') + '/link',
