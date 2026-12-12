@@ -122,11 +122,15 @@ test('canary and diagnostic probes default to non-code intakes', () => {
   assert.equal(readOnlyBrief('Run deployment canary', '', []), true);
   assert.equal(readOnlyBrief('Run deployment diagnostic', '', []), true);
   assert.equal(readOnlyBrief('canary check', 'Probe production health.', []), true);
+  assert.equal(readOnlyBrief('Live canary', 'Read-only: do not edit files, commit, push or start sessions.',
+    ['No repository changes. The merge gate (PR cited, merged, checks green) does not apply.']), true);
+  assert.equal(readOnlyBrief('Read-only diagnostic', 'Do not edit/delete files, commit, push, start/stop sessions or restart services.', []), true);
   // Real delivery still keeps the gate, even next to a canary phrase.
   assert.equal(readOnlyBrief('Ship it', 'Implement the feature.', []), false);
   assert.equal(readOnlyBrief('t', 'Deploy the fix and run a canary to verify.', []), false);
   // A canary deployment is a delivery strategy, not a probe.
   assert.equal(readOnlyBrief('t', 'Roll out the canary deployment.', []), false);
+  assert.equal(readOnlyBrief('Run a diagnostic', 'Do not edit files, commit the fix and open a PR.', []), false);
 });
 
 test('Hub-Task trailer recognition: commit messages cite their intake (commit-based reconciliation)', () => {

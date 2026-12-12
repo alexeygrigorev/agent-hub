@@ -318,7 +318,7 @@ test('an unmet criterion is sent back to the original worker with the verifier g
   }finally{f.close();}
 });
 
-test('missing or cross-repository merge proof blocks acceptance, fails verification, alerts loudly and sends code work back',async()=>{
+test('missing or cross-repository merge proof holds a verifier PASS without starting another worker',async()=>{
   const f=fixture();
   try{
     const id=await createIntake(f,'merge-required',true);
@@ -335,9 +335,79 @@ test('missing or cross-repository merge proof blocks acceptance, fails verificat
     assert.equal(completion(f,id).verification.state,'failed');
     assert(completion(f,id).verification.gaps.some((gap:string)=>gap.includes('is not in org/another-project')));
     assert(events(f,id).some(e=>e.kind==='developer_alert_raised'&&e.body.kind==='merge_gate_blocked'));
+    f.reopen();
     await f.project.alarm();
-    const continuation=activeSaga(f,id),prompt=JSON.parse(continuation.launch_spec_json).prompt;
-    assert(prompt.includes('Merge gate:'));assert.equal(intakeRow(f,id).assigned_actor_id,admin.id);
+    await f.project.alarm();
+    assert.equal(sagas(f,id).length,2);
+    assert.equal(completion(f,id).continuation,undefined);
+    assert.equal(intakeRow(f,id).assigned_actor_id,admin.id);
+  }finally{f.close();}
+});
+
+test('read-only children skip the merge gate and accept on the first independent PASS',async()=>{
+  const f=fixture();
+  try{
+    const parent=await createIntake(f,'canary-parent',true);
+    const r=await f.call('/api/intakes?project=org/completion','POST',{
+      key:'read-only-child',title:'Read-only live canary',text:'Do not edit files, commit, push or start sessions.',
+      parent_intake_id:parent,acceptance_criteria:['Record the probe output','Confirm the host name (t1a)'],
+    });
+    assert.equal(r.status,201);
+    const {intake}=await json(r);
+    const id=intake.id;
+    assert.equal(intake.parent_intake_id,parent);
+    assert.equal(intake.provenance.code_task,false);
+    assert.equal((await json(await f.call('/api/intakes/'+id+'/merge-state'))).merge_gate.required,false);
+    await start(f,id,'worker');const worker=await run(f,id);await claim(f,id,worker.session_id);
+    await finishClaimed(f,id,worker);
+    assert.equal(intakeRow(f,id).status,'accepted');
+    assert.equal(sagas(f,id).length,2);
+    assert.deepEqual(gateAlerts(f,id),[]);
+  }finally{f.close();}
+});
+
+test('operator reclassification audits and releases an existing PASS without a second verifier',async()=>{
+  const f=fixture();
+  try{
+    const id=await createIntake(f,'reclassify-read-only',true);
+    await start(f,id,'worker');const worker=await run(f,id);await claim(f,id,worker.session_id);
+    const verifier=await finishClaimed(f,id,worker);
+    assert.equal(intakeRow(f,id).status,'failed');
+    const forbidden=await f.call('/api/intakes/'+id,'PATCH',{key:'worker-clear',code_task:false},sessionActor(id,verifier.session_id));
+    assert.equal(forbidden.status,403);
+    const done=await compatEdit(f,id,'operator-clear',{code_task:false,note:'Verified read-only diagnostic'});
+    assert.equal(done.status,200,await done.clone().text());
+    assert.equal((await json(done)).intake.status,'accepted');
+    assert.equal(completion(f,id).verification.state,'passed');
+    assert.equal(completion(f,id).verification.previous_verifier_session_id,verifier.session_id);
+    assert(events(f,id).some(e=>e.kind==='intake_reclassified'&&e.actor_id===admin.id&&e.body.was===true&&e.body.code_task===false));
+    await f.project.alarm();
+    assert.equal(sagas(f,id).length,2);
+  }finally{f.close();}
+});
+
+test('reclassification recovers a legacy PASS after a redundant continuation but respects later criteria changes',async()=>{
+  const f=fixture();
+  try{
+    for(const amend of [false,true]){
+      const id=await createIntake(f,'legacy-pass-'+amend,true);
+      await start(f,id,'worker');const worker=await run(f,id);await claim(f,id,worker.session_id);
+      const verifier=await finishClaimed(f,id,worker);
+      const previous=await f.call('/api/intakes/'+id+'/start','POST',
+        {key:'legacy-continuation',workspace:'/srv/work/feature',prompt:'Continue the diagnostic.',timeout_seconds:1800},
+        {...admin,id:'hub2-completion'});
+      assert.equal(previous.status,201,await previous.clone().text());
+      const continuation=await run(f,id);
+      assert.equal((await compatEdit(f,id,'clear-during-continuation',{code_task:false})).status,200);
+      assert.equal(intakeRow(f,id).status,'running');
+      if(amend){
+        const amended=await f.call('/api/intakes/'+id+'/amend','POST',{key:'new-criterion',acceptance_criteria:['Additional result required']});
+        assert(amended.ok,await amended.clone().text());
+      }
+      await finish(f,continuation,0);
+      assert.equal(intakeRow(f,id).status,amend?'failed':'accepted');
+      if(!amend)assert.equal(completion(f,id).verification.previous_verifier_session_id,verifier.session_id);
+    }
   }finally{f.close();}
 });
 
@@ -1384,7 +1454,10 @@ test('the completion contract says finish records merge evidence automatically (
 test('the verification prompt runs the bare merge-check first for auto-discovery',async()=>{
   const text=verificationPrompt('i-1','v-1','o-1',1,'did the work',AC);
   for(const part of ['bare hub intake merge-check i-1','auto-discovers','hub intake merge-state i-1',
-    'List every merge-state problem as a gap'])assert(text.includes(part),part);
+    'Hub evaluates its merge gate separately'])assert(text.includes(part),part);
+  const readOnly=verificationPrompt('i-1','v-1','o-1',1,'recorded diagnostic output',AC,false);
+  assert.match(readOnly,/Hub skips the merge gate/);
+  assert.doesNotMatch(readOnly,/hub intake merge-check/);
 });
 
 test('a permission blocker is not continued: Hub alerts the developer at once and the alert names the cause',async()=>{
@@ -1714,7 +1787,7 @@ test('merge-state is readable by operators and the intake worker only, and names
   }finally{f.close();}
 });
 
-test('operator re-evaluation of a failed intake accepts merged work and sends unmerged work back with named gaps',async()=>{
+test('operator re-evaluation accepts merged work and holds a PASS on unmerged work with named gaps',async()=>{
   const f=fixture();
   try{
     // Merged work whose session ended blocked (a0af4b9b/d40c7989 on 13 Nov).
@@ -1758,10 +1831,10 @@ test('operator re-evaluation of a failed intake accepts merged work and sends un
     assert.equal(intakeRow(f,unmerged).status,'failed');
     const gaps=completion(f,unmerged).verification.gaps as string[];
     assert(gaps.some(g=>g.includes('the pull request is not merged')),JSON.stringify(gaps));
-    assert.equal(completion(f,unmerged).continuation.state,'pending','sent back to the worker');
+    assert.equal(completion(f,unmerged).continuation,undefined,'the gate alone must not trigger rework');
+    const attempts=sagas(f,unmerged).length;
     await f.project.alarm();
-    assert(JSON.parse(activeSaga(f,unmerged).launch_spec_json).prompt.includes('the pull request is not merged'));
-    assert.equal((await f.call('/api/intakes/'+unmerged+'/reevaluate','POST',{key:'r3'})).status,409,'not while a session runs');
+    assert.equal(sagas(f,unmerged).length,attempts);
   }finally{f.close();}
 });
 
@@ -2076,7 +2149,7 @@ test('a fail verdict with only merge-gate gaps releases the intake once the gate
     assert.equal(intakeRow(f,id).status,'failed');
     assert.equal(completion(f,id).verification.state,'failed');
     assert.equal(completion(f,id).verification.merge_gate_only,true,'fail with only gate gaps is merge-blocked');
-    assert.equal(completion(f,id).continuation.state,'pending','sent back with named gaps');
+    assert.equal(completion(f,id).continuation,undefined,'the gate alone must not trigger rework');
     await addMergeProof(f,id);
     assert.equal(intakeRow(f,id).status,'accepted','Hub auto-accepts once the gate passes (no operator done needed)');
     assert.equal(completion(f,id).verification.state,'passed');

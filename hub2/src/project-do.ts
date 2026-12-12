@@ -846,10 +846,13 @@ export class ProjectDO {
 
   /** A prior verdict still covers a reopened intake if its criteria are unchanged. */
   private currentReopenedVerdict(intake:IntakeRow,completion:CompletionRecord|undefined):boolean{
-    if(!completion||completion.session_id!==intake.session_id)return false;
+    return !!completion&&completion.session_id===intake.session_id&&this.verifierCriteriaUnchanged(intake,completion.session_id);
+  }
+
+  private verifierCriteriaUnchanged(intake:IntakeRow,sessionId:string):boolean{
     const verifier=this.db.one<{seq:number}>(`SELECT seq FROM intake_events WHERE task_id=?
       AND kind='session_start_requested'
-      AND json_extract(body_json,'$.session_id')=? ORDER BY seq DESC LIMIT 1`,intake.id,completion.session_id);
+      AND json_extract(body_json,'$.session_id')=? ORDER BY seq DESC LIMIT 1`,intake.id,sessionId);
     if(!verifier)return false;
     if(this.db.one(`SELECT 1 FROM intake_events WHERE task_id=? AND seq>?
       AND kind IN ('intake_amended','design_ac_auto_added') LIMIT 1`,intake.id,verifier.seq))return false;
@@ -862,6 +865,41 @@ export class ProjectDO {
     const created=this.db.one<{criteria:string}>(`SELECT json_extract(body_json,'$.acceptance_criteria') AS criteria
       FROM intake_events WHERE task_id=? AND kind='created' LIMIT 1`,intake.id);
     return (criteriaEdit?.criteria??created?.criteria)===intake.acceptance_criteria_json;
+  }
+
+  /** Reclassification can release a PASS that the merge gate alone blocked,
+   * even when a legacy automatic continuation replaced its completion row. */
+  private recoverReadOnlyPass(intake:IntakeRow,at:number):IntakeRow{
+    if(!intake.session_id||!['open','failed'].includes(intake.status)
+      ||codeTask(this.parse(intake.source_json))||!this.intakeIdle(intake.id))return intake;
+    const result=this.db.one<{seq:number;body_json:string}>(`SELECT seq,body_json FROM intake_events WHERE task_id=? AND actor_id=?
+      AND kind IN ('task_acceptance_verified','task_acceptance_verification_failed') ORDER BY seq DESC LIMIT 1`,intake.id,VERIFICATION_ACTOR);
+    if(!result)return intake;
+    const verdict=this.parse(result.body_json) as JsonRecord;
+    if(verdict.reason!=='verifier_verdict_pass_merge_gate_blocked'||typeof verdict.session_id!=='string'
+      ||typeof verdict.original_session_id!=='string')return intake;
+    const classification=this.db.one<{code_task:number}>(`SELECT json_extract(body_json,'$.code_task') AS code_task FROM intake_events
+      WHERE task_id=? AND kind='intake_reclassified' AND seq>? ORDER BY seq DESC LIMIT 1`,intake.id,result.seq);
+    if(classification?.code_task!==0||!this.verifierCriteriaUnchanged(intake,verdict.session_id))return intake;
+    // A manually started replacement supersedes the older verifier. Only the
+    // automatic repair chain created by the old gate behavior may be skipped.
+    if(this.db.one(`SELECT 1 FROM intake_events WHERE task_id=? AND seq>? AND
+      (kind='task_reevaluation_requested' OR kind='session_start_requested' AND actor_id NOT IN (?,?)) LIMIT 1`,
+      intake.id,result.seq,COMPLETION_ACTOR,VERIFICATION_ACTOR))return intake;
+    const saga=this.db.one<SagaRow>("SELECT * FROM dispatch_sagas WHERE intake_id=? AND session_id=? AND state='complete'",intake.id,verdict.session_id);
+    const pass=saga&&this.findVerificationVerdict(intake,saga);
+    if(!saga||pass?.verdict!=='pass')return intake;
+    const evidence=(this.parse(intake.final_evidence_json??'{}') as JsonRecord|null)??{};
+    const completion:CompletionRecord={controlled:true,session_id:intake.session_id,outcome:'claimed',reason:'acceptance_verified',
+      summary:pass.summary,depth:this.continuationDepth(intake.id),
+      verification:{state:'passed',key:'reclassified:'+saga.operation_id,attempts:Number(verdict.attempt)||0,tries:0,
+        next_action_at:null,original_session_id:verdict.original_session_id,previous_verifier_session_id:saga.session_id,excluded_policy_ids:[]},
+      delivery:{state:'pending',key:'terminal:reclassified:'+saga.operation_id,tries:0,next_action_at:at}};
+    const updated={...intake,status:'accepted',updated_at:at,final_evidence_json:JSON.stringify({...evidence,completion})};
+    this.db.run('UPDATE intakes SET status=?,final_evidence_json=?,updated_at=? WHERE id=?',updated.status,updated.final_evidence_json,at,intake.id);
+    this.appendEvent(intake.id,'reclassified-pass:'+saga.operation_id,VERIFICATION_ACTOR,'task_acceptance_verified',
+      {session_id:saga.session_id,original_session_id:verdict.original_session_id,verdict:'pass',reason:'merge_gate_removed',prior_result_seq:result.seq},at);
+    return updated;
   }
 
   /** Why an `open` intake cannot be re-evaluated yet, or undefined when it is
@@ -1253,13 +1291,19 @@ export class ProjectDO {
       }
       this.appendEvent(row.id,'edit:'+row.id+':'+key,actor!.id,'intake_updated',{...next,...(body.note?{note:body.note}:{})},at);
       this.db.run('INSERT INTO idempotency(scope,request_key,request_digest,response_json,created_at,expires_at) VALUES(?,?,?,?,?,?)',scope,key,digest,JSON.stringify({id:row.id}),at,at+180*86400000);
-      return json({intake:this.viewIntake({...row,...next,updated_at:at} as IntakeRow)});
+      const updated={...row,...next,updated_at:at} as IntakeRow;
+      return json({intake:this.viewIntake(body.code_task===false?this.recoverReadOnlyPass(updated,at):updated)});
     });
     if(result.status<300&&body.parent_intake_id!==undefined){
       const updated=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',intakeId);
       if(updated)await this.registerIntakeRoute(updated);
     }
     if(result.status<300&&typeof body.status==='string'&&['accepted','archived'].includes(body.status))await this.resolveIntakeAttention(intakeId,'intake_closed');
+    if(result.ok&&body.code_task===false){
+      await this.scheduleNext();
+      if(this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',intakeId)?.status==='accepted')
+        await this.resolveIntakeAttention(intakeId,'intake_closed');
+    }
     return result;
   }
 
@@ -2470,6 +2514,10 @@ export class ProjectDO {
         this.engineUnhealthyAlert(intake.id,saga,'native_exit_'+String(body.exit_code),now);
       this.db.run("UPDATE dispatch_sagas SET state='complete', native_id=?, next_action_at=NULL, last_reason=NULL, updated_at=? WHERE operation_id=?", body.native_id, now, saga.operation_id);
       this.appendEvent(intake.id, `finish:${saga.operation_id}`, 'hub2-host', 'finish_evidence_received', { session_id: saga.session_id, native_id: body.native_id, exit_code: body.exit_code, evidence,completion_digest:completionDigest,...(launchFailed?{launch_failed:true}:{}),...(reconcileLost?{late_lost:true}:{}) }, now);
+      if(status==='failed'&&!codeTask(this.parse(current.source_json))){
+        const ended=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',intake.id);
+        if(ended)this.recoverReadOnlyPass(ended,now);
+      }
       return false;
     });
     await this.scheduleNext();
@@ -2541,10 +2589,9 @@ export class ProjectDO {
           passed=false;mergeBlocked=true;
           gaps.push(...mergeGaps(gate));
         }else if(verdict&&this.onlyGateGaps(verdict.gaps??[],gate)){
-          // The verifier failed the intake (verificationPrompt orders a fail
-          // verdict with the merge-state problems as gaps when the gate
-          // fails), but every gap is a merge-gate problem: the criteria held
-          // and only the gate blocked. Post-finish auto-close releases the
+          // A verifier started under the older prompt can report a failed
+          // gate as a failed verdict. If every gap is a merge-gate problem,
+          // only the gate blocked. Post-finish auto-close releases the
           // intake on fresh satisfying evidence; the verification record
           // carries merge_gate_only.
           mergeBlocked=true;
@@ -2587,16 +2634,12 @@ export class ProjectDO {
       ...(!passed&&gaps.length?{cause:'Acceptance gaps: '+gaps.join(' | ')}:missing?{cause:missing}:{})};
     if(passed){
       record.delivery={state:'pending',key:'terminal:'+saga.operation_id,tries:0,next_action_at:now};
-    }else if(explicit&&depth<MAX_AUTO_CONTINUATIONS){
+    }else if(explicit&&!mergeBlocked&&depth<MAX_AUTO_CONTINUATIONS){
       record.continuation={state:'pending',key:'fix:'+saga.operation_id,tries:0,next_action_at:now};
     }else if(!retry){
       record.delivery={state:'pending',key:'terminal:'+saga.operation_id,tries:0,next_action_at:now};
       this.raiseDeveloperAlert(intake.id,saga.session_id,mergeBlocked?'merge_gate_blocked':'verification_exhausted',record.reason,depth,
         now,{cause:record.cause??reason});
-    }
-    if(mergeBlocked&&record.continuation){
-      const detail=record.cause??'the merge gate is not satisfied';
-      this.raiseDeveloperAlert(intake.id,saga.session_id,'merge_gate_blocked',detail,depth,now,{cause:detail});
     }
     this.appendEvent(intake.id,'verification-result:'+saga.operation_id,VERIFICATION_ACTOR,
       passed?'task_acceptance_verified':explicit?'task_acceptance_verification_failed':'task_verifier_unfinished',
@@ -2773,6 +2816,14 @@ export class ProjectDO {
       let record=(this.parse(intake.final_evidence_json??'{}') as JsonRecord).completion as CompletionRecord|undefined;
       if(!record||record.controlled!==true||record.session_id!==intake.session_id
         ||!this.completionControlled(this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE session_id=?',record.session_id)))continue;
+      if(record.continuation?.state==='pending'&&this.onlyMergeBlocked(intake,record)){
+        // A pre-upgrade verdict may still have a continuation queued.
+        this.saveCompletion(intake,next=>{
+          delete next.continuation;
+          next.delivery={state:'pending',key:'terminal:merge-gate:'+next.session_id,tries:0,next_action_at:now};
+        });
+        continue;
+      }
       if(record.continuation?.state==='pending'&&record.continuation.snapshot_seq===undefined){
         const fixed=this.fixContinuationSnapshot(intake);
         if(!fixed)continue;
@@ -2849,7 +2900,7 @@ export class ProjectDO {
     const verifierSessionId=`${hash.slice(0,8)}-${hash.slice(8,12)}-5${hash.slice(13,16)}-a${hash.slice(17,20)}-${hash.slice(20,32)}`;
     const criteria=this.parse(intake.acceptance_criteria_json);
     const prompt=verificationPrompt(intake.id,verifierSessionId,action.original_session_id,attempt,
-      action.summary??record.summary??'',Array.isArray(criteria)?criteria.map(String):[]);
+      action.summary??record.summary??'',Array.isArray(criteria)?criteria.map(String):[],codeTask(this.parse(intake.source_json)));
     const originalLaunch=this.parse(origin.launch_spec_json) as JsonRecord;
     const body:JsonRecord={key,workspace:checkoutWorkspace(originalLaunch,this.workspaceBinding(origin)),prompt,purpose:'review',
       timeout_seconds:1800,verification_of_session_id:record.session_id,verification_origin_session_id:action.original_session_id,
@@ -2951,7 +3002,9 @@ export class ProjectDO {
     this.appendEvent(intakeId,'developer-owner:'+kind+':'+(receiptKey??sessionId),COMPLETION_ACTOR,'intake_context_updated',{...this.intakeContext(intakeId),
       owner:DEVELOPER_ALERT_RECIPIENT,
       current_state:`Hub could not finish this intake automatically (${kind}: ${reason}; session ${sessionId}; ${depth} of ${maxContinuations} recovery sessions used).${why?` Cause: ${why.cause}`:''}${blockerRef}`,
-      next_step:'Developer: inspect the intake notes, fix the blocker and restart the intake (hub intake start).'},now);
+      next_step:kind==='merge_gate_blocked'
+        ?'Developer: record merge evidence with hub intake merge-check, or reclassify read-only work with hub intake update --code-task false.'
+        :'Developer: inspect the intake notes, fix the blocker and restart the intake (hub intake start).'},now);
     console.error('[hub2] INTAKE_RECOVERY_ALERT alert='+DEVELOPER_ALERT_RECIPIENT,JSON.stringify({intake_id:intakeId,...alert}));
   }
 

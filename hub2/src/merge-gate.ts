@@ -87,11 +87,16 @@ export function codeTask(source: unknown): boolean {
 export function readOnlyBrief(title: string, text: string, criteria: string[]): boolean {
   const all = [title, text, ...criteria].join('\n').toLowerCase();
   const delivery = all
+    // Keep prohibitions such as "do not edit files, commit, push or start
+    // sessions" from turning a read-only probe into a delivery task. Match
+    // only bare git actions in the list, so "commit the fix" still counts.
+    .replace(/\b(?:do not|don'?t|never)\s+(?:edit(?:\/delete)?|modify|change|touch)\s+(?:the\s+)?(?:repo(?:sitory)?|files?)(?:\s*(?:,|\band\b|\bor\b)\s*(?:commit|push|merge|deploy)(?=\s*(?:,|\.|;|$|\band\b|\bor\b)))+/gm, ' ')
+    .replace(/\b(?:the\s+)?merge gate(?:\s*\([^()\n]*\))?\s+does not apply\b/g, ' ')
     .replace(/\bdeploy(?:ment)?\s+(?=canar(?:y|ies)\b|diagnostics?\b)/g, ' ')
     .replace(/\b(?:no|without) (?:any )?(?:code|prs?|pull requests?|merges?|deploy(?:ments?)?|implementation|commits?)\b(?: changes?)?/g, ' ')
     .replace(/\b(?:do(?:es)? not|don'?t|didn'?t|never|not|avoid|without)\s+(?:open(?:ing)?\s+(?:a\s+|any\s+)?)?(?:implement(?:ing)?|refactor(?:ing)?|fix(?:ing)?|merge|merging|deploy(?:ing)?|commit(?:ting)?|prs?|pull requests?)\b/g, ' ');
   if (/\b(pull requests?|prs?|merge[ds]?|deploy(?:ed|ment)?|implement|refactor|bug ?fix|commits?)\b/.test(delivery)) return false;
-  return /\b(read[- ]only|research[- ]only|report[- ]only|draft[- ]only|status report|no code|without (?:changing|touching) (?:any )?code|no pr|do(?:es)? not implement|don'?t implement|not implementing|canary|diagnostics?|throwaway|triage|health[- ]check|smoke[- ]test|\baudit\b)\b/.test(all);
+  return /\b(read[- ]only|research[- ]only|report[- ]only|draft[- ]only|status report|no (?:code|repo(?:sitory)? changes?)|without (?:changing|touching) (?:any )?code|no pr|do(?:es)? not implement|don'?t implement|not implementing|canary|diagnostics?|throwaway|triage|health[- ]check|smoke[- ]test|audit)\b/.test(all);
 }
 
 
