@@ -122,6 +122,25 @@ the Worker. The installed `hub` CLI speaks the Hub2 shape:
   verdict; a pass with a satisfied gate ends `accepted`, a fail or a gate
   problem sends the work back to the worker with the named gaps.
 
+### Superseded runs (intake bd66a140)
+
+GitHub keeps the check run of every workflow run on a commit, so a workflow
+dispatched again on the same head (the retried Website Content Sync) left its
+older attempt red for good. Both Hub2 collectors (`hub intake merge-check` in
+the CLI zipapp and the host wheel's `intake merge-check`) read the Actions runs
+of the exact SHA and count one execution per workflow check. A workflow check
+is (producer app id, workflow id, check name): the workflow is the one of the
+run that owns the check run's check suite, never a guess from the check name
+or URL. The latest execution counts, whatever its state: a newer pending,
+failed or cancelled one still blocks. Everything GitHub does not identify that
+exactly is still counted in full: other producers, a check suite with no
+matching run on that SHA, an unreadable run listing, and same-name check runs
+inside one workflow run, which are distinct jobs. Legacy commit statuses are
+separate producers and are never superseded; GitHub already returns only the
+latest status per context. The evidence records how many older executions
+were left out as `checks_superseded`. The four `checks_*` counts hold the
+current executions only, and the gate reads only those.
+
 An independent verification pass for code work whose merge gate holds now ends
 the intake `accepted` without a manual review step. A verifier that exits
 without a usable verdict is retried once and then escalated with the exact

@@ -1,0 +1,22 @@
+{
+  "base_ref": "main",
+  "checked_at": "2026-11-13T12:00:00Z",
+  "checks_failed": 0,
+  "checks_head_sha": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+  "checks_pending": 0,
+  "checks_state": "success",
+  "checks_successful": 19,
+  "checks_superseded": 44,
+  "checks_total": 19,
+  "default_branch": "main",
+  "default_head_sha": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+  "head_sha": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+  "kind": "merge_gate",
+  "main_head_sha": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+  "main_protected": false,
+  "merge_commit_in_main": true,
+  "merge_commit_sha": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+  "merge_path": "direct_main",
+  "merged_at": "2026-11-13T10:00:00Z",
+  "repository": "example-org/docs"
+}

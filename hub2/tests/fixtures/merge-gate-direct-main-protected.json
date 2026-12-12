@@ -6,6 +6,7 @@
   "checks_pending": 0,
   "checks_state": "success",
   "checks_successful": 1,
+  "checks_superseded": 0,
   "checks_total": 1,
   "default_branch": "main",
   "default_head_sha": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",

@@ -9,6 +9,7 @@ await import('./task-completion.test.ts');
 await import('./urgent-deadline-recovery.test.ts');
 await import('./merge-gate-direct-main.test.ts');
 await import('./merge-gate-default-branch.test.ts');
+await import('./merge-gate-superseded.test.ts');
 await import('./intake-retry.test.ts');
 await import('./task-completion-cli.test.ts');
 await import('./intake-relations.test.ts');
