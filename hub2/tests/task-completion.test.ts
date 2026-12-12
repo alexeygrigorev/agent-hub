@@ -1094,15 +1094,20 @@ test('retirement recovery on ProjectDO startup leaves failed, archived and accep
       f.db().run('UPDATE intakes SET status=?,final_evidence_json=? WHERE id=?',status,evidence,id);
       records.push({id,status,evidence,sessionId:binding.session_id});
     }
-    f.reopen();
-    await f.project.alarm();
-    for(const {id,status,evidence,sessionId} of records){
-      const row=intakeRow(f,id);
-      assert.equal(row.status,status);
-      assert.equal(row.session_id,sessionId);
-      assert.equal(row.final_evidence_json,evidence);
-      assert.equal(sagas(f,id).length,1);
-      assert(!events(f,id).some(e=>e.kind==='intake_reopened_unfinished'||e.kind==='developer_alert_raised'));
+    for(const startup of [1,2]){
+      f.reopen();
+      await f.project.alarm();
+      for(const {id,status,evidence,sessionId} of records){
+        const row=intakeRow(f,id);
+        const context=`startup ${startup}, previously ${status} intake ${id}`;
+        assert.equal(row.status,status,context);
+        assert.equal(row.session_id,sessionId,context);
+        assert.equal(row.final_evidence_json,evidence,context);
+        assert.equal(sagas(f,id).length,1,context);
+        const intakeEvents=events(f,id);
+        assert.deepEqual(intakeEvents.filter(e=>e.kind==='intake_reopened_unfinished'),[],context);
+        assert.deepEqual(intakeEvents.filter(e=>e.kind==='developer_alert_raised').map(e=>e.body.kind),[],context);
+      }
     }
   }finally{f.close();}
 });
