@@ -909,12 +909,21 @@ export class ProjectDO {
     // this intake (Hub-Task trailer or bare intake UUID) cites its own SHA, so
     // cross-repo direct work links itself without a separate note.
     const records=this.mergeEvidenceRecords(intake.id);
-    let corpus:string|undefined,trailerCited:boolean|undefined;
+    let corpus:string|undefined;
     const cited=(url:string)=>{
+      // Commit-based reconciliation: a recorded direct commit whose OWN message
+      // cites this intake (Hub-Task trailer or bare intake UUID) cites its own
+      // SHA, so cross-repo direct work links itself without a separate note.
+      // The trailer binds to the exact commit carrying it: a trailer on one
+      // recorded commit never satisfies the citation for a different SHA.
       if(/^[0-9a-f]{40,64}$/i.test(url)){
-        if(trailerCited===undefined)
-          trailerCited=records.some(r=>commitCitesIntake((r as Record<string,unknown>).commit_message,intake.id));
-        if(trailerCited)return true;
+        const needle=url.toLowerCase();
+        if(records.some(r=>{
+          const rec=r as Record<string,unknown>;
+          const shas=[rec.head_sha,rec.merge_commit_sha]
+            .filter((s):s is string=>typeof s==='string').map(s=>s.toLowerCase());
+          return shas.includes(needle)&&commitCitesIntake(rec.commit_message,intake.id);
+        }))return true;
       }
       if(corpus===undefined){
         const parts=[intake.title,intake.text];
@@ -2324,12 +2333,28 @@ export class ProjectDO {
     const previous=String(route.verification_of_session_id??'');
     const priorVerifier=previous&&previous!==origin?previous:undefined;
     const gaps=[...(verdict?.gaps??[])];
-    let mergeBlocked=false,passed=verdict?.verdict==='pass';
-    if(passed&&codeTask(this.parse(intake.source_json))){
+    let mergeBlocked=false,passed=verdict?.verdict==='pass',lateGate=false;
+    if(codeTask(this.parse(intake.source_json))){
       const gate=this.intakeMergeGate(intake);
       if(!gate.ok){
-        passed=false;mergeBlocked=true;
-        gaps.push(...mergeGaps(gate));
+        if(passed){
+          passed=false;mergeBlocked=true;
+          gaps.push(...mergeGaps(gate));
+        }else if(verdict&&this.onlyGateGaps(verdict.gaps??[],gate)){
+          // The verifier failed the intake (verificationPrompt orders a fail
+          // verdict with the merge-state problems as gaps when the gate
+          // fails), but every gap is a merge-gate problem: the criteria held
+          // and only the gate blocked. Post-finish auto-close releases the
+          // intake on fresh satisfying evidence; the verification record
+          // carries merge_gate_only.
+          mergeBlocked=true;
+        }
+      }else if(verdict&&verdict.verdict==='fail'&&this.onlyGateGaps(verdict.gaps??[],gate)){
+        // Late-evidence race: the verifier failed on a stale red gate, but the
+        // gate holds now and no criterion was ever unmet (every gap is a
+        // Hub-formatted merge-gate gap). Accept at once (post-finish
+        // auto-close) instead of waiting for another evidence POST.
+        passed=true;lateGate=true;
       }
     }
     // A pass exists only inside an explicit verdict record: the gate reads the
@@ -2340,7 +2365,7 @@ export class ProjectDO {
     // reason 'verifier_exit_without_verdict' and verified work looked
     // auto-accepted). A no-verdict exit 0 keeps that canonical name; the exit
     // label itself is journaled separately as exit_reason.
-    const reason=verdict?'verifier_verdict_'+verdict.verdict+(mergeBlocked?'_merge_gate_blocked':'')
+    const reason=verdict?'verifier_verdict_'+verdict.verdict+(mergeBlocked?'_merge_gate_blocked':'')+(lateGate?'_late_gate':'')
       :exitReason==='verifier_exit_0'?'verifier_exit_without_verdict':exitReason;
     const explicit=verdict!==undefined;
     const round=typeof route.verification_round==='string'?route.verification_round:undefined;
@@ -2354,7 +2379,7 @@ export class ProjectDO {
       tries:0,next_action_at:retry?now:null,original_session_id:origin,
       ...(typeof route.verification_summary==='string'&&route.verification_summary?{summary:route.verification_summary}:{}),
       ...(gaps.length?{gaps}:{}),...(priorVerifier?{previous_verifier_session_id:priorVerifier}:{}),
-      ...(mergeBlocked&&!(verdict?.gaps??[]).length?{merge_gate_only:true}:{}),
+      ...(mergeBlocked?{merge_gate_only:true}:{}),
       excluded_policy_ids:excluded,...(!explicit?{last_reason:reason}:{})};
     const record:CompletionRecord={controlled:true,session_id:saga.session_id,outcome:passed?'claimed':'unfinished',
       reason:passed?'acceptance_verified':explicit?'acceptance_verification_failed':escalated?'verification_exhausted':'verification_incomplete',
@@ -2370,14 +2395,35 @@ export class ProjectDO {
         now,{cause:record.cause??reason});
     }
     if(mergeBlocked&&record.continuation){
-      const detail=record.cause??'the PR merge gate is not satisfied';
+      const detail=record.cause??'the merge gate is not satisfied';
       this.raiseDeveloperAlert(intake.id,saga.session_id,'merge_gate_blocked',detail,depth,now,{cause:detail});
     }
     this.appendEvent(intake.id,'verification-result:'+saga.operation_id,VERIFICATION_ACTOR,
       passed?'task_acceptance_verified':explicit?'task_acceptance_verification_failed':'task_verifier_unfinished',
       {session_id:saga.session_id,original_session_id:origin,attempt,verdict:passed?'pass':explicit?'fail':'missing',reason,exit_reason:exitReason,
-        ...(missing?{cause:missing}:{}),...(gaps.length?{gaps}:{}),...(mergeBlocked?{merge_gate_blocked:true}:{})},now);
+        ...(missing?{cause:missing}:{}),...(gaps.length?{gaps}:{}),...(mergeBlocked?{merge_gate_blocked:true}:{}),
+        ...(lateGate?{late_gate:true,original_verdict:'fail'}:{})},now);
     return record;
+  }
+
+  /** Every gap is a merge-gate problem: either a Hub-formatted 'Merge gate: '
+   * line (the only producer is Hub's own mergeGaps), or the text of a problem
+   * in the current gate evaluation. Used to recognize the prescribed verifier
+   * failure (fail verdict, criteria met, only the gate blocked) without
+   * letting free-text criterion gaps release the intake. */
+  private onlyGateGaps(gaps:unknown,gate:{ok:boolean;problems:string[]}):boolean{
+    if(!Array.isArray(gaps)||!gaps.length)return false;
+    const norm=(s:string)=>s.toLowerCase().replace(/\s+/g,' ').trim();
+    return gaps.every(g=>{
+      if(typeof g!=='string')return false;
+      if(g.startsWith('Merge gate: '))return true;
+      const n=norm(g);
+      if(n.length<8)return false;
+      return gate.problems.some(p=>{
+        const pn=norm(String(p));
+        return pn.length>=8&&(n.includes(pn)||pn.includes(n));
+      });
+    });
   }
 
   /** Appends written after this attempt's start by this session's own authenticated

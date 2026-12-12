@@ -635,6 +635,14 @@ def _hub2_merge_check(args, intake):
             direct = hub2_merge_evidence.recorded_direct_main(events)
             if not direct:
                 pr = hub2_merge_evidence.find_pr(repository, events)
+            if not pr and not direct:
+                # Commit-based discovery: a journal-cited commit the worker
+                # never evidenced is collected once it has landed in the
+                # default branch, so Hub's auto-close fires on the routine
+                # re-check without an explicit --sha.
+                landed = hub2_merge_evidence.discover_landed_commit(repository, events)
+                if landed:
+                    direct = (repository, landed)
         evidence = hub2_merge_evidence.collect_direct(*direct) if direct else hub2_merge_evidence.collect(repository, pr)
     if args.dry_run:
         return {'dry_run': True, 'intake_id': intake_id, 'evidence': evidence}

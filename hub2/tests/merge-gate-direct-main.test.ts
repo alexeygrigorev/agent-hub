@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { commitCitesIntake, directMainAllowed, directMainDefaultAllowed, intakeIdsFromText, mergeEvidenceError, mergeGateAll, prOnlyOrdered } from '../src/merge-gate.ts';
+import { commitCitesIntake, directMainAllowed, directMainDefaultAllowed, intakeIdsFromText, mergeEvidenceError, mergeGateAll, prOnlyOrdered, readOnlyBrief } from '../src/merge-gate.ts';
 
 const SHA = 'a'.repeat(40), MAIN = 'b'.repeat(40);
 const direct = (over: Record<string, unknown> = {}) => ({
@@ -102,6 +102,31 @@ test('direct-to-main is the default: silent briefs allow it, explicit PR orders 
   assert.equal(directMainAllowed('t', 'Push directly to main, no PR.', []), true);
   // Prohibitions of direct pushes are not direct orders.
   assert.equal(directMainAllowed('t', 'Do not push directly to main.', []), false);
+});
+
+test('an explicit open-a-PR order denies the direct-to-main default', () => {
+  // 'Open a PR for the fix' is a PR order, not a silent brief.
+  assert.equal(prOnlyOrdered('Open a PR for the fix', '', []), true);
+  assert.equal(directMainDefaultAllowed('Open a PR for the fix', '', []), false);
+  assert.equal(prOnlyOrdered('t', 'Create a PR with the fix and tests', []), true);
+  assert.equal(prOnlyOrdered('t', 'Put up a pull request for review', []), true);
+  // A negated order ('do not open a PR, push straight') orders no PR.
+  assert.equal(prOnlyOrdered('t', 'Do not open a PR, push straight to main.', []), false);
+  // A bare prohibition of pushing still denies the default.
+  assert.equal(prOnlyOrdered('t', 'There is no push to main here.', []), true);
+});
+
+test('canary and diagnostic probes default to non-code intakes', () => {
+  // A probe names the deployment it watches: the deploy word belongs to
+  // the probe, not to code delivery.
+  assert.equal(readOnlyBrief('Run deployment canary', '', []), true);
+  assert.equal(readOnlyBrief('Run deployment diagnostic', '', []), true);
+  assert.equal(readOnlyBrief('canary check', 'Probe production health.', []), true);
+  // Real delivery still keeps the gate, even next to a canary phrase.
+  assert.equal(readOnlyBrief('Ship it', 'Implement the feature.', []), false);
+  assert.equal(readOnlyBrief('t', 'Deploy the fix and run a canary to verify.', []), false);
+  // A canary deployment is a delivery strategy, not a probe.
+  assert.equal(readOnlyBrief('t', 'Roll out the canary deployment.', []), false);
 });
 
 test('Hub-Task trailer recognition: commit messages cite their intake (commit-based reconciliation)', () => {

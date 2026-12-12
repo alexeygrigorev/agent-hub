@@ -1718,6 +1718,79 @@ test('an operator done accepts a verified intake that only the merge gate held b
   }finally{f.close();}
 });
 
+test('a fail verdict with only merge-gate gaps releases the intake once the gate passes',async()=>{
+  // verificationPrompt orders a fail verdict with the merge-state problems as
+  // gaps when the gate fails: the criteria held, only the gate blocked. Hub
+  // records merge_gate_only (not a plain failure) and auto-accepts on fresh
+  // satisfying evidence without another verifier round.
+  const f=fixture();
+  try{
+    const id=await createIntake(f,'fail-only-gate-gaps',true);
+    await start(f,id,'first');
+    const first=await run(f,id);await claim(f,id,first.session_id);await finish(f,first,0);
+    await f.project.alarm();
+    const verifier=await run(f,id);
+    await f.call('/api/intakes/'+id+'/merge-evidence','POST',{key:'red',evidence:{...mergeProof,merged_at:null,merge_commit_in_main:false}});
+    await verify(f,id,verifier.session_id,'fail','the pull request is not merged');
+    await finish(f,verifier,0);
+    assert.equal(intakeRow(f,id).status,'failed');
+    assert.equal(completion(f,id).verification.state,'failed');
+    assert.equal(completion(f,id).verification.merge_gate_only,true,'fail with only gate gaps is merge-blocked');
+    assert.equal(completion(f,id).continuation.state,'pending','sent back with named gaps');
+    await addMergeProof(f,id);
+    assert.equal(intakeRow(f,id).status,'accepted','Hub auto-accepts once the gate passes (no operator done needed)');
+    assert.equal(completion(f,id).verification.state,'passed');
+  }finally{f.close();}
+});
+
+test('a stale fail verdict accepts at once when every gap is a gate gap and the gate holds',async()=>{
+  // Late-evidence race: the verifier failed on a red gate, but green evidence
+  // landed before the verifier finished. No criterion was ever unmet and the
+  // gate holds now, so Hub accepts at once instead of waiting for another POST.
+  const f=fixture();
+  try{
+    const id=await createIntake(f,'late-gate-race',true);
+    await start(f,id,'first');
+    const first=await run(f,id);await claim(f,id,first.session_id);await finish(f,first,0);
+    await f.project.alarm();
+    const verifier=await run(f,id);
+    await addMergeProof(f,id);
+    await verify(f,id,verifier.session_id,'fail','Merge gate: the pull request is not merged. Run hub intake merge-check after pushing and green CI.');
+    await finish(f,verifier,0);
+    assert.equal(intakeRow(f,id).status,'accepted','post-finish auto-close on a stale gate failure');
+    const result=events(f,id).find(e=>e.kind==='task_acceptance_verified');
+    assert(result,'verification accepted');
+    assert.equal(result.body.late_gate,true);
+    assert.equal(result.body.original_verdict,'fail');
+  }finally{f.close();}
+});
+
+test('a trailer on another recorded commit never cites a different foreign SHA',async()=>{
+  // Commit-based reconciliation binds the trailer to the exact commit carrying
+  // it: a Hub-Task trailer on one recorded commit must not satisfy the
+  // citation for a different foreign SHA.
+  const f=fixture();
+  try{
+    const id=await createIntake(f,'foreign-trailer-binding',true);
+    const direct=(sha:string,message:string)=>({kind:'merge_gate',merge_path:'direct_main',repository:'org/other',base_ref:'main',default_branch:'main',
+      merged_at:'2026-11-13T10:00:00.000Z',head_sha:sha,checks_head_sha:sha,checks_state:'success',checks_total:1,
+      checks_successful:1,checks_pending:0,checks_failed:0,merge_commit_sha:sha,main_head_sha:'c'.repeat(40),
+      default_head_sha:'c'.repeat(40),merge_commit_in_main:true,main_protected:false,commit_message:message,
+      checked_at:'2026-11-13T10:01:00.000Z'});
+    const shaA='d'.repeat(40),shaB='e'.repeat(40);
+    const post=async(key:string,evidence:object)=>assert.equal((await f.call('/api/intakes/'+id+'/merge-evidence','POST',{key,evidence})).status,201);
+    const state=async()=>(await json(await f.call('/api/intakes/'+id+'/merge-state'))).merge_gate;
+    await post('trailer-b',direct(shaB,`fix\n\nHub-Task: ${id}`));
+    await post('plain-a',direct(shaA,'unrelated other-repo work'));
+    const blocked=await state();
+    assert.equal(blocked.ok,false,'the trailer on another commit cites nothing for this SHA');
+    assert(blocked.problems.some((p:string)=>p.includes(shaA)&&p.includes('not cited')),JSON.stringify(blocked.problems));
+    await post('trailer-a',direct(shaA,`fix\n\nHub-Task: ${id}`));
+    const green=await state();
+    assert.equal(green.ok,true,'a commit citing the intake cites its own SHA');
+  }finally{f.close();}
+});
+
 test('the intake worker session closes its own non-code intake with a note but cannot close code work or edit content',async()=>{
   const f=fixture();
   try{

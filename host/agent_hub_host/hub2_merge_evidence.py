@@ -125,6 +125,78 @@ def recorded_direct_main(events: list) -> Optional[tuple]:
     return None
 
 
+FULL_SHA = re.compile(r'\b(?:[0-9a-f]{64}|[0-9a-f]{40})\b', re.I)
+MAX_DISCOVERY_CANDIDATES = 20
+
+
+def observed_shas(events: list) -> set:
+    """Full SHAs a recorded merge-gate observation already covers."""
+    found = set()
+    for event in reversed(events or []):
+        body = event.get('body') if isinstance(event, dict) else None
+        evidence = body.get('evidence') if isinstance(body, dict) else None
+        if not isinstance(evidence, dict) or evidence.get('kind') != 'merge_gate':
+            continue
+        for key in ('head_sha', 'merge_commit_sha'):
+            sha = evidence.get(key)
+            if isinstance(sha, str) and SHA.fullmatch(sha):
+                found.add(sha.lower())
+    return found
+
+
+def cited_commits(events: list) -> list:
+    """Full commit SHAs cited in worker-written records (notes, DONE records,
+    completion proofs), newest first. Merge-gate observations are skipped: their
+    SHAs were already collected, and Hub's own refusal/alert records quote SHAs
+    that must never count as worker citations."""
+    seen, found = set(), []
+    for event in reversed(events or []):
+        body = event.get('body') if isinstance(event, dict) else None
+        if not isinstance(body, dict):
+            continue
+        evidence = body.get('evidence')
+        if isinstance(evidence, dict) and evidence.get('kind') == 'merge_gate':
+            continue
+        for text in _texts(body):
+            for match in FULL_SHA.finditer(text):
+                sha = match.group(0).lower()
+                if sha not in seen:
+                    seen.add(sha)
+                    found.append(sha)
+    return found
+
+
+def find_landed_commit(repository: str, shas: list, runner: Callable = subprocess.run) -> Optional[str]:
+    """First SHA (newest first) that has already landed in the repository's
+    default branch, else None. Only ancestry is checked here; the caller
+    collects full evidence for the landed SHA."""
+    candidates = [sha for sha in (shas or []) if isinstance(sha, str) and SHA.fullmatch(sha)][:MAX_DISCOVERY_CANDIDATES]
+    if not candidates:
+        return None
+    default, _ = default_branch(repository, runner)
+    branch = _gh(runner, ['api', f'repos/{repository}/branches/{default}'])
+    main_sha = str(((branch or {}).get('commit') or {}).get('sha') or '').lower() if isinstance(branch, dict) else ''
+    if not SHA.fullmatch(main_sha):
+        return None
+    for sha in candidates:
+        compare = _gh(runner, ['api', f'repos/{repository}/compare/{sha.lower()}...{main_sha}'])
+        if isinstance(compare, dict) and compare.get('status') in {'ahead', 'identical'}:
+            return sha.lower()
+    return None
+
+
+def discover_landed_commit(repository: str, events: list, runner: Callable = subprocess.run) -> Optional[str]:
+    """A journal-cited commit the worker never evidenced, now landed in the
+    repository's default branch. Bare ``merge-check`` discovery: the routine
+    re-check (which every verifier runs) collects the cited commit once it is
+    in main, so Hub's auto-close fires without an explicit ``--sha``."""
+    if not isinstance(repository, str) or not REPO.fullmatch(repository):
+        return None
+    already = observed_shas(events or [])
+    candidates = [sha for sha in cited_commits(events or []) if sha not in already]
+    return find_landed_commit(repository, candidates, runner)
+
+
 def find_pr(repository: str, events: list, runner: Callable = subprocess.run) -> Optional[str]:
     """The intake's PR: the newest cited one, else a PR from a salvaged branch."""
     cited = cited_prs(repository, events)

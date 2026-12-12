@@ -438,6 +438,73 @@ class DirectMainRecheckTests(unittest.TestCase):
         pr.assert_called_once_with(REPO, PR)
         direct.assert_not_called()
 
+    def test_bare_merge_check_discovers_a_cited_landed_commit(self):
+        sha = 'd' * 40
+
+        def fake(method, path, payload=None, **kw):
+            if path.endswith('/merge-state'):
+                return {'merge_gate': {'ok': True}}
+            if '/history' in path:
+                return {'events': [{'seq': 1, 'body': {'note': 'DONE: landed ' + sha + ' with green CI'}}], 'next': None}
+            if method == 'GET':
+                return {'intake': {'id': 'i-1', 'project': REPO}, 'task': {'id': 'i-1'}}
+            return {'appended': True}
+        with patch.object(intake, 'request', side_effect=fake),                 patch.object(hme, 'collect', return_value={'kind': 'merge_gate'}) as pr,                 patch.object(hme, 'collect_direct', return_value={'kind': 'merge_gate', 'merge_path': 'direct_main'}) as direct,                 patch.object(hme, 'discover_landed_commit', return_value=sha) as discover:
+            intake.execute(self.parse('merge-check', 'i-1', '--key', 'disc-1'))
+        discover.assert_called_once_with(REPO, [{'seq': 1, 'body': {'note': 'DONE: landed ' + sha + ' with green CI'}}])
+        direct.assert_called_once_with(REPO, sha)
+        pr.assert_not_called()
+
+
+class DiscoveryTests(unittest.TestCase):
+    SHA_A = 'd' * 40
+    SHA_B = 'e' * 40
+
+    def events(self, *bodies):
+        return [{'seq': n + 1, 'body': body} for n, body in enumerate(bodies)]
+
+    def runner(self, landed):
+        def run(argv, **kw):
+            last = argv[-1]
+            if last == f'repos/{REPO}':
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({'default_branch': 'main'}), stderr='')
+            if last == f'repos/{REPO}/branches/main':
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({'commit': {'sha': MAIN}}), stderr='')
+            if '/compare/' in last:
+                status = 'ahead' if any(last.startswith(f'repos/{REPO}/compare/{sha}') for sha in landed) else 'diverged'
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({'status': status}), stderr='')
+            raise AssertionError(last)
+        return run
+
+    def test_cited_commits_are_newest_first_and_skip_merge_observations(self):
+        events = self.events(
+            {'note': 'pushed ' + self.SHA_A},
+            {'evidence': {'kind': 'merge_gate', 'head_sha': self.SHA_B}},
+            {'evidence': {'kind': 'session_finished', 'summary': 'done',
+                          'acceptance': [{'status': 'met', 'proof': 'commit ' + self.SHA_B + ' CI green'}]}},
+        )
+        self.assertEqual(hme.cited_commits(events), [self.SHA_B, self.SHA_A])
+
+    def test_observed_shas_cover_recorded_heads_and_merges(self):
+        events = self.events({'evidence': {'kind': 'merge_gate', 'head_sha': self.SHA_A, 'merge_commit_sha': self.SHA_B}})
+        self.assertEqual(hme.observed_shas(events), {self.SHA_A, self.SHA_B})
+
+    def test_find_landed_commit_returns_the_first_landed_sha(self):
+        run = self.runner({self.SHA_B})
+        self.assertEqual(hme.find_landed_commit(REPO, [self.SHA_A, self.SHA_B], run), self.SHA_B)
+        self.assertIsNone(hme.find_landed_commit(REPO, [self.SHA_A], run))
+        self.assertIsNone(hme.find_landed_commit(REPO, [], run))
+
+    def test_discover_skips_already_evidenced_shas(self):
+        events = self.events(
+            {'evidence': {'kind': 'merge_gate', 'head_sha': self.SHA_B, 'merge_commit_sha': self.SHA_B}},
+            {'note': 'DONE: landed ' + self.SHA_A + ' and ' + self.SHA_B},
+        )
+        self.assertEqual(hme.discover_landed_commit(REPO, events, self.runner({self.SHA_A, self.SHA_B})), self.SHA_A)
+        self.assertIsNone(hme.discover_landed_commit(REPO, events, self.runner({self.SHA_B})))
+        self.assertIsNone(hme.discover_landed_commit(REPO, [], self.runner({self.SHA_A})))
+        self.assertIsNone(hme.discover_landed_commit('not a repo', events, self.runner({self.SHA_A})))
+
 
 class SupersededRunsTests(unittest.TestCase):
     """Intake bd66a140: GitHub keeps the check run of every workflow run on a commit, so

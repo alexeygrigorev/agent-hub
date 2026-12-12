@@ -78,11 +78,16 @@ export function codeTask(source: unknown): boolean {
 /** True when the brief says the work is report-only: no code, no PR. Used only
  * when the requester did not state code_task; an explicit value always wins.
  * Any sign of code delivery (PR, merge, deploy, implement, fix) keeps the gate.
- * Canary, diagnostic, throwaway and audit probes are report-only by nature:
- * they must never get stuck at the merge gate as code tasks. */
+ * Canary and diagnostic probes are report-only by nature: they must never get
+ * stuck at the merge gate as code tasks. A probe names the deployment it
+ * watches ("deployment canary", "deploy canary", "deployment diagnostic"),
+ * so that deploy word belongs to the probe and is stripped before the
+ * delivery check; a delivery strategy ("canary deployment") still counts as
+ * code work. */
 export function readOnlyBrief(title: string, text: string, criteria: string[]): boolean {
   const all = [title, text, ...criteria].join('\n').toLowerCase();
   const delivery = all
+    .replace(/\bdeploy(?:ment)?\s+(?=canar(?:y|ies)\b|diagnostics?\b)/g, ' ')
     .replace(/\b(?:no|without) (?:any )?(?:code|prs?|pull requests?|merges?|deploy(?:ments?)?|implementation|commits?)\b(?: changes?)?/g, ' ')
     .replace(/\b(?:do(?:es)? not|don'?t|didn'?t|never|not|avoid|without)\s+(?:open(?:ing)?\s+(?:a\s+|any\s+)?)?(?:implement(?:ing)?|refactor(?:ing)?|fix(?:ing)?|merge|merging|deploy(?:ing)?|commit(?:ting)?|prs?|pull requests?)\b/g, ' ');
   if (/\b(pull requests?|prs?|merge[ds]?|deploy(?:ed|ment)?|implement|refactor|bug ?fix|commits?)\b/.test(delivery)) return false;
@@ -97,14 +102,25 @@ const DIRECT_MAIN = /\b(?:direct(?:ly)?[- ](?:to[- ])?(?:push(?:es|ed|ing)?[- ](
  * through a PR. Anything else defaults to direct-to-main (fast-forward push,
  * no PR). A prohibition of direct pushes also counts as a PR order. */
 const PR_ORDERED = /\b(?:merge|land|submit|open|create|put\s*up|send)[^.\n]{0,50}\b(?:through|via|as|with|in)\b[^.\n]{0,20}\b(?:a |the )?(?:pull requests?|\bprs?\b)|\bmerge\s+by\s+(?:a\s+|the\s+)?(?:pull requests?|prs?)\b|\b(?:pull requests?|\bprs?\b)[^.\n]{0,20}\b(?:flow|process|route|required|reviews?)\b|\bgh\s+pr\s+(?:merge|create|open)\b|\bmerge\s+through\s+a\s+pr\b/i;
-const DIRECT_FORBIDDEN = /\b(?:do not|don't|never|no)\b[^.\n]{0,30}\bpush\b[^.\n]{0,30}\b(?:directly\s+)?to\b[^.\n]{0,20}\bmain\b|\bdirect pushes to main are forbidden\b/i;
+const DIRECT_FORBIDDEN = /\b(?:do not|don't|doesn't|never)\b[^.\n,;]{0,20}\bpush\b[^.\n]{0,30}\b(?:directly\s+)?to\b[^.\n]{0,20}\bmain\b|\bno\s+(?:direct\s+)?push(?:es)?\s+(?:directly\s+)?to\s+main\b|\bdirect pushes to main are forbidden\b/i;
+/** "Open a PR for the fix": the requester orders the work through a pull
+ * request without naming a flow. A negated order ("do not open a PR, push
+ * straight to main") is not a PR order. */
+const PR_CREATE_ORDERED = /\b(?:open|create|submit|put\s*up|send|raise|file|propose)\b[^.\n]{0,50}\b(?:a|the|this|that|your|another|new)\b[^.\n]{0,10}\b(?:pull requests?|prs?)\b/i;
+const PR_CREATE_NEGATED = /\b(?:do not|don't|doesn't|never|no\b|not|avoid|without|instead of|rather than|skip(?:ping|ped)?)\b[^.\n]*$/i;
 
 /** True when the requester's own brief explicitly orders the work through a
  * pull request (or forbids direct pushes to main). Silent briefs do NOT order
  * a PR: direct-to-main is the default. */
 export function prOnlyOrdered(title: string, text: string, criteria: string[]): boolean {
   const all = [title, text, ...criteria].join('\n');
-  return PR_ORDERED.test(all) || DIRECT_FORBIDDEN.test(all);
+  if (PR_ORDERED.test(all) || DIRECT_FORBIDDEN.test(all)) return true;
+  const re = new RegExp(PR_CREATE_ORDERED.source, 'gi');
+  for (let m = re.exec(all); m; m = re.exec(all)) {
+    const before = all.slice(Math.max(0, m.index - 40), m.index).split(/[.\n;]/).pop() ?? '';
+    if (!PR_CREATE_NEGATED.test(before)) return true;
+  }
+  return false;
 }
 
 /** Default direct-to-main permission: allowed unless the intake explicitly

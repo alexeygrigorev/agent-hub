@@ -198,9 +198,24 @@ requests a PR (`direct-to-main evidence is not allowed` now means exactly that).
 Post-finish auto-close: when fresh merge evidence satisfies the gate on an
 intake whose verifier already passed every criterion and was held back only by
 the gate (`merge_gate_only`), Hub accepts the intake at once without another
-verifier round and without an operator `done`. The intake's own worker session
+verifier round and without an operator `done`. The prescribed verifier failure
+(a `fail` verdict whose every gap is a merge-gate problem: the criteria held,
+only the gate blocked) records `merge_gate_only` too, since the verifier brief
+orders a fail verdict whenever the gate fails. If such a stale failure lands
+after the gate already turned green, Hub accepts at once instead of waiting for
+another evidence POST. Bare `hub intake merge-check <id>` (no `--sha`, no
+`--pr`) discovers the trigger itself: after re-observing recorded direct SHAs
+and the intake's PR, it collects the newest journal-cited commit SHA (notes,
+DONE records, completion proofs) that has landed in the default branch, so the
+routine re-check every verifier runs records the evidence even when the worker
+forgot `--sha`. The intake's own worker session
 may also close its own intake (accepted with verified completion, or archive a
 non-code intake with a note); retirement evidence never reopens `archived` or
-`accepted` intakes. Canary, diagnostic, throwaway and audit briefs default to
-non-code intakes, so they never get stuck at the merge gate; an operator can
-reclassify with `hub intake update <id> --code-task`.
+`accepted` intakes. Canary and diagnostic probes default to
+non-code intakes (a "deployment canary" names the deployment it watches, so
+that deploy word never counts as code delivery), so they never get stuck at the
+merge gate; an operator can reclassify with `hub intake update <id> --code-task`.
+An explicit open-a-PR order ("Open a PR for the fix", "Create a PR with ...")
+requests the PR path and denies the direct-to-main default. A foreign SHA is
+cited only by a trailer on the exact commit carrying it: a `Hub-Task` trailer
+on one recorded commit never satisfies the citation for a different SHA.
