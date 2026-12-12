@@ -184,6 +184,12 @@ tip of `main` when they get the queue slot and again under the VM lock before
 starting the transaction. The VM repeats the check after staging and before
 reloading Caddy.
 
+The Python host workflow collects the legacy CLI tests once, then runs six
+timing-balanced shards. The required `legacy-cli-python` check verifies that
+the results cover the complete, unpartitioned collection. The independent
+`python-gate` job waits for the exact main push to pass before the deploy job
+enters the production queue.
+
 Production runs alternate between two loopback systemd slots on ports 8791
 and 8792. The first handoff starts from the legacy unit on 8787. Each slot
 uses a separate source and dependency checkout. The incoming listener must
