@@ -5,11 +5,17 @@
 self_dir=$(cd "${BASH_SOURCE[0]%/*}" && pwd -P)
 real=""
 IFS=: read -ra _dirs <<< "$PATH"
+# Skip binaries this chain already ran: a wrapper (e.g. ~/bin/gh) that looks
+# up "git" on PATH again reaches this shim again, which must then go past it.
+_seen=":${AGENT_HUB_GUARD_SEEN_GIT:-}:"
 for _d in "${_dirs[@]}"; do
   [ -n "$_d" ] && [ -f "$_d/git" ] && [ -x "$_d/git" ] || continue
   [ "$(cd "$_d" 2>/dev/null && pwd -P)" = "$self_dir" ] && continue
+  _r=$(readlink -f "$_d/git")
+  case "$_seen" in *":$_r:"*) continue ;; esac
   real="$_d/git"; break
 done
+export AGENT_HUB_GUARD_SEEN_GIT="${AGENT_HUB_GUARD_SEEN_GIT:+$AGENT_HUB_GUARD_SEEN_GIT:}${_r:-}"
 [ -n "$real" ] || real=/usr/bin/git
 i=1; sub=""
 while [ $i -le $# ]; do

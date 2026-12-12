@@ -131,3 +131,26 @@ def test_env_sh_finds_guard_without_home(env, tmp_path):
                          env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "nohome"),
                               "BASH_ENV": str(env["guard"] / "env.sh")})
     assert res.stdout.strip() == str(env["guard"] / "git")
+
+
+@pytest.mark.parametrize("tool", ["gh", "git"])
+def test_path_wrapper_that_looks_up_the_tool_again_does_not_loop(env, tool):
+    # Mirrors ~/bin/gh: exec the first "<tool>" on PATH that is not itself.
+    wrap = env["tmp"] / "wrap"
+    wrap.mkdir()
+    (wrap / tool).write_text(
+        '#!/usr/bin/env bash\n'
+        f'for p in $(echo "$PATH" | tr ":" "\\n"); do\n'
+        f'  if [[ -x "$p/{tool}" && "$(readlink -f "$p/{tool}")" != "$(readlink -f "$0")" ]]; then\n'
+        f'    exec "$p/{tool}" "$@"; fi\ndone\nexit 99\n')
+    (wrap / tool).chmod(0o755)
+    guard, rest = env["env"]["PATH"].split(":", 1)
+    env["env"]["PATH"] = f"{guard}:{wrap}:{rest}"
+    args = ["run", "list"] if tool == "gh" else ["status", "--short"]
+    res = subprocess.run([tool, *args], cwd=env["work"], env=env["env"], capture_output=True, text=True, timeout=20)
+    assert res.returncode == 0, res.stderr
+    if tool == "gh":
+        assert (env["tmp"] / "gh-calls").read_text().strip() == "run list"
+        res = subprocess.run(["gh", "workflow", "run", "x", "-R", "DataTalksClub/website"], cwd=env["tmp"],
+                             env=env["env"], capture_output=True, text=True, timeout=20)
+        assert res.returncode == 1 and "Hub push hold" in res.stderr

@@ -5,11 +5,17 @@
 self_dir=$(cd "${BASH_SOURCE[0]%/*}" && pwd -P)
 real=""
 IFS=: read -ra _dirs <<< "$PATH"
+# Skip binaries this chain already ran: a wrapper (e.g. ~/bin/gh) that looks
+# up "gh" on PATH again reaches this shim again, which must then go past it.
+_seen=":${AGENT_HUB_GUARD_SEEN_GH:-}:"
 for _d in "${_dirs[@]}"; do
   [ -n "$_d" ] && [ -f "$_d/gh" ] && [ -x "$_d/gh" ] || continue
   [ "$(cd "$_d" 2>/dev/null && pwd -P)" = "$self_dir" ] && continue
+  _r=$(readlink -f "$_d/gh")
+  case "$_seen" in *":$_r:"*) continue ;; esac
   real="$_d/gh"; break
 done
+export AGENT_HUB_GUARD_SEEN_GH="${AGENT_HUB_GUARD_SEEN_GH:+$AGENT_HUB_GUARD_SEEN_GH:}${_r:-}"
 [ -n "$real" ] || { echo "gh: not found" >&2; exit 127; }
 case " $* " in
   *" workflow "*|*" run "*|*" pr "*|*" api "*)
