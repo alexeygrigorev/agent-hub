@@ -1,0 +1,12 @@
+[Unit]
+Description=Poll GitHub Actions main/deploy/schedule failures every 15 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+AccuracySec=60s
+Persistent=true
+Unit=gh-actions-monitor.service
+
+[Install]
+WantedBy=timers.target

@@ -4419,6 +4419,28 @@ def _apply_alerting_locked(result, attempt):
         os.close(lock_fd)
 
 
+def apply_drill(result, *, _attempt=None):
+    """[DRILL] isolation (Chunk 6, t4280u): exactly one ``[DRILL]`` log line,
+    never mailed (not even to dev@), incident fields (failures / successes /
+    incident_open) never mutated. Records ``drill_at`` plus ``last`` so a real
+    episode in the following window is not deduped away. Re-run without the
+    drill flag to clear the marker."""
+    if _attempt is None:
+        _attempt = _CanaryAttempt(None)
+    sdir = state_dir()
+    lock_fd = acquire_lock_fd(sdir / f"{result['mode']}.lock", 30.0, stage="lock", busy_reason="drill_state_lock_busy")
+    try:
+        path = sdir / f"state-{result['mode']}.json"
+        st = load_state(path)
+        st["drill_at"] = result["timestamp"]
+        st["last"] = {k: result[k] for k in ("ok", "stage", "reason", "timestamp", "run_id")}
+        save_state(path, st)
+    finally:
+        os.close(lock_fd)
+    _attempt.decision("observation", "drill", flags={"drill": True, "no_mail": True})
+    print(f"[DRILL] Hub start canary ({result['mode']}) {result['stage']}: {result['reason']} mail=none", flush=True)
+
+
 def main(argv=None, *, _managed_observer=None):
     """Trusted-caller injection point for the bounded managed observer (same
     pattern as the quota publisher): natural invocations pass no observer and
@@ -4432,6 +4454,9 @@ def main(argv=None, *, _managed_observer=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--mode", choices=("shell", "full"), default=None)
     p.add_argument("--deploy-gate", action="store_true", help="run the canary once (default mode full, or --mode shell), no mail, JSON verdict")
+    p.add_argument("--drill", choices=("fail", "pass"),
+                   help="[DRILL] isolation: force one synthetic result through the alert path without running any stages; "
+                        "exactly one [DRILL] log line, never mails, never mutates incident state (HUB_CANARY_DRILL=1 means fail)")
     p.add_argument("--candidate-sha", default=None, help="40-hex candidate commit SHA for pre-commit deploy gate")
     p.add_argument("--candidate-cli-sha256", default=None, help="64-hex expected SHA-256 of the candidate hub.pyz")
     p.add_argument("--candidate-updater-sha256", default=None, help="64-hex expected SHA-256 of the candidate hub2-self-update.py")
@@ -4441,6 +4466,11 @@ def main(argv=None, *, _managed_observer=None):
     p.add_argument("--physical-admission-check", action="store_true",
                    help="read-only preview of the physical admission (no quota, no start, no state); never authorizes a start")
     args = p.parse_args(argv)
+    drill = args.drill or ("fail" if os.environ.get("HUB_CANARY_DRILL") == "1" else None)
+    if drill and (args.deploy_gate or args.physical_admission_check or args.print_helper_sha256
+                  or args.candidate_sha or args.candidate_cli_sha256
+                  or args.candidate_updater_sha256 or args.run_token or args.helper_sha256):
+        p.error("--drill takes no other run option except --mode")
     attempt = _CanaryAttempt(_managed_observer)
     _observer_emit(_managed_observer, "begin", recipient_class="none")
     try:
@@ -4456,6 +4486,27 @@ def main(argv=None, *, _managed_observer=None):
         if args.print_helper_sha256:
             attempt.decision("observation", "metadata_only", flags=_NO_MAIL_FLAGS)
             print(compute_helper_sha256())
+            return 0
+        if drill:
+            mode = args.mode or "shell"
+            result = {
+                "ok": drill == "pass",
+                "mode": mode,
+                "stage": "drill",
+                "reason": "drill_forced_pass" if drill == "pass" else "drill_forced_fail",
+                "timestamp": now_iso(),
+                "run_id": "drill-" + uuid.uuid4().hex[:12],
+                "cleanup": "drill_no_stages",
+            }
+            try:
+                apply_drill(result, _attempt=attempt)
+            except StageFailure as failure:
+                result["alert_state_error"] = f"{failure.stage}:{failure.reason}"
+                result.update(ok=False, stage=failure.stage, reason=failure.reason)
+            except OSError:
+                result["alert_state_error"] = "lock:alert_state_write_failed"
+                result.update(ok=False, stage="lock", reason="alert_state_write_failed")
+            print(json.dumps(result, sort_keys=True), flush=True)
             return 0
         bound_args = (
             args.candidate_sha,

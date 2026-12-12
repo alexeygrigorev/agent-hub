@@ -1,5 +1,18 @@
 # Hub owns this site only. aws-infra owns the shared Caddyfile and its import.
 :80 {
+	# Chunk 6 (GAP-13): agent-hub-vm host telemetry for VictoriaMetrics.
+	# node_exporter listens on 127.0.0.1:9100 (deploy/agent-hub-node-exporter.service);
+	# the scraper host reaches it here as http://agent-hub-vm.dtcdev.click/node-metrics.
+	# IP allowlist only (no unauthenticated public metrics): Contabo scraper
+	# hosts, Hetzner ops host (live verification), and loopback (VM-local checks).
+	handle /node-metrics {
+		@scraper remote_ip 127.0.0.1/32 135.181.114.209/32 169.58.119.163/32 169.58.124.141/32
+		handle @scraper {
+			uri replace /node-metrics /metrics
+			reverse_proxy 127.0.0.1:9100
+		}
+		respond "forbidden" 403
+	}
 	reverse_proxy 127.0.0.1:8787 {
 		# During rollback, connection attempts may wait for the prior service.
 		lb_try_duration 90s

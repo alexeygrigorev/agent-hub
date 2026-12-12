@@ -66,6 +66,7 @@ jobs:
           bash -n deploy/vm/deploy-release-transaction.sh deploy/vm/install-hub2-node.sh
           bash deploy/vm/test-deploy-guard.sh
           bash deploy/vm/test-slot-switch.sh
+          bash deploy/vm/test-node-exporter.sh
           bash -n deploy/vm/test-hub-only-installer.sh
           bash deploy/vm/test-hub-only-installer.sh
           bash deploy/vm/test-hub-site-ownership.sh

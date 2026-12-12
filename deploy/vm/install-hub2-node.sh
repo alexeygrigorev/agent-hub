@@ -752,6 +752,38 @@ install -m 750 "$VM_DIR/hub2-dns-update.sh" /usr/local/sbin/hub2-dns-update.sh
 install -m 644 "$VM_DIR/agent-hub-dns-update.service" /etc/systemd/system/agent-hub-dns-update.service
 systemctl enable agent-hub-dns-update.service
 
+echo "== host telemetry (node_exporter for VictoriaMetrics, Chunk 6 GAP-13)"
+# Pinned upstream binary, hash-verified on every fresh install; skipped when
+# the installed binary already reports the pinned version. Serves loopback
+# only; the scraper reaches it through the Caddy /node-metrics handle with an
+# IP allowlist (deploy/hub.caddy), never a public unauthenticated port.
+NODE_EXPORTER_VERSION="1.9.1"
+NODE_EXPORTER_SHA256="becb950ee80daa8ae7331d77966d94a611af79ad0d3307380907e0ec08f5b4e8"
+NODE_EXPORTER_BIN="/usr/local/bin/node_exporter"
+node_exporter_version() { "$NODE_EXPORTER_BIN" --version 2>/dev/null | grep -o 'version [0-9.]*' || true; }
+if [[ ! -x "$NODE_EXPORTER_BIN" ]] || [[ "$(node_exporter_version)" != "version $NODE_EXPORTER_VERSION" ]]; then
+  NODE_EXPORTER_TMPDIR="$(mktemp -d /tmp/node-exporter-install.XXXXXX)"
+  NODE_EXPORTER_TGZ="$NODE_EXPORTER_TMPDIR/node_exporter.tar.gz"
+  curl -fsSL --max-time 300 -o "$NODE_EXPORTER_TGZ" \
+    "https://github.com/prometheus/node_exporter/releases/download/v${NODE_EXPORTER_VERSION}/node_exporter-${NODE_EXPORTER_VERSION}.linux-amd64.tar.gz"
+  printf '%s  %s\n' "$NODE_EXPORTER_SHA256" "$NODE_EXPORTER_TGZ" | sha256sum -c -
+  tar -xzf "$NODE_EXPORTER_TGZ" -C "$NODE_EXPORTER_TMPDIR"
+  install -m 755 "$NODE_EXPORTER_TMPDIR/node_exporter-${NODE_EXPORTER_VERSION}.linux-amd64/node_exporter" "$NODE_EXPORTER_BIN"
+  rm -rf -- "$NODE_EXPORTER_TMPDIR"
+  echo "node_exporter $NODE_EXPORTER_VERSION installed at $NODE_EXPORTER_BIN"
+else
+  echo "node_exporter $NODE_EXPORTER_VERSION already installed"
+fi
+id node_exporter >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin node_exporter
+install -m 644 "$DEPLOY_DIR/agent-hub-node-exporter.service" /etc/systemd/system/agent-hub-node-exporter.service
+systemctl enable agent-hub-node-exporter.service
+# (Re)start picks up unit changes; the loopback listener has no clients until Caddy routes.
+if systemctl is-active --quiet agent-hub-node-exporter.service; then
+  systemctl restart agent-hub-node-exporter.service
+else
+  systemctl start agent-hub-node-exporter.service
+fi
+
 if [[ -n "$STAGE_SLOT" ]]; then
   systemctl daemon-reload
   exit 0

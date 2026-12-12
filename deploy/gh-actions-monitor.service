@@ -1,0 +1,17 @@
+[Unit]
+Description=GitHub Actions main/deploy/schedule failure monitor (Chunk 6 GAP-14)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Runs as the operator user owning the gh CLI auth and msmtp outbox.
+# Installer rewrites User/Group/StateDirectory via drop-in-free sed.
+User=@MONITOR_USER@
+Group=@MONITOR_GROUP@
+Environment=GH_ACTIONS_MONITOR_STATE_DIR=%S/gh-actions-monitor
+StateDirectory=gh-actions-monitor
+ExecStart=/usr/local/sbin/gh-actions-monitor/gh_actions_monitor.py
+TimeoutStartSec=600
+NoNewPrivileges=yes
+PrivateTmp=yes
