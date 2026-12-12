@@ -451,7 +451,7 @@ class DirectMainRecheckTests(unittest.TestCase):
             return {'appended': True}
         with patch.object(intake, 'request', side_effect=fake),                 patch.object(hme, 'collect', return_value={'kind': 'merge_gate'}) as pr,                 patch.object(hme, 'collect_direct', return_value={'kind': 'merge_gate', 'merge_path': 'direct_main'}) as direct,                 patch.object(hme, 'discover_landed_commit', return_value=sha) as discover:
             intake.execute(self.parse('merge-check', 'i-1', '--key', 'disc-1'))
-        discover.assert_called_once_with(REPO, [{'seq': 1, 'body': {'note': 'DONE: landed ' + sha + ' with green CI'}}])
+        discover.assert_called_once_with(REPO, [{'seq': 1, 'body': {'note': 'DONE: landed ' + sha + ' with green CI'}}], intake_id='i-1')
         direct.assert_called_once_with(REPO, sha)
         pr.assert_not_called()
 
@@ -504,6 +504,60 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIsNone(hme.discover_landed_commit(REPO, events, self.runner({self.SHA_B})))
         self.assertIsNone(hme.discover_landed_commit(REPO, [], self.runner({self.SHA_A})))
         self.assertIsNone(hme.discover_landed_commit('not a repo', events, self.runner({self.SHA_A})))
+
+    def trailer_runner(self, commits, landed=None):
+        """gh stub: default branch main plus a newest-first commit listing."""
+        def run(argv, **kw):
+            last = argv[-1]
+            if last == f'repos/{REPO}':
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({'default_branch': 'main'}), stderr='')
+            if last == f'repos/{REPO}/branches/main':
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({'commit': {'sha': MAIN}}), stderr='')
+            if last.startswith(f'repos/{REPO}/commits?'):
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([
+                    {'sha': sha, 'commit': {'message': message}} for sha, message in commits]), stderr='')
+            if '/compare/' in last:
+                ok = landed is None or any(last.startswith(f'repos/{REPO}/compare/{sha}') for sha in landed)
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({'status': 'ahead' if ok else 'diverged'}), stderr='')
+            raise AssertionError(last)
+        return run
+
+    def test_trailer_search_finds_the_newest_citing_main_commit(self):
+        iid = '77c4d069-318c-45c5-86bb-4c9605cd4a4a'
+        commits = [
+            ('f' * 40, 'docs: tweak wording'),
+            (self.SHA_A, 'fix: close the loop\n\nHub-Task: ' + iid),
+            (self.SHA_B, 'fix: earlier attempt\n\nCloses hub:' + iid),
+        ]
+        self.assertEqual(hme.trailer_landed_commit(REPO, iid, self.trailer_runner(commits)), self.SHA_A)
+        self.assertEqual(
+            hme.discover_landed_commit(REPO, self.events({'note': 'no SHA here'}), self.trailer_runner(commits), intake_id=iid),
+            self.SHA_A)
+
+    def test_trailer_search_ignores_case_and_bare_uuid(self):
+        iid = '77C4D069-318C-45C5-86BB-4C9605CD4A4A'
+        commits = [(self.SHA_B, 'fix: probe\n\ncloses ' + iid.lower())]
+        self.assertEqual(hme.trailer_landed_commit(REPO, iid, self.trailer_runner(commits)), self.SHA_B)
+
+    def test_trailer_search_needs_github_and_a_valid_intake(self):
+        iid = '77c4d069-318c-45c5-86bb-4c9605cd4a4a'
+        run = self.trailer_runner([(self.SHA_A, 'fix\n\nHub-Task: ' + iid)])
+        self.assertIsNone(hme.trailer_landed_commit('not a repo', iid, run))
+        self.assertIsNone(hme.trailer_landed_commit(REPO, 'not-an-id', run))
+        self.assertIsNone(hme.trailer_landed_commit(REPO, iid, self.trailer_runner([])))
+        self.assertIsNone(hme.trailer_landed_commit(REPO, iid, self.trailer_runner([(self.SHA_A, 'fix: unrelated')])))
+        # Without the intake ID only SHA citations are discovered: a
+        # trailer-only commit stays invisible, as before.
+        events = self.events({'note': 'pushed straight to main, no SHA written'})
+        self.assertIsNone(hme.discover_landed_commit(REPO, events, self.trailer_runner(
+            [(self.SHA_A, 'fix\n\nHub-Task: ' + iid)])))
+
+    def test_cited_sha_discovery_wins_over_trailer_search(self):
+        iid = '77c4d069-318c-45c5-86bb-4c9605cd4a4a'
+        events = self.events({'note': 'DONE: landed ' + self.SHA_B + ' with green CI'})
+        commits = [(self.SHA_A, 'fix\n\nHub-Task: ' + iid)]
+        run = self.trailer_runner(commits, landed={self.SHA_B})
+        self.assertEqual(hme.discover_landed_commit(REPO, events, run, intake_id=iid), self.SHA_B)
 
     def test_long_commit_messages_keep_their_intake_trailer(self):
         trailer = 'Hub-Task: 77c4d069-318c-45c5-86bb-4c9605cd4a4a'

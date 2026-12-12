@@ -605,15 +605,18 @@ def _hub2_events(intake_id, pages=20):
     return events
 
 
-def _hub2_bare_target(repository, events):
+def _hub2_bare_target(repository, events, intake_id=None):
     """What the routine re-check collects without --pr/--sha, or None.
 
     Newest recorded direct-to-main SHA is re-observed first, else the newest
     cited/salvaged PR is collected, else a journal-cited commit is collected
-    once it has landed in the default branch (commit-based discovery). None
-    means nothing collectable was found: callers that must not journal noise
-    (post-finish auto-close) record nothing instead of a "no pull request"
-    observation.
+    once it has landed in the default branch (commit-based discovery), else
+    the newest default-branch commit whose message cites the intake ID
+    (trailer-based discovery: a worker that pushed straight to main with a
+    ``Hub-Task:`` trailer never needs to write the SHA into the journal).
+    None means nothing collectable was found: callers that must not journal
+    noise (post-finish auto-close) record nothing instead of a "no pull
+    request" observation.
     """
     from . import hub2_merge_evidence
     direct = hub2_merge_evidence.recorded_direct_main(events)
@@ -622,7 +625,7 @@ def _hub2_bare_target(repository, events):
     pr = hub2_merge_evidence.find_pr(repository, events)
     if pr:
         return ('pr', repository, pr)
-    landed = hub2_merge_evidence.discover_landed_commit(repository, events)
+    landed = hub2_merge_evidence.discover_landed_commit(repository, events, intake_id=intake_id)
     if landed:
         return ('direct', repository, landed)
     return None
@@ -657,7 +660,7 @@ def _record_finish_merge_evidence(intake_id, session_id):
     if isinstance(provenance, dict) and provenance.get('code_task') is False:
         return None
     repository = intake['project']
-    target = _hub2_bare_target(repository, _hub2_events(safe_id(intake_id)))
+    target = _hub2_bare_target(repository, _hub2_events(safe_id(intake_id)), intake_id=safe_id(intake_id))
     if target is None:
         return None
     if target[0] == 'direct':
@@ -701,8 +704,9 @@ def _hub2_merge_check(args, intake):
     else:
         # Bare re-check (every verifier and `hub sessions finish` run it):
         # re-observe the recorded direct SHA, else the cited/salvaged PR,
-        # else a journal-cited commit once it has landed.
-        target = _hub2_bare_target(repository, _hub2_events(intake_id))
+        # else a journal-cited commit once it has landed, else a landed
+        # commit whose message cites the intake ID (trailer discovery).
+        target = _hub2_bare_target(repository, _hub2_events(intake_id), intake_id=intake_id)
         if target is None:
             evidence = hub2_merge_evidence.collect(repository, None)
         elif target[0] == 'direct':

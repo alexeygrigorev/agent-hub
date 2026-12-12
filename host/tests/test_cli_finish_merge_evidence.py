@@ -53,6 +53,13 @@ class BareTargetTests(unittest.TestCase):
             self.assertIsNone(intake._hub2_bare_target(REPO, [{'seq': 1, 'body': {'note': 'no refs'}}]))
             discover.assert_called_once()
 
+    def test_bare_target_threads_the_intake_id_into_trailer_discovery(self):
+        events = [{'seq': 1, 'body': {'note': 'pushed straight to main, no SHA written'}}]
+        with patch.object(hme, 'find_pr', return_value=None), \
+                patch.object(hme, 'discover_landed_commit', return_value=SHA) as discover:
+            self.assertEqual(intake._hub2_bare_target(REPO, events, intake_id=IID), ('direct', REPO, SHA))
+            discover.assert_called_once_with(REPO, events, intake_id=IID)
+
 
 class RecordFinishMergeEvidenceTests(unittest.TestCase):
     def run_hook(self, shown, events=None, discover=None):

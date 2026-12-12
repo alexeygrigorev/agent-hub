@@ -144,7 +144,9 @@ def recorded_direct_main(events: list) -> Optional[tuple]:
 
 
 FULL_SHA = re.compile(r'\b(?:[0-9a-f]{64}|[0-9a-f]{40})\b', re.I)
+INTAKE_ID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.I)
 MAX_DISCOVERY_CANDIDATES = 20
+TRAILER_SEARCH_PAGE = 30
 
 
 def observed_shas(events: list) -> set:
@@ -203,16 +205,63 @@ def find_landed_commit(repository: str, shas: list, runner: Callable = subproces
     return None
 
 
-def discover_landed_commit(repository: str, events: list, runner: Callable = subprocess.run) -> Optional[str]:
+def discover_landed_commit(repository: str, events: list, runner: Callable = subprocess.run,
+                            intake_id: Optional[str] = None) -> Optional[str]:
     """A journal-cited commit the worker never evidenced, now landed in the
     repository's default branch. Bare ``merge-check`` discovery: the routine
     re-check (which every verifier runs) collects the cited commit once it is
-    in main, so Hub's auto-close fires without an explicit ``--sha``."""
+    in main, so Hub's auto-close fires without an explicit ``--sha``.
+
+    When no cited SHA has landed (a worker that pushed straight to main with a
+    ``Hub-Task: <intake-id>`` trailer but never wrote the SHA into the
+    journal), the intake ID itself is the citation: the newest default-branch
+    commit whose message cites it is returned instead. ``intake_id`` must be
+    the intake under re-check; without it only SHA citations are discovered.
+    """
     if not isinstance(repository, str) or not REPO.fullmatch(repository):
         return None
     already = observed_shas(events or [])
     candidates = [sha for sha in cited_commits(events or []) if sha not in already]
-    return find_landed_commit(repository, candidates, runner)
+    landed = find_landed_commit(repository, candidates, runner)
+    if landed:
+        return landed
+    if isinstance(intake_id, str) and INTAKE_ID.fullmatch(intake_id.strip()):
+        return trailer_landed_commit(repository, intake_id.strip(), runner)
+    return None
+
+
+def trailer_landed_commit(repository: str, intake_id: str, runner: Callable = subprocess.run,
+                           per_page: int = TRAILER_SEARCH_PAGE) -> Optional[str]:
+    """Newest default-branch commit whose message cites this intake ID.
+
+    Trailer-based discovery for direct-to-main work: the commit carries
+    ``Hub-Task: <intake-id>``, ``Closes hub:<intake-id>`` or the bare UUID in
+    its message, so the intake links itself without any journal SHA. Caller
+    collects full evidence for the returned SHA (ancestry in the default
+    branch and green exact-SHA checks still gate); a commit that never landed
+    or never turns green never closes anything.
+    """
+    if (not isinstance(repository, str) or not REPO.fullmatch(repository)
+            or not isinstance(intake_id, str) or not INTAKE_ID.fullmatch(intake_id.strip())):
+        return None
+    try:
+        page = max(1, min(100, int(per_page)))
+    except (TypeError, ValueError):
+        return None
+    default, _ = default_branch(repository, runner)
+    commits = _gh(runner, ['api', f'repos/{repository}/commits?sha={default}&per_page={page}'])
+    if not isinstance(commits, list):
+        return None
+    needle = intake_id.strip().lower()
+    for item in commits:
+        if not isinstance(item, dict):
+            continue
+        sha = str(item.get('sha') or '').lower()
+        message = item.get('commit') if isinstance(item.get('commit'), dict) else None
+        message = message.get('message') if isinstance(message, dict) else None
+        if SHA.fullmatch(sha) and isinstance(message, str) and needle in message.lower():
+            return sha
+    return None
 
 
 def find_pr(repository: str, events: list, runner: Callable = subprocess.run) -> Optional[str]:
