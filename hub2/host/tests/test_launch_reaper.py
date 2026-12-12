@@ -315,6 +315,20 @@ class LaunchReaperTests(unittest.TestCase):
         self.assertEqual(self.state(), 'expired_unconfirmed')
         self.assertIsNone(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
 
+    def test_expiry_rolls_back_if_census_ages_before_journal_write(self):
+        self.row('aborting', deadline=100, dispatch=1)
+        self.reserve()
+        fresh = iter([True, False])
+        self.bridge.launcher = SimpleNamespace(inventory=lambda: SimpleNamespace(
+            fresh=lambda: next(fresh, False),
+            absence_evidence=lambda *args, **kwargs: {'started_at_ms': 101},
+        ))
+        reap_expired_launches(self.bridge, 2000)
+        self.wait_census()
+        self.assertEqual(self.state(), 'aborting')
+        self.assertEqual(self.reservations(), {'operation'})
+        self.assertIsNone(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
+
     def test_legacy_reported_replay_writes_no_reservation_rows(self):
         payload={'operation_id':'operation','epoch':1,'native_outcome':'unconfirmed','evidence':{'frozen':True}}
         self.row('launch_failed_unconfirmed',deadline=2000,payload=payload)

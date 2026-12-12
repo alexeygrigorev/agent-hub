@@ -183,6 +183,11 @@ def _sweep(bridge, now, inventory):
                      row['digest'], row['workspace'], row['tag'], row['native_id'], row['runtime_deadline']),
                 )
                 if changed.rowcount:
+                    # The UPDATE can wait for another journal writer. Recheck
+                    # freshness with the write lock held, before releasing RAM.
+                    if needs_census and not inventory.fresh():
+                        db.rollback()
+                        continue
                     if state in {'stopped_before_dispatch', 'expired_unconfirmed'}:
                         resource_admission.release_reservation(db, row['operation_id'], row['session_id'], row['epoch'])
                     # The expiry was already reported for historical rows.
