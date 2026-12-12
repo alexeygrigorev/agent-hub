@@ -379,6 +379,32 @@ class WorkerCapsTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=repr(memory)):
                 resource_admission.validate_resolved_caps({'memory_mb': memory, 'pids': 256})
 
+    def test_documented_rollback_empty_engine_map_imports_and_restores_default(self):
+        # Intake f07c1f6c rollback: removing the only ENGINE_MEMORY_MB entry
+        # must still import and give every engine the 1500 MiB default.
+        import importlib.util
+        source_path = Path(resource_admission.__file__)
+        source = source_path.read_text()
+        entry = "ENGINE_MEMORY_MB = {'zcodex': 4096}\n"
+        self.assertEqual(source.count(entry), 1)
+        spec = importlib.util.spec_from_file_location(
+            'agent_hub_host._rollback_resource_admission', source_path)
+        rolled = importlib.util.module_from_spec(spec)
+        rolled.__package__ = 'agent_hub_host'
+        exec(compile(source.replace(entry, 'ENGINE_MEMORY_MB = {}\n'), str(source_path), 'exec'),
+             rolled.__dict__)
+        self.assertEqual(rolled.ENGINE_MEMORY_MB, {})
+        self.assertEqual(rolled.MAX_ENGINE_MEMORY_MB, 1500)
+        self.assertEqual(rolled.MAX_ALLOWANCE_BYTES, rolled.DEFAULT_ALLOWANCE_BYTES)
+        for engine in (None, 'zcodex', 'codex', 'claude', 'opencode', 'agy', 'zai'):
+            self.assertEqual(rolled.validate_worker_caps(None, None, engine),
+                             {'memory_mb': 1500, 'pids': 256}, msg=engine)
+        self.assertEqual(rolled.validate_resolved_caps({'memory_mb': 1500, 'pids': 256}),
+                         {'memory_mb': 1500, 'pids': 256})
+        for memory in (1501, 4096):
+            with self.assertRaises(ValueError, msg=memory):
+                rolled.validate_resolved_caps({'memory_mb': memory, 'pids': 256})
+
 
 class ConcurrentAdmissionTests(unittest.TestCase):
     """Two real SQLite connections on ONE journal file; admission must

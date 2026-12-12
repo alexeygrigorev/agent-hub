@@ -48,8 +48,10 @@ MAX_MEMORY_MB = 1500
 # before any tool runs; under 1500 MiB the kernel memcg OOM killer picked the
 # zcodex leader itself mid-turn (exit -9) as soon as tests or a headless
 # browser started. The admission reservation charges the same larger value.
+# Rollback: delete the 'zcodex' entry (leaving `{}`); every engine then gets
+# the 1500 MiB launcher default and the allowance ceiling drops back to it.
 ENGINE_MEMORY_MB = {'zcodex': 4096}
-MAX_ENGINE_MEMORY_MB = max(MAX_MEMORY_MB, *ENGINE_MEMORY_MB.values())
+MAX_ENGINE_MEMORY_MB = max([MAX_MEMORY_MB, *ENGINE_MEMORY_MB.values()])
 MAX_ALLOWANCE_BYTES = MAX_ENGINE_MEMORY_MB * 1024 * 1024
 DEFAULT_PIDS = 256
 MAX_PIDS = 256
