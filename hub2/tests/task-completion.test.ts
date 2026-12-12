@@ -980,8 +980,8 @@ test('aplexer_retirement timeout (exit 124) never marks intake or dispatch compl
     assert(events(f,id).some(e=>e.kind==='task_continuation_started'&&e.body.previous_session_id===binding.session_id&&e.body.reason==='native_deadline_exceeded'));
 
     // G-REOPEN: DONE intakes are never reopened. A historical archived intake
-    // stays archived (no reopen event, no recovery); only failed and
-    // completed-awaiting-review recover.
+    // stays archived (no reopen event, no recovery); only
+    // completed-awaiting-review is eligible for the startup scan.
     const retiredTimeout=await createIntake(f,'d3e6c4b0-timeout');await start(f,retiredTimeout,'first');const b1=await run(f,retiredTimeout);
     const retiredZero=await createIntake(f,'d3e6c4b0-zero');await start(f,retiredZero,'first');const b2=await run(f,retiredZero);
     const now=Date.now();
@@ -1012,6 +1012,38 @@ test('aplexer_retirement timeout (exit 124) never marks intake or dispatch compl
     assert(events(f,retiredZero).some(e=>e.kind==='task_continuation_started'&&e.body.previous_session_id===b2.session_id));
     assert.notEqual(intakeRow(f,retiredZero).session_id,b2.session_id);
   }finally{m.close();f.close();}
+});
+
+test('retirement recovery on ProjectDO startup leaves failed, archived and accepted intakes alone',async()=>{
+  const f=fixture();
+  try{
+    const retired=[
+      {status:'failed',exit_code:124,auto_retry:{state:'retry_exhausted'}},
+      {status:'failed',exit_code:1,auto_retry:{state:'retry_exhausted'}},
+      {status:'archived',exit_code:124},
+      {status:'accepted',exit_code:0},
+    ];
+    const records=[];
+    for(const {status,...exit} of retired){
+      const id=await createIntake(f,`retired-${status}-${exit.exit_code}`);
+      assert.equal((await start(f,id,'first')).status,201);
+      const binding=await run(f,id);
+      const evidence=JSON.stringify({source:'aplexer_retirement',native_exit_confirmed:true,...exit});
+      f.db().run("UPDATE dispatch_sagas SET state='complete',routing_json=json_remove(routing_json,'$.completion_contract') WHERE intake_id=?",id);
+      f.db().run('UPDATE intakes SET status=?,final_evidence_json=? WHERE id=?',status,evidence,id);
+      records.push({id,status,evidence,sessionId:binding.session_id});
+    }
+    f.reopen();
+    await f.project.alarm();
+    for(const {id,status,evidence,sessionId} of records){
+      const row=intakeRow(f,id);
+      assert.equal(row.status,status);
+      assert.equal(row.session_id,sessionId);
+      assert.equal(row.final_evidence_json,evidence);
+      assert.equal(sagas(f,id).length,1);
+      assert(!events(f,id).some(e=>e.kind==='intake_reopened_unfinished'||e.kind==='developer_alert_raised'));
+    }
+  }finally{f.close();}
 });
 
 const note=(f:F,id:string,key:string,text:string,actor:object=admin)=>f.call('/api/intakes/'+id+'/events','POST',{key,note:text},actor);

@@ -2922,14 +2922,12 @@ export class ProjectDO {
       if(!await this.registerIntakeRoute(row))break;
     }
   }
-  /** Reopen intakes whose native session died without a completion claim.
-   * Terminal states are never reopened: `archived` and `accepted` are DONE
-   * (G-REOPEN). Only `failed` and `completed-awaiting-review` recover here. */
+  /** Reopen intakes awaiting review whose native session died without a completion claim. */
   private reopenRetiredUnverifiedIntakes(now=Date.now()):void{
     const cutoff=now-14*86_400_000;
     const rows=this.db.all<IntakeRow>(
       `SELECT * FROM intakes WHERE updated_at>=? AND schedule_id IS NULL AND session_id IS NOT NULL
-       AND status IN ('failed','completed-awaiting-review')
+       AND status='completed-awaiting-review'
        AND json_extract(final_evidence_json,'$.source')='aplexer_retirement'
        AND json_extract(final_evidence_json,'$.reopened_unfinished') IS NULL
        AND (json_extract(final_evidence_json,'$.completion') IS NULL
@@ -2939,16 +2937,10 @@ export class ProjectDO {
     this.transaction(()=>{
       for(const intake of rows){
         if(!intake.session_id)continue;
-        // Belt and braces: a DONE intake is never reopened, whatever the scan saw.
-        if(intake.status==='archived'||intake.status==='accepted')continue;
         const saga=this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE session_id=? AND intake_id=?',intake.session_id,intake.id);
         const launch=saga?this.parse(saga.launch_spec_json) as JsonRecord|null:null;
         if(!saga||launch?.engine==='shell'||launch?.start_canary===true)continue;
         if(this.findCompletionClaim(intake,saga))continue;
-        const explicitClose=this.db.one<{body_json:string}>(
-          "SELECT body_json FROM intake_events WHERE task_id=? AND kind='intake_updated' ORDER BY seq DESC LIMIT 1",intake.id);
-        const closeNote=explicitClose?String((this.parse(explicitClose.body_json) as JsonRecord|null)?.note??''):'';
-        if(intake.status==='archived'&&/(?:^|\b)(?:superseded by|cancelled|canceled|closed_unverified|start refused)\b/i.test(closeNote))continue;
         const evidence=(this.parse(intake.final_evidence_json) as JsonRecord|null)??{};
         const deadlineExceeded=(evidence.native_deadline as JsonRecord|undefined)?.exceeded===true;
         const exitCode=typeof evidence.exit_code==='number'?evidence.exit_code:null;
