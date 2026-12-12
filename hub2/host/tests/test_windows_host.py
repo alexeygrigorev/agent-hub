@@ -406,7 +406,10 @@ class PrivateFileTests(unittest.TestCase):
         def security(path):
             output = subprocess.check_output(
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                 "$acl = Get-Acl -LiteralPath $env:HUB_TEST_ACL_TARGET; "
+                 "$ErrorActionPreference = 'Stop'; "
+                 "$path = $env:HUB_TEST_ACL_TARGET; "
+                 "$acl = if ([IO.Directory]::Exists($path)) { [IO.Directory]::GetAccessControl($path) } "
+                 "else { [IO.File]::GetAccessControl($path) }; "
                  "$acl.GetSecurityDescriptorSddlForm('Access'); "
                  "$acl.GetAccessRules($true, $true, "
                  "[System.Security.Principal.SecurityIdentifier]) | "
