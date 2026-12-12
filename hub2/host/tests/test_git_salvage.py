@@ -151,6 +151,31 @@ class GitSalvageTests(unittest.TestCase):
         self.assertNotIn('private-token', json.dumps(result))
 
 
+    def test_salvage_push_never_runs_the_repo_pre_push_gate(self):
+        # Intake 6fef31d5: a >35 s pre-push gate inside reconcile() hit the
+        # 30 s budget on Windows and the kill took the host down.
+        hook = self.repo / '.git' / 'hooks' / 'pre-push'
+        marker = self.root / 'gate-ran'
+        hook.write_text(f'#!/bin/sh\ntouch "{marker}"\nsleep 60\nexit 1\n')
+        hook.chmod(0o755)
+        started = time.monotonic()
+        result = salvage_branch(self.repo, timeout=20)
+        self.assertEqual(result['status'], 'pushed')
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertFalse(marker.exists())
+        self.assertIn('refs/heads/task/work', self.remote_refs())
+
+    def test_console_interrupt_while_git_runs_is_a_receipt_not_a_crash(self):
+        from agent_hub_host.isolated_process import ChildInterrupted
+        run = subprocess.run
+        def interrupted(args, **kwargs):
+            if 'push' in args:
+                raise ChildInterrupted('interrupted: git')
+            return run(args, **kwargs)
+        with patch('agent_hub_host.git_salvage.subprocess.run', side_effect=interrupted):
+            result = salvage_branch(self.repo)
+        self.assertEqual((result['status'], result['reason']), ('failed', 'git_unavailable_or_timeout'))
+
 class SalvageExitTests(unittest.TestCase):
     def test_every_verified_exit_journals_salvage_before_finish_and_only_once(self):
         for ending in ('normal', 'deadline', 'stop'):

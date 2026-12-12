@@ -5,6 +5,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from . import isolated_process
+
 
 def project_slug(url):
     """Lower-cased `owner/name` of a Git remote URL (https, ssh or scp form), else None."""
@@ -43,7 +45,9 @@ def salvage_branch(workspace, timeout=30, holds_fn=None):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired('git', timeout)
-        return subprocess.run(['git', '-C', str(workspace), *args], env=env,
+        # Own process group + hidden console on Windows, whole tree killed on
+        # timeout: a slow child can no longer ^C the host (intake 6fef31d5).
+        return isolated_process.run(['git', '-C', str(workspace), *args], env=env,
                               stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, encoding='utf-8', errors='replace', timeout=remaining)
 
@@ -108,7 +112,10 @@ def salvage_branch(workspace, timeout=30, holds_fn=None):
             return {**evidence, 'status': 'already_present'}
         # Use the single verified push URL, not a possibly multi-destination
         # remote, and an explicit SHA/refspec unaffected by push.default/mirror.
-        pushed = git('push', '--porcelain', '--no-force', '--no-follow-tags',
+        # --no-verify: salvage only preserves an already-committed non-default
+        # branch tip; the repo's pre-push gate (minutes of tests) must not run
+        # inside reconcile() under a 30 s budget (intake 6fef31d5).
+        pushed = git('push', '--porcelain', '--no-verify', '--no-force', '--no-follow-tags',
                      '--recurse-submodules=no', '--', destination, sha + ':refs/heads/' + branch)
         return {**evidence, 'status': 'pushed' if pushed.returncode == 0 else 'failed',
                 **({'reason': 'push_rejected'} if pushed.returncode else {})}

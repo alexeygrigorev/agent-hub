@@ -173,6 +173,9 @@ function Stop-Hub2Host {
       $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.IndexOf($Venv, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
       $_.CommandLine -match '(^|\s)self-update(\s|$)' }).Count -gt 0) { Start-Sleep -Milliseconds 500 }
   $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  # The task's 1-minute watchdog trigger must not restart serve from a
+  # half-replaced venv; registration below re-enables it (intake 6fef31d5).
+  if ($task) { Disable-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null }
   if ($task -and $task.State -eq 'Running') {
     Write-Step "stopping scheduled task $TaskName"
     Stop-ScheduledTask -TaskName $TaskName
@@ -527,6 +530,7 @@ try {
   Write-Step "install failed after serve was stopped: $($_.Exception.Message)"
   if ($serveWasRunning -and (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
     Write-Step "restarting $TaskName"
+    Enable-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
     Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
   }
   throw
@@ -566,6 +570,12 @@ $q = { param($s) "'" + ($s -replace "'", "''") + "'" }
   '$aplexer = ' + (& $q $script:Aplexer)
   '$log = ' + (& $q $ServeLog)
   '$err = ' + (& $q $ServeErr)
+  '# Intake 6fef31d5: a console ^C from a killed git hook ended serve and this loop.'
+  '# Ignore CTRL+C in this process; serve and its children inherit the attribute.'
+  'try {'
+  '  Add-Type -Namespace Hub2 -Name ConsoleCtrl -MemberDefinition ''[DllImport("kernel32.dll")] public static extern bool SetConsoleCtrlHandler(System.IntPtr handler, bool add);'''
+  '  [void][Hub2.ConsoleCtrl]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)'
+  '} catch { Add-Content -LiteralPath $log -Value ((Get-Date).ToString(''o'') + '' WARNING runner: console ^C shield unavailable'') }'
   'while ($true) {'
   '  Add-Content -LiteralPath $log -Value ((Get-Date).ToString(''o'') + '' runner: starting hub host serve'')'
   '  & cmd.exe /d /c ("`"" + $hostPython + "`" -I -m agent_hub_host.cli serve --aplexer `"" + $aplexer + "`" --log-file `"" + $log + "`" >> `"" + $err + "`" 2>&1")'
@@ -582,7 +592,12 @@ $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -Ru
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
   -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $Runner + '"')
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) `
+# Intake 6fef31d5: RestartCount only covers a failed start; a runner that exits
+# (result 0) left the task Ready for hours. A 1-minute repeating trigger with
+# MultipleInstances IgnoreNew is a no-op while the runner lives and restarts it
+# within a minute after it dies for any reason.
+$watchdog = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @((New-ScheduledTaskTrigger -AtLogOn -User $user), $watchdog) `
   -Settings $settings -Principal $principal -Description 'Hub2 host daemon (hub host serve); log: serve.log' -Force | Out-Null
 $updateAction = New-ScheduledTaskAction -Execute $VenvPython -Argument '-I -m agent_hub_host.cli self-update'
 $updateSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew

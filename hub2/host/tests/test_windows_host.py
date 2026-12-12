@@ -244,6 +244,17 @@ class InstallerScriptTests(unittest.TestCase):
         # A failure after serve was stopped restarts it.
         self.assertIn('Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue', text)
 
+    def test_host_task_restarts_a_dead_runner_within_a_minute(self):
+        # Intake 6fef31d5: the runner exited 0 and AgentHub2Host stayed Ready.
+        text = self.SCRIPT.read_text(encoding='utf-8')
+        self.assertIn('-RepetitionInterval (New-TimeSpan -Minutes 1)', text)
+        self.assertIn('-Trigger @((New-ScheduledTaskTrigger -AtLogOn -User $user), $watchdog)', text)
+        self.assertIn('-MultipleInstances IgnoreNew', text)
+        self.assertIn('SetConsoleCtrlHandler([IntPtr]::Zero, $true)', text)
+        # Disabled while the venv is replaced, re-enabled on failure.
+        self.assertLess(text.index('Disable-ScheduledTask -TaskName $TaskName'), text.index('Stop-ScheduledTask -TaskName $TaskName'))
+        self.assertIn('Enable-ScheduledTask -TaskName $TaskName', text)
+
     def test_survivor_controller_session_is_escalated_and_fatal(self):
         text = self.SCRIPT.read_text(encoding='utf-8')
         self.assertIn("'taskkill.exe'", text)

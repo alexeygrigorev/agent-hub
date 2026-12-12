@@ -41,4 +41,18 @@ jobs:
           PYTHONPATH: hub2/host;hub2/host/tests
         run: |
           python -m pip install pytest "websockets==16.0"
-          python -m pytest -q -p no:cacheprovider hub2/host/tests/test_windows_host.py
+          python -m pytest -q -p no:cacheprovider hub2/host/tests/test_windows_host.py hub2/host/tests/test_isolated_process.py
+      - name: Host task watchdog trigger registers (Windows PowerShell)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $watchdog = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
+          $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew
+          $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c exit 0'
+          Register-ScheduledTask -TaskName 'Hub2WatchdogProbe' -Action $action -Trigger @($watchdog) -Settings $settings -Force | Out-Null
+          $interval = (Get-ScheduledTask -TaskName 'Hub2WatchdogProbe').Triggers[0].Repetition.Interval
+          Unregister-ScheduledTask -TaskName 'Hub2WatchdogProbe' -Confirm:$false
+          if ($interval -ne 'PT1M') { throw "watchdog interval $interval" }
+          Write-Host "watchdog trigger interval=$interval"
+

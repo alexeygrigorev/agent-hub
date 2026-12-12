@@ -14,6 +14,7 @@ import sys
 import threading
 import uuid
 from pathlib import Path
+from . import isolated_process
 
 from .repository_identity import (canonical_repo_basename, normalize_git_origin, qualified_workspace,
                                   read_git_origin)
@@ -63,7 +64,7 @@ def _remove_tree(path):
         pass
 
 
-def clone_repository(roots, token, url, runner=subprocess.run, timeout=CLONE_TIMEOUT_SECONDS):
+def clone_repository(roots, token, url, runner=isolated_process.run, timeout=CLONE_TIMEOUT_SECONDS):
     """Clone `url` as <first root>/<repo basename>; return that checkout path.
 
     Concurrent launches of the same token are serialized. An existing target
@@ -95,7 +96,7 @@ def clone_repository(roots, token, url, runner=subprocess.run, timeout=CLONE_TIM
                                 env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
             except subprocess.TimeoutExpired:
                 raise ValueError('repository_clone_failed reason=timeout') from None
-            except OSError:
+            except (OSError, isolated_process.ChildInterrupted):
                 raise ValueError('repository_clone_failed reason=git_unavailable') from None
             if result.returncode != 0:
                 raise ValueError(f'repository_clone_failed exit_code={int(result.returncode)}')

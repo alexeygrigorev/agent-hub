@@ -28,7 +28,9 @@ def _run(runner: Callable, argv: list[str], cwd: str, timeout: int = 30):
         extra = {}
         if runner is subprocess.run:
             from .git_noninteractive import noninteractive_env
+            from . import isolated_process
             extra.update(env=noninteractive_env(), stdin=subprocess.DEVNULL)
+            runner = isolated_process.run  # never ^C the host on Windows (intake 6fef31d5)
         return runner(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout,
                       check=False, **extra)
     except (OSError, subprocess.SubprocessError):

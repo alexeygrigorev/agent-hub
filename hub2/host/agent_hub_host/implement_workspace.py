@@ -10,6 +10,7 @@ import stat
 import subprocess
 import threading
 from pathlib import Path
+from . import isolated_process
 
 try:
     import fcntl
@@ -85,12 +86,12 @@ def _run_git(root, args, allowed=(0,)):
         'rev-parse', 'fetch', 'worktree', 'for-each-ref', 'symbolic-ref', 'ls-remote'
     } else 'other'
     try:
-        result = subprocess.run(['git', '-C', str(root), *_GIT_LONGPATHS_ARGS, *args], capture_output=True,
+        result = isolated_process.run(['git', '-C', str(root), *_GIT_LONGPATHS_ARGS, *args], capture_output=True,
                                 text=True, timeout=120, check=False,
                                 env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
     except subprocess.TimeoutExpired:
         raise ValueError(f'implement_worktree_git_failed operation={operation} reason=timeout') from None
-    except OSError:
+    except (OSError, isolated_process.ChildInterrupted):
         raise ValueError(f'implement_worktree_git_failed operation={operation} reason=unavailable') from None
     if result.returncode not in allowed:
         classified = _sanitized_git_reason(result.stderr)
@@ -112,13 +113,13 @@ def _is_plain_directory(root):
     loud typed refusal. The probe forces the C locale so Git's message is stable.
     """
     try:
-        result = subprocess.run(['git', '-C', str(root), *_GIT_LONGPATHS_ARGS, 'rev-parse', '--is-inside-work-tree'],
+        result = isolated_process.run(['git', '-C', str(root), *_GIT_LONGPATHS_ARGS, 'rev-parse', '--is-inside-work-tree'],
                                 capture_output=True, text=True, timeout=120, check=False,
                                 env={**os.environ, 'GIT_TERMINAL_PROMPT': '0', 'LC_ALL': 'C',
                                      'LANG': 'C', 'LANGUAGE': 'C'})
     except subprocess.TimeoutExpired:
         raise ValueError('implement_worktree_git_failed operation=rev-parse reason=timeout') from None
-    except OSError:
+    except (OSError, isolated_process.ChildInterrupted):
         raise ValueError('implement_worktree_git_failed operation=rev-parse reason=unavailable') from None
     if result.returncode == 0:
         if result.stdout.strip() != 'true':
