@@ -452,6 +452,7 @@ class ActualLaunchDeadlineTests(unittest.TestCase):
         namespace = dict(__name__='agent_hub_host.native_launch',__package__='agent_hub_host',
                          Path=Path,time=clock,os=os,sys=sys,json=json,subprocess=subprocess,
                          PROVIDER_CAPABILITIES={'zai':{}},FIRST_ACTION_PROVIDERS=set(),
+                         PROVIDER_BINARIES={'zai':'zcodex'},
                          aplexer_prompt=lambda text:text,private_file=lambda path:None,
                          resolve_windows_program=lambda program:program,
                          # GitHub placement gate (intake f18603d5): launch()
