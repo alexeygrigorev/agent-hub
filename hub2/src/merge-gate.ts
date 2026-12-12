@@ -59,7 +59,7 @@ export function mergeEvidenceShapeError(value: unknown): string | undefined {
   if (JSON.stringify(e).length > 12_000) return 'merge evidence is too large';
   if (typeof e.repository !== 'string' || e.repository.length > 200) return 'repository must be bounded text';
   if (e.pr_url !== undefined && (typeof e.pr_url !== 'string' || e.pr_url.length > 500)) return 'pr_url must be bounded text';
-  for (const field of ['base_ref','default_branch','merged_at','head_sha','checks_head_sha','checks_state','merge_commit_sha','main_head_sha','default_head_sha','observation_error'] as const)
+  for (const field of ['base_ref','default_branch','merged_at','head_sha','checks_head_sha','checks_state','merge_commit_sha','main_head_sha','default_head_sha','observation_error','commit_message'] as const)
     if (e[field] !== undefined && e[field] !== null && (typeof e[field] !== 'string' || e[field].length > 1000)) return `${field} must be bounded text`;
   for (const field of ['checks_total','checks_successful','checks_pending','checks_failed','checks_superseded'] as const)
     if (e[field] !== undefined && (!Number.isSafeInteger(e[field]) || Number(e[field]) < 0)) return `${field} must be a non-negative integer`;
@@ -77,21 +77,66 @@ export function codeTask(source: unknown): boolean {
 
 /** True when the brief says the work is report-only: no code, no PR. Used only
  * when the requester did not state code_task; an explicit value always wins.
- * Any sign of code delivery (PR, merge, deploy, implement, fix) keeps the gate. */
+ * Any sign of code delivery (PR, merge, deploy, implement, fix) keeps the gate.
+ * Canary, diagnostic, throwaway and audit probes are report-only by nature:
+ * they must never get stuck at the merge gate as code tasks. */
 export function readOnlyBrief(title: string, text: string, criteria: string[]): boolean {
   const all = [title, text, ...criteria].join('\n').toLowerCase();
   const delivery = all
     .replace(/\b(?:no|without) (?:any )?(?:code|prs?|pull requests?|merges?|deploy(?:ments?)?|implementation|commits?)\b(?: changes?)?/g, ' ')
     .replace(/\b(?:do(?:es)? not|don'?t|didn'?t|never|not|avoid|without)\s+(?:open(?:ing)?\s+(?:a\s+|any\s+)?)?(?:implement(?:ing)?|refactor(?:ing)?|fix(?:ing)?|merge|merging|deploy(?:ing)?|commit(?:ting)?|prs?|pull requests?)\b/g, ' ');
   if (/\b(pull requests?|prs?|merge[ds]?|deploy(?:ed|ment)?|implement|refactor|bug ?fix|commits?)\b/.test(delivery)) return false;
-  return /\b(read[- ]only|research[- ]only|report[- ]only|draft[- ]only|status report|no code|without (?:changing|touching) (?:any )?code|no pr|do(?:es)? not implement|don'?t implement|not implementing)\b/.test(all);
+  return /\b(read[- ]only|research[- ]only|report[- ]only|draft[- ]only|status report|no code|without (?:changing|touching) (?:any )?code|no pr|do(?:es)? not implement|don'?t implement|not implementing|canary|diagnostics?|throwaway|triage|health[- ]check|smoke[- ]test|\baudit\b)\b/.test(all);
 }
 
 
 const DIRECT_MAIN = /\b(?:direct(?:ly)?[- ](?:to[- ])?(?:push(?:es|ed|ing)?[- ](?:to[- ])?)?(?:the )?(?:main|master)|(?:push(?:es|ed|ing)?|commit(?:s|ted|ting)?)[^.\n]{0,40}\b(?:straight|directly)[- ](?:to[- ])?(?:main|master)|straight[- ]to[- ](?:main|master)|push(?:es|ed|ing)? (?:directly )?(?:to|onto) (?:the )?(?:main|master)|direct (?:push|commit)s? (?:to|onto) (?:the )?(?:main|master))/i;
 
+/** Explicit pull-request order: the requester's own brief (title, text,
+ * acceptance criteria; never worker-written records) says the work must go
+ * through a PR. Anything else defaults to direct-to-main (fast-forward push,
+ * no PR). A prohibition of direct pushes also counts as a PR order. */
+const PR_ORDERED = /\b(?:merge|land|submit|open|create|put\s*up|send)[^.\n]{0,50}\b(?:through|via|as|with|in)\b[^.\n]{0,20}\b(?:a |the )?(?:pull requests?|\bprs?\b)|\bmerge\s+by\s+(?:a\s+|the\s+)?(?:pull requests?|prs?)\b|\b(?:pull requests?|\bprs?\b)[^.\n]{0,20}\b(?:flow|process|route|required|reviews?)\b|\bgh\s+pr\s+(?:merge|create|open)\b|\bmerge\s+through\s+a\s+pr\b/i;
+const DIRECT_FORBIDDEN = /\b(?:do not|don't|never|no)\b[^.\n]{0,30}\bpush\b[^.\n]{0,30}\b(?:directly\s+)?to\b[^.\n]{0,20}\bmain\b|\bdirect pushes to main are forbidden\b/i;
+
+/** True when the requester's own brief explicitly orders the work through a
+ * pull request (or forbids direct pushes to main). Silent briefs do NOT order
+ * a PR: direct-to-main is the default. */
+export function prOnlyOrdered(title: string, text: string, criteria: string[]): boolean {
+  const all = [title, text, ...criteria].join('\n');
+  return PR_ORDERED.test(all) || DIRECT_FORBIDDEN.test(all);
+}
+
+/** Default direct-to-main permission: allowed unless the intake explicitly
+ * requests a PR. An explicit direct-push order always wins (checked first by
+ * callers via `directMainAllowed(...) || !prOnlyOrdered(...)`). */
+export function directMainDefaultAllowed(title: string, text: string, criteria: string[]): boolean {
+  return !prOnlyOrdered(title, text, criteria);
+}
+
+/** Every Hub intake ID mentioned in free text: bare UUIDs plus the commit
+ * trailers workers are required to use (`Hub-Task: <intake-id>`,
+ * `Closes hub:<intake-id>`), case-insensitive, deduplicated lowercase. */
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+export function intakeIdsFromText(text: string): string[] {
+  const found: string[] = [];
+  for (const m of String(text ?? '').matchAll(UUID_RE)) {
+    const id = m[0].toLowerCase();
+    if (!found.includes(id)) found.push(id);
+  }
+  return found;
+}
+
+/** True when a commit message cites this intake: a bare intake UUID or a
+ * `Hub-Task:` / `Closes hub:` trailer naming it (commit-based reconciliation). */
+export function commitCitesIntake(commitMessage: unknown, intakeId: string): boolean {
+  if (typeof commitMessage !== 'string' || !commitMessage) return false;
+  return intakeIdsFromText(commitMessage).includes(String(intakeId).toLowerCase());
+}
+
 /** True when the requester's own brief (title, text, acceptance criteria; never
- * worker-written records) explicitly orders direct pushes to main. */
+ * worker-written records) explicitly orders direct pushes to main. Silent
+ * briefs do not order anything: see `directMainDefaultAllowed`. */
 export function directMainAllowed(title: string, text: string, criteria: string[]): boolean {
   const all = [title, text, ...criteria].join('\n');
   const re = new RegExp(DIRECT_MAIN.source, 'gi');
@@ -119,7 +164,7 @@ export const isDirectMain = (e: Record<string, unknown>): boolean => e.merge_pat
 function directMainProblems(e: Record<string, unknown>, allowed: boolean): string[] {
   const problems: string[] = [];
   const def = evidenceDefaultBranch(e);
-  if (!allowed) problems.push('direct-to-main evidence is not allowed: the intake does not explicitly order direct pushes to main; merge through a PR');
+  if (!allowed) problems.push('direct-to-main evidence is not allowed: the intake explicitly orders work through a pull request; merge through a PR');
   if (def ? e.base_ref !== def : (e.base_ref !== 'main' && e.base_ref !== 'master'))
     problems.push(def ? `the direct commit base is not ${def}` : 'the direct commit base is not main or master');
   for (const name of ['head_sha', 'checks_head_sha', 'merge_commit_sha', 'main_head_sha'] as const)
@@ -244,5 +289,5 @@ export function mergeGateAll(required: boolean, newestFirst: unknown[], expected
 }
 
 export function mergeGaps(result: MergeGateResult): string[] {
-  return result.problems.map(problem => `Merge gate: ${problem}. Run hub intake merge-check after updating the PR and CI.`);
+  return result.problems.map(problem => `Merge gate: ${problem}. Run hub intake merge-check after pushing and green CI.`);
 }

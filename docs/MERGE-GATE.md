@@ -168,18 +168,39 @@ the intake `accepted` without a manual review step. A verifier that exits
 without a usable verdict is retried once and then escalated with the exact
 cause (malformed verdict, wrong record kind, or its last note).
 
-### Direct-to-main (no PR)
+### Direct-to-main (no PR): the default
+
+Direct-to-main is the default: push straight to origin/main with a
+fast-forward push (no PR) unless the intake explicitly requests a PR. Every
+commit must carry a `Hub-Task: <intake-id>` trailer (bare intake UUIDs and
+`Closes hub:<intake-id>` are also recognized), so commit-based reconciliation
+can tie the landed commit to its intake.
 
 `hub intake merge-check <id> --sha <full sha> [--dry-run]` with no `--pr` records
 `merge_path:"direct_main"` evidence. The CLI reads, through `gh` for that exact
-SHA: the commit, its check runs and statuses, the resolved default branch
+SHA: the commit (including its message, so Hub can match the `Hub-Task`
+trailer for cross-repo work), its check runs and statuses, the resolved default branch
 (its GitHub `protected` flag is recorded as `main_protected`, for information
-only) and the compare ancestry of the SHA in that branch. No PR is invented. Hub
-passes it only when the intake's own title, text or acceptance criteria
-explicitly order direct pushes to the default branch (worker-written notes never count), the
-checks are green on that exact SHA (zero, red or pending checks never count) and the SHA
+only) and the compare ancestry of the SHA in that branch. No PR is invented.
+`--repo owner/name` records evidence for cross-repo direct work that landed
+outside the intake's project; otherwise the intake's project is used. Hub
+passes it when the checks are green on that exact SHA (zero, red or pending
+checks never count) and the SHA
 is an ancestor of the default branch. Branch protection is not a condition
 (ff6ba8d3, t4013u): protection rules can still admit the pushing identity, and a SHA
 that already reached the default branch proves the push was permitted. A failed or
 unknown observation still fails closed. A foreign-repository SHA must be cited in
-the intake. PR evidence and its rules are unchanged; `--pr` always wins.
+the intake (a note, a DONE record, or its own commit-message trailer); a
+same-repo direct push needs no citation. PR evidence and its rules are
+unchanged; `--pr` always wins, and is required only when the intake explicitly
+requests a PR (`direct-to-main evidence is not allowed` now means exactly that).
+
+Post-finish auto-close: when fresh merge evidence satisfies the gate on an
+intake whose verifier already passed every criterion and was held back only by
+the gate (`merge_gate_only`), Hub accepts the intake at once without another
+verifier round and without an operator `done`. The intake's own worker session
+may also close its own intake (accepted with verified completion, or archive a
+non-code intake with a note); retirement evidence never reopens `archived` or
+`accepted` intakes. Canary, diagnostic, throwaway and audit briefs default to
+non-code intakes, so they never get stuck at the merge gate; an operator can
+reclassify with `hub intake update <id> --code-task`.

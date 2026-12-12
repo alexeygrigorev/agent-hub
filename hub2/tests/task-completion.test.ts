@@ -979,7 +979,9 @@ test('aplexer_retirement timeout (exit 124) never marks intake or dispatch compl
     assert.equal(sagas(f,id).length,2);
     assert(events(f,id).some(e=>e.kind==='task_continuation_started'&&e.body.previous_session_id===binding.session_id&&e.body.reason==='native_deadline_exceeded'));
 
-    // Historical d3e6c4b0-class intakes closed/left unrecovered by aplexer_retirement in the last 14 days reopen on startup.
+    // G-REOPEN: DONE intakes are never reopened. A historical archived intake
+    // stays archived (no reopen event, no recovery); only failed and
+    // completed-awaiting-review recover.
     const retiredTimeout=await createIntake(f,'d3e6c4b0-timeout');await start(f,retiredTimeout,'first');const b1=await run(f,retiredTimeout);
     const retiredZero=await createIntake(f,'d3e6c4b0-zero');await start(f,retiredZero,'first');const b2=await run(f,retiredZero);
     const now=Date.now();
@@ -989,24 +991,26 @@ test('aplexer_retirement timeout (exit 124) never marks intake or dispatch compl
     f.db().run("UPDATE intakes SET status='completed-awaiting-review',final_evidence_json=?,updated_at=? WHERE id=?",
       JSON.stringify({source:'aplexer_retirement',exit_code:0,native_exit_confirmed:true,native_deadline:{deadline_ms:now+1000,exceeded:false}}),now-86400_000,retiredZero);
     f.reopen();
-    for(const [reopenedId,expectedReason,prevStatus,sessionId] of [
-      [retiredTimeout,'native_deadline_exceeded','archived',b1.session_id],
-      [retiredZero,'exit_without_completion_claim','completed-awaiting-review',b2.session_id],
-    ] as const){
-      const view=(await json(await f.call('/api/intakes/'+reopenedId))).intake;
+    const archivedView=(await json(await f.call('/api/intakes/'+retiredTimeout))).intake;
+    assert.equal(archivedView.status,'archived','a DONE archived intake is never reopened by retirement evidence');
+    assert(!events(f,retiredTimeout).some(e=>e.kind==='intake_reopened_unfinished'),'no reopen event for a DONE intake');
+    {
+      const view=(await json(await f.call('/api/intakes/'+retiredZero))).intake;
       assert.equal(view.status,'open','d3e6c4b0-class intake reopened as unfinished');
       assert.notEqual(view.dispatch.state,'complete');
-      assert.equal(view.final_evidence.reopened_unfinished.reason,expectedReason);
-      assert.equal(view.final_evidence.reopened_unfinished.previous_status,prevStatus);
-      assert(events(f,reopenedId).some(e=>e.kind==='intake_reopened_unfinished'&&e.body.session_id===sessionId&&e.body.reason===expectedReason));
+      assert.equal(view.final_evidence.reopened_unfinished.reason,'exit_without_completion_claim');
+      assert.equal(view.final_evidence.reopened_unfinished.previous_status,'completed-awaiting-review');
+      assert(events(f,retiredZero).some(e=>e.kind==='intake_reopened_unfinished'&&e.body.session_id===b2.session_id&&e.body.reason==='exit_without_completion_claim'));
     }
     // A reopened intake never sits open without an owner: Hub starts the recovery session itself.
+    // The archived intake stays put: no recovery session, no continuation.
     await f.project.alarm();
-    for(const [reopenedId,sessionId] of [[retiredTimeout,b1.session_id],[retiredZero,b2.session_id]] as const){
-      assert(['queued','running'].includes(intakeRow(f,reopenedId).status),'reopened intake gets a recovery session');
-      assert(events(f,reopenedId).some(e=>e.kind==='task_continuation_started'&&e.body.previous_session_id===sessionId));
-      assert.notEqual(intakeRow(f,reopenedId).session_id,sessionId);
-    }
+    assert.equal(intakeRow(f,retiredTimeout).status,'archived','archived intake gets no recovery session');
+    assert.equal(intakeRow(f,retiredTimeout).session_id,b1.session_id,'archived intake keeps its terminal session');
+    assert(!events(f,retiredTimeout).some(e=>e.kind==='task_continuation_started'));
+    assert(['queued','running'].includes(intakeRow(f,retiredZero).status),'reopened intake gets a recovery session');
+    assert(events(f,retiredZero).some(e=>e.kind==='task_continuation_started'&&e.body.previous_session_id===b2.session_id));
+    assert.notEqual(intakeRow(f,retiredZero).session_id,b2.session_id);
   }finally{m.close();f.close();}
 });
 
@@ -1670,10 +1674,35 @@ test('an operator done accepts a verified intake that only the merge gate held b
     }
     await f.call('/api/intakes/'+id+'/events','POST',{key:'cite',note:'Work merged in https://github.com/org/site/pull/1'});
     await f.call('/api/intakes/'+id+'/merge-evidence','POST',{key:'site',evidence:{...mergeProof,repository:'org/site',pr_url:'https://github.com/org/site/pull/1'}});
+    assert.equal(intakeRow(f,id).status,'accepted','Hub auto-accepts once the gate passes (no operator done needed)');
     assert.equal(completion(f,id).verification.merge_gate_only,true);
     const done=await close('done-2');
     assert.equal(done.status,200,JSON.stringify(await done.clone().json()));
     assert.equal(intakeRow(f,id).status,'accepted');
+  }finally{f.close();}
+});
+
+test('the intake worker session closes its own non-code intake with a note but cannot close code work or edit content',async()=>{
+  const f=fixture();
+  try{
+    const id=await createIntake(f,'worker-close-canary',false);
+    await start(f,id,'first');const first=await run(f,id);
+    await finish(f,first,1);
+    assert.equal(intakeRow(f,id).status,'failed');
+    const worker=sessionActor(id,first.session_id);
+    const archived=await f.call('/api/intakes/'+id,'PATCH',{key:'worker-archive',status:'archived',note:'Canary done: marker observed, no code changed.'},worker);
+    assert.equal(archived.status,200,JSON.stringify(await archived.clone().json()));
+    assert.equal(intakeRow(f,id).status,'archived');
+    const code=await createIntake(f,'worker-close-code',true);
+    await start(f,code,'first');const second=await run(f,code);
+    await finish(f,second,1);
+    const coder=sessionActor(code,second.session_id);
+    const refused=await f.call('/api/intakes/'+code,'PATCH',{key:'worker-archive-code',status:'archived',note:'tried to close code work'},coder);
+    assert.equal(refused.status,403);
+    const edit=await f.call('/api/intakes/'+code,'PATCH',{key:'worker-edit',title:'rewritten by worker'},coder);
+    assert.equal(edit.status,403);
+    const accept=await f.call('/api/intakes/'+code,'PATCH',{key:'worker-accept',status:'accepted',note:'unverified'},coder);
+    assert([403,409].includes(accept.status));
   }finally{f.close();}
 });
 

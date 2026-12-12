@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { directMainAllowed, mergeEvidenceError, mergeGateAll } from '../src/merge-gate.ts';
+import { commitCitesIntake, directMainAllowed, directMainDefaultAllowed, intakeIdsFromText, mergeEvidenceError, mergeGateAll, prOnlyOrdered } from '../src/merge-gate.ts';
 
 const SHA = 'a'.repeat(40), MAIN = 'b'.repeat(40);
 const direct = (over: Record<string, unknown> = {}) => ({
@@ -54,8 +54,8 @@ test('allowed: protected main through the server path (directMainAllowed from th
 });
 
 for (const [name, over, allowed, needle] of [
-  ['intake does not order direct main', {}, false, 'not allowed'],
-  ['protected main, intake does not order direct main', { main_protected: true }, false, 'not allowed'],
+  ['intake explicitly requests a PR', {}, false, 'explicitly orders'],
+  ['protected main, intake explicitly requests a PR', { main_protected: true }, false, 'explicitly orders'],
   ['red checks', { checks_state: 'failure', checks_failed: 1, checks_successful: 1 }, true, 'green'],
   ['protected main, red checks', { main_protected: true, checks_state: 'failure', checks_failed: 1, checks_successful: 1 }, true, 'green'],
   ['pending checks', { checks_state: 'pending', checks_pending: 1, checks_successful: 1 }, true, 'green'],
@@ -84,6 +84,35 @@ test('foreign repository direct commit must be cited', () => {
 test('PR evidence is unchanged and a missing PR still blocks', () => {
   const noPr = { kind: 'merge_gate', repository: 'org/app', checked_at: '2026-12-01T00:00:00Z', observation_error: 'no pull request' };
   assert.equal(mergeGateAll(true, [noPr], 'org/app', () => true, true).ok, false);
+});
+
+test('direct-to-main is the default: silent briefs allow it, explicit PR orders deny it', () => {
+  // Silent briefs: no PR ordered, no direct order either -> default allow.
+  assert.equal(prOnlyOrdered('Fix gate', 'Fix the bug and verify.', ['tests green']), false);
+  assert.equal(directMainDefaultAllowed('Fix gate', 'Fix the bug and verify.', ['tests green']), true);
+  // Explicit PR orders deny the default.
+  assert.equal(prOnlyOrdered('Fix gate', 'Merge through a PR', ['tests green']), true);
+  assert.equal(directMainDefaultAllowed('Fix gate', 'Merge through a PR', ['tests green']), false);
+  assert.equal(prOnlyOrdered('t', 'x', ['Merge by PR.']), true);
+  assert.equal(prOnlyOrdered('t', 'Do not push directly to main.', []), true);
+  assert.equal(prOnlyOrdered('t', 'Direct pushes to main are forbidden', []), true);
+  assert.equal(prOnlyOrdered('t', 'use gh pr merge after green CI', []), true);
+  // An explicit direct-push order wins over nothing; a PR order elsewhere still denies.
+  assert.equal(directMainDefaultAllowed('t', 'Push directly to main, no PR.', []), true);
+  assert.equal(directMainAllowed('t', 'Push directly to main, no PR.', []), true);
+  // Prohibitions of direct pushes are not direct orders.
+  assert.equal(directMainAllowed('t', 'Do not push directly to main.', []), false);
+});
+
+test('Hub-Task trailer recognition: commit messages cite their intake (commit-based reconciliation)', () => {
+  const id = '77c4d069-318c-45c5-86bb-4c9605cd4a4a';
+  assert.deepEqual(intakeIdsFromText(`fix gate\n\nHub-Task: ${id}`), [id]);
+  assert.deepEqual(intakeIdsFromText(`done\nCloses hub:${id}`), [id]);
+  assert.deepEqual(intakeIdsFromText('no ids here'), []);
+  assert.ok(commitCitesIntake(`fix\n\nHub-Task: ${id}`, id));
+  assert.ok(commitCitesIntake(`fix ${id} done`, id));
+  assert.ok(!commitCitesIntake('unrelated message', id));
+  assert.ok(!commitCitesIntake(undefined, id));
 });
 
 test('a later "no PR" re-check never supersedes direct exact-SHA evidence on a direct-main intake', () => {

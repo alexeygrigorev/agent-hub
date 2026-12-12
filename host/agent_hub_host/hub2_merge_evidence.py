@@ -383,11 +383,13 @@ def collect_direct(repository: str, sha: str, runner: Callable = subprocess.run,
                    now: Callable = lambda: datetime.now(timezone.utc)) -> dict:
     """Evidence for work pushed straight to main (no PR exists, none is invented).
 
-    Everything is read from GitHub for the exact SHA: the commit, its own check
-    runs and statuses, ancestry in main, and main's GitHub ``protected`` flag
-    (``main_protected``, informational: a protected branch can still admit our
-    push, and the SHA in main proves it did). Hub additionally requires the
-    intake itself to order direct pushes to main.
+    Everything is read from GitHub for the exact SHA: the commit (including its
+    message, so Hub's commit-based reconciliation can match the required
+    'Hub-Task: <intake-id>' trailer), its own check runs and statuses,
+    ancestry in main, and main's GitHub ``protected`` flag (``main_protected``,
+    informational: a protected branch can still admit our push, and the SHA in
+    main proves it did). Direct-to-main is the default; only an intake that
+    explicitly requests a PR must go through one.
     """
     checked_at = now().isoformat().replace('+00:00', 'Z')
     if not isinstance(repository, str) or not REPO.fullmatch(repository):
@@ -416,6 +418,9 @@ def collect_direct(repository: str, sha: str, runner: Callable = subprocess.run,
             evidence['merge_commit_sha'] = got
             date = (((commit.get('commit') or {}).get('committer') or {}).get('date'))
             evidence['merged_at'] = date if isinstance(date, str) and date else None
+            message = ((commit.get('commit') or {}).get('message'))
+            if isinstance(message, str) and message.strip():
+                evidence['commit_message'] = message.strip()[:1000]
             checks = _checks(repository, sha, runner)
             if checks.get('observation_error'):
                 errors.append(checks.pop('observation_error'))

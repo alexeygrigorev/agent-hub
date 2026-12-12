@@ -37,7 +37,7 @@ function startFailureCause(reason: string | undefined, detail: string | undefine
 import {buildStartPickerEvidence, normalizeStartPickerEvidence} from './start-picker-evidence';
 import { isOrchestratorLaunch, sessionPurpose } from './session-purpose';
 import {inheritedModelConstraints,normalizeModelConstraint,remoteAncestors,type InheritedModelConstraint,type Parent as ConstraintAncestor} from './intake-model-constraints';
-import { codeTask, directMainAllowed, mergeEvidenceShapeError, mergeGateAll, mergeGaps, readOnlyBrief } from './merge-gate';
+import { codeTask, commitCitesIntake, directMainAllowed, mergeEvidenceShapeError, mergeGateAll, mergeGaps, prOnlyOrdered, readOnlyBrief } from './merge-gate';
 import { designReviewEvidenceShapeError, detectUiTask, ensureDesignAc, evaluateDesignGate, extractChangedFilesFromEvents, normalizePathList, type DesignGateEvent } from './design-gate';
 import { nativeReturncode } from './native-exit';
 import { HOST_INVENTORY_LOST_MS } from './session-liveness';
@@ -761,7 +761,10 @@ export class ProjectDO {
   }
 
   /** Accept one bounded CLI-collected GitHub observation, including failures;
-   * failed observations stay visible and keep code work from being accepted. */
+   * failed observations stay visible and keep code work from being accepted.
+   * Post-finish auto-close: when the new evidence satisfies the gate and the
+   * intake was only merge-blocked (the verifier already passed every
+   * criterion), Hub accepts it at once instead of waiting for an operator. */
   private async mergeEvidence(request:Request,intakeId:string):Promise<Response>{
     const body=await bodyObject(request,16384),key=this.idempotencyKey(request,body);
     if(!key||Object.keys(body).some(k=>!['key','evidence'].includes(k))||!body.evidence)return error('invalid_merge_evidence',400);
@@ -771,7 +774,38 @@ export class ProjectDO {
     const problem=mergeEvidenceShapeError(body.evidence);
     if(problem)return error('invalid_merge_evidence',400,problem);
     const actor=actorFrom(request);
-    return await this.appendIntake(new Request(request.url,{method:'POST',headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify({key,evidence:body.evidence})}),intakeId);
+    const recorded=await this.appendIntake(new Request(request.url,{method:'POST',headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify({key,evidence:body.evidence})}),intakeId);
+    if(recorded.ok)this.autoAcceptMergeGateOnly(intakeId);
+    return recorded;
+  }
+
+  /** Commit-based auto-close for the merge_gate_only lane: the verifier passed
+   * every acceptance criterion and only the merge gate blocked acceptance.
+   * Once fresh merge evidence satisfies the gate, the intake is accepted
+   * without another verifier round and without an operator `done`. The
+   * verification record is resolved to passed: its criteria all held, and Hub
+   * itself just validated the gate that had blocked it. */
+  private autoAcceptMergeGateOnly(intakeId:string):void{
+    try{
+      this.transaction(()=>{
+        const row=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',intakeId);
+        if(!row||row.status!=='failed')return;
+        const evidence=(this.parse(row.final_evidence_json??'{}') as JsonRecord|null)??{};
+        const completion=evidence.completion as CompletionRecord|undefined;
+        if(!this.onlyMergeBlocked(row,completion))return;
+        if(!this.intakeMergeGate(row).ok)return;
+        const at=Math.max(Date.now(),row.updated_at+1);
+        if(completion?.verification){
+          completion.verification={...completion.verification,state:'passed',next_action_at:null};
+          delete (completion.verification as {gaps?:string[]}).gaps;
+          delete (completion.verification as {last_reason?:string|null}).last_reason;
+        }
+        this.db.run("UPDATE intakes SET status='accepted',final_evidence_json=?,updated_at=? WHERE id=? AND status='failed'",
+          JSON.stringify({...evidence,completion}),at,row.id);
+        this.appendEvent(row.id,'auto-accept-merge-gate:'+row.id,COMPLETION_ACTOR,'intake_updated',
+          {status:'accepted',note:'Hub auto-accepted: the merge gate is satisfied after recorded merge evidence; independent verification had already passed every criterion (merge_gate_only).'},at);
+      });
+    }catch{/* fail-closed: the gate simply stays until an operator accepts */}
   }
 
   /** `hub intake merge-state`: the programmatic merge gate of one intake, as
@@ -789,7 +823,7 @@ export class ProjectDO {
       verification:completion?.verification?{state:completion.verification.state,attempts:completion.verification.attempts,
         ...(completion.verification.gaps?{gaps:completion.verification.gaps}:{}),...(completion.verification.last_reason?{last_reason:completion.verification.last_reason}:{})}:null,
       next_step:!gate.required?'Not a code intake: no merge evidence is required.'
-        :gate.ok?'Merge gate satisfied.':`Merge the PR to main with green checks for its exact head, then run hub intake merge-check ${intake.id} --pr <PR URL>.`});
+        :gate.ok?'Merge gate satisfied.':`Push the work straight to origin/main with a fast-forward push (no PR; every commit must carry a 'Hub-Task: ${intake.id}' trailer), wait for green checks on the exact SHA, then run hub intake merge-check ${intake.id} --sha <full SHA>. Only when the intake explicitly requests a PR: merge the PR to main with green checks for its exact head, then run hub intake merge-check ${intake.id} --pr <PR URL>.`});
   }
 
   /** Operator: re-run Hub's gate on an intake that ended failed (or is waiting
@@ -871,8 +905,17 @@ export class ProjectDO {
     if(!required)return mergeGateAll(false,[]);
     // Citations: the intake text and worker-written records (notes, DONE records),
     // never merge observations or Hub's own refusal/alert records, which quote the URL.
-    let corpus:string|undefined;
+    // Commit-based reconciliation: a recorded direct commit whose message cites
+    // this intake (Hub-Task trailer or bare intake UUID) cites its own SHA, so
+    // cross-repo direct work links itself without a separate note.
+    const records=this.mergeEvidenceRecords(intake.id);
+    let corpus:string|undefined,trailerCited:boolean|undefined;
     const cited=(url:string)=>{
+      if(/^[0-9a-f]{40,64}$/i.test(url)){
+        if(trailerCited===undefined)
+          trailerCited=records.some(r=>commitCitesIntake((r as Record<string,unknown>).commit_message,intake.id));
+        if(trailerCited)return true;
+      }
       if(corpus===undefined){
         const parts=[intake.title,intake.text];
         for(const row of this.db.all<{body_json:string}>("SELECT body_json FROM intake_events WHERE task_id=? AND kind='worker_append' ORDER BY seq DESC LIMIT 2000",intake.id)){
@@ -890,7 +933,21 @@ export class ProjectDO {
     };
     let criteria:string[]=[];
     try{const parsed=JSON.parse(intake.acceptance_criteria_json);if(Array.isArray(parsed))criteria=parsed.filter((c:unknown):c is string=>typeof c==='string');}catch{}
-    return mergeGateAll(true,this.mergeEvidenceRecords(intake.id),intake.project,cited,directMainAllowed(intake.title,intake.text,criteria));
+    // Direct-to-main is the default: allowed unless the intake explicitly
+    // requests a PR. An explicit direct-push order always wins.
+    const directAllowed=directMainAllowed(intake.title,intake.text,criteria)||!prOnlyOrdered(intake.title,intake.text,criteria);
+    return mergeGateAll(true,records,intake.project,cited,directAllowed);
+  }
+
+  /** A close-only edit from the intake's own worker session (G-403): only a
+   * status flip plus routing fields, never content, priority, project or
+   * reclassification. `accepted` additionally needs verified completion (or
+   * the merge_gate_only release) checked at the call site; `archived` is
+   * admitted here and restricted to non-code intakes at the call site. */
+  private workerCloseEdit(body: JsonRecord): boolean {
+    if(body.status!=='accepted'&&body.status!=='archived')return false;
+    if(body.archive_reason!==undefined&&body.status!=='archived')return false;
+    return Object.keys(body).every(k=>['key','expected_updated_at','status','note','archive_reason'].includes(k));
   }
 
   /** The independent verifier passed every criterion and only the merge gate
@@ -905,7 +962,7 @@ export class ProjectDO {
     const event=this.db.one<{body_json:string}>("SELECT body_json FROM intake_events WHERE task_id=? AND kind='task_acceptance_verification_failed' ORDER BY seq DESC LIMIT 1",intake.id);
     const body=event?this.parse(event.body_json) as JsonRecord|null:null;
     return body?.merge_gate_blocked===true&&Array.isArray(v.gaps)&&v.gaps.length>0
-      &&v.gaps.every(gap=>typeof gap==='string'&&gap.startsWith('Merge gate: ')&&gap.endsWith('Run hub intake merge-check after updating the PR and CI.'));
+      &&v.gaps.every(gap=>typeof gap==='string'&&gap.startsWith('Merge gate: ')&&(gap.endsWith('Run hub intake merge-check after updating the PR and CI.')||gap.endsWith('Run hub intake merge-check after pushing and green CI.')));
   }
 
   private async editIntake(request:Request,intakeId:string):Promise<Response>{
@@ -936,7 +993,17 @@ export class ProjectDO {
     const replay=this.idempotent(scope,key,digest);if(replay instanceof Response)return replay;
     const result=this.transaction(()=>{
       const row=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',intakeId);if(!row)return error('intake_not_found',404);
-      if(!this.canProject(actor,row.project,'intake:write'))return error('forbidden',403);
+      // Workers carry intake:append, never intake:write, so a blanket edit
+      // check 403s every worker close (G-403). The intake's own worker session
+      // may still close its own intake: accept with verified completion, or
+      // archive a non-code intake with a note. Nothing else is editable.
+      const ownWorker=!!actor&&actor.kind==='agent'&&actor.id==='session:'+row.session_id&&hasScope(actor,'intake:append');
+      let workerClose=false;
+      if(ownWorker&&this.workerCloseEdit(body)){
+        if(body.status==='accepted')workerClose=true;
+        else if(!this.intakeMergeGate(row).required)workerClose=true;
+      }
+      if(!this.canProject(actor,row.project,'intake:write')&&!workerClose)return error('forbidden',403);
       if(replay)return json({intake:this.viewIntake(row),duplicate:true});
       if(body.project!==undefined&&body.project!==row.project&&!this.canProject(actor,body.project as string,'intake:write'))return error('forbidden',403);
       if(body.expected_updated_at!==undefined&&body.expected_updated_at!==row.updated_at)return error('intake_version_conflict',409);
@@ -948,7 +1015,7 @@ export class ProjectDO {
         if(resolved instanceof Response)return resolved;
         nextParentId=resolved;
       }
-      let mergeReleased=false;
+      const mergeGateReleased=(completion: CompletionRecord|undefined)=>(hasScope(actor,'operator:admin')||workerClose)&&row.status==='failed'&&this.onlyMergeBlocked(row,completion);
       if(body.status==='accepted'){
         const gate=this.intakeMergeGate(row);
         if(!gate.ok){
@@ -958,19 +1025,26 @@ export class ProjectDO {
           this.appendEvent(row.id,'merge-gate-owner:'+row.id+':'+key,COMPLETION_ACTOR,'intake_context_updated',{
             ...this.intakeContext(row.id),owner:DEVELOPER_ALERT_RECIPIENT,
             current_state:'Hub refused to accept code work because the programmatic GitHub merge gate is not satisfied.',
-            next_step:'Developer: inspect the merge-gate problems, merge the PR to main, verify green checks for the exact head, then run hub intake merge-check.'},at);
+            next_step:'Developer: inspect the merge-gate problems, push the work straight to origin/main (fast-forward, no PR) with green checks on the exact SHA, then run hub intake merge-check.'},at);
           console.error('[hub2] MERGE_GATE_BLOCKED alert='+DEVELOPER_ALERT_RECIPIENT,JSON.stringify({intake_id:row.id,...alert}));
           return error('merge_gate',409,JSON.stringify({problems:gate.problems,pr_url:gate.evidence?.pr_url??null,head_sha:gate.evidence?.head_sha??null}));
         }
         const final=this.parse(row.final_evidence_json??'{}') as JsonRecord;
         const completion=final.completion as CompletionRecord|undefined;
-        mergeReleased=hasScope(actor,'operator:admin')&&row.status==='failed'&&this.onlyMergeBlocked(row,completion);
-        if(completion?.controlled===true&&completion.verification?.state!=='passed'&&!mergeReleased)
+        const verifiedPass=completion?.controlled===true&&completion.verification?.state==='passed';
+        const mergeReleased=mergeGateReleased(completion);
+        if(completion?.controlled===true&&!verifiedPass&&!mergeReleased)
           return error('acceptance_verification_required',409,'Independent acceptance verification must pass before this intake can be accepted. When the merge gate is now satisfied, run hub intake reevaluate.');
       }
       const changesCore=body.title!==undefined||body.text!==undefined||body.acceptance_criteria!==undefined||body.status!==undefined;
       if(changesCore&&(['queued','running'].includes(row.status)||(row.session_id&&this.db.one<SagaRow>("SELECT * FROM dispatch_sagas WHERE session_id=? AND state<>'complete'",row.session_id))))return error('intake_active',409,'intake is active; use POST /api/intakes/:id/amend (`hub intake amend`) to append acceptance criteria or notes without stopping the session');
-      if(body.status==='accepted'&&(!['completed-awaiting-review','accepted'].includes(row.status)&&!mergeReleased||!hasScope(actor,'operator:admin')))return error('review_required',409);
+      if(body.status==='accepted'){
+        const finalAccept=this.parse(row.final_evidence_json??'{}') as JsonRecord;
+        const acceptCompletion=finalAccept.completion as CompletionRecord|undefined;
+        const acceptVerified=acceptCompletion?.controlled===true&&acceptCompletion.verification?.state==='passed';
+        const acceptReleased=mergeGateReleased(acceptCompletion);
+        if(!['completed-awaiting-review','accepted'].includes(row.status)&&!acceptReleased||!(hasScope(actor,'operator:admin')||(workerClose&&(acceptVerified||acceptReleased))))return error('review_required',409);
+      }
       if(body.status==='archived'&&row.session_id!==null&&row.status!=='completed-awaiting-review'&&typeof body.note!=='string')return error('review_required',409);
       const sourceObj={...((this.parse(row.source_json) as JsonRecord|null)??{})};
       const existingCriteria=this.parse(row.acceptance_criteria_json);
@@ -2845,21 +2919,25 @@ export class ProjectDO {
       if(!await this.registerIntakeRoute(row))break;
     }
   }
+  /** Reopen intakes whose native session died without a completion claim.
+   * Terminal states are never reopened: `archived` and `accepted` are DONE
+   * (G-REOPEN). Only `failed` and `completed-awaiting-review` recover here. */
   private reopenRetiredUnverifiedIntakes(now=Date.now()):void{
     const cutoff=now-14*86_400_000;
     const rows=this.db.all<IntakeRow>(
       `SELECT * FROM intakes WHERE updated_at>=? AND schedule_id IS NULL AND session_id IS NOT NULL
-       AND status IN ('failed','completed-awaiting-review','archived','accepted')
+       AND status IN ('failed','completed-awaiting-review')
        AND json_extract(final_evidence_json,'$.source')='aplexer_retirement'
        AND json_extract(final_evidence_json,'$.reopened_unfinished') IS NULL
        AND (json_extract(final_evidence_json,'$.completion') IS NULL
-         OR (json_extract(final_evidence_json,'$.completion.outcome')='unfinished'
-           AND status IN ('completed-awaiting-review','archived','accepted')))
+         OR json_extract(final_evidence_json,'$.completion.outcome')='unfinished')
        ORDER BY updated_at,id LIMIT 64`,cutoff);
     if(!rows.length)return;
     this.transaction(()=>{
       for(const intake of rows){
         if(!intake.session_id)continue;
+        // Belt and braces: a DONE intake is never reopened, whatever the scan saw.
+        if(intake.status==='archived'||intake.status==='accepted')continue;
         const saga=this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE session_id=? AND intake_id=?',intake.session_id,intake.id);
         const launch=saga?this.parse(saga.launch_spec_json) as JsonRecord|null:null;
         if(!saga||launch?.engine==='shell'||launch?.start_canary===true)continue;

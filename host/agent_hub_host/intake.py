@@ -520,11 +520,11 @@ def add_commands(sub):
                        help='Operator only: close without DONE evidence, recorded as closed_unverified with --reason (never counted as verified)')
     merge_check = commands.add_parser('merge-check', help='Collect git ancestry + Deploy evidence for this intake and record it in Hub (merge gate)')
     merge_check.add_argument('id')
-    merge_check.add_argument('--repo', default=None, help='Git checkout holding the work, also checked for its HEAD (default: a private clone of the project repo, independent of the current directory)')
-    merge_check.add_argument('--sha', action='append', default=[], help='Extra commit to verify (the DONE note commits and HEAD are always checked)')
+    merge_check.add_argument('--repo', default=None, help='Hub2: owner/name repository the work landed in (cross-repo direct work); otherwise a git checkout holding the work for the legacy gate')
+    merge_check.add_argument('--sha', action='append', default=[], help='Hub2: the exact pushed commit SHA for direct-to-main work (takes exactly one, no --pr); legacy: extra commit to verify')
     merge_check.add_argument('--key', help='Stable retry key; generated automatically when omitted')
     merge_check.add_argument('--dry-run', action='store_true', help='Print the evidence without recording it')
-    merge_check.add_argument('--pr', default=None, help='Hub2: the PR (URL or number) that merged this work; a URL may be in any repository (run once per repository the work merged in); default: the newest PR of the intake project cited in the intake, else a PR of a branch the host pushed for it')
+    merge_check.add_argument('--pr', default=None, help='Hub2: the PR (URL or number) that merged this work, only when the intake explicitly requests a PR; a URL may be in any repository (run once per repository the work merged in); default: the newest PR of the intake project cited in the intake, else a PR of a branch the host pushed for it')
     merge_state = commands.add_parser('merge-state', help="One intake's programmatic merge gate (Hub2), or the list of unmerged intakes (legacy Hub)")
     merge_state.add_argument('id', nargs='?')
     reevaluate = commands.add_parser('reevaluate', help='Operator: re-run Hub acceptance verification and the merge gate on a failed intake; a pass accepts it, a fail sends it back with named gaps')
@@ -606,6 +606,11 @@ def _hub2_merge_check(args, intake):
     from . import hub2_merge_evidence
     intake_id = safe_id(str(intake.get('id') or args.id))
     repository = str(intake.get('project') or '')
+    # Cross-repo work (G-CROSSREPO): --repo owner/name names the repository the
+    # work landed in instead of the intake's project. A local directory still
+    # means a checkout for the legacy gate and never a repository override.
+    if getattr(args, 'repo', None) and hub2_merge_evidence.REPO.fullmatch(str(args.repo)):
+        repository = str(args.repo)
     pr = args.pr
     if pr and not str(pr).startswith('https://') and not str(pr).isdigit():
         raise IntakeInputError('--pr must be a PR URL or number')
@@ -618,7 +623,7 @@ def _hub2_merge_check(args, intake):
         repository = cited.group(1)
     shas = [str(x) for x in (args.sha or [])]
     if not pr and shas:
-        # Direct-to-main: an explicit --sha and no PR. Hub still requires the intake to order it.
+        # Direct-to-main (the default): an explicit --sha and no PR.
         if len(shas) != 1:
             raise IntakeInputError('direct-to-main merge-check takes exactly one --sha')
         evidence = hub2_merge_evidence.collect_direct(repository, shas[0])
