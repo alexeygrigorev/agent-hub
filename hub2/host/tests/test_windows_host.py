@@ -261,6 +261,17 @@ class WindowsCompanionInstallerContracts(unittest.TestCase):
                        'operator_cli=updated'):
             self.assertIn(needle, source)
 
+    def test_installer_forwards_shadowing_legacy_v1_hub_launcher(self):
+        # Intake 4b6f6d3f AC8: the v1 release bin is prepended to worker PATH, so its
+        # agent_hub_host.cli hub.cmd shadowed Hub2; only that launcher is forwarded.
+        source = (Path(__file__).resolve().parents[3] / 'deploy/host-install.ps1').read_text(encoding='utf-8')
+        body = source[source.index('function Install-OperatorCli'):source.index('operator_cli=updated')]
+        for needle in ("Join-Path $env:LOCALAPPDATA 'Programs\\agent-hub\\releases'", "'bin\\hub.cmd'",
+                       "-notmatch 'agent_hub_host\\.cli'", "$legacyHub + '.v1'",
+                       '-I -S `"$targetArchive`" %*', 'operator_cli=legacy_v1_launcher_forwarded'):
+            self.assertIn(needle, body)
+        self.assertLess(body.index('$targetArchive = Join-Path'), body.index('$legacyReleases'))
+
 
 class InstallerProtectedReleaseInputs(unittest.TestCase):
     """Intake 2699b8d7: the publisher refused code_writer on DESKTOP-FP4OP26.

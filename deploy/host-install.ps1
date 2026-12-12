@@ -416,6 +416,28 @@ function Install-OperatorCli {
     [Environment]::SetEnvironmentVariable('Path', $updatedUserPath, 'User')
   }
 
+  # The retired v1 release bin (it still holds the aplexer a.exe and agy.exe) is
+  # prepended to every worker session's process PATH at runtime, so its v1
+  # hub.cmd (agent_hub_host.cli) shadowed the Hub2 CLI for PowerShell/cmd
+  # engines (intake 4b6f6d3f AC8: `cli.py: unrecognized arguments --purpose`).
+  # Replace only that v1 launcher with a Hub2 forwarder; keep the v1 copy once.
+  $legacyReleases = Join-Path $env:LOCALAPPDATA 'Programs\agent-hub\releases'
+  if (Test-Path -LiteralPath $legacyReleases -PathType Container) {
+    $forwarder = "@echo off`r`n`"$VenvPython`" -I -S `"$targetArchive`" %*`r`n"
+    foreach ($release in @(Get-ChildItem -LiteralPath $legacyReleases -Directory -ErrorAction SilentlyContinue)) {
+      $legacyHub = Join-Path $release.FullName 'bin\hub.cmd'
+      if (-not (Test-Path -LiteralPath $legacyHub -PathType Leaf)) { continue }
+      $legacyText = [System.IO.File]::ReadAllText($legacyHub)
+      if ($legacyText -notmatch 'agent_hub_host\.cli') { continue }
+      $legacyBackup = $legacyHub + '.v1'
+      if (-not (Test-Path -LiteralPath $legacyBackup)) { Copy-Item -LiteralPath $legacyHub -Destination $legacyBackup -Force }
+      $stagedLegacy = $legacyHub + '.tmp.' + [guid]::NewGuid().ToString('N')
+      [System.IO.File]::WriteAllText($stagedLegacy, $forwarder, (New-Object System.Text.ASCIIEncoding))
+      Move-Item -LiteralPath $stagedLegacy -Destination $legacyHub -Force
+      Write-Step "operator_cli=legacy_v1_launcher_forwarded path=$legacyHub"
+    }
+  }
+
   $localBinHub = Join-Path $env:USERPROFILE '.local\bin\hub'
   if (Test-Path -LiteralPath $localBinHub -PathType Leaf) {
     $stagedLocal = Join-Path (Split-Path -Parent $localBinHub) ('hub.tmp.' + [guid]::NewGuid().ToString('N'))
