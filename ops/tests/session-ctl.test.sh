@@ -110,7 +110,8 @@ if args[:2]==['sessions','show']:
  if os.environ.get('FAKE_SHOW_FAIL')=='1':sys.exit(124)
  s=load();case=os.environ.get('FAKE_FOREIGN','')
  if (root/'dispatch.json').exists() and args[2]!=s['id']:
-  print('Session HTTP request failed with status 404 (route_not_found)',file=sys.stderr);sys.exit(1)
+  code=os.environ.get('FAKE_404_CODE','route_not_found')
+  print(f'Session HTTP request failed with status 404 ({code})',file=sys.stderr);sys.exit(1)
  if case=='intake':s['intake_id']='ffffffff-1234-4123-a123-123456789012'
  if case=='native':s['native_id']='ffffffff-1234-4123-a123-123456789012'
  if case=='machine':s['machine_id']='foreign-machine'
@@ -273,6 +274,20 @@ class ManagedOps(unittest.TestCase):
     sends=[a for a in self.calls() if a[:2]==['sessions','send']]
     self.assertTrue(all(a[2]==live['id'] and '--wait' in a for a in sends))
     self.assertEqual(self.count('start'),1);self.assertEqual(self.count('stop'),0);self.assert_no_native_mutations()
+ def test_rebind_accepts_bare_not_found_variant(self):
+  # Intake 120ee511: Hub's 404 code wording may vary (route_not_found live,
+  # bare not_found possible); every *not_found variant must rebind.
+  for code in ('route_not_found','session_not_found','not_found'):
+   with self.subTest(code=code):
+    import shutil as _shutil
+    _shutil.rmtree(self.home/'tmp',ignore_errors=True)
+    for path in self.fake.glob('*.jsonl'):path.unlink()
+    (self.fake/'session.json').unlink(missing_ok=True)
+    (self.fake/'dispatch.json').unlink(missing_ok=True)
+    old,live=self.missing_start_with_live_dispatch()
+    out=self.ctl('check',extra={'FAKE_ACK':'hub2','FAKE_404_CODE':code})
+    self.assertIn(f"rebound missing managed oncall request {old['id']} to {live['id']}",out)
+    row=self.record();self.assertEqual(row['rebound']['id'],live['id'])
  def test_missing_start_refuses_foreign_dispatch_and_transport_failure(self):
   old,_=self.missing_start_with_live_dispatch()
   self.ctl('reconcile-only',success=False,extra={'FAKE_SHOW_FAIL':'1'})

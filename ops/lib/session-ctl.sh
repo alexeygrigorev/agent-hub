@@ -862,8 +862,11 @@ def call(argv,timeout=20):
         try:err=p.stderr.decode('utf8','replace')
         except Exception:err=''
         if argv[:2]==['sessions','stop'] and 'session_not_running' in err:raise StopRefused()
+        # Intake 120ee511 live shape is 404 (route_not_found); also accept the
+        # bare not_found / session_not_found variants so a renamed Hub code
+        # still rebinds instead of deadlocking on managed_outcome_unconfirmed.
         if argv[:2]==['sessions','show'] and re.match(
-            r'^Session HTTP request failed with status 404 \((?:route_not_found|session_not_found)\)',err
+            r'^Session HTTP request failed with status 404 \((?:[a-z_]*not_found)\)',err
         ):raise SessionMissing()
         raise Unknown() from None
     require(len(p.stdout)<=65536)
