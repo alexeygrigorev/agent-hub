@@ -126,6 +126,7 @@ if args[:2]==['sessions','show']:
  print(json.dumps({'session':s}));sys.exit(0)
 if args[:2]==['sessions','send']:
  body=sys.stdin.read();key=option('--key');effects=root/'effects.json';v=json.loads(effects.read_text()) if effects.exists() else {};v.setdefault(key,body);effects.write_text(json.dumps(v))
+ if '--wait' not in args:print(json.dumps({'command_id':'queued-command'}));sys.exit(0)
  if os.environ.get('FAKE_SEND_FAIL')=='1':sys.exit(124)
  if os.environ.get('FAKE_ACK')=='hub2':print(json.dumps({'command_wait':{'state':'acked','ack':{'delivery':'native_acknowledged'}}}));sys.exit(0)
  if os.environ.get('FAKE_ACK')=='held':print(json.dumps({'command_wait':{'state':'acked','ack':{'delivery':'composer_held'}}}));sys.exit(0)
@@ -233,6 +234,22 @@ class ManagedOps(unittest.TestCase):
  def test_lost_brief_ack_reuses_exact_send_key_and_effect(self):
   self.ctl(success=False,extra={'FAKE_SEND_FAIL':'1'});self.ctl();self.assertEqual(self.count('start'),1)
   sends=[a for a in self.calls() if a[:2]==['sessions','send']];self.assertEqual(len(sends),2);self.assertEqual(sends[0],sends[1]);self.assertEqual(len(json.loads((self.fake/'effects.json').read_text())),1)
+ def test_poller_saves_and_queues_distinct_alerts_without_native_ack(self):
+  self.ctl()
+  for i in range(10):
+   body=f'Fixture alert {i}'
+   result=subprocess.run([str(self.bin/'oncall-send')],input=body,text=True,capture_output=True,
+                         env={**self.env,'OPS_INBOX_QUEUE_ONLY':'1','FAKE_SEND_FAIL':'1'},timeout=10)
+   self.assertEqual(result.returncode,2,result.stdout+result.stderr)
+   self.assertIn('DELIVERY=queued',result.stdout)
+   saved=pathlib.Path(next(line for line in result.stdout.splitlines() if line.startswith('INBOX=saved '))[12:])
+   self.assertIn(body,saved.read_text())
+  sends=[args for args in self.calls() if args[:2]==['sessions','send']]
+  self.assertIn('--wait',sends[0]) # startup still requires a native acknowledgement
+  self.assertEqual(len(sends),11)
+  self.assertTrue(all('--wait' not in args for args in sends[1:]))
+  self.assertEqual(len({self.opt(args,'--key') for args in sends}),11)
+  self.assert_no_native_mutations()
  def test_hub2_attempt_operation_id_binds_and_delivers_brief(self):
   # 8 Dec 2026 (dapier intake 695e560a): Hub2 returned operation_id '<operation>:0' for a
   # running managed on-call session, the exact match refused it and every watchdog run failed.

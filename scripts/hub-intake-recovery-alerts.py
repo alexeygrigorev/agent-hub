@@ -5,8 +5,9 @@ Hub2 records a `developer_alert_raised` event and sets the intake owner to
 dev@dtcdev.click when an unfinished intake exhausts its bounded recovery
 sessions, a recovery start is refused, or the session cannot be recovered
 (lost host, launch failure). This poller finds those intakes across projects,
-mails each alert once through the dev-mail helper and remembers it in a private
-receipt journal. It runs every five minutes from ops/systemd/hub-intake-recovery-alerts.timer.
+mails matching recovery alerts together through the dev-mail helper and records
+each alert in a private receipt journal. It runs every five minutes from
+ops/systemd/hub-intake-recovery-alerts.timer.
 
 It also mails each Hub2 host_disconnected alert once per disconnect episode: a
 host that keeps heartbeating (or holds live sessions) without its socket for
@@ -38,6 +39,13 @@ STATUSES = ('open', 'failed')
 MAX_PAGES = 20
 MAX_HISTORY_PAGES = 100
 MAX_SENT = 5000
+RECOVERY_WINDOW_MS = 5 * 60_000
+# Leave room for the rest of the message under the oncall ingest body limit.
+MAX_RECOVERY_BATCH_EVENTS = 1000
+BATCHABLE_RECOVERY_KINDS = {
+    'recovery_exhausted', 'recovery_start_refused', 'recovery_start_failed',
+    'launch_failed', 'not_recoverable',
+}
 
 
 def alert_client(path, expected_sha):
@@ -227,7 +235,7 @@ def _iter_intake_history_events(transport, intake_id, observer=None, result=None
 
 
 def pending_alerts(transport, observer=None, result=None):
-    """Yield (key, intake, alert body) for unresolved developer alerts."""
+    """Yield (key, intake, alert body, event time) for unresolved developer alerts."""
     for status in STATUSES:
         cursor = None
         for _ in range(MAX_PAGES):
@@ -244,7 +252,7 @@ def pending_alerts(transport, observer=None, result=None):
                     continue  # already picked up by someone, or restarted
                 for seq, event in _iter_intake_history_events(transport, intake_id, observer, result):
                     if event.get('kind') == 'developer_alert_raised':
-                        yield intake_id + ':' + str(seq), item, event.get('body') or {}
+                        yield intake_id + ':' + str(seq), item, event.get('body') or {}, event.get('at')
             cursor = page.get('next')
             if not cursor:
                 break
@@ -316,6 +324,39 @@ def render(item, alert):
         depth=alert.get('depth'), max=alert.get('max_continuations'), status=item.get('status'))
 
 
+def recovery_groups(rows):
+    """A window starts at the first event for a particular failure signature."""
+    groups = []
+    latest = {}
+    # History is ordered per intake, but the intake list spans many histories.
+    for row in sorted(rows, key=lambda row: row[3] if type(row[3]) is int else 0):
+        _, _, alert, at = row
+        signature = tuple(alert.get(field, '') for field in ('kind', 'reason', 'cause', 'failure_reason'))
+        if (type(at) is not int or not all(isinstance(part, str) for part in signature)
+                or signature[0] not in BATCHABLE_RECOVERY_KINDS or not signature[1]
+                or alert.get('blocker')):
+            groups.append([row])
+            continue
+        group = latest.get(signature)
+        if group is None or at - group[0][3] >= RECOVERY_WINDOW_MS:
+            group = []
+            latest[signature] = group
+            groups.append(group)
+        group.append(row)
+    return groups
+
+
+def render_recovery_group(group):
+    _, item, alert, _ = group[0]
+    if len(group) == 1:
+        return render(item, alert)
+    ids = ', '.join(dict.fromkeys(row[1]['id'] for row in group))
+    cause = ' '.join(alert.get('cause', '').split())[:1000]
+    detail = f' Cause: {cause}.' if cause else ''
+    return (f"Hub recovery alert {alert['kind']} ({alert['reason']}) across {len(group)} events."
+            f"{detail} Affected intake IDs: {ids}. Inspect each with hub intake context <id>.")
+
+
 def load_state(path):
     if not path.exists():
         return {'version': 1, 'sent': []}
@@ -334,17 +375,29 @@ def save_state(path, state):
     os.replace(tmp, path)
 
 
-def alert_rows(transport, result, observer=None):
-    stage = 'mailer_api_error'
+def alert_rows(transport, result, observer=None, sent=frozenset()):
+    rows = []
     try:
-        for key, item, alert in pending_alerts(transport, observer, result):
-            stage = 'mailer_render_error'
-            message = render(item, alert)
-            yield key, message, 'intake_recovery'
-            stage = 'mailer_api_error'
-    except BaseException:
-        observation_error(observer, stage)
-        raise
+        rows.extend(pending_alerts(transport, observer, result))
+    except Exception:
+        # A failed later list/context request must not discard rows already read.
+        result['errors'] += 1
+        observation_error(observer, 'mailer_api_error')
+    for group in recovery_groups(rows):
+        pending = []
+        for row in group:
+            if row[0] in sent:
+                yield (row[0],), '', 'intake_recovery'
+            else:
+                pending.append(row)
+        for offset in range(0, len(pending), MAX_RECOVERY_BATCH_EVENTS):
+            batch = pending[offset:offset + MAX_RECOVERY_BATCH_EVENTS]
+            try:
+                message = render_recovery_group(batch)
+            except BaseException:
+                observation_error(observer, 'mailer_render_error')
+                raise
+            yield tuple(row[0] for row in batch), message, 'intake_recovery'
     try:
         machines = transport.get('/api/fleet/routing/machines').get('machines') or []
         hosts = list(host_alerts(types.SimpleNamespace(get=lambda _path: {'machines': machines})))
@@ -359,20 +412,14 @@ def alert_rows(transport, result, observer=None):
         except BaseException:
             observation_error(observer, 'mailer_render_error')
             raise
-        yield key, message, 'host_disconnected'
+        yield (key,), message, 'host_disconnected'
     for key, machine, entry in engines:
         try:
             message = render_engine(machine, entry)
         except BaseException:
             observation_error(observer, 'mailer_render_error')
             raise
-        yield key, message, 'engine_unhealthy'
-
-
-def all_alerts(transport, result):
-    # Retain the existing two-field iterator API.
-    for key, message, _branch in alert_rows(transport, result):
-        yield key, message
+        yield (key,), message, 'engine_unhealthy'
 
 
 def deliver(transport, state_path, helper, *, observer=None, _begun=False):
@@ -386,11 +433,12 @@ def deliver(transport, state_path, helper, *, observer=None, _begun=False):
         result = {'sent': 0, 'errors': 0}
         stage = None
         seen = False
-        for key, message, branch in alert_rows(transport, result, observer):
+        for keys, message, branch in alert_rows(transport, result, observer, sent):
             seen = True
-            observe(observer, 'decision', decision='alert_dedup' if key in sent else 'alert',
+            duplicate = all(key in sent for key in keys)
+            observe(observer, 'decision', decision='alert_dedup' if duplicate else 'alert',
                     condition=branch, branch=branch)
-            if key in sent:
+            if duplicate:
                 continue
             env = dict(os.environ, PRINCIPAL_ALERT_TO=RECIPIENT, PING_ALERT_MESSAGE=message)
             stage = 'mailer_helper_error'
@@ -406,8 +454,8 @@ def deliver(transport, state_path, helper, *, observer=None, _begun=False):
                 observation_error(observer, 'mailer_helper_error')
                 stage = None
                 continue
-            state['sent'].append(key)
-            sent.add(key)
+            state['sent'].extend(keys)
+            sent.update(keys)
             stage = 'mailer_journal_error'
             save_state(state_path, state)
             result['sent'] += 1

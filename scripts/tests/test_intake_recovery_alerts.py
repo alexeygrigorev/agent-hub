@@ -99,6 +99,29 @@ class RecoveryAlertTest(unittest.TestCase):
         self.assertIn('Cause: blocked (permission): hub model-policy returns HTTP 403 for this worker Next: Root', message)
         self.assertNotIn('Cause:', poller.render({'id': 'abc-1'}, ALERT), 'older alerts without a cause still render')
 
+    def test_batches_one_failure_window_and_records_every_receipt(self):
+        matching = dict(ALERT, cause='shared infrastructure failure')
+        start = 1_800_000_000_000
+        rows = [
+            ('second:9', {'id': 'second'}, matching, start + 1),
+            ('distinct:9', {'id': 'distinct'}, dict(matching, cause='different failure'), start + 2),
+            ('first:9', {'id': 'first'}, matching, start),
+            ('later:9', {'id': 'later'}, matching, start + poller.RECOVERY_WINDOW_MS),
+            ('other-kind:9', {'id': 'other-kind'}, dict(matching, kind='not_recoverable'), start + 3),
+            ('other-reason:9', {'id': 'other-reason'}, dict(matching, reason='launch_failed'), start + 4),
+        ]
+        with patch.object(poller, 'pending_alerts', side_effect=lambda *args: iter(rows)):
+            self.helper_returncode = 3
+            self.assertEqual(poller.deliver(StubTransport(), self.state, self.helper), {'sent': 0, 'errors': 5})
+            self.assertFalse(self.state.exists())
+            self.helper_returncode = 0
+            self.assertEqual(poller.deliver(StubTransport(), self.state, self.helper), {'sent': 5, 'errors': 0})
+            self.assertEqual(poller.deliver(StubTransport(), self.state, self.helper), {'sent': 0, 'errors': 0})
+        messages = self.log.read_text().splitlines()
+        self.assertIn('Affected intake IDs: first, second.', messages[0])
+        self.assertTrue(all('Affected intake IDs' not in message for message in messages[1:]))
+        self.assertCountEqual(json.loads(self.state.read_text())['sent'], [row[0] for row in rows])
+
     def test_skips_intakes_someone_already_owns(self):
         self.assertEqual(poller.deliver(StubTransport(owner='human:x'), self.state, self.helper), {'sent': 0, 'errors': 0})
         self.assertFalse(self.log.exists())
@@ -395,7 +418,7 @@ class PositiveHooksTest(RecoveryAlertTest):
                                      alert_broker_socket='/synthetic/socket')
         with patch.object(poller, 'alert_client', return_value=client), patch.object(client, 'exchange', exchange):
             observer = poller.AlertObserver(args)
-            items = [(str(i), {}, {}) for i in range(30)]
+            items = [(str(i), {}, {}, None) for i in range(30)]
             with patch.object(poller, 'pending_alerts', return_value=iter(items)):
                 result = poller.deliver(StubTransport(), self.state, self.helper, observer=observer)
         self.assertEqual(result, {'sent': 30, 'errors': 0})

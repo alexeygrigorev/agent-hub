@@ -97,12 +97,24 @@ if [ -e "$state" ] || [ -L "$state" ]; then
   if [ ! -f "$ctl" ]; then
     echo 'DELIVERY=not-delivered (managed controller companion unavailable; inbox retained)'; exit 2
   fi
+  if [ "${OPS_INBOX_QUEUE_ONLY:-0}" = "1" ]; then
+    if printf '%s' "$msg" | "$ctl" "$ROLE" managed-queue-send "inbox-$id" >/dev/null 2>&1; then
+      echo "DELIVERY=queued for $ROLE via Hub (bound managed identity)"; exit 2
+    fi
+    echo 'DELIVERY=not-delivered (managed enqueue unconfirmed; inbox retained)'; exit 2
+  fi
   if printf '%s' "$msg" | "$ctl" "$ROLE" managed-send "inbox-$id" >/dev/null 2>&1; then
     echo "DELIVERY=delivered to $ROLE via Hub (bound managed identity)"; exit 0
   fi
   echo 'DELIVERY=not-delivered (managed binding or ACK unconfirmed; inbox retained)'; exit 2
 fi
-sid=$(a list --json 2>/dev/null | python3 -c '
+list=(a list --json)
+send_timeout=60
+if [ "${OPS_INBOX_QUEUE_ONLY:-0}" = "1" ]; then
+  list=(timeout 3 "${list[@]}")
+  send_timeout=3
+fi
+sid=$("${list[@]}" 2>/dev/null | python3 -c '
 import json,sys
 w,t=sys.argv[1:3]
 prefix=w.rstrip("/")+"/"
@@ -111,5 +123,5 @@ for s in json.load(sys.stdin):
     if s.get("tag")==t and s.get("phase")=="running" and (ws==w or ws.startswith(prefix)):
         print(s["id"]); break' "$RUNDIR/$SUB" "$TAG")
 if [ -z "$sid" ]; then echo "DELIVERY=not-delivered (no running $TAG session; watchdog will restart it, item stays in inbox)"; exit 2; fi
-if timeout 60 a send "$sid" "$msg" --enter >/dev/null 2>&1; then echo "DELIVERY=delivered to $TAG ($sid)"; exit 0
+if timeout "$send_timeout" a send "$sid" "$msg" --enter >/dev/null 2>&1; then echo "DELIVERY=delivered to $TAG ($sid)"; exit 0
 else echo "DELIVERY=not-delivered (a send rc=$?; item stays in inbox, drained next loop)"; exit 2; fi

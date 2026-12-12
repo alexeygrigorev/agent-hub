@@ -74,7 +74,8 @@ class OncallAlertsTests(unittest.TestCase):
         helper.write_text(
             "#!/usr/bin/env python3\n"
             "from pathlib import Path\n"
-            "import sys\n"
+            "import os, sys\n"
+            "assert os.environ['OPS_INBOX_QUEUE_ONLY'] == '1'\n"
             "body = sys.stdin.read()\n"
             "inbox = Path.home() / 'tmp/agent-reports/oncall/inbox'\n"
             "inbox.mkdir(parents=True, exist_ok=True)\n"
@@ -120,6 +121,53 @@ class OncallAlertsTests(unittest.TestCase):
             "POST", f"/api/oncall-alerts/{delivery_id}/ack", {"lease_token": lease_token}, self.token,
         ))
         self.assertEqual(request.call_args_list[2].args[:2], ("POST", "/api/oncall-alerts/health"))
+
+    def test_full_backlog_fits_service_timeout_at_helper_and_http_budgets(self):
+        offers = [
+            {"delivery_id": f"12345678-1234-1234-1234-{i:012x}", "lease_token": "x" * 32,
+             "payload": {"subject": f"Distinct alert {i}"}}
+            for i in range(10)
+        ]
+        elapsed = 0
+        acked = []
+
+        def request(method, path, payload, token):
+            nonlocal elapsed
+            elapsed += oncall_alerts.REQUEST_TIMEOUT_S
+            if method == "GET":
+                return {"offers": offers}
+            if path.endswith("/ack"):
+                acked.append(path.split("/")[-2])
+            return {"saved": True}
+
+        def helper_runner(role, helper, body):
+            nonlocal elapsed
+            elapsed += oncall_alerts.HELPER_TIMEOUT_S
+            return True
+
+        with patch.object(oncall_alerts.time, "monotonic", side_effect=lambda: elapsed):
+            result = oncall_alerts.poll_once(str(self.journal), request=request, helper_runner=helper_runner,
+                                             host_health_collector=dict)
+        self.assertEqual(result, {"disabled": False, "offers": 10, "saved": 10, "errors": 0})
+        self.assertEqual(acked, [offer["delivery_id"] for offer in offers])
+        unit = Path(__file__).resolve().parents[2] / "deploy/agent-hub-oncall-poller.service"
+        timeout = int(next(line for line in unit.read_text().splitlines()
+                           if line.startswith("TimeoutStartSec=")).split("=")[1].removesuffix("s"))
+        self.assertLess(elapsed, timeout)
+
+    def test_expensive_work_is_retried_after_delivering_distinct_alerts(self):
+        work = self._principal_offer()
+        alert = {"delivery_id": "56785678-1234-1234-1234-123456789abc", "lease_token": "x" * 32,
+                 "payload": {"subject": "Infrastructure alert"}}
+        request = Mock(side_effect=[{"offers": [work, alert]}, {"saved": True}, {"retry": True}, {"ok": True}])
+        starter = Mock()
+        with patch.object(oncall_alerts.time, "monotonic", side_effect=[0, 10, 40]):
+            result = oncall_alerts.poll_once(str(self.journal), request=request, helper_runner=Mock(return_value=True),
+                                             dev_work_starter=starter, host_health_collector=dict)
+        self.assertEqual((result["saved"], result["errors"]), (1, 1))
+        starter.assert_not_called()
+        self.assertTrue(request.call_args_list[1].args[1].endswith(f"{alert['delivery_id']}/ack"))
+        self.assertTrue(request.call_args_list[2].args[1].endswith(f"{work['delivery_id']}/nack"))
 
     def _principal_offer(self, drill=False):
         return {

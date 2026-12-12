@@ -801,7 +801,7 @@ managed() {
 import hashlib,json,os,pathlib,re,stat,subprocess,sys,time,uuid,select
 role,state,requested,intake,name,action,*arguments=sys.argv[1:]
 root=pathlib.Path(state)/'managed'; current=root/'current.json'; project='alexeygrigorev/agent-hub'
-deadline=time.monotonic()+(60 if action=='stop' else 150)
+deadline=time.monotonic()+({'stop':60,'queue-send':7}.get(action,150))
 class Unknown(Exception):pass
 class StopRefused(Unknown):
     # Hub answered the STOP with an explicit 409 session_not_running: the
@@ -902,19 +902,28 @@ def read_body():
     require(body);bytes(body).decode('utf8');return bytes(body)
 def brief(r):
     f=root/(r['key']+'.brief');private(f);raw=f.read_bytes();require(len(raw)<=16384 and hashlib.sha256(raw).hexdigest()==r['brief_sha256']);return raw
-def deliver(r,body,key):
+def deliver(r,body,key,wait=True):
     s=view(r);require(s.get('state')=='running' and r.get('binding') is not None)
     require(type(key) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{1,120}',key))
     # Body is private stdin, not a command argument or a log field.
+    argv=['sessions','send',r['id'],'--body-file','-','--key',key]
+    if not wait:
+        receipt=call_with_body(argv,body)
+        require(type(receipt.get('command_id')) is str and receipt['command_id'])
+        return
     remaining=deadline-time.monotonic();require(remaining>0)
-    try:p=subprocess.run(['hub','sessions','send',r['id'],'--body-file','-','--key',key,'--wait','--timeout',str(min(30,remaining))],input=body,capture_output=True,timeout=min(35,remaining))
-    except (OSError,subprocess.TimeoutExpired):raise Unknown() from None
-    require(p.returncode==0 and len(p.stdout)<=65536)
-    result=json.loads(p.stdout);receipt=result.get('command_wait') or {}
+    result=call_with_body([*argv,'--wait','--timeout',str(min(30,remaining))],body)
+    receipt=result.get('command_wait') or {}
     # Hub2 acks a delivered prompt as {'delivery':'native_acknowledged'} (host wake_send);
     # the older {'outcome':'delivered'} shape stays accepted. Same rule as hub2/public/index.html.
     ack=receipt.get('ack') or {};require(receipt.get('state')=='acked' and type(ack) is dict and (ack.get('outcome')=='delivered' or ack.get('delivery')=='native_acknowledged'))
     view(r)
+def call_with_body(argv,body):
+    remaining=deadline-time.monotonic();require(remaining>0)
+    try:p=subprocess.run(['hub',*argv],input=body,capture_output=True,timeout=min(35,remaining))
+    except (OSError,subprocess.TimeoutExpired):raise Unknown() from None
+    require(p.returncode==0 and len(p.stdout)<=65536)
+    result=json.loads(p.stdout);require(type(result) is dict);return result
 try:
     trusted_parents()
     if action=='start':
@@ -982,9 +991,10 @@ try:
             deliver(r,brief(r),r['key']+'-brief');r['brief_sent']=True;save(r)
         if action=='inspect':require(r.get('brief_sent') is True)
         print(r['binding']['native'])
-    elif action=='send':
+    elif action in ('send','queue-send'):
         r=load();require(not r['retired']);body=read_body()
-        deliver(r,body,arguments[0]);print('delivered')
+        wait=action=='send'
+        deliver(r,body,arguments[0],wait=wait);print('delivered' if wait else 'queued')
     elif action=='capture':
         r=load();s=view(r);require(s.get('state')=='running' and r.get('binding') is not None and r['binding']['native']==arguments[0])
         result=call(['sessions','capture',r['id'],'--screen','--max-bytes','16384','--timeout','20'],25)
@@ -1031,6 +1041,7 @@ case "$CMD" in
     FORCE=1 setsid nohup bash -c "sleep 5; '$0' $ROLE restart" >>"$STATE/restart.log" 2>&1 < /dev/null 9>&- & log "restart scheduled in 5s" ;;
   reconcile-only) role_lock || exit 75; managed reconcile ;;
   managed-send) role_lock || exit 75; managed send "${3:-}" ;;
+  managed-queue-send) ROLE_LOCK_WAIT=1 role_lock || exit 75; managed queue-send "${3:-}" ;;
   skills-sync) refresh_rundir; skills_sync ;;
   *) echo "unknown command $CMD" >&2; exit 64 ;;
 esac

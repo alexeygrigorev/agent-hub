@@ -22,7 +22,11 @@ CONFIG_NAME = "oncall-alerts.json"
 CONFIG_LIMIT = 4096
 DELIVERY_RE = re.compile(r"^[0-9a-f-]{36}$", re.IGNORECASE)
 DELIVERY_KEY_RE = re.compile(r"[0-9a-f]{64}")
-HELPER_TIMEOUT_S = 150
+HELPER_TIMEOUT_S = 10
+REQUEST_TIMEOUT_S = 10
+# Leave headroom under the systemd unit's 360-second TimeoutStartSec.
+POLL_BUDGET_S = 330
+OFFER_BUDGET_S = 2 * HELPER_TIMEOUT_S + REQUEST_TIMEOUT_S
 HELPERS = (
     ("oncall", "oncall-send"),
     ("orchestrator", "orch-send"),
@@ -58,7 +62,7 @@ def _request(method: str, path: str, payload: Optional[dict[str, Any]], token: s
             "User-Agent": "agent-hub-oncall-alerts/1",
         },
     )
-    return api.safe_http_json(request, timeout=10)
+    return api.safe_http_json(request, timeout=REQUEST_TIMEOUT_S)
 
 
 def _field(payload: dict[str, Any], key: str, limit: int = 500) -> str:
@@ -115,14 +119,18 @@ def _run_helper(role: str, helper: str, body: str) -> bool:
     helper_path = Path.home() / "bin" / helper
     env = os.environ.copy()
     env["SENDER"] = "dapier"
+    env["OPS_INBOX_QUEUE_ONLY"] = "1"
     try:
         result = subprocess.run(
             [str(helper_path)], input=body, text=True, capture_output=True,
             timeout=HELPER_TIMEOUT_S, env=env, check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        # A notification failure can occur after the durable inbox write.
+        return bool(marker and _already_saved(inbox, marker))
+    except OSError:
         return False
-    # Exit 2 is oncall-send's durable saved-but-session-unavailable result.
+    # Exit 2 means saved with no synchronous delivery confirmation.
     return result.returncode in (0, 2) and "INBOX=saved " in result.stdout
 
 
@@ -135,6 +143,9 @@ DEV_WORK_DIR = "dev-mail-sessions"
 DEV_WORK_LIMIT = 8192
 HETZNER_MACHINE = "hetzner-aplexer"
 SESSION_TIMEOUT_S = 150
+FALLBACK_TIMEOUT_S = 60
+NOTICE_TIMEOUT_S = 60
+DEV_WORK_BUDGET_S = SESSION_TIMEOUT_S + FALLBACK_TIMEOUT_S + NOTICE_TIMEOUT_S
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 CommandRunner = Callable[[list[str], int], "subprocess.CompletedProcess[str]"]
 
@@ -244,7 +255,7 @@ def start_dev_work(
         try:
             local = runner(["aplexer", "start", "--json", "--workspace", str(workspace), "--tag", tag, "--",
                             "aplexer", "task", "run", "--profile", profile, "--cwd", str(workspace),
-                            "--prompt-file", str(brief_path), "--no-notify"], 60)
+                            "--prompt-file", str(brief_path), "--no-notify"], FALLBACK_TIMEOUT_S)
         except (OSError, subprocess.TimeoutExpired):
             return None
         if local.returncode != 0:
@@ -270,7 +281,7 @@ def _queue_developer_notice(record: dict[str, Any], runner: CommandRunner) -> No
     )
     try:
         result = runner(["hub", "msg", "send", "--to", "agent:dev", "--key",
-                         "dev-mail-notice-" + str(record.get("delivery_key"))[:40], "--body", body], 60)
+                         "dev-mail-notice-" + str(record.get("delivery_key"))[:40], "--body", body], NOTICE_TIMEOUT_S)
         if result.returncode != 0:
             print("oncall poller: developer notice was not queued", file=sys.stderr, flush=True)
     except (OSError, subprocess.TimeoutExpired):
@@ -342,12 +353,20 @@ def poll_once(
     dev_work_starter = dev_work_starter or start_dev_work
     host_health_collector = host_health_collector or collect_host_health
     token = config["poll_token"]
+    deadline = time.monotonic() + POLL_BUDGET_S
     offers = request("GET", "/api/oncall-alerts/offers", None, token).get("offers", [])
     if not isinstance(offers, list):
         raise ValueError("invalid oncall offers response")
     saved = 0
     errors = 0
-    for offer in offers[:10]:
+    # Routine alerts get their inbox copies before a potentially slow work start.
+    batch = sorted(offers[:10], key=lambda offer: isinstance(offer, dict)
+                   and _dev_work(offer.get("payload")) is not None)
+    for index, offer in enumerate(batch):
+        remaining = deadline - time.monotonic() - REQUEST_TIMEOUT_S  # reserve the health report
+        if remaining < REQUEST_TIMEOUT_S:
+            errors += len(batch) - index  # unfinished leases remain recoverable
+            break
         if not isinstance(offer, dict):
             errors += 1
             continue
@@ -379,6 +398,13 @@ def poll_once(
                 pass
             continue
         work = _dev_work(payload)
+        if remaining < OFFER_BUDGET_S + (DEV_WORK_BUDGET_S if work is not None else 0):
+            errors += 1
+            try:
+                request("POST", f"/api/oncall-alerts/{delivery_id}/nack", {"lease_token": lease_token}, token)
+            except Exception:
+                pass
+            continue
         if work is not None:
             try:
                 handled = dev_work_starter(journal_dir, payload, work, delivery_id)
