@@ -194,6 +194,26 @@ test('local hint on another host never blesses a pinned host and duplicate hosts
  assert.ok(pinned.options.every(row=>row.value.machine_id==='h1'));
 });
 
+test('an explicitly pinned engine fails closed when only another host advertises it',async()=>{
+  const f=fixture();
+  f.machines.set('h1',{...f.machines.get('h1'),engines:['codex']});
+  f.machines.set('h2',{machine_id:'h2',connected:true,os:'linux',engines:['claude'],capabilities:flags()});
+  const passive=await loadRoutingSnapshot(f.env,{interactive:false},true);
+  // Machine pinned where the engine is missing, capable host elsewhere: refuse with the advertiser named.
+  assert.throws(()=>buildRoutingPool(passive,{interactive:false,machine_id:'h1',engine:'claude'}),
+    (error:any)=>error.code==='engine_not_advertised'&&error.status===503&&/h2/.test(error.detail));
+  // A model pin resolving to a single engine behaves the same.
+  assert.throws(()=>buildRoutingPool(passive,{interactive:false,machine_id:'h1',model:'claude-sonnet-medium'}),
+    (error:any)=>error.code==='engine_not_advertised'&&/h2/.test(error.detail));
+  // Without the machine pin the capable host is used.
+  const moved=buildRoutingPool(passive,{interactive:false,engine:'claude'});
+  assert.ok(moved.options.every(row=>row.value.machine_id==='h2'));
+  // With no advertiser anywhere the advisory fallback survives (pinned recovery).
+  f.machines.delete('h2');
+  const fallback=buildRoutingPool(await loadRoutingSnapshot(f.env,{interactive:false},true),{interactive:false,machine_id:'h1',engine:'claude'});
+  assert.ok(fallback.options.every(row=>row.value.machine_id==='h1'));
+});
+
 test('unhealthy observations retained by soft fallback are advisories, never claimed exclusions',async()=>{
  const f=fixture();f.machines.get('h1').capabilities=[];
  const {diagnostics}=buildRoutingPool(await loadRoutingSnapshot(f.env,{interactive:false},true),{interactive:false});

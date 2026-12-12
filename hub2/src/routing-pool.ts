@@ -408,6 +408,23 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     :'credential_' + (accounts.get(row.candidate.account_id)?.credential_status || 'unavailable'));
   pool = narrow(pool, row => row.left === null || row.left >= MIN_HEADROOM, () => 'quota_below_minimum');
   pool = narrow(pool, row => row.hosts.some(id => machines.get(id)?.engines?.includes(row.candidate.engine)), () => 'engine_not_advertised');
+  // An explicitly pinned engine must land where a host advertises it. When the
+  // surviving pool keeps the pin only through advisory fallback while another
+  // connected host does advertise it, the start would be refused with
+  // engine_not_allowed: fail closed and name the capable host instead of
+  // claiming a session the host must refuse (intake 4b6f6d3f).
+  const pinnedEngine = input.engine
+    ?? (input.model && new Set(candidates.map(candidate => candidate.engine)).size === 1 ? candidates[0].engine : undefined);
+  if (pinnedEngine && !pool.some(row => row.candidate.engine === pinnedEngine
+      && row.hosts.some(id => machines.get(id)?.engines?.includes(row.candidate.engine)))) {
+    const advertisers = [...machines]
+      .filter(([, machine]) => machine?.connected === true && machine?.engines?.includes(pinnedEngine))
+      .map(([id]) => id).sort();
+    if (advertisers.length) throw new HttpError('engine_not_advertised', 503, JSON.stringify({
+      engine: pinnedEngine, advertised_on: advertisers,
+      detail: `engine ${pinnedEngine} is not advertised on any surviving host; it is advertised on ${advertisers.join(', ')}`,
+    }));
+  }
   // Capability preference is global: a candidate without a capable host must not
   // survive its own advisory fallback when another candidate can satisfy launch.
   // Apply after the other eligibility observations, so capability hints cannot
