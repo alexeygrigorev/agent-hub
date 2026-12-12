@@ -75,6 +75,19 @@ class AdvertisementTests(unittest.TestCase):
         self.assertEqual(reason, 'workspace_label_unavailable')
         self.assertIn('candidates=', detail)
 
+    def test_ambiguous_label_candidates_distinguish_same_basename(self):
+        for parent in ('one', 'two'):
+            (self.root / parent / 'shared').mkdir(parents=True)
+        bridge = self.bridge(workspaces={}, capabilities=[])
+        bridge.roots = [self.root / 'one', self.root / 'two']
+        bridge.advertisement.roots = bridge.roots
+        with self.assertRaises(ValueError) as caught:
+            bridge.resolve_workspace('shared')
+        message = caught.exception.args[0]
+        self.assertTrue(message.startswith('workspace_label_ambiguous candidates='), message)
+        self.assertIn('one-shared', message)
+        self.assertIn('two-shared', message)
+
     def test_missing_alias_directory_keeps_bridge_alive_and_refuses_only_that_alias(self):
         missing = self.root / 'deleted-alias'
         bridge = self.bridge(workspaces={'home': str(missing)}, capabilities=['browser:orin-chrome'])

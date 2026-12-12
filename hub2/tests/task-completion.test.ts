@@ -24,7 +24,8 @@ function fixture(routes=candidates){
   const directory=mkdtempSync(join(parent,'task-completion-')),file=join(directory,'project.sqlite');
   const controlSql=new NodeSqlStorage(join(directory,'control.sqlite'));
   let control:ControlDO,sql:NodeSqlStorage,project:ProjectDO;
-  const reservations:any[]=[],mail:any[]=[];
+  const reservations:any[]=[],mail:any[]=[],attentionResolves:any[]=[];
+  let hostOs='linux';
   let capDenials=0,mailFailures=0;
   const exhaustedAccounts=new Set<string>();
   let preflightHandler:((workspace:string)=>{checked:boolean;ok?:boolean;reason?:string;detail?:string})|null=null;
@@ -41,12 +42,13 @@ function fixture(routes=candidates){
     }),
     MACHINES:namespace(async(id,r)=>{
       const path=new URL(r.url).pathname;
-      if(path==='/_internal/routing')return Response.json({machine_id:id,os:'linux',connected:true,engines:['antigravity','codex','claude','go'],capabilities:['headless','interactive'],
+      if(path==='/_internal/routing')return Response.json({machine_id:id,os:hostOs,connected:true,engines:['antigravity','codex','claude','go','shell'],capabilities:['headless','interactive'],
         unhealthy_engines:unhealthyEngines.map(engine=>({engine,reason:'native_exit_127',until:Date.now()+1800000}))});
       const body=await r.json() as any;
       if(path==='/_internal/workspace-preflight'){
         return Response.json(preflightHandler?preflightHandler(String(body.workspace??'')):{checked:false});
       }
+      if(path==='/_internal/resolve-attention'){attentionResolves.push(body);return Response.json({resolved:0});}
       if(path==='/_internal/reserve'){
         assert(new TextEncoder().encode(JSON.stringify(body.launch)).length<=12_000,'Machine launch limit');
         reservations.push(body);return Response.json({state:'staged',epoch:body.attempt+1});}
@@ -67,7 +69,7 @@ function fixture(routes=candidates){
   const call=(path:string,method='GET',body?:unknown,actor:object=admin,headers:Record<string,string>={})=>project.fetch(new Request('https://project.test'+path,{method,
     headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor),...headers},...(body===undefined?{}:{body:JSON.stringify(body)})}));
   const db=()=>(project as any).db;
-  return {call,reservations,mail,db,get project(){return project;},
+  return {call,reservations,mail,attentionResolves,setHostOs(os:string){hostOs=os;},db,get project(){return project;},
     denyCapacity(n:number){capDenials=n;},failMail(n:number){mailFailures=n;},
     exhaustQuota(account:string){exhaustedAccounts.add(account);},
     setPreflight(fn:((workspace:string)=>{checked:boolean;ok?:boolean;reason?:string;detail?:string})|null){preflightHandler=fn;},
@@ -2040,6 +2042,7 @@ test('an operator done accepts a verified intake that only the merge gate held b
     await f.call('/api/intakes/'+id+'/events','POST',{key:'cite',note:'Work merged in https://github.com/org/site/pull/1'});
     await f.call('/api/intakes/'+id+'/merge-evidence','POST',{key:'site',evidence:{...mergeProof,repository:'org/site',pr_url:'https://github.com/org/site/pull/1'}});
     assert.equal(intakeRow(f,id).status,'accepted','Hub auto-accepts once the gate passes (no operator done needed)');
+    assert(f.attentionResolves.some((r:any)=>r.intake_id===id&&r.reason==='intake_closed'),'merge-evidence auto-accept resolves session attention');
     assert.equal(completion(f,id).verification.merge_gate_only,true);
     const done=await close('done-2');
     assert.equal(done.status,200,JSON.stringify(await done.clone().json()));
@@ -2775,5 +2778,20 @@ test('fe80bce2 AC2: when workspace preflight truly fails, failure summary names 
     const refused=events(f,id).find(e=>e.kind==='task_verification_start_refused');
     assert(refused);
     assert.equal(refused.body.detail,'workspace preflight refused: path does not exist; Hub will not create it');
+  }finally{f.close();}
+});
+
+test('a shell start never dispatches an absolute path to a host of another OS',async()=>{
+  const f=fixture();
+  try{
+    const id=await createIntake(f,'shell-os');
+    f.setHostOs('windows');
+    const body=(key:string,workspace:string)=>({key,engine:'shell',workspace,prompt:'ls',machine_id:'host-1'});
+    const posix=await f.call('/api/intakes/'+id+'/start','POST',body('posix','/home/alexey/git/relay'));
+    assert.equal(posix.status,409);assert.equal((await json(posix)).error,'workspace_host_os_mismatch');
+    f.setHostOs('unknown');
+    const unknown=await f.call('/api/intakes/'+id+'/start','POST',body('unknown','/home/alexey/git/relay'));
+    assert.equal(unknown.status,409);
+    assert.equal(f.reservations.length,0,'nothing is reserved on a foreign-OS host');
   }finally{f.close();}
 });

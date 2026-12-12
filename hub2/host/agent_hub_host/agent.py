@@ -797,8 +797,18 @@ class Bridge:
             if workspace.is_dir() and any(workspace.is_relative_to(root) for root in self.roots):
                 matches[str(workspace)] = workspace
         def _names(paths):
-            names = sorted({p.name for p in paths if re.fullmatch(r'[A-Za-z0-9_.-]{1,40}', p.name or '')})
-            return ','.join(names[:8])
+            paths = list(paths)
+            ok = lambda n: bool(re.fullmatch(r'[A-Za-z0-9_.-]{1,40}', n or ''))
+            counts = {}
+            for p in paths:
+                counts[p.name] = counts.get(p.name, 0) + 1
+            names = set()
+            for p in paths:
+                # Distinct paths sharing a basename are told apart by their parent directory.
+                label = p.name if counts[p.name] == 1 else f"{p.parent.name}-{p.name}"
+                if ok(p.name) and ok(p.parent.name) and ok(label):
+                    names.add(label)
+            return ','.join(sorted(names)[:8])
         if len(matches) > 1:
             names = _names(matches.values())
             raise ValueError("workspace_label_ambiguous" + (f" candidates={names}" if names else ""))

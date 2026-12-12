@@ -777,7 +777,7 @@ export class ProjectDO {
     if(problem)return error('invalid_merge_evidence',400,problem);
     const actor=actorFrom(request);
     const recorded=await this.appendIntake(new Request(request.url,{method:'POST',headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify({key,evidence:body.evidence})}),intakeId);
-    if(recorded.ok)this.autoAcceptMergeGateOnly(intakeId);
+    if(recorded.ok&&this.autoAcceptMergeGateOnly(intakeId))await this.resolveIntakeAttention(intakeId,'intake_closed');
     return recorded;
   }
 
@@ -789,8 +789,9 @@ export class ProjectDO {
    * itself just validated the gate that had blocked it. An intake reopened to
    * `open` after that failure is released the same way while no session is
    * live on it. */
-  private autoAcceptMergeGateOnly(intakeId:string):void{
+  private autoAcceptMergeGateOnly(intakeId:string):boolean{
     try{
+      let accepted=false;
       this.transaction(()=>{
         const row=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',intakeId);
         if(!row||!(row.status==='failed'||row.status==='open'&&this.intakeIdle(row.id)))return;
@@ -809,8 +810,10 @@ export class ProjectDO {
           JSON.stringify({...evidence,completion}),at,row.id,row.status);
         this.appendEvent(row.id,'auto-accept-merge-gate:'+row.id,COMPLETION_ACTOR,'intake_updated',
           {status:'accepted',note:'Hub auto-accepted: the merge gate is satisfied after recorded merge evidence; independent verification had already passed every criterion (merge_gate_only).'},at);
+        accepted=true;
       });
-    }catch{/* fail-closed: the gate simply stays until an operator accepts */}
+      return accepted;
+    }catch{/* fail-closed: the gate simply stays until an operator accepts */return false;}
   }
 
   /** `hub intake merge-state`: the programmatic merge gate of one intake, as
@@ -1526,8 +1529,8 @@ export class ProjectDO {
           headers: { 'x-hub2-actor': JSON.stringify(actor) },
         });
         if (!response.ok) throw new HttpError('model_picker_data_unavailable', 503);
-        const host = await response.json() as { connected?: boolean; last_seen?: number; capabilities?: string[]; engines?: string[] };
-        return { machine_id, connected: host.connected === true, last_seen: host.last_seen ?? null,
+        const host = await response.json() as { connected?: boolean; last_seen?: number; capabilities?: string[]; engines?: string[]; os?: string };
+        return { machine_id, os: typeof host.os === 'string' ? host.os : '', connected: host.connected === true, last_seen: host.last_seen ?? null,
           capabilities: Array.isArray(host.capabilities) ? host.capabilities : [],
           engines: Array.isArray(host.engines) ? host.engines : [],
           age_ms: typeof host.last_seen === 'number' ? Math.max(0, Date.now() - host.last_seen) : null };
@@ -1538,9 +1541,16 @@ export class ProjectDO {
       if (!shellHosts.length) return error('engine_not_advertised', 503, JSON.stringify({
         machines: connected.map(host => host.machine_id), engines: ['shell'],
       }));
-      const eligible = interactive
+      const modeHosts = interactive
         ? shellHosts.filter(host => hostSupportsEngineMode(host, 'shell', 'interactive'))
         : shellHosts;
+      // An absolute path exists only on hosts of its own path family; a host with an unknown OS never gets one.
+      const pathFamily = /^[A-Za-z]:[\\/]/.test(workspace) ? 'windows' : workspace.startsWith('/') ? 'posix' : null;
+      const eligible = pathFamily
+        ? modeHosts.filter(host => { const os = host.os.toLowerCase().replace(/^unknown$/, ''); return !!os && (os === 'windows') === (pathFamily === 'windows'); })
+        : modeHosts;
+      if (!eligible.length && modeHosts.length) return error('workspace_host_os_mismatch', 409,
+        `workspace path is a ${pathFamily} path and no eligible host runs that OS: ${modeHosts.map(host => `${host.machine_id}=${host.os || 'unknown'}`).join(', ')}`);
       if (!eligible.length) {
         return error('launcher_capability_unavailable_interactive', 409, 'shell supports headless only; interactive is not advertised on any target host');
       }
