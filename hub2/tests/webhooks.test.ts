@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { renderTemplate } from '../../src/webhooks';
 import { NodeSqlStorage } from '../node/sqlite-storage';
 import { MeteredDb } from '../src/db';
 import { Hub2Webhooks, HUB2_WEBHOOK_SCHEMA } from '../src/webhooks';
@@ -193,4 +195,38 @@ test('webhook dispatch traverses the public worker and real Control with only it
   assert.equal(projectCalls.length, 2);
   assert.equal(projectCalls[0].code_task, false);
   sql.close();
+});
+
+test('ops/workshop-preparation.prompt.md renders the no_transcript fixture without warnings or sends', async () => {
+  const template = readFileSync(new URL('../../ops/workshop-preparation.prompt.md', import.meta.url), 'utf8');
+  const payload = {
+    schema: 'aisl.recording-preparation.v1',
+    event_id: 71,
+    event_slug: 'dataops-workshop-fixture',
+    recording_uuid: '00000000-0000-4000-8000-000000000071',
+    no_transcript: true,
+    task_id: '185a1511',
+    edit_instructions_path: '/private/dropbox/workshops/event-71/edit-instructions.md',
+    recording_available_at: '2026-12-12T20:00:00Z',
+    source_url: 'https://aishippinglabs.com/api/events/dataops-workshop-fixture/preparation-source',
+    draft_only: true,
+  };
+  const rendered = renderTemplate(template, JSON.stringify(payload));
+  assert.deepEqual(rendered.warnings, []);
+  assert.ok(!rendered.text.includes('{{'));
+  assert.ok(rendered.text.includes('Source endpoint: ' + payload.source_url));
+  assert.ok(rendered.text.includes('Event ID: 71'));
+  assert.ok(rendered.text.includes('branch on its no_transcript field (equivalently true) before requiring any transcript.'));
+  assert.ok(rendered.text.includes('do NOT fetch, require, or generate a transcript, and do NOT report a missing-transcript/VTT blocker'));
+  assert.ok(rendered.text.includes('Treat task_id and edit_instructions_path in the payload/source response (when present)'));
+
+  const f = fixture(), route = await create(f);
+  f.db.run('UPDATE webhook_routes SET template=? WHERE id=?', template, route.id);
+  const response = await f.call('/webhooks/' + route.id, 'POST', payload, { 'X-Webhook-Token': route.secret, 'X-Delivery-Id': 'no-send-no-transcript-71' });
+  assert.equal(response?.status, 202);
+  assert.equal(f.calls.length, 1);
+  const brief = String(f.calls[0].body.brief);
+  assert.ok(brief.includes('branch on its no_transcript field (equivalently true) before requiring any transcript.'));
+  assert.ok(brief.includes('Trusted Hub adapter footer: delivery UUID '));
+  assert.ok(brief.includes('Do not publish or send email.'));
 });
