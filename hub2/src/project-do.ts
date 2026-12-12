@@ -995,11 +995,14 @@ export class ProjectDO {
       const row=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',intakeId);if(!row)return error('intake_not_found',404);
       // Workers carry intake:append, never intake:write, so a blanket edit
       // check 403s every worker close (G-403). The intake's own worker session
-      // may still close its own intake: accept with verified completion, or
-      // archive a non-code intake with a note. Nothing else is editable.
+      // may still close its own intake once its session has ended: accept with
+      // verified completion, or archive a non-code intake with a note. Nothing
+      // else is editable, and an active session is never closed this way (the
+      // intake_active fence below still applies).
       const ownWorker=!!actor&&actor.kind==='agent'&&actor.id==='session:'+row.session_id&&hasScope(actor,'intake:append');
+      const activeSaga=!!row.session_id&&!!this.db.one<SagaRow>("SELECT operation_id FROM dispatch_sagas WHERE session_id=? AND state<>'complete'",row.session_id);
       let workerClose=false;
-      if(ownWorker&&this.workerCloseEdit(body)){
+      if(ownWorker&&!activeSaga&&this.workerCloseEdit(body)){
         if(body.status==='accepted')workerClose=true;
         else if(!this.intakeMergeGate(row).required)workerClose=true;
       }
