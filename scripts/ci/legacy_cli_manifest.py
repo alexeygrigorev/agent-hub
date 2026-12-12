@@ -39,7 +39,24 @@ MAX_ID_LENGTH = 1024
 MAX_REPORTED = 20
 MAX_DURATION_ROWS = 200
 MAX_SLOWEST = 50
-UNIT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.py(::[A-Za-z_][A-Za-z0-9_]*)?")
+UNIT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.py(?:::[A-Za-z_][A-Za-z0-9_]*){0,2}")
+
+# Runtime estimates in seconds from Python host tests run 48987628699.
+# Split the two largest modules at test boundaries so a single file cannot
+# occupy the entire critical path. Keep parameter variants of a test together.
+SPLIT_MODULES = {
+    "host/tests/test_cli_hub_start_canary.py": 3,
+    "host/tests/test_cli_hub_acceptance_10.py": 6,
+}
+SLOW_TEST_SECONDS = {
+    "host/tests/test_cli_hub_start_canary.py::CanaryTest::test_successful_capture_then_natural_exit_requires_positive_zero_exit_retirement": 133,
+    "host/tests/test_cli_hub_start_canary.py::CanaryTest::test_session_not_running_409_requires_positive_retirement_or_stop_evidence": 53,
+    "host/tests/test_cli_hub_acceptance_10.py::V2NativeAndLineageTests::test_proven_continuation_and_verification_descendants_drained_not_counted": 55,
+}
+SLOW_MODULE_SECONDS = {
+    "host/tests/test_cli_hydrogen_acceptance.py": 3,
+    "host/tests/test_cli_engine_config_bounds.py": 3,
+}
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 RUN_RE = re.compile(r"[0-9]{1,20}")
 
@@ -68,27 +85,38 @@ def ids_digest(ids):
 
 
 def unit_for(node_id, explicit=EXPLICIT_NODES):
-    """Selector unit of a node: its explicit selector, otherwise its whole module."""
+    """Keep the canonical selector granularity except in the two slowest modules."""
     for selector in explicit:
         if node_id == selector or node_id.startswith((selector + "[", selector + "::")):
             return selector
-    return node_id.split("::", 1)[0]
+    module = node_id.split("::", 1)[0]
+    if module in SPLIT_MODULES:
+        return node_id.split("[", 1)[0]
+    return module
 
 
 def plan(ids, shards=SHARD_COUNT, explicit=EXPLICIT_NODES):
-    """Deterministic longest-count-first assignment; node counts are a proxy, not runtime."""
+    """Assign longest estimated units first to the least loaded shard."""
     counts = Counter(unit_for(i, explicit) for i in ids)
     for unit in counts:
         if not UNIT_RE.fullmatch(unit) or ".." in unit.split("/"):
             raise Invalid("unit is not a safe pytest selector: %r" % (unit[:80],))
     if len(counts) < shards:
         raise Invalid("only %d selector units for %d shards" % (len(counts), shards))
+    weights = {}
+    for unit, count in counts.items():
+        module = unit.split("::", 1)[0]
+        seconds_per_node = SPLIT_MODULES.get(module, SLOW_MODULE_SECONDS.get(module, 0.25))
+        weights[unit] = SLOW_TEST_SECONDS.get(unit, count * seconds_per_node)
+
     loads, units = [0] * shards, [[] for _ in range(shards)]
-    for unit, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+    for unit in sorted(counts, key=lambda unit: (-weights[unit], unit)):
         k = min(range(shards), key=lambda j: (loads[j], j))
-        loads[k] += count
+        loads[k] += weights[unit]
         units[k].append(unit)
-    return [{"shard": k, "units": sorted(units[k]), "planned_nodes": loads[k]} for k in range(shards)]
+    return [{"shard": k, "units": sorted(selectors),
+             "planned_nodes": sum(counts[unit] for unit in selectors)}
+            for k, selectors in enumerate(units)]
 
 
 def build_manifest(ids, source, shards=SHARD_COUNT, explicit=EXPLICIT_NODES):
@@ -101,7 +129,7 @@ def build_manifest(ids, source, shards=SHARD_COUNT, explicit=EXPLICIT_NODES):
     return {"schema": SCHEMA, "kind": "legacy-cli-manifest", "source": source, "shard_count": shards,
             "canonical": {"count": len(ids), "sha256": ids_digest(ids)},
             "explicit_nodes": list(explicit), "shards": plan(ids, shards, explicit),
-            "balance": "planned_nodes is a collected-node-count proxy, not measured runtime"}
+            "balance": "planned_nodes counts tests assigned by estimated runtime"}
 
 
 def dump(path, data):

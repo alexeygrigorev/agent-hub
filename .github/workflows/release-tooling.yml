@@ -12,7 +12,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-tooling-${{ github.ref }}
+  # PR updates replace older PR runs. Other events get their own SHA and run.
+  group: release-tooling-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.sha, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

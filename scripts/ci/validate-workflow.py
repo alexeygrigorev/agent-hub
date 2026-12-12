@@ -6,7 +6,37 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+def validate_concurrency():
+    workflows = ROOT / ".github/workflows"
+    for filename, prefix in (
+        ("hub2.yml", "hub2-${{ github.workflow }}"),
+        ("python-tests.yml", "python-tests"),
+        ("release-tooling.yml", "release-tooling"),
+    ):
+        source = (workflows / filename).read_text()
+        expected = (
+            f"  group: {prefix}-${{{{ github.event_name == 'pull_request' && github.ref || "
+            "format('{0}-{1}', github.sha, github.run_id) }}\n"
+            "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
+        )
+        match = re.search(r"(?m)^concurrency:\n((?:  .*\n)+)", source)
+        if not match or re.sub(r"(?m)^  #.*\n", "", match[1]) != expected:
+            raise ValueError(f"{filename}: use one group per PR and a separate group per non-PR run")
+
+    deploy = (workflows / "deploy.yml").read_text()
+    if re.search(r"(?m)^concurrency:", deploy):
+        raise ValueError("deploy.yml: only production jobs may share the production queue")
+    for job in ("deploy", "rollback_pending"):
+        header = f"\n  {job}:\n"
+        _, found, tail = deploy.partition(header)
+        body = re.split(r"(?m)^  [a-zA-Z][\w-]*:\n", tail, maxsplit=1)[0]
+        if not found or ("    concurrency:\n      group: agent-hub-production\n"
+                         "      cancel-in-progress: false\n      queue: max\n") not in body:
+            raise ValueError(f"deploy.yml: {job} must use the shared non-cancelling production queue")
+
+
 def validate():
+    validate_concurrency()
     result = subprocess.run(["node", "--test", "test/release-contract.test.mjs"],
                             cwd=ROOT, capture_output=True, text=True)
     if result.returncode:

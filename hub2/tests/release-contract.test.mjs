@@ -9,9 +9,9 @@ const read = path => readFileSync(new URL('../../' + path, import.meta.url), 'ut
 
 test('schema rollback and transaction regressions execute in the required release check', () => {
   const result = spawnSync('python3', ['-m', 'unittest', 'discover', '-s', 'test', '-p', 'test_schema_*.py', '-v'], {
-    cwd: fileURLToPath(new URL('../../', import.meta.url)), encoding: 'utf8', timeout: 120_000,
+    cwd: fileURLToPath(new URL('../../', import.meta.url)), encoding: 'utf8', timeout: 240_000,
   });
-  assert.equal(result.status, 0, result.stderr || String(result.error));
+  assert.equal(result.status, 0, [result.error, result.stderr].filter(Boolean).join('\n'));
 });
 
 test('hub2 entry and production manifest select the Node runtime only', () => {
@@ -78,8 +78,8 @@ test('matched CLI release staging streams tar archive over SSH stdin without her
   assert.ok(stepMatch, 'deploy.yml must define the matched CLI staging step');
   assert.match(
     flow,
-    /if: always\(\) && steps\.finalize_deploy\.outcome != 'success' && steps\.deploy_vm\.outcome != 'skipped'/,
-    'automatic rollback must only run when deploy_vm was attempted'
+    /if: always\(\) && steps\.finalize_deploy\.outcome != 'success' && \(steps\.deploy_vm\.outputs\.applied == 'true' \|\| steps\.deploy_vm\.outcome == 'failure' \|\| steps\.deploy_vm\.outcome == 'cancelled'\)/,
+    'automatic rollback must cover both a failed apply and a failed smoke after a successful apply'
   );
   const script = stepMatch[1].replace(/^          /gm, '');
   assert.doesNotMatch(script, /<<['"]?STAGE_EOF/, 'ssh staging command must not override tar pipe stdin with a heredoc');

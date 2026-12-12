@@ -642,7 +642,7 @@ restore_previous_release() {
 }
 
 apply_release() {
-  local deploy_sha="$1" release_mode="$2" caddy_mode="$3" cli_mode="$4" provision_arg="${5:-}" qualified_previous_sha="${6:-}" previous_sha local_status publication_token schema_mode
+  local deploy_sha="$1" release_mode="$2" caddy_mode="$3" cli_mode="$4" provision_arg="${5:-}" qualified_previous_sha="${6:-}" previous_sha main_sha local_status publication_token schema_mode
   local -a asset_args=()
   [[ "$deploy_sha" =~ ^[0-9a-f]{40}$ ]] || fail "deploy SHA must be a full lowercase Git commit SHA"
   [[ "$release_mode" == bootstrap || "$release_mode" == active ]] \
@@ -662,13 +662,16 @@ apply_release() {
   [[ -f "$REPO/.dev.vars" ]] \
     || fail "refusing an unrollbackable deploy because the existing Hub release vars are missing"
 
+  # This is inside the VM lock, after CI's earlier check and just before
+  # preflight. Exit 78 means the transaction never started.
+  git -C "$REPO" fetch --quiet --no-tags origin refs/heads/main
+  main_sha="$(git -C "$REPO" rev-parse --verify FETCH_HEAD)"
+  if [[ "$deploy_sha" != "$main_sha" ]]; then
+    printf 'Skipping superseded candidate %s (main is %s).\n' "$deploy_sha" "$main_sha"
+    return 78
+  fi
   run_root test ! -e "$TRANSACTION_DIR" \
     || fail "an earlier deploy transaction is still pending; resolve its rollback first"
-  git -C "$REPO" fetch --quiet --no-tags origin main
-  git -C "$REPO" cat-file -e "${deploy_sha}^{commit}" \
-    || fail "requested deploy commit is unavailable: $deploy_sha"
-  git -C "$REPO" merge-base --is-ancestor "$deploy_sha" "$(git -C "$REPO" rev-parse origin/main)" \
-    || fail "requested deploy commit is not reachable from origin/main: $deploy_sha"
   if [[ "$release_mode" == active ]]; then preflight_service_credential "$deploy_sha"; fi
   local_status="$(git -C "$REPO" status --porcelain --untracked-files=all)"
   [[ -z "$local_status" ]] \
@@ -676,6 +679,8 @@ apply_release() {
 
   previous_sha="$(git -C "$REPO" rev-parse HEAD)"
   [[ "$previous_sha" =~ ^[0-9a-f]{40}$ ]] || fail "current VM revision is not a full commit SHA"
+  git -C "$REPO" merge-base --is-ancestor "$previous_sha" "$deploy_sha" \
+    || fail "requested deploy commit does not advance the live revision: $previous_sha"
   if [[ -n "$qualified_previous_sha" && "$qualified_previous_sha" != "$previous_sha" ]]; then
     fail "current VM revision $previous_sha does not match the Node24-qualified previous release $qualified_previous_sha; refusing to provision or mutate before re-qualifying $previous_sha on Node24"
   fi

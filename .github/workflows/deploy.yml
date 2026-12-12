@@ -124,11 +124,9 @@ jobs:
     concurrency:
       group: agent-hub-production
       cancel-in-progress: false
-    # Intake e19faefa: this job waits for the Python host tests, which run on the
-    # contabo-hub runner. That runner executes one job at a time, so a waiter on
-    # it blocks the very job it waits for (run 45247689745: legacy-cli-shard-3
-    # started two seconds after the waiting deploy job gave up its slot). The
-    # wait therefore stays on GitHub-hosted, like the root-requiring jobs above.
+      queue: max
+    # Stay on GitHub-hosted runners so the exact-SHA wait cannot tie up a
+    # self-hosted runner needed by CI.
     runs-on: ubuntu-latest
     # 4-hour Python wait + its 1-minute step margin + the existing 20-minute
     # non-wait deploy budget.
@@ -141,10 +139,26 @@ jobs:
           # previous release, which a shallow clone of the candidate cannot
           # reach.
           fetch-depth: 0
+      - name: Check that the candidate is still main
+        id: candidate
+        env:
+          DEPLOY_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          main_ref="$(git ls-remote --exit-code origin refs/heads/main)"
+          main_sha="${main_ref%%$'\t'*}"
+          [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$main_sha" != "$DEPLOY_SHA" ]]; then
+            echo "Skipping superseded candidate $DEPLOY_SHA (main is $main_sha)"
+            exit 0
+          fi
+          echo "current=true" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
+        if: steps.candidate.outputs.current == 'true'
         with:
           python-version: '3.12'
       - name: Install VM deploy key
+        if: steps.candidate.outputs.current == 'true'
         env:
           VM_DEPLOY_KEY: ${{ secrets.AGENT_HUB_VM_DEPLOY_KEY }}
         run: |
@@ -164,15 +178,18 @@ jobs:
       # dependencies and start under Node24 before a new deploy rolls out. A
       # source/runtime compatibility proof only — never an OS rollback.
       - uses: actions/setup-node@v4
+        if: steps.candidate.outputs.current == 'true'
         with:
           node-version: 24
           cache: npm
-      - run: |
+      - if: steps.candidate.outputs.current == 'true'
+        run: |
           node --version | grep -Eq '^v24\.' \
             || { echo "::error::rollback compatibility must run on Node24; setup-node drifted" >&2; exit 1; }
           npm --version
       - name: Read the deployed previous release identity from the VM
         id: previous_release
+        if: steps.candidate.outputs.current == 'true'
         env:
           SSH_TARGET: ${{ secrets.AGENT_HUB_VM_USER }}@${{ secrets.AGENT_HUB_VM_HOST }}
         run: |
@@ -186,6 +203,7 @@ jobs:
             || { echo "VM reported an invalid deployed release identity: $deployed" >&2; exit 2; }
           echo "sha=$deployed" >> "$GITHUB_OUTPUT"
       - name: Rebuild and start the exact deployed previous release on Node24
+        if: steps.candidate.outputs.current == 'true'
         env:
           PREVIOUS_SHA: ${{ steps.previous_release.outputs.sha }}
           DEPLOY_SHA: ${{ github.sha }}
@@ -204,11 +222,9 @@ jobs:
           # Return to the candidate so later stages transport its exact bytes.
           git checkout --detach --force "$DEPLOY_SHA"
       - name: Require green Python host tests for this main commit
-        if: github.event_name == 'push'
-        # Fixed 4-hour observation deadline: on the single-slot contabo-hub runner
-        # every job of the push runs one at a time, and the declared timeouts of
-        # the Python suite alone sum to 165 minutes (20 + 15 + 4x30 + 10).
-        # The outer minute is process-start/termination margin, not extra eligibility.
+        if: github.event_name == 'push' && steps.candidate.outputs.current == 'true'
+        # Preserve the fixed observation deadline through runner incidents.
+        # The outer minute is process-start/termination margin.
         timeout-minutes: 241
         env:
           GH_TOKEN: ${{ github.token }}
@@ -216,7 +232,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: python3 scripts/wait-python-host-tests.py --repo "$REPO" --sha "$DEPLOY_SHA"
       - name: Prepare and verify matched CLI release bundle
-        if: (inputs.release_mode || 'active') == 'active'
+        if: steps.candidate.outputs.current == 'true' && (inputs.release_mode || 'active') == 'active'
         id: prepare_cli_bundle
         env:
           GH_TOKEN: ${{ github.token }}
@@ -353,7 +369,7 @@ jobs:
             --manifest-sha256 "$manifest_sha256"
           printf 'bundle_dir=%s\nmanifest_sha256=%s\n' "$bundle_dir" "$manifest_sha256" >> "$GITHUB_OUTPUT"
       - name: Stage verified matched CLI release bundle on VM
-        if: (inputs.release_mode || 'active') == 'active'
+        if: steps.candidate.outputs.current == 'true' && (inputs.release_mode || 'active') == 'active'
         env:
           DEPLOY_SHA: ${{ github.sha }}
           BUNDLE_DIR: ${{ steps.prepare_cli_bundle.outputs.bundle_dir }}
@@ -370,6 +386,7 @@ jobs:
             "set -euo pipefail; deploy_sha='$DEPLOY_SHA'; [[ \"\$deploy_sha\" =~ ^[0-9a-f]{40}\$ ]]; tmp_root=/opt/agent-hub/.local/tmp; target_dir=\"\$tmp_root/ci-cli-release-\$deploy_sha\"; stage_dir=\"\$tmp_root/ci-cli-release-\$deploy_sha.stage-\$\$\"; mkdir -p \"\$tmp_root\"; chmod 750 \"\$tmp_root\"; rm -rf -- \"\$stage_dir\"; mkdir -m 700 \"\$stage_dir\"; trap 'rm -rf -- \"\$stage_dir\"' EXIT; tar -C \"\$stage_dir\" --no-same-owner --no-same-permissions -xf -; rm -rf -- \"\$target_dir\"; mv -T -- \"\$stage_dir\" \"\$target_dir\"; trap - EXIT"
       - name: Deploy validated revision through the fixed VM transaction script
         id: deploy_vm
+        if: steps.candidate.outputs.current == 'true'
         env:
           RELEASE_MODE: ${{ inputs.release_mode || 'active' }}
           CONFIRM_BOOTSTRAP: ${{ inputs.confirm_bootstrap }}
@@ -412,12 +429,20 @@ jobs:
           # verified staged provisioner inside its own held lock before any
           # npm/source/config/unit mutation, so a competing transaction cannot
           # interleave between package verification and the app stage.
+          result=0
           ssh -i "$RUNNER_TEMP/agent-hub-ssh/hub_vm_key" \
             -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
             -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
             "$SSH_TARGET" bash -s -- apply "$DEPLOY_SHA" "$RELEASE_MODE" "$caddy_mode" "${cli_mode_args[@]}" provision-node24 "$PREVIOUS_SHA" \
-            < deploy/vm/deploy-release-transaction.sh
+            < deploy/vm/deploy-release-transaction.sh || result=$?
+          if [[ "$result" == 78 ]]; then
+            echo "Main advanced while the candidate was being prepared. Skipping deploy."
+            exit 0
+          fi
+          [[ "$result" == 0 ]] || exit "$result"
+          echo "applied=true" >> "$GITHUB_OUTPUT"
       - name: Read Hub API health on the configured client URL
+        if: steps.deploy_vm.outputs.applied == 'true'
         env:
           RELEASE_MODE: ${{ inputs.release_mode || 'active' }}
         run: |
@@ -451,7 +476,7 @@ jobs:
           echo "Hub API health read did not report the requested healthy release mode: $RELEASE_MODE" >&2
           exit 1
       - name: Publish matched CLI and host release assets
-        if: (inputs.release_mode || 'active') == 'active'
+        if: steps.deploy_vm.outputs.applied == 'true' && (inputs.release_mode || 'active') == 'active'
         env:
           DEPLOY_SHA: ${{ github.sha }}
           MANIFEST_SHA256: ${{ steps.prepare_cli_bundle.outputs.manifest_sha256 }}
@@ -466,7 +491,7 @@ jobs:
             "$SSH_TARGET" bash -s -- publish "$DEPLOY_SHA" "$MANIFEST_SHA256" \
             < deploy/vm/deploy-release-transaction.sh
       - name: Verify public CLI and host release assets against CI bundle
-        if: (inputs.release_mode || 'active') == 'active'
+        if: steps.deploy_vm.outputs.applied == 'true' && (inputs.release_mode || 'active') == 'active'
         env:
           DEPLOY_SHA: ${{ github.sha }}
           BUNDLE_DIR: ${{ steps.prepare_cli_bundle.outputs.bundle_dir }}
@@ -519,7 +544,7 @@ jobs:
             --manifest-sha256 "$MANIFEST_SHA256"
       - name: Run pre-commit live full start canary on Hetzner
         id: precommit_full_canary
-        if: (inputs.release_mode || 'active') == 'active'
+        if: steps.deploy_vm.outputs.applied == 'true' && (inputs.release_mode || 'active') == 'active'
         env:
           DEPLOY_SHA: ${{ github.sha }}
           BUNDLE_DIR: ${{ steps.prepare_cli_bundle.outputs.bundle_dir }}
@@ -615,6 +640,7 @@ jobs:
           print(f"Pre-commit live full canary passed on Hetzner for {deploy_sha} (session {verdict.get('session_id')})")
           PY
       - name: Finalize deploy after all public smokes pass
+        if: steps.deploy_vm.outputs.applied == 'true'
         id: finalize_deploy
         env:
           SSH_TARGET: ${{ secrets.AGENT_HUB_VM_USER }}@${{ secrets.AGENT_HUB_VM_HOST }}
@@ -625,7 +651,7 @@ jobs:
             -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
             "$SSH_TARGET" bash -s -- commit < deploy/vm/deploy-release-transaction.sh
       - name: Provision oncall tokens into a recipient-encrypted artifact
-        if: inputs.oncall_recipient_public_key_b64 != ''
+        if: steps.deploy_vm.outputs.applied == 'true' && inputs.oncall_recipient_public_key_b64 != ''
         env:
           ONCALL_RECIPIENT_PUBLIC_KEY_B64: ${{ inputs.oncall_recipient_public_key_b64 }}
           ONCALL_ROTATE: ${{ inputs.oncall_rotate }}
@@ -645,7 +671,7 @@ jobs:
           base64 --decode "$envelope" >/dev/null
           chmod 600 "$envelope"
       - name: Upload encrypted oncall token artifact
-        if: inputs.oncall_recipient_public_key_b64 != ''
+        if: steps.deploy_vm.outputs.applied == 'true' && inputs.oncall_recipient_public_key_b64 != ''
         uses: actions/upload-artifact@v4
         with:
           name: oncall-token-envelope-${{ github.run_id }}
@@ -653,7 +679,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Automatically restore the previous release and Caddy config after a failed deploy or smoke
-        if: always() && steps.finalize_deploy.outcome != 'success' && steps.deploy_vm.outcome != 'skipped'
+        if: always() && steps.finalize_deploy.outcome != 'success' && (steps.deploy_vm.outputs.applied == 'true' || steps.deploy_vm.outcome == 'failure' || steps.deploy_vm.outcome == 'cancelled')
         env:
           SSH_TARGET: ${{ secrets.AGENT_HUB_VM_USER }}@${{ secrets.AGENT_HUB_VM_HOST }}
         run: |
@@ -707,6 +733,7 @@ jobs:
     concurrency:
       group: agent-hub-production
       cancel-in-progress: false
+      queue: max
     runs-on: ${{ fromJSON(vars.CI_RUNNER_MODE == 'contabo' && '["self-hosted","contabo"]' || '["ubuntu-24.04"]') }}
     timeout-minutes: 5
     environment: production

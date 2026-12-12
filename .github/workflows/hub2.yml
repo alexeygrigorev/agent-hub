@@ -2,18 +2,7 @@ name: Hub 2.0 checks
 
 on:
   push:
-    paths:
-      - "hub2/**"
-      - "test/hub2-core-ops.browser.mjs"
-      - "test/playwright.mjs"
-      - "host/**"
-      - "scripts/build-hub-cli.py"
-      - "scripts/with-temp-home.sh"
-      - "docs/hub2/**"
-      - "package.json"
-      - "package-lock.json"
-      - ".github/workflows/hub2.yml"
-      - "AGENTS.md"
+    branches: [main]
   pull_request:
     paths:
       - "hub2/**"
@@ -34,7 +23,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: hub2-${{ github.workflow }}-${{ github.ref }}
+  # PR updates replace older PR runs. Other events get their own SHA and run.
+  group: hub2-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.sha, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
