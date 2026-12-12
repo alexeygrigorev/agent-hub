@@ -67,3 +67,67 @@ class HostErrorResendTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class WindowsCodexRolloutProofTests(unittest.TestCase):
+    """Session 14d0f51a: Windows has no /proc and no codex transcript.json, so
+    the goal proof never found the rollout and failed registration_unverified."""
+
+    def setUp(self):
+        import json
+        import sqlite3
+        import tempfile
+        import time
+        from datetime import datetime, timezone
+        from pathlib import Path
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / 'codex'
+        self.workspace = str(Path(self.tmp.name) / 'wt')
+        self.created = int(time.time() * 1000) - 5000
+        born = datetime.fromtimestamp(self.created / 1000)
+        day = self.home / 'sessions' / ('%04d' % born.year) / ('%02d' % born.month) / ('%02d' % born.day)
+        day.mkdir(parents=True)
+        stamp = datetime.fromtimestamp((self.created + 2000) / 1000, timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z')
+
+        def rollout(name, thread, cwd):
+            meta = {'type': 'session_meta', 'payload': {'id': thread, 'timestamp': stamp, 'cwd': cwd}}
+            (day / name).write_text(json.dumps(meta) + '\n', encoding='utf-8')
+
+        rollout('rollout-a-11111111.jsonl', 'thread-mine', self.workspace)
+        rollout('rollout-b-22222222.jsonl', 'thread-other', str(Path(self.tmp.name) / 'other'))
+        self.objective = 'Live canary objective'
+        with sqlite3.connect(self.home / 'goals_1.sqlite') as db:
+            db.execute('CREATE TABLE thread_goals (thread_id TEXT, status TEXT, objective TEXT)')
+            db.execute('INSERT INTO thread_goals VALUES (?,?,?)', ('thread-mine', 'active', self.objective))
+            db.execute('INSERT INTO thread_goals VALUES (?,?,?)', ('thread-other', 'active', 'other'))
+        self.row = {'id': 'ac08f4be-dba7-43a1-bcf6-f2823d11e97d', 'workspace': self.workspace,
+                    'created_at_ms': self.created, 'workload_pid': 999999999,
+                    'history_path': str(Path(self.tmp.name) / 'state' / 'ac08f4be-dba7-43a1-bcf6-f2823d11e97d' / 'history.bin')}
+
+    def test_windows_proof_binds_the_panes_own_rollout(self):
+        proof = nl.goal_store(self.row, proc_root=self.tmp.name, codex_home=str(self.home), scan_rollouts=True)
+        self.assertEqual(proof, {'status': 'active', 'thread_id': 'thread-mine',
+                                 'objective_hash': nl.objective_hash(self.objective)})
+
+    def test_scan_is_off_where_exact_fd_routes_exist(self):
+        self.assertIsNone(nl.goal_store(self.row, proc_root=self.tmp.name, codex_home=str(self.home), scan_rollouts=False))
+
+    def test_two_rollouts_for_one_pane_prove_nothing(self):
+        import shutil
+        day = next(self.home.glob('sessions/*/*/*'))
+        shutil.copy(day / 'rollout-a-11111111.jsonl', day / 'rollout-c-33333333.jsonl')
+        self.assertIsNone(nl.goal_store(self.row, proc_root=self.tmp.name, codex_home=str(self.home), scan_rollouts=True))
+
+    def test_rollouts_older_than_the_pane_are_not_candidates(self):
+        import os
+        for path in self.home.glob('sessions/*/*/*/rollout-*.jsonl'):
+            old = (self.created - 60000) / 1000
+            os.utime(path, (old, old))
+        self.assertEqual(nl.windows_codex_rollouts(self.row, str(self.home)), set())
+
+    def test_register_goal_passes_the_child_codex_home(self):
+        import inspect
+        source = inspect.getsource(nl.NativeLauncher)
+        self.assertIn("codex_home=child_env.get('CODEX_HOME')", source)
+        self.assertIn('goal_store(row, codex_home=codex_home)', source)

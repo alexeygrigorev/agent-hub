@@ -1065,7 +1065,45 @@ def verify_tombstone(tombstone, expected_id, expected_tag, expected_workspace):
     return True, None
 
 
-def goal_store(row, *, proc_root=None):
+CODEX_ROLLOUT_SCAN_LIMIT = 256
+
+
+def windows_codex_rollouts(row, codex_home):
+    """Rollouts a pane born at row created_at_ms could have written.
+
+    Windows has no /proc and aplexer binds transcript.json only for claude
+    panes, so the exact-fd routes below find nothing for codex there
+    (intake 5d958e2d, session 14d0f51a). Codex names its day directory and
+    file in local time; only files modified since the pane's birth are
+    candidates, and goal_store still requires exactly one rollout whose
+    session_meta cwd and timestamp bind to this pane.
+    """
+    from datetime import datetime, timedelta
+    created = row.get('created_at_ms')
+    if type(created) is not int or created <= 0:
+        return set()
+    root = Path(codex_home) if codex_home else Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+    if not root.is_absolute():
+        return set()
+    born = datetime.fromtimestamp(created / 1000)
+    found = []
+    for day in {(born + timedelta(days=delta)).date() for delta in (-1, 0, 1)}:
+        directory = root / 'sessions' / ('%04d' % day.year) / ('%02d' % day.month) / ('%02d' % day.day)
+        try:
+            for path in directory.glob('rollout-*.jsonl'):
+                try:
+                    modified = path.stat().st_mtime * 1000
+                except OSError:
+                    continue
+                if modified >= created - 10000 and not path.is_symlink():
+                    found.append((modified, path))
+        except OSError:
+            continue
+    found.sort(reverse=True)
+    return {path for _, path in found[:CODEX_ROLLOUT_SCAN_LIMIT]}
+
+
+def goal_store(row, *, proc_root=None, codex_home=None, scan_rollouts=None):
     """Read one exact native rollout's goal row; never newest-by-workspace."""
     candidates = set()
     history = row.get('history_path')
@@ -1091,6 +1129,8 @@ def goal_store(row, *, proc_root=None):
                     pass
         except OSError:
             pass
+    if not candidates and (os.name == 'nt' if scan_rollouts is None else scan_rollouts):
+        candidates = windows_codex_rollouts(row, codex_home)
     matches = []
     for path in candidates:
         try:
@@ -1944,7 +1984,8 @@ class NativeLauncher:
                 raise RuntimeError('native_goal_provider_unsupported')
             goal_registration = self.register_goal(start_json, specification, objective,
                                                    deadline=started + specification["timeout_seconds"],
-                                                   claude_config_dir=claude_config_dir)
+                                                   claude_config_dir=claude_config_dir,
+                                                   codex_home=child_env.get('CODEX_HOME'))
         # Pane creation is the start receipt. First-action proof is observed later;
         # a slow model must not hold the native id behind the server deadline.
         receipt = {"session_id": start_json["id"],
@@ -2045,7 +2086,7 @@ class NativeLauncher:
             sleep(min(2.0, max(0.0, deadline - time.time())))
         raise RuntimeError("native_first_action_unverified")
 
-    def register_goal(self, start_json, specification, prompt, deadline, claude_config_dir=None):
+    def register_goal(self, start_json, specification, prompt, deadline, claude_config_dir=None, codex_home=None):
         """One guarded /goal send plus the exact engine conversation's proof."""
         engine = start_json.get("engine")
         if engine not in {"codex", "zcodex", "claude"} or '\r' in prompt or '\n' in prompt:
@@ -2053,7 +2094,7 @@ class NativeLauncher:
         expected_thread = claude_goal.conversation_id(start_json.get('command')) if engine == 'claude' else None
         if engine == 'claude' and not expected_thread:
             raise RuntimeError('native_goal_identity_unverified')
-        read_goal = (lambda row: claude_goal.goal_store(row, claude_config_dir, expected_thread, objective_hash)) if engine == 'claude' else goal_store
+        read_goal = (lambda row: claude_goal.goal_store(row, claude_config_dir, expected_thread, objective_hash)) if engine == 'claude' else (lambda row: goal_store(row, codex_home=codex_home))
         expected = objective_hash(prompt)
         deadline = min(deadline, time.time() + GOAL_READY_TIMEOUT_SECONDS + GOAL_DELIVERY_ALLOWANCE_SECONDS
                        + GOAL_PROOF_WINDOW_SECONDS)
