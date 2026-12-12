@@ -109,6 +109,8 @@ if args[:2]==['sessions','start']:
 if args[:2]==['sessions','show']:
  if os.environ.get('FAKE_SHOW_FAIL')=='1':sys.exit(124)
  s=load();case=os.environ.get('FAKE_FOREIGN','')
+ if (root/'dispatch.json').exists() and args[2]!=s['id']:
+  print('Session HTTP request failed with status 404 (route_not_found)',file=sys.stderr);sys.exit(1)
  if case=='intake':s['intake_id']='ffffffff-1234-4123-a123-123456789012'
  if case=='native':s['native_id']='ffffffff-1234-4123-a123-123456789012'
  if case=='machine':s['machine_id']='foreign-machine'
@@ -124,6 +126,8 @@ if args[:2]==['sessions','show']:
  if case=='project-missing':s.pop('project_id')
  if case=='digest':s['workspace']=s['requested_workspace']+'/.local/hub-worktrees/'+'b'*64
  print(json.dumps({'session':s}));sys.exit(0)
+if args[:2]==['intake','show']:
+ print((root/'dispatch.json').read_text());sys.exit(0)
 if args[:2]==['sessions','send']:
  body=sys.stdin.read();key=option('--key');effects=root/'effects.json';v=json.loads(effects.read_text()) if effects.exists() else {};v.setdefault(key,body);effects.write_text(json.dumps(v))
  if '--wait' not in args:print(json.dumps({'command_id':'queued-command'}));sys.exit(0)
@@ -231,6 +235,53 @@ class ManagedOps(unittest.TestCase):
  def test_watchdog_resumes_original_brief_after_binding_loss_without_new_start(self):
   self.ctl(success=False,extra={'FAKE_SHOW_FAIL':'1'});self.assertFalse(self.record()['brief_sent'])
   self.ctl('check');self.assertEqual(self.count('start'),1);self.assertEqual(self.count('send'),1);self.assertTrue(self.record()['brief_sent'])
+ def missing_start_with_live_dispatch(self):
+  self.ctl(success=False,extra={'FAKE_START_REJECT':'1'})
+  old=self.record()
+  digest=__import__('hashlib').sha256(json.dumps(
+      {'intake_id':old['intake'],'project_id':old['project']},sort_keys=True).encode()).hexdigest()
+  live=dict(id='d6a1bdc3-6423-594f-afc7-3f8799d43c68',
+            operation_id='2eac554c-61dc-51f6-add5-5b8a9f5a0138:0',
+            native_id='12345678-1234-4123-a123-123456789012',
+            project_id=old['project'],intake_id=old['intake'],machine_id=old['target_machine'],
+            requested_workspace=old['requested'],workspace=old['requested']+'/.local/hub-worktrees/'+digest,
+            epoch=8,state='running',managed=True,interactive=True)
+  dispatch=dict(id=live['id'],attempt_operation_id=live['operation_id'],state='running',
+                machine_id=live['machine_id'],epoch=live['epoch'],native_id=live['native_id'])
+  (self.fake/'session.json').write_text(json.dumps(live))
+  (self.fake/'dispatch.json').write_text(json.dumps({'intake':{
+     'id':old['intake'],'project':old['project'],'session_id':live['id'],'dispatch':dispatch}}))
+  return old,live
+ def test_watchdog_and_reconcile_only_rebind_missing_start(self):
+  for command in ('check','reconcile-only'):
+   with self.subTest(command=command):
+    shutil.rmtree(self.home/'tmp',ignore_errors=True)
+    for path in self.fake.glob('*.jsonl'):path.unlink()
+    (self.fake/'session.json').unlink(missing_ok=True)
+    (self.fake/'dispatch.json').unlink(missing_ok=True)
+    old,live=self.missing_start_with_live_dispatch()
+    inbox=self.home/'tmp/agent-reports/oncall/inbox'
+    pending=inbox/'pending.md';pending.write_text('durable alert')
+    stale=time.time()-1300;os.utime(pending,(stale,stale));(self.state()/'last_start').write_text(str(int(stale)))
+    output=self.ctl(command,extra={'FAKE_ACK':'hub2'})
+    self.assertIn(f"rebound missing managed oncall request {old['id']} to {live['id']}",output)
+    row=self.record();self.assertEqual(row['id'],old['id']);self.assertEqual(row['rebound']['id'],live['id'])
+    self.assertEqual(self.count('send'),int(command=='check'))
+    result=self.invoke([str(self.bin/'oncall-send'),'deliver after rebind'],extra={'FAKE_ACK':'hub2'})
+    self.assertIn('DELIVERY=delivered',result)
+    self.assertTrue(pending.exists())
+    sends=[a for a in self.calls() if a[:2]==['sessions','send']]
+    self.assertTrue(all(a[2]==live['id'] and '--wait' in a for a in sends))
+    self.assertEqual(self.count('start'),1);self.assertEqual(self.count('stop'),0);self.assert_no_native_mutations()
+ def test_missing_start_refuses_foreign_dispatch_and_transport_failure(self):
+  old,_=self.missing_start_with_live_dispatch()
+  self.ctl('reconcile-only',success=False,extra={'FAKE_SHOW_FAIL':'1'})
+  self.assertFalse(any(a[:2]==['intake','show'] for a in self.calls()))
+  for field in ('intake','machine','epoch','operation','requested','mode'):
+   with self.subTest(field=field):
+    self.ctl('reconcile-only',success=False,extra={'FAKE_FOREIGN':field})
+    self.assertEqual(self.record(),old)
+  self.assertEqual(self.count('send'),0);self.assertEqual(self.count('stop'),0)
  def test_lost_brief_ack_reuses_exact_send_key_and_effect(self):
   self.ctl(success=False,extra={'FAKE_SEND_FAIL':'1'});self.ctl();self.assertEqual(self.count('start'),1)
   sends=[a for a in self.calls() if a[:2]==['sessions','send']];self.assertEqual(len(sends),2);self.assertEqual(sends[0],sends[1]);self.assertEqual(len(json.loads((self.fake/'effects.json').read_text())),1)

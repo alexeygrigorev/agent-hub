@@ -600,8 +600,7 @@ start() {
   # submitted-but-unbound. Recreate it before any managed start that may submit.
   if [ ! -e "$RUNDIR/.git" ]; then prep_worktree || return 1; fi
   if [ -e "$STATE/managed/current.json" ] || [ -L "$STATE/managed/current.json" ]; then
-    # A prior possible submission is reconciled only by its original exact ID;
-    # start never repeats that POST or renews the generation's progress clock.
+    # Reconcile a prior possible submission without repeating its start POST.
     printf '%s' "$prompt" | OPS_MANAGED_ROUTE="$route" managed start
     return $?
   fi
@@ -734,12 +733,11 @@ PY_SNAPSHOT
 check() {
   mkdir -p "$HOME/tmp/agent-reports/orchestrator" "$HOME/tmp/agent-reports/oncall/inbox"
   intake_snapshot
-  local id
+  local id managed_status=0
   if [ -e "$STATE/managed/current.json" ] || [ -L "$STATE/managed/current.json" ]; then
-    # Finish only the original keyed brief after transient binding/ACK loss;
-    # this action cannot allocate a request or submit any start.
+    # Resume the keyed brief and reconcile Hub's oncall binding without a start.
     managed resume >/dev/null
-    local managed_status=$?
+    managed_status=$?
     if [ "$managed_status" = 10 ]; then
       log "owned terminal Hub session; qualified STOP required before replacement"
       recover 1 "owned terminal Hub session"; return
@@ -751,14 +749,15 @@ check() {
       fi
       log "managed start still pending after ${PROOF_WINDOW}s"; restart_failed start_pending; return 1
     fi
-    [ "$managed_status" = 0 ] || { log "managed reconciliation unconfirmed"; restart_failed census_failed; return 1; }
+    [ "$managed_status" = 0 ] || [ "$managed_status" = 12 ] || { log "managed reconciliation unconfirmed"; restart_failed census_failed; return 1; }
   fi
   id=$(find_session) || { log "session census failed"; restart_failed census_failed; return 1; }
   if [ -n "$id" ] && usage_limit_screen "$id"; then
     log "STALLED session=$id: provider usage limit screen"
     recover 1 "provider usage limit screen"; return
   fi
-  if [ -n "$id" ] && oncall_inbox_stalled; then
+  # Give a newly rebound session time to handle the inbox after its kickoff.
+  if [ -n "$id" ] && [ "$managed_status" != 12 ] && oncall_inbox_stalled; then
     local oldest; oldest=$(oldest_oncall_inbox_item)
     log "STALLED session=$id: oncall inbox has an unprocessed item aged $(( $(date +%s)-oldest ))s"
     recover 1 "oncall inbox item older than ${MAX_ONCALL_INBOX_AGE}s"; return
@@ -802,7 +801,9 @@ import hashlib,json,os,pathlib,re,stat,subprocess,sys,time,uuid,select
 role,state,requested,intake,name,action,*arguments=sys.argv[1:]
 root=pathlib.Path(state)/'managed'; current=root/'current.json'; project='alexeygrigorev/agent-hub'
 deadline=time.monotonic()+({'stop':60,'queue-send':7}.get(action,150))
+REBOUND_INBOX_GRACE=600
 class Unknown(Exception):pass
+class SessionMissing(Unknown):pass
 class StopRefused(Unknown):
     # Hub answered the STOP with an explicit 409 session_not_running: the
     # session is already terminal on the Hub side and can take no fresh STOP.
@@ -860,19 +861,21 @@ def call(argv,timeout=20):
         # "Session HTTP request failed with status 409 (session_not_running)".
         try:err=p.stderr.decode('utf8','replace')
         except Exception:err=''
-        if 'session_not_running' in err:raise StopRefused()
+        if argv[:2]==['sessions','stop'] and 'session_not_running' in err:raise StopRefused()
+        if argv[:2]==['sessions','show'] and re.match(
+            r'^Session HTTP request failed with status 404 \((?:route_not_found|session_not_found)\)',err
+        ):raise SessionMissing()
         raise Unknown() from None
     require(len(p.stdout)<=65536)
     try:
         result=json.loads(p.stdout);require(type(result) is dict);return result
     except (ValueError,UnicodeError):raise Unknown() from None
-def view(r):
-    result=call(['sessions','show',r['id']]);s=result.get('session',result)
-    require(type(s) is dict and s.get('id')==r['id'] and s.get('intake_id')==intake and s.get('project_id')==r['project'])
-    # Hub2 session rows carry the attempt operation id '<operation>:<attempt>'
-    # (hub2 machine-do sessions.operation_id); accept only this record's own
-    # operation with an optional decimal attempt suffix.
-    operation=s.get('operation_id');require(type(operation) is str and re.fullmatch(re.escape(r['operation'])+r'(:(0|[1-9][0-9]{0,3}))?',operation))
+def managed_target(r):
+    return r.get('rebound',r)
+def session_identity(r,session_id,operation_pattern):
+    result=call(['sessions','show',uid(session_id)]);s=result.get('session',result)
+    require(type(s) is dict and s.get('id')==session_id and s.get('intake_id')==intake and s.get('project_id')==r['project'])
+    operation=s.get('operation_id');require(type(operation) is str and re.fullmatch(operation_pattern,operation))
     require(s.get('requested_workspace')==requested)
     require(s.get('managed') is True and type(s.get('epoch')) is int and s['epoch']>=1)
     machine=s.get('machine_id');require(machine==r.get('target_machine'));require(type(machine) is str and re.fullmatch(r'[A-Za-z0-9_.-]{1,80}',machine))
@@ -881,11 +884,48 @@ def view(r):
     require(resolved==requested or re.fullmatch(r'/[^\0]*?/\.local/hub-worktrees/'+digest,resolved))
     require(not any(x in ('.','..') for x in resolved.split('/')))
     native=s.get('native_id');require(native is None or uid(native))
-    candidate={'machine':machine,'epoch':s['epoch'],'native':native,'resolved':resolved}
+    return s,{'machine':machine,'epoch':s['epoch'],'native':native,'resolved':resolved}
+def rebind(r):
+    require(role=='oncall' and r.get('submitted') is True and r.get('stop_requested') is False)
+    # The standing intake's current dispatch identifies its successor even
+    # when the watchdog's separate start never materialized in Hub.
+    task=call(['intake','show',intake]).get('intake')
+    require(type(task) is dict and task.get('id')==intake and task.get('project')==project)
+    dispatch=task.get('dispatch')
+    require(type(dispatch) is dict and dispatch.get('state')=='running')
+    session_id=uid(dispatch.get('id'))
+    require(task.get('session_id')==session_id and session_id!=managed_target(r)['id'])
+    operation=dispatch.get('attempt_operation_id')
+    require(type(operation) is str and re.fullmatch(r'[0-9a-f-]{36}:(0|[1-9][0-9]{0,3})',operation))
+    uid(operation.split(':')[0])
+    s,binding=session_identity(r,session_id,re.escape(operation))
+    require(s.get('state')=='running' and s.get('interactive') is True)
+    uid(binding['native'])
+    require((dispatch.get('machine_id'),dispatch.get('epoch'),dispatch.get('native_id'))==
+            (binding['machine'],binding['epoch'],binding['native']))
+    r['rebound']={'id':session_id,'operation':operation,'binding':binding,'at':int(time.time())}
+    r['brief_sent']=False
+    save(r)
+    print(f"rebound missing managed oncall request {r['id']} to {session_id}",file=sys.stderr)
+    return s
+def view(r,allow_rebind=False):
+    chosen=managed_target(r)
+    operation_pattern=re.escape(chosen['operation'])
+    if chosen is r:
+        # A watchdog start owns the base operation and any decimal attempt.
+        operation_pattern+=r'(:(0|[1-9][0-9]{0,3}))?'
+    try:s,candidate=session_identity(r,chosen['id'],operation_pattern)
+    except SessionMissing:
+        if not allow_rebind:raise
+        return rebind(r)
+    bound=chosen.get('binding')
+    if chosen is not r:
+        require(bound==candidate and s.get('interactive') is True)
+        return s
+    machine=candidate['machine'];native=candidate['native']
     assignment={'machine':machine,'epoch':s['epoch']}
     if r.get('assignment') is not None:require(r['assignment']==assignment)
     else:r['assignment']=assignment;save(r)
-    bound=r.get('binding')
     if bound is not None:require(bound==candidate)
     elif s.get('state')=='running':
         uid(native);r['binding']=candidate;save(r)
@@ -903,10 +943,10 @@ def read_body():
 def brief(r):
     f=root/(r['key']+'.brief');private(f);raw=f.read_bytes();require(len(raw)<=16384 and hashlib.sha256(raw).hexdigest()==r['brief_sha256']);return raw
 def deliver(r,body,key,wait=True):
-    s=view(r);require(s.get('state')=='running' and r.get('binding') is not None)
+    s=view(r);require(s.get('state')=='running' and managed_target(r).get('binding') is not None)
     require(type(key) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{1,120}',key))
     # Body is private stdin, not a command argument or a log field.
-    argv=['sessions','send',r['id'],'--body-file','-','--key',key]
+    argv=['sessions','send',managed_target(r)['id'],'--body-file','-','--key',key]
     if not wait:
         receipt=call_with_body(argv,body)
         require(type(receipt.get('command_id')) is str and receipt['command_id'])
@@ -967,17 +1007,17 @@ try:
             try:call(argv)
             except Unknown:pass # read-only keyed reconciliation, never submit again
         while True:
-            s=view(r)
+            s=view(r,allow_rebind=True)
             if s.get('state')=='running':break
             require(s.get('state') in ('queued','offered','starting') and deadline-time.monotonic()>1)
             time.sleep(min(1,deadline-time.monotonic()))
         if not r['brief_sent']:
             deliver(r,brief(r),r['key']+'-brief');r['brief_sent']=True;save(r)
-        print(r['binding']['native'])
+        print(managed_target(r)['binding']['native'])
     elif action in ('inspect','reconcile','resume'):
         r=load()
         if r['retired']:sys.exit(0)
-        s=view(r)
+        s=view(r,allow_rebind=action in ('reconcile','resume'))
         if action=='resume' and s.get('state') in ('failed','stopped','completed','expired'):
             # Typed control result only: a terminal row is NOT retirement proof.
             # The watchdog must still obtain a fresh owned qualified Hub STOP.
@@ -986,24 +1026,26 @@ try:
             # Hub has not launched it yet: not a reconciliation failure (the
             # watchdog bounds how long a start may stay pending).
             print(s.get('state'));sys.exit(11)
-        require(s.get('state')=='running' and r.get('binding') is not None)
+        require(s.get('state')=='running' and managed_target(r).get('binding') is not None)
         if action=='resume' and not r['brief_sent']:
             deliver(r,brief(r),r['key']+'-brief');r['brief_sent']=True;save(r)
         if action=='inspect':require(r.get('brief_sent') is True)
-        print(r['binding']['native'])
+        print(managed_target(r)['binding']['native'])
+        if action=='resume' and 'rebound' in r and time.time()-managed_target(r)['at']<REBOUND_INBOX_GRACE:sys.exit(12)
     elif action in ('send','queue-send'):
         r=load();require(not r['retired']);body=read_body()
         wait=action=='send'
         deliver(r,body,arguments[0],wait=wait);print('delivered' if wait else 'queued')
     elif action=='capture':
-        r=load();s=view(r);require(s.get('state')=='running' and r.get('binding') is not None and r['binding']['native']==arguments[0])
-        result=call(['sessions','capture',r['id'],'--screen','--max-bytes','16384','--timeout','20'],25)
+        r=load();s=view(r);binding=managed_target(r).get('binding')
+        require(s.get('state')=='running' and binding is not None and binding['native']==arguments[0])
+        result=call(['sessions','capture',managed_target(r)['id'],'--screen','--max-bytes','16384','--timeout','20'],25)
         receipt=result.get('command_wait') or {};ack=receipt.get('ack') or {};require(receipt.get('state')=='acked' and type(ack) is dict and ack.get('outcome') in (None,'delivered')) # Hub2 capture acks carry the text only
         text=ack.get('capture');require(type(text) is str and len(text.encode())<=16384);print(text)
     elif action=='stop':
         r=load()
         if r['retired']:sys.exit(0)
-        s=view(r);require(r.get('binding') is not None or s.get('native_id') is None)
+        s=view(r);session_id=managed_target(r)['id'];require(managed_target(r).get('binding') is not None or s.get('native_id') is None)
         already_terminal=s.get('state') in ('failed','stopped','completed','expired') or s.get('stop_confirmed') is True
         r['stop_requested']=True;save(r)
         # Hub2 refuses to stop a session with activity in the last 10 minutes unless a reason is
@@ -1014,7 +1056,7 @@ try:
         # different 409 such as stop_reason_required) retains custody for
         # reconcile, so a natural exit never authorizes a restart as a
         # confirmed stop.
-        try:result=call(['sessions','stop',r['id'],'--key',r['key']+'-stop','--reason','ops role recovery: '+name+' restart by session-ctl','--wait','--timeout',str(max(0.01,deadline-time.monotonic()))],60)
+        try:result=call(['sessions','stop',session_id,'--key',r['key']+'-stop','--reason','ops role recovery: '+name+' restart by session-ctl','--wait','--timeout',str(max(0.01,deadline-time.monotonic()))],60)
         except StopRefused:
             if not already_terminal:raise
             try:after=view(r)
@@ -1023,7 +1065,7 @@ try:
                 r['retired']=True;r['stopped_native']=after.get('native_id');save(r);sys.exit(0)
             raise
         except Unknown:raise
-        stopped=result.get('stop_wait') or {};require(stopped.get('id')==r['id'] and (stopped.get('state')=='stopped' or stopped.get('stop_confirmed') is True))
+        stopped=result.get('stop_wait') or {};require(stopped.get('id')==session_id and (stopped.get('state')=='stopped' or stopped.get('stop_confirmed') is True))
         after=view(r);require((after.get('state')=='stopped' or after.get('stop_confirmed') is True) and after.get('state') in ('stopped','failed'))
         r['retired']=True;r['stopped_native']=after.get('native_id');save(r)
     else:raise Unknown()
