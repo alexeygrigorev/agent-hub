@@ -110,7 +110,8 @@ class RecoveryAlertTest(unittest.TestCase):
             ('other-kind:9', {'id': 'other-kind'}, dict(matching, kind='not_recoverable'), start + 3),
             ('other-reason:9', {'id': 'other-reason'}, dict(matching, reason='launch_failed'), start + 4),
         ]
-        with patch.object(poller, 'pending_alerts', side_effect=lambda *args: iter(rows)):
+        with patch.object(poller, 'pending_alerts', side_effect=lambda *args: iter(rows)), \
+                patch.object(poller.time, 'time', return_value=(start + 2 * poller.RECOVERY_WINDOW_MS) / 1000):
             self.helper_returncode = 3
             self.assertEqual(poller.deliver(StubTransport(), self.state, self.helper), {'sent': 0, 'errors': 5})
             self.assertFalse(self.state.exists())
@@ -121,6 +122,17 @@ class RecoveryAlertTest(unittest.TestCase):
         self.assertIn('Affected intake IDs: first, second.', messages[0])
         self.assertTrue(all('Affected intake IDs' not in message for message in messages[1:]))
         self.assertCountEqual(json.loads(self.state.read_text())['sent'], [row[0] for row in rows])
+
+    def test_polls_during_a_window_cannot_split_its_recovery_batch(self):
+        start = 1_800_000_000_000
+        rows = [('first:9', {'id': 'first'}, ALERT, start + 1)]
+        with patch.object(poller, 'pending_alerts', side_effect=lambda *args: iter(rows)), \
+                patch.object(poller.time, 'time', return_value=(start + 1000) / 1000) as clock:
+            self.assertEqual(poller.deliver(StubTransport(), self.state, self.helper), {'sent': 0, 'errors': 0})
+            rows.append(('second:9', {'id': 'second'}, ALERT, start + 2000))
+            clock.return_value = (start + poller.RECOVERY_WINDOW_MS) / 1000
+            self.assertEqual(poller.deliver(StubTransport(), self.state, self.helper), {'sent': 1, 'errors': 0})
+        self.assertIn('Affected intake IDs: first, second.', self.log.read_text())
 
     def test_skips_intakes_someone_already_owns(self):
         self.assertEqual(poller.deliver(StubTransport(owner='human:x'), self.state, self.helper), {'sent': 0, 'errors': 0})

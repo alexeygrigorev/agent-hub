@@ -324,10 +324,10 @@ def render(item, alert):
         depth=alert.get('depth'), max=alert.get('max_continuations'), status=item.get('status'))
 
 
-def recovery_groups(rows):
-    """A window starts at the first event for a particular failure signature."""
+def recovery_groups(rows, cutoff):
+    """Release complete five-minute windows aligned with the mailer timer."""
     groups = []
-    latest = {}
+    windows = {}
     # History is ordered per intake, but the intake list spans many histories.
     for row in sorted(rows, key=lambda row: row[3] if type(row[3]) is int else 0):
         _, _, alert, at = row
@@ -337,10 +337,13 @@ def recovery_groups(rows):
                 or alert.get('blocker')):
             groups.append([row])
             continue
-        group = latest.get(signature)
-        if group is None or at - group[0][3] >= RECOVERY_WINDOW_MS:
+        if at >= cutoff:
+            continue
+        key = (at // RECOVERY_WINDOW_MS, signature)
+        group = windows.get(key)
+        if group is None:
             group = []
-            latest[signature] = group
+            windows[key] = group
             groups.append(group)
         group.append(row)
     return groups
@@ -376,6 +379,10 @@ def save_state(path, state):
 
 
 def alert_rows(transport, result, observer=None, sent=frozenset()):
+    # A running scan may observe events raised after it started. Keep those
+    # events in Hub's history for the next scan to collect with their peers.
+    now_ms = int(time.time() * 1000)
+    cutoff = now_ms - now_ms % RECOVERY_WINDOW_MS
     rows = []
     try:
         rows.extend(pending_alerts(transport, observer, result))
@@ -383,7 +390,7 @@ def alert_rows(transport, result, observer=None, sent=frozenset()):
         # A failed later list/context request must not discard rows already read.
         result['errors'] += 1
         observation_error(observer, 'mailer_api_error')
-    for group in recovery_groups(rows):
+    for group in recovery_groups(rows, cutoff):
         pending = []
         for row in group:
             if row[0] in sent:
