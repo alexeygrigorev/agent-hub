@@ -1019,17 +1019,21 @@ test('retirement recovery on ProjectDO startup leaves failed, archived and accep
   try{
     const retired=[
       {status:'failed',exit_code:124,auto_retry:{state:'retry_exhausted'}},
-      {status:'failed',exit_code:1,auto_retry:{state:'retry_exhausted'}},
+      {status:'failed',exit_code:1,completedRecovery:true},
       {status:'archived',exit_code:124},
       {status:'accepted',exit_code:0},
     ];
     const records=[];
-    for(const {status,...exit} of retired){
+    for(const {status,completedRecovery,...exit} of retired){
       const id=await createIntake(f,`retired-${status}-${exit.exit_code}`);
       assert.equal((await start(f,id,'first')).status,201);
       const binding=await run(f,id);
-      const evidence=JSON.stringify({source:'aplexer_retirement',native_exit_confirmed:true,...exit});
-      f.db().run("UPDATE dispatch_sagas SET state='complete',routing_json=json_remove(routing_json,'$.completion_contract') WHERE intake_id=?",id);
+      const evidence=JSON.stringify({source:'aplexer_retirement',native_exit_confirmed:true,...exit,
+        ...(completedRecovery?{completion:{controlled:true,session_id:binding.session_id,outcome:'unfinished',reason:'native_exit_1',depth:MAX_AUTO_CONTINUATIONS}}:{})});
+      f.db().run("UPDATE dispatch_sagas SET state='complete' WHERE intake_id=?",id);
+      if(!completedRecovery){
+        f.db().run("UPDATE dispatch_sagas SET routing_json=json_remove(routing_json,'$.completion_contract') WHERE intake_id=?",id);
+      }
       f.db().run('UPDATE intakes SET status=?,final_evidence_json=? WHERE id=?',status,evidence,id);
       records.push({id,status,evidence,sessionId:binding.session_id});
     }
