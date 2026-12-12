@@ -803,6 +803,10 @@ role,state,requested,intake,name,action,*arguments=sys.argv[1:]
 root=pathlib.Path(state)/'managed'; current=root/'current.json'; project='alexeygrigorev/agent-hub'
 deadline=time.monotonic()+(60 if action=='stop' else 150)
 class Unknown(Exception):pass
+class StopRefused(Unknown):
+    # Hub answered the STOP with an explicit 409 session_not_running: the
+    # session is already terminal on the Hub side and can take no fresh STOP.
+    pass
 def require(value):
     if not value:raise Unknown()
 def uid(value):
@@ -848,7 +852,17 @@ def call(argv,timeout=20):
     remaining=deadline-time.monotonic();require(remaining>0)
     try:p=subprocess.run(['hub',*argv],capture_output=True,timeout=min(timeout,remaining),check=False)
     except (OSError,subprocess.TimeoutExpired):raise Unknown() from None
-    require(p.returncode==0 and len(p.stdout)<=65536)
+    if p.returncode!=0:
+        # A generic/transport STOP failure retains custody (no replacement).
+        # Only Hub's explicit 409 session_not_running refusal proves the
+        # session is already terminal and authorizes retiring the ledger
+        # (intake 120ee511). The CLI prints that code to stderr, e.g.
+        # "Session HTTP request failed with status 409 (session_not_running)".
+        try:err=p.stderr.decode('utf8','replace')
+        except Exception:err=''
+        if 'session_not_running' in err:raise StopRefused()
+        raise Unknown() from None
+    require(len(p.stdout)<=65536)
     try:
         result=json.loads(p.stdout);require(type(result) is dict);return result
     except (ValueError,UnicodeError):raise Unknown() from None
@@ -985,17 +999,20 @@ try:
         # Hub2 refuses to stop a session with activity in the last 10 minutes unless a reason is
         # given (409 stop_reason_required); a role recovery stop always states one.
         # Already-terminal sessions cannot take a fresh STOP: Hub refuses with
-        # 409 session_not_running (intake 120ee511). Tolerate exactly that
-        # refusal and retire the durable native outcome; any other failure
-        # retains custody for reconcile.
+        # 409 session_not_running (intake 120ee511). Retire only on exactly
+        # that explicit refusal; any other failure (transport, unknown, or a
+        # different 409 such as stop_reason_required) retains custody for
+        # reconcile, so a natural exit never authorizes a restart as a
+        # confirmed stop.
         try:result=call(['sessions','stop',r['id'],'--key',r['key']+'-stop','--reason','ops role recovery: '+name+' restart by session-ctl','--wait','--timeout',str(max(0.01,deadline-time.monotonic()))],60)
-        except Unknown:
+        except StopRefused:
             if not already_terminal:raise
             try:after=view(r)
             except Unknown:raise
             if after.get('state') in ('failed','stopped','completed','expired') or after.get('stop_confirmed') is True:
                 r['retired']=True;r['stopped_native']=after.get('native_id');save(r);sys.exit(0)
             raise
+        except Unknown:raise
         stopped=result.get('stop_wait') or {};require(stopped.get('id')==r['id'] and (stopped.get('state')=='stopped' or stopped.get('stop_confirmed') is True))
         after=view(r);require((after.get('state')=='stopped' or after.get('stop_confirmed') is True) and after.get('state') in ('stopped','failed'))
         r['retired']=True;r['stopped_native']=after.get('native_id');save(r)

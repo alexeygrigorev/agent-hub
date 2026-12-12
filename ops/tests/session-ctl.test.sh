@@ -135,6 +135,7 @@ if args[:2]==['sessions','capture']:
  print(json.dumps({'command_wait':{'state':'acked','ack':{'outcome':'delivered','capture':(root/'screen.txt').read_text()}}}));sys.exit(0)
 if args[:2]==['sessions','stop']:
  if os.environ.get('FAKE_STOP_FAIL')=='1':sys.exit(1)
+ if os.environ.get('FAKE_STOP_REFUSED')=='1':print('Session HTTP request failed with status 409 (session_not_running)',file=sys.stderr);sys.exit(1)
  if '--reason' not in args or not option('--reason').strip():sys.exit(1) # Hub2 409 stop_reason_required for a recently active session
  s=load();s['state']='stopped';s['stop_confirmed']=True;save(s);print(json.dumps({'stop_wait':s}));sys.exit(0)
 sys.exit(99)
@@ -378,8 +379,10 @@ class ManagedOps(unittest.TestCase):
   calls=[a[:2] for a in self.calls() if a[:2] in (['sessions','start'],['sessions','stop'])]
   self.assertEqual(calls,[['sessions','start'],['sessions','stop'],['sessions','start']]);self.assert_no_native_mutations()
  def test_watchdog_terminal_unknown_stop_retains_original_custody(self):
-  # Running sessions with an unconfirmed STOP retain custody (no replacement).
-  self.ctl();old=self.record();p=self.fake/'session.json';s=json.loads(p.read_text());s['state']='running';s.pop('stop_confirmed',None);p.write_text(json.dumps(s))
+  # A transport/unknown STOP failure on an already-terminal session retains
+  # custody (no replacement): only Hub's explicit 409 session_not_running
+  # refusal authorizes retirement (intake 120ee511).
+  self.ctl();old=self.record();p=self.fake/'session.json';s=json.loads(p.read_text());s['state']='stopped';s['stop_confirmed']=False;p.write_text(json.dumps(s))
   self.ctl('check',success=False,extra={'FAKE_STOP_FAIL':'1'})
   self.assertEqual(self.count('stop'),1);self.assertEqual(self.count('start'),1);self.assertEqual(self.record()['key'],old['key']);self.assertFalse(self.record()['retired'])
  def test_watchdog_terminal_stop_refused_still_retires(self):
@@ -387,7 +390,7 @@ class ManagedOps(unittest.TestCase):
   # session_not_running. The durable terminal outcome retires so the watchdog
   # can open a fresh generation instead of deadlocking on managed_outcome_unconfirmed.
   self.ctl();old=self.record();p=self.fake/'session.json';s=json.loads(p.read_text());s['state']='failed';p.write_text(json.dumps(s))
-  self.ctl('check',extra={'FAKE_STOP_FAIL':'1'});self.assertEqual(self.count('stop'),1);self.assertEqual(self.count('start'),2)
+  self.ctl('check',extra={'FAKE_STOP_REFUSED':'1'});self.assertEqual(self.count('stop'),1);self.assertEqual(self.count('start'),2)
   self.assertNotEqual(old['key'],self.record()['key'])
   history=self.state()/'managed'/(old['key']+'.retired.json');self.assertTrue(json.loads(history.read_text())['retired']);self.assert_no_native_mutations()
  def test_watchdog_unknown_transport_foreign_and_brief_ack_never_replace(self):
