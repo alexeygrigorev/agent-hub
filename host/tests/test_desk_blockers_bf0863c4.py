@@ -272,7 +272,7 @@ def test_admission_refusal_carries_fixed_gate_reason():
 
 def test_maintained_public_host_diagnostics_use_fixed_catalog_and_hide_input():
     # Root Fleet's GATE_REASONS set was the obsolete Hub1 projection. Current
-    # MachineDO publishes a fixed catalog, not arbitrary host gate/detail text.
+    # MachineDO publishes fixed messages and permits only validated facts.
     from agent_hub_host import dispatch_diagnostics as d
     import re
     ts = (REPO / 'hub2/src/machine-do.ts').read_text()
@@ -287,7 +287,10 @@ def test_maintained_public_host_diagnostics_use_fixed_catalog_and_hide_input():
     assert classified['reason'] in catalog
     assert hostile not in json.dumps(classified)
     projection = ts.split('  private hostStartDiagnostic(', 1)[1].split('\n  /**', 1)[0]
-    assert 'fixedHostDetail(reason)' in projection
+    assert 'hostDetail(reason,diagnostic.detail)' in projection
+    sanitizer = ts.split('function hostDetail(', 1)[1].split('\n}', 1)[0]
+    assert 'fixedHostDetail(reason)' in sanitizer
+    assert 'HOST_DETAIL_FACTS.test(' in sanitizer
     assert "return {stage:'host_launch',...(detail?{detail}:{})}" in projection
     assert '...diagnostic' not in projection
     # Actual MachineDO projection, stale identity and hostile fields are also
