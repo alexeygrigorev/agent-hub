@@ -144,3 +144,16 @@ test('a Linux checkout path carried over from a retry is never offered to the Wi
   const retried = buildRoutingPool(snapshot, {interactive: false, workspace: 'home'});
   assert.ok(retried.options.length > 0 && retried.options.every(row => row.value.machine_id === 'desktop'));
 });
+
+test('UNC workspaces are Windows paths for agent dispatch: never offered to a Linux host', () => {
+  const snapshot = fixture();
+  snapshot.machines.delete('desktop');
+  for (const path of ['//server/share/repo', '\\\\server\\share\\repo'])
+    assert.throws(() => buildRoutingPool(snapshot, {interactive: false, workspace: path}),
+      (err: any) => err?.code === 'workspace_host_os_mismatch' && err?.status === 409, path);
+  const both = fixture();
+  for (const path of ['//server/share/repo', '\\\\server\\share\\repo']) {
+    const pool = buildRoutingPool(both, {interactive: false, workspace: path});
+    assert.ok(pool.options.length > 0 && pool.options.every(row => row.value.machine_id === 'desktop'), path);
+  }
+});

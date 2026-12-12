@@ -221,7 +221,7 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   // Windows host or C:\... to a Linux one. A host with a known foreign OS is never a candidate, pinned or not;
   // hosts that advertise no OS are not eligible for an absolute path. With no compatible host the start refuses (a recovery with a
   // portable workspace relocates instead) rather than sending a path the host rejects as invalid_workspace.
-  const family = !input.workspace ? null : /^[A-Za-z]:[\\/]/.test(input.workspace) ? 'windows' : input.workspace.startsWith('/') ? 'posix' : null;
+  const family = !input.workspace ? null : (/^[A-Za-z]:[\\/]/.test(input.workspace) || /^(?:\/\/|\\\\)[^/\\]/.test(input.workspace)) ? 'windows' : input.workspace.startsWith('/') ? 'posix' : null;
   if (family) {
     const fits = [...ids].filter(id => {
       const os = (machines.get(id)?.os || '').toLowerCase().replace(/^unknown$/, '');
