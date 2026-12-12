@@ -172,6 +172,11 @@ if args[:2] == ["sessions", "capture"]:
     print(json.dumps({"command_wait":{"state":"acked","ack":{"capture":output}}})); sys.exit(0)
 if args[:2] == ["sessions", "stop"]:
     if sc == "stop_fail" or (sc == "cleanup_fail" and "cleanup" in " ".join(args)): sys.exit(1)
+    if sc in ("reconcile_stop_unconfirmed", "reconcile_stop_unconfirmed_still_running") and "reconcile" in " ".join(args):
+        if sc == "reconcile_stop_unconfirmed_still_running":
+            (d / "a_running").write_text("1")
+        sys.stderr.write("stop_unconfirmed; command 12345678-9abc-4def-8123-456789abcdef; stop was not confirmed\n")
+        sys.exit(1)
     if sc in ("capture_fail_stop_409_retired", "capture_fail_stop_409_still_running", "natural_exit_stop_409", "natural_exit_stop_409_still_running") or (sc == "reconcile_stop_409" and "reconcile" in " ".join(args)):
         sys.stderr.write("hub error: HTTP 409 at http://127.0.0.1:8787/api/sessions/" + args[2] + "/stop: status 409 (session_not_running): session is completed-awaiting-review\n")
         sys.exit(1)
@@ -496,7 +501,7 @@ class CanaryTest(unittest.TestCase):
         )
         stop_timeout = (
             "0.35" if scenario == "late_gone"
-            else EXPIRING_WINDOW_S if scenario in ("gone_fail", "capture_fail_stop_409_still_running")
+            else EXPIRING_WINDOW_S if scenario in ("gone_fail", "capture_fail_stop_409_still_running", "reconcile_stop_unconfirmed_still_running")
             else OPEN_WINDOW_S
         )
         cleanup_budget = (
@@ -2887,10 +2892,13 @@ class CanaryTest(unittest.TestCase):
         pending_files = list((self.state / "pending").glob("*.json"))
         self.assertEqual(len(pending_files), 1)
 
-        # 3. Next run reconciles that prior pending file when stop returns 409 (session_not_running)
-        # and positive aplexer_retirement + fresh gone check pass.
+        # 3. The next run reconciles the prior pending file despite replaying
+        # a failed STOP receipt. It still needs retirement and an absent native.
+        r_live, v_live = self.run_canary("reconcile_stop_unconfirmed_still_running", "--mode", "shell")
+        self.assertEqual((r_live.returncode, v_live["ok"], v_live["stage"]), (1, False, "cleanup"), r_live.stderr)
+        self.assertTrue(pending_files[0].exists())
         (self.tmp / "a_running").unlink(missing_ok=True)
-        r_rec, v_rec = self.run_canary("reconcile_stop_409", "--mode", "shell")
+        r_rec, v_rec = self.run_canary("reconcile_stop_unconfirmed", "--mode", "shell")
         self.assertEqual(r_rec.returncode, 0, r_rec.stderr)
         self.assertTrue(v_rec["ok"])
         self.assertFalse(pending_files[0].exists())
@@ -2999,7 +3007,8 @@ class CanaryTest(unittest.TestCase):
                 (self.tmp / "show_payload.json").write_text(json.dumps(bad_payload))
                 (self.tmp / "archived_intake").unlink(missing_ok=True)
                 (self.tmp / "calls.log").write_text("")
-                r_bad, v_bad = self.run_canary("reconcile_stop_409", "--mode", "shell")
+                scenario = "reconcile_stop_unconfirmed" if idx == 0 else "reconcile_stop_409"
+                r_bad, v_bad = self.run_canary(scenario, "--mode", "shell")
                 self.assertEqual(r_bad.returncode, 1)
                 self.assertEqual(
                     (v_bad["ok"], v_bad["stage"], v_bad["reason"], v_bad["session_id"]),

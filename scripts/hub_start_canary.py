@@ -3477,6 +3477,7 @@ class Canary(PhysicalAdmission):
             expected_repo=repo,
             expected_machine=machine,
             expected_workspace=workspace,
+            allow_unconfirmed_stop=True,
         )
         if not confirmed:
             if self._fail_prior_pending(pfile, rec, sid, native_id, key, repo, machine, workspace, deadline):
@@ -3932,6 +3933,7 @@ class Canary(PhysicalAdmission):
         expected_workspace,
         require_exit_zero=False,
         precomputed_stop=None,
+        allow_unconfirmed_stop=False,
     ):
         rc, _, err = (self.stop_session_with_output(session_id, stop_key, deadline)
                       if precomputed_stop is None else precomputed_stop)
@@ -3939,7 +3941,14 @@ class Canary(PhysicalAdmission):
             if expected_native_id is not None and not self.valid_native_id(expected_native_id):
                 return False, None
             return True, expected_native_id
-        if self.failure_reason(rc, err) == "session_not_running":
+        # A prior keyed STOP can retain its original failed receipt after the
+        # host publishes terminal retirement evidence for that same session.
+        unconfirmed_receipt = allow_unconfirmed_stop and rc == 1 and re.search(
+            r"^stop_unconfirmed; command [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}; stop was not confirmed$",
+            err,
+            re.MULTILINE,
+        )
+        if self.failure_reason(rc, err) == "session_not_running" or unconfirmed_receipt:
             verified, resolved_native = self.verify_terminal_session_retired(
                 session_id,
                 deadline,
