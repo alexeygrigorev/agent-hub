@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 from pathlib import Path
 
-from .client import ApiError, private_file, save_config
+from .client import MAX_TASK_TIMEOUT_SECONDS, ApiError, private_file, save_config
 from . import native_launch, launch_reaper, credential_delivery, github_auth, resource_admission, exiting_reaper
 from .implement_workspace import prepare_workspace, _identity_and_ref, unwrap_hub_worktree_path
 from .advertisement import Advertisement, INVENTORY_OVERFLOW_TAG
@@ -688,7 +688,7 @@ class Bridge:
         if model is not None and (not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9_./:-]{1,120}", model)):
             raise ValueError("invalid_model")
         timeout = launch.get("timeout_seconds", 1800)
-        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 60 <= timeout <= 10800:
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 60 <= timeout <= MAX_TASK_TIMEOUT_SECONDS:
             raise ValueError("invalid_task_timeout")
         with_goal=launch.get('with_goal',False)
         effort=launch.get('effort')

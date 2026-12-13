@@ -4,7 +4,7 @@ import {MachineNativeCommands,NATIVE_COMMAND_SCHEMA} from './machine-native-comm
 import {boundWorkspace,mergeWorkspaceBinding,WORKSPACE_BINDING_FIELD,WORKSPACE_REPAIR_FIELD,WORKSPACE_RECOVERY_TURN_FIELD} from './workspace-binding';
 import {MachineNativeInventory, NATIVE_INVENTORY_SCHEMA, validNativeAbsenceEvidence, nativeAbsenceObservation, type Meta, type NativeAbsenceEvidence} from './machine-native-inventory';
 import { nativeReturncode } from './native-exit';
-import { ENGINE_PREFLIGHT_FAILURES, FAST_START_FAILURE_MS, isFastStartRefusal, NO_PROGRESS_REASON, nativeSilent } from './task-completion';
+import { ENGINE_PREFLIGHT_FAILURES, FAST_START_FAILURE_MS, isFastStartRefusal, MAX_START_TIMEOUT_SECONDS, NO_PROGRESS_REASON, nativeSilent, updateCompletionDeadline } from './task-completion';
 import { normalizeStartPickerEvidence } from './start-picker-evidence';
 import { MeteredDb, initializeSchema, schemaMigrationCeiling } from './db';
 import { SqlReceiptMeter, SQL_PROBE_HEADER, wrapSqlNamespaces } from './sql-receipt';
@@ -419,6 +419,8 @@ type SessionRow = {
 };
 // The server speaks version 1 of the host WebSocket protocol.
 const HOST_PROTOCOL_VERSION = 1;
+const LEGACY_MAX_TASK_TIMEOUT_SECONDS = 7200;
+const NEGOTIATED_TIMEOUT_FIELD = '_hub_timeout_negotiated';
 const MANAGED_CLAUDE_CAPABILITY = 'managed:hub-claude:opus:medium:v1';
 // AC2 of intake 41ef7048 (t1801u, systems fail loudly): a host that is running
 // (still sending HTTP heartbeats, or holding live sessions) but has had no
@@ -434,7 +436,9 @@ type HostPresence = { machine_id: string; disconnected_since: number; running_se
 type PresenceStore = { get(key: string): Promise<unknown>; put(key: string, value: unknown): Promise<void>; delete(key: string): Promise<unknown> };
 
 type HostRelease = { host_version: string; protocol_version: number };
-type SocketAttachment = { machine_id: string; actor_id: string; generation: string } & Partial<HostRelease>;
+type SocketAttachment = {
+  machine_id: string; actor_id: string; generation: string; max_task_timeout_seconds?: number;
+} & Partial<HostRelease>;
 
 function hostRelease(hostVersion: unknown, protocolVersion: unknown): HostRelease | undefined {
   if (typeof hostVersion !== 'string' || hostVersion.length !== 40 || !/^[0-9a-f]+$/.test(hostVersion)
@@ -447,6 +451,13 @@ function reportedHostRelease(query: URLSearchParams): HostRelease | undefined {
   const protocols = query.getAll('protocol_version');
   if (versions.length !== 1 || protocols.length !== 1 || !/^[1-9][0-9]{0,15}$/.test(protocols[0])) return undefined;
   return hostRelease(versions[0], Number(protocols[0]));
+}
+
+function reportedHostTimeoutLimit(query: URLSearchParams): number | undefined {
+  const values = query.getAll('max_task_timeout_seconds');
+  if (values.length !== 1 || !/^[1-9][0-9]{3,4}$/.test(values[0])) return undefined;
+  const limit = Number(values[0]);
+  return limit >= LEGACY_MAX_TASK_TIMEOUT_SECONDS && limit <= MAX_START_TIMEOUT_SECONDS ? limit : undefined;
 }
 
 type OutboxRow = { id: string; kind: string; operation_id: string; project_id: string; payload_json: string; state: string; attempt: number; next_action_at: number; created_at: number };
@@ -871,6 +882,7 @@ export class MachineDO {
     if(!machine)return json({available:false,reason:'machine_not_enrolled'});
     let connected=false;
     let release:HostRelease|undefined;
+    let maxTaskTimeout: number | undefined;
     for(const socket of this.machineSockets(machine.machine_id,!passive)){
       if(passive){try{if(socket.deserializeAttachment()?.machine_id!==machine.machine_id)continue;}catch{continue;}}
       if(socket.readyState!==1||this.stopOnly(socket))continue;
@@ -879,6 +891,7 @@ export class MachineDO {
       connected=true;
       // The running daemon reports these values. They are not an attestation.
       release=hostRelease(attachment.host_version,attachment.protocol_version);
+      maxTaskTimeout=attachment.max_task_timeout_seconds;
       break;
     }
     const capabilities=this.db.one<{engines_json:string;capabilities_json:string}>('SELECT engines_json,capabilities_json FROM machine_capabilities WHERE machine_id=?',machine.machine_id);
@@ -896,6 +909,7 @@ export class MachineDO {
     const hostAlert=presence?.alerted_at?{kind:'host_disconnected',recipient:HOST_ALERT_RECIPIENT,
       disconnected_since:presence.disconnected_since,alerted_at:presence.alerted_at,evidence:presence.evidence??null}:undefined;
     return json({machine_id:machine.machine_id,connected,...release,version_mismatch:versionMismatch,
+      max_task_timeout_seconds:maxTaskTimeout,
       last_seen:machine.last_seen,os:machine.os,arch:machine.arch,labels:JSON.parse(machine.labels_json),
       engines:capabilities?JSON.parse(capabilities.engines_json):[],capabilities:currentCapabilities,
       ...(unhealthy.length?{unhealthy_engines:unhealthy}:{}),
@@ -1094,7 +1108,7 @@ export class MachineDO {
       }
       server.serializeAttachment({machine_id:machineId,actor_id:actor!.id,generation:actor!.generation,
         stop_only:stopOnly,connection_id:crypto.randomUUID(),connected_at:Date.now(),
-        ...(!stopOnly?reportedHostRelease(query):undefined)});
+        ...(!stopOnly?{...reportedHostRelease(query), max_task_timeout_seconds:reportedHostTimeoutLimit(query)}:undefined)});
       this.ctx.acceptWebSocket(server,['hub2:'+machineId]);
       return true;
     });
@@ -1309,28 +1323,50 @@ export class MachineDO {
     if(this.stopOnly(socket))return;
     if(!this.currentSocket(socket))return;
     const now = Date.now();
+    const maxTimeout = (socket.deserializeAttachment() as SocketAttachment).max_task_timeout_seconds;
     const rows = this.offerRows(machineId,now,this.managedClaudeSocket(socket)&&this.managedClaudeAvailable(machineId));
     for (const row of rows) {
       if(this.managedClaudeLaunch(this.parse(row.launch_json))&&(!this.managedClaudeSocket(socket)||!this.managedClaudeAvailable(machineId)))continue;
-      try { socket.send(JSON.stringify({ type: 'session.offer', offer: this.offerView(row) })); } catch { return; }
+      try { socket.send(JSON.stringify({ type: 'session.offer', offer: this.offerView(row, maxTimeout) })); } catch { return; }
     }
   }
 
   private async notifyOffer(sessionId: string): Promise<void> {
     const row = this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=? AND state=\'offered\'', sessionId);
     if (!row) return;
-    const frame = JSON.stringify({ type: 'session.offer', offer: this.offerView(row) });
     for (const socket of this.machineSockets(`${row.machine_id}`)) {
       try {
         if(this.stopOnly(socket)||this.managedClaudeLaunch(this.parse(row.launch_json))&&(!this.managedClaudeSocket(socket)||!this.managedClaudeAvailable(row.machine_id)))continue;
-        if(await this.authorizedAttachment(socket,'machine:offer',true,this.env))socket.send(frame);
+        const attachment = await this.authorizedAttachment(socket,'machine:offer',true,this.env);
+        if (!attachment) continue;
+        const current = this.db.one<SessionRow>("SELECT * FROM sessions WHERE id=? AND state='offered'", row.id);
+        if (current?.operation_id === row.operation_id && current.epoch === row.epoch) {
+          socket.send(JSON.stringify({ type: 'session.offer', offer: this.offerView(current, attachment.max_task_timeout_seconds) }));
+        }
       } catch {}
     }
   }
 
-  private offerView(row: SessionRow): JsonRecord {
+  private offerView(row: SessionRow, maxTimeout = LEGACY_MAX_TASK_TIMEOUT_SECONDS): JsonRecord {
+    const stored = this.parse(row.launch_json) as JsonRecord;
+    const requested = stored.timeout_seconds;
+    // Pin the timeout before the first delivery. The host journals a digest
+    // before acknowledgement, so reconnects must replay an identical launch.
+    // Admission, child credentials and exit receipts use this same stored spec.
+    if (row.state === 'offered' && stored[NEGOTIATED_TIMEOUT_FIELD] !== true
+        && typeof requested === 'number' && Number.isSafeInteger(requested)
+        && requested > LEGACY_MAX_TASK_TIMEOUT_SECONDS && requested <= MAX_START_TIMEOUT_SECONDS) {
+      const effective = Math.min(requested, maxTimeout);
+      stored.timeout_seconds = effective;
+      if (effective !== requested) {
+        stored.prompt = updateCompletionDeadline(String(stored.prompt), row.intake_id, row.id, requested, effective);
+      }
+      stored[NEGOTIATED_TIMEOUT_FIELD] = true;
+      this.db.run('UPDATE sessions SET launch_json=? WHERE id=? AND operation_id=? AND epoch=?',
+        JSON.stringify(stored), row.id, row.operation_id, row.epoch);
+    }
     const { _hub_picker: _picker, _hub_stop: _stop, [WORKSPACE_BINDING_FIELD]: _binding, [WORKSPACE_REPAIR_FIELD]: _repair,
-      [WORKSPACE_RECOVERY_TURN_FIELD]:_turn,...launch } = this.parse(row.launch_json) as JsonRecord;
+      [WORKSPACE_RECOVERY_TURN_FIELD]:_turn,[NEGOTIATED_TIMEOUT_FIELD]:_timeout,...launch } = stored;
     return {
       session_id: row.id, operation_id: row.operation_id, intake_id: row.intake_id,
       project_id: row.project_id, account_id: row.account_id, epoch: row.epoch, title: row.title,

@@ -221,6 +221,19 @@ export function formatTimeoutSeconds(seconds: number): string {
   return `${seconds} seconds`;
 }
 
+const completionDeadlineLine = (seconds: number): string =>
+  `Session deadline: ${seconds}s (${formatTimeoutSeconds(seconds)}) from admission; the host kills the session at the deadline. Stop 5 minutes early and append a state note as described below.\n`;
+
+export function updateCompletionDeadline(prompt: string, intakeId: string, sessionId: string, previous: number, effective: number): string {
+  const marker = `${CONTRACT_MARKER}Hub intake ${intakeId}, Hub session ${sessionId} (ac_revision `;
+  const start = prompt.lastIndexOf(marker);
+  if (start < 0) return prompt;
+  const lines = prompt.slice(start + CONTRACT_MARKER.length).split('\n', 3);
+  if (lines[2] + '\n' !== completionDeadlineLine(previous)) return prompt;
+  const deadlineAt = start + CONTRACT_MARKER.length + lines[0].length + lines[1].length + 2;
+  return prompt.slice(0, deadlineAt) + completionDeadlineLine(effective) + prompt.slice(deadlineAt + lines[2].length + 1);
+}
+
 /** The contract appended to a controlled session's prompt. `budget` is in
  * escaped-JSON bytes so the whole launch spec stays under the Machine limit.
  * `deadlineSeconds` states the session's hard deadline with the instruction
@@ -231,7 +244,7 @@ export function formatTimeoutSeconds(seconds: number): string {
  * the caller drops it entirely if even that does not fit the launch frame. */
 export function completionContract(intakeId: string, sessionId: string, criteria: string[], budget: number, acRevision = 1, deadlineSeconds?: number, prOrdered = false): string {
   const deadlineLine = typeof deadlineSeconds === 'number' && Number.isSafeInteger(deadlineSeconds) && deadlineSeconds > 0
-    ? `Session deadline: ${deadlineSeconds}s (${formatTimeoutSeconds(deadlineSeconds)}) from admission; the host kills the session at the deadline. Stop 5 minutes early and append a state note as described below.\n`
+    ? completionDeadlineLine(deadlineSeconds)
     : '';
   const headBase = `Hub intake ${intakeId}, Hub session ${sessionId} (ac_revision ${acRevision}). Process exit is not task completion: Hub marks this task finished only from your completion record, and a session that exits without one is treated as unfinished.\n`
     + `Required: read the full live intake (full task text, acceptance criteria, ac_revision, and notes) via \`hub intake show ${intakeId}\` at startup, and re-check \`hub intake show ${intakeId}\` for AC amendments before calling \`hub sessions finish\`.\n`;

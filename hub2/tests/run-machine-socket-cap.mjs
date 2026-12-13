@@ -67,6 +67,15 @@ async function until(fn){for(let i=0;i<100;i++){if(await fn())return;await new P
  await expectRelease(false);
  await socket(old,matching);
  await expectRelease(true,sha,1);
+ const advertisedTimeout = async () => (await api('/api/fleet/routing/machines')).machines
+  .find(item => item.machine_id === machine).max_task_timeout_seconds;
+ assert.equal(await advertisedTimeout(), undefined);
+ await socket(old, matching + '&max_task_timeout_seconds=10800');
+ assert.equal(await advertisedTimeout(), 10800);
+ await socket(old, matching + '&max_task_timeout_seconds=10800&max_task_timeout_seconds=10800');
+ assert.equal(await advertisedTimeout(), undefined);
+ await socket(old, matching + '&max_task_timeout_seconds=10801');
+ assert.equal(await advertisedTimeout(), undefined);
  assert.deepEqual(await selfConnection(old),{
   machine_id:machine,connected:true,host_version:sha,protocol_version:1,version_mismatch:false,
  });

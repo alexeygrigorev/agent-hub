@@ -258,6 +258,70 @@ test('normal verifier, pinned continuation and unpinned second retry all enforce
  }finally{Math.random=random;}
 });
 
+test('real Machine pins the offered timeout and uses it for admission across a daemon upgrade', async () => {
+  for (const [advertised, requested, effective] of [[undefined, undefined, 7200], [10800, undefined, 10800], [undefined, 3600, 3600]]) {
+    const database = new DatabaseSync(':memory:');
+    const frames: any[] = [];
+    let advertisedLimit = advertised;
+    const socket = {
+      readyState: 1,
+      deserializeAttachment: () => ({ machine_id: 'h1', actor_id: 'machine:h1', generation: '1',
+        max_task_timeout_seconds: advertisedLimit }),
+      send: (frame: string) => frames.push(JSON.parse(frame)),
+    };
+    const context: any = {
+      getWebSockets: () => [socket],
+      blockConcurrencyWhile: (callback: () => unknown) => Promise.resolve(callback()),
+      storage: {
+        sql: { exec(query: string, ...args: any[]) {
+          const statement = database.prepare(query);
+          return { toArray: () => statement.columns().length ? statement.all(...args) : (statement.run(...args), []) };
+        } },
+        transactionSync(callback: () => unknown) {
+          database.exec('BEGIN');
+          try { const result = callback(); database.exec('COMMIT'); return result; }
+          catch (error) { database.exec('ROLLBACK'); throw error; }
+        },
+        async getAlarm() { return null; },
+        async setAlarm() {},
+      },
+    };
+    const f = fixture({ machineFetch: request => machine.fetch(request), modelCandidates: scopedModels });
+    const machine = new MachineDO(context, {
+      CONTROL: { idFromName: (id: string) => id, get: () => ({ fetch: async () => Response.json({ authorized: true }) }) },
+      PROJECTS: { idFromName: (id: string) => id, get: () => ({ fetch: (request: Request) => f.project.fetch(request) }) },
+    } as any);
+    const own = await intake(f);
+    const start = await f.call('/api/intakes/' + own.id + '/start', 'POST', {
+      key: 'timeout-start', purpose: 'fix', workspace: '/owned/timeout', timeout_seconds: requested,
+    });
+    assert.equal(start.status, 201, await start.clone().text());
+    const first = frames.find(frame => frame.type === 'session.offer').offer;
+    assert.equal(first.launch.timeout_seconds, effective);
+    assert.match(first.launch.prompt, new RegExp(`Session deadline: ${effective}s`));
+    assert.equal(Object.hasOwn(first.launch, '_hub_timeout_negotiated'), false);
+
+    advertisedLimit = 10800;
+    await machine.webSocketMessage(socket as any, JSON.stringify({ type: 'resync' }));
+    assert.deepEqual(frames.filter(frame => frame.type === 'session.offer').at(-1).offer, first);
+    await machine.webSocketMessage(socket as any, JSON.stringify({
+      type: 'offer_ack', session_id: first.session_id, epoch: first.epoch,
+    }));
+    assert.equal(frames.at(-1).type, 'ack');
+    const admission = await machine.fetch(new Request(`https://machine.test/api/sessions/${first.session_id}/admission`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-hub2-actor': JSON.stringify({
+        id: 'machine:h1', kind: 'machine', resource_id: 'h1', scopes: ['session:admit'],
+      }) },
+      body: JSON.stringify({ operation_id: first.operation_id, epoch: first.epoch }),
+    }));
+    assert.equal(admission.status, 200, await admission.clone().text());
+    const admitted = database.prepare('SELECT observed_at FROM launch_admissions WHERE operation_id=?').get(first.operation_id) as any;
+    assert.equal((await body(admission)).runtime_deadline, admitted.observed_at + effective * 1000);
+    database.close();
+  }
+});
+
 test('real Machine claim carries repo label binding through normal, aborted and legacy terminal paths',async()=>{
  for(const outcome of ['normal','aborted','legacy']){
   const database=new DatabaseSync(':memory:'),sockets:any[]=[];
