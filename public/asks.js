@@ -5,7 +5,7 @@ const filterEl = document.getElementById('ask-filter');
 const sourcesEl = document.getElementById('sources');
 let filterTimer = null;
 const node = (tag, text) => { const e = document.createElement(tag); e.textContent = text ?? ''; return e; };
-const when = ms => ms ? new Date(ms).toLocaleString('en-GB', { timeZone: 'Europe/Berlin' }) : '—';
+const when = ms => ms ? new Date(ms).toLocaleString('en-GB', { timeZone: 'Europe/Berlin' }) : 'n/a';
 async function get(path) {
   const r = await fetch(path, { credentials: 'same-origin', cache: 'no-store' });
   if (!r.ok) throw new Error('Request failed (' + r.status + '); check sign-in.');
@@ -70,7 +70,7 @@ async function refresh() {
       if (a.intake_id) {
         const link = node('a', a.intake_id); link.href = '/intake/' + a.intake_id; target.append(link);
         if (a.ac_line != null) target.append(` · AC${a.ac_line}: ${a.ac_text || ''}`);
-      } else target.textContent = a.evidence || '—';
+      } else target.textContent = a.evidence || 'n/a';
       target.className = 'ask-card__meta';
       const time = node('time', when(a.ts || a.received_at));
       time.className = 'ask-card__meta';
@@ -87,7 +87,7 @@ async function refresh() {
     }
     sourcesEl.replaceChildren(
       ...recNodes,
-      ...s.sources.map(x => node('p', `${x.source} on ${x.machine_id}: last ingest ${when(x.last_ingest_at)}${x.alerted ? ' — SILENT (alerted)' : ''}`)),
+      ...s.sources.map(x => node('p', `${x.source} on ${x.machine_id}: last ingest ${when(x.last_ingest_at)}${x.alerted ? ' (SILENT, alerted)' : ''}`)),
       ...s.gaps.filter(g => !g.resolved_at).map(g => node('p', `Unrecorded ${g.scope === '*' ? 'all agents' : g.scope}: t${g.from_seq}–t${g.to_seq} (${g.kind})`)));
   } catch (e) { status.textContent = e.message; }
 }

@@ -531,7 +531,7 @@ function renderCloseRefusal(body) {
     where.textContent = `${w.machine || '?'}:${w.path || w.worktree_id || '?'}${w.branch ? ` (${w.branch})` : ''}`;
     const problems = document.createElement('span');
     problems.className = 'meta-dim';
-    problems.textContent = ` — ${Array.isArray(w.problems) && w.problems.length ? w.problems.join(', ') : 'blocked'}`;
+    problems.textContent = `: ${Array.isArray(w.problems) && w.problems.length ? w.problems.join(', ') : 'blocked'}`;
     li.append(where, problems);
     ul.append(li);
   }

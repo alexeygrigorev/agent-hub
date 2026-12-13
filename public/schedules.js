@@ -82,7 +82,7 @@ async function loadSchedules() {
       cell(tr, schedule.name);
       cell(tr, schedule.project, true);
       cell(tr, cadenceLabel(schedule.cron, schedule.tz));
-      cell(tr, schedule.next_due_at || (schedule.enabled ? '—' : 'paused'));
+      cell(tr, schedule.next_due_at || (schedule.enabled ? 'n/a' : 'paused'));
       cell(tr, schedule.enabled ? 'Enabled' : 'Paused');
       const actions = document.createElement('td');
       actions.appendChild(actionButton('Open', () => openSchedule(schedule.id)));
