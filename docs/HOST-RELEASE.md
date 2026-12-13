@@ -235,10 +235,13 @@ space falls below the floor.
 Run `bash ops/install.sh --hetzner-data` as the Hetzner canary account to
 install the user timers. `hub-data-alert.timer` mails `dev@dtcdev.click`
 through the local `alerts` msmtp account when `/data` reaches 85% used.
-`hub-data-hygiene.timer` checks for Git-ignored build and temporary artifacts in workspaces
-whose local aplexer sessions have exited and been idle for more than 24 hours,
-and staging dumps older than
-eight days with a byte-identical Storage Box copy. Run
+`hub-data-hygiene.timer` checks each finished session's dedicated Hub
+`TMPDIR` for temporary and build artifacts after 24 hours of inactivity.
+It requires matching Hub terminal and native exit records and keeps trees
+containing databases, dumps, archives or links. Staging dumps older than nine
+days qualify when their Storage Box mirror matches byte for byte. Cleanup
+first writes and verifies a retained copy under
+`storagebox/archive/agent-hub-data-staging`, outside the rotating mirror. Run
 `python3 hub2/host/agent_hub_host/disk_hygiene.py --hetzner-data` for a dry
 run. Inspect both user-service journals for delivery or cleanup failures.
 

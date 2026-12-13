@@ -21,31 +21,52 @@ def _init_git_worktree(path: Path) -> None:
 
 
 class DiskHygieneTests(unittest.TestCase):
-    def test_data_artifacts_require_finished_workspace_and_protect_nested_state(self):
+    def test_data_artifacts_require_dedicated_finished_native_tmpdir(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp).resolve()
             workspace = data / 'finished'
             _init_git_worktree(workspace)
-            (workspace / '.gitignore').write_text('target/\n.local/\nnested/\n', encoding='utf-8')
+            (workspace / '.gitignore').write_text('target/\n.local/\n', encoding='utf-8')
             target = workspace / 'target'
             target.mkdir()
-            (workspace / 'build').mkdir()
-            scratch = workspace / '.local' / 'tmp'
+            session = '3ab391e2-ff31-48ed-8e0c-eb0397eb29ec'
+            tag = f'task-hub2-{session}'
+            scratch = workspace / '.local' / 'tmp' / f'hub2-{session}'
             scratch.mkdir(parents=True)
-            nested = workspace / 'nested'
-            _init_git_worktree(nested)
-            (nested / 'target').mkdir()
+            (scratch / 'build').mkdir()
             now = time.time() + 2 * 86400
-            finished = {'workspace': str(workspace), 'state': 'completed', 'updated_at': now - 30 * 3600}
-            paths = [path for _, path, _ in disk_hygiene.data_artifacts(data, [finished], now)]
-            self.assertCountEqual(paths, [target, scratch])
-            active = {'workspace': str(workspace / 'src'), 'state': 'running'}
+            finished = {
+                'id': 'native-id', 'tag': tag, 'workspace': str(workspace),
+                'state': 'exited', 'worker_alive': False, 'containment_empty': True,
+                'labels': {'hub.managed': 'true', 'hub.session': session},
+                'updated_at_ms': int((now - 30 * 3600) * 1000),
+            }
+            paths = [path for _, _, path in disk_hygiene.data_artifacts(data, [finished], now)]
+            self.assertEqual(paths, [scratch])
+            active = {**finished, 'state': 'running'}
             self.assertEqual(list(disk_hygiene.data_artifacts(data, [finished, active], now)), [])
+            payload = {'session': {'id': session, 'state': 'stopped', 'native_id': 'native-id',
+                                   'workspace': str(workspace)}}
+            with mock.patch.object(disk_hygiene.subprocess, 'run') as command:
+                command.return_value.stdout = json.dumps(payload)
+                self.assertTrue(disk_hygiene.hub_session_finished(finished, workspace))
+                payload['session']['state'] = 'admitted'
+                command.return_value.stdout = json.dumps(payload)
+                self.assertFalse(disk_hygiene.hub_session_finished(finished, workspace))
+
+    def test_data_artifact_tree_rejects_recovery_data_and_nested_mounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp).resolve()
+            target = data / 'build'
+            target.mkdir()
+            now = time.time() + 2 * 86400
             device = data.stat().st_dev
             self.assertTrue(disk_hygiene.safe_artifact_tree(target, device, set(), now - 86400))
             self.assertFalse(disk_hygiene.safe_artifact_tree(target, device, {target / 'mount'}, now - 86400))
-            (target / 'private.sqlite').touch()
-            self.assertFalse(disk_hygiene.safe_artifact_tree(target, device, set(), now - 86400))
+            for name in ('private.sqlite', 'PG_VERSION', 'recovery.dump.gz', 'pg_wal'):
+                (target / name).touch()
+                self.assertFalse(disk_hygiene.safe_artifact_tree(target, device, set(), now - 86400))
+                (target / name).unlink()
 
     def test_only_old_flat_dumps_with_matching_storagebox_bytes_are_candidates(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -59,13 +80,18 @@ class DiskHygieneTests(unittest.TestCase):
             copy = destination / source.name
             copy.write_bytes(b'wrong')
             now = time.time()
-            self.assertEqual(list(disk_hygiene.mirrored_dumps(stage, mirror, now + 9 * 86400)), [])
+            self.assertEqual(list(disk_hygiene.mirrored_dumps(stage, mirror, now + 10 * 86400)), [])
             copy.write_bytes(b'local')
             self.assertEqual(list(disk_hygiene.mirrored_dumps(stage, mirror, now)), [])
-            candidates = list(disk_hygiene.mirrored_dumps(stage, mirror, now + 9 * 86400))
+            candidates = list(disk_hygiene.mirrored_dumps(stage, mirror, now + 10 * 86400))
             self.assertEqual([path for path, _ in candidates], [source])
             self.assertEqual(disk_hygiene.dump_signature(candidates[0][1]),
                              disk_hygiene.dump_signature(source.stat()))
+            copy.unlink()
+            retained, identity = disk_hygiene.retain_staged_dump(source, candidates[0][1], Path(tmp) / 'archive')
+            self.assertEqual(retained.read_bytes(), b'local')
+            self.assertEqual(disk_hygiene.dump_signature(retained.stat()), identity)
+            self.assertTrue(source.is_file())
 
     def test_dry_run_and_apply_clean_only_untracked_artifacts_on_idle_finished_worktree(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -6,5 +6,6 @@ Type=oneshot
 Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/python3 %h/.local/share/agent-hub-ops/disk_hygiene.py --hetzner-data --apply
 TimeoutStartSec=10min
+UMask=0077
 Nice=10
 IOSchedulingClass=idle
