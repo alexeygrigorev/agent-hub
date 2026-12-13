@@ -340,6 +340,36 @@ class ManagedOps(unittest.TestCase):
   self.ctl('restart',success=False,extra={'FAKE_STOP_FAIL':'1'});self.assertEqual(self.count('start'),1);self.assertFalse(self.record()['retired'])
  def test_inbox_saved_and_delivered_via_exact_managed_hub_id(self):
   self.ctl();self.invoke([str(self.bin/'oncall-send'),'useful inbox item']);self.assertEqual(self.count('send'),2);self.assertEqual(len(list((self.home/'tmp/agent-reports/oncall/inbox').glob('*.md'))),1);self.assert_no_native_mutations()
+ def test_unknown_flag_rejected_without_inbox_write(self):
+  # Intake ca922d93 (landed as 4041ef8d): a routine probing `oncall-send
+  # --help` saved the literal flag text as inbox noise. Unknown dash-leading
+  # options are usage errors now and must never touch the inbox.
+  self.ctl();inbox=self.home/'tmp/agent-reports/oncall/inbox'
+  for flag in ('--help','--bogus','-h','-x'):
+   with self.subTest(flag=flag):
+    before=sorted(p.name for p in inbox.glob('*.md')) if inbox.exists() else []
+    result=subprocess.run([str(self.bin/'oncall-send'),flag],capture_output=True,text=True,
+                          env=self.env,timeout=10)
+    self.assertEqual(result.returncode,64,result.stdout+result.stderr)
+    self.assertIn('STATUS=error unknown option',result.stdout+result.stderr)
+    after=sorted(p.name for p in inbox.glob('*.md')) if inbox.exists() else []
+    self.assertEqual(before,after)
+  # Only the managed start brief was sent; no inbox delivery was attempted.
+  self.assertEqual(self.count('send'),1);self.assert_no_native_mutations()
+ def test_dashdash_separator_saves_flag_like_body(self):
+  # Explicit `--` escape hatch from 4041ef8d: dash-leading bodies still work.
+  self.ctl()
+  out=self.invoke([str(self.bin/'oncall-send'),'--','--help'])
+  self.assertIn('DELIVERY=delivered',out)
+  saved=list((self.home/'tmp/agent-reports/oncall/inbox').glob('*.md'))
+  self.assertEqual(len(saved),1);self.assertIn('--help',saved[0].read_text())
+ def test_file_body_saved_and_delivered(self):
+  # --file is an explicit body source and keeps working exactly as before.
+  self.ctl();src=self.home/'alert.txt';src.write_text('file body alert')
+  out=self.invoke([str(self.bin/'oncall-send'),'--file',str(src)])
+  self.assertIn('DELIVERY=delivered',out)
+  saved=list((self.home/'tmp/agent-reports/oncall/inbox').glob('*.md'))
+  self.assertEqual(len(saved),1);self.assertIn('file body alert',saved[0].read_text())
  def test_inbox_foreign_binding_retains_file_without_native_fallback(self):
   self.ctl();self.invoke([str(self.bin/'oncall-send'),'durable pending inbox'],success=False,extra={'FAKE_FOREIGN':'native'});self.assertEqual(self.count('send'),1);self.assertEqual(len(list((self.home/'tmp/agent-reports/oncall/inbox').glob('*.md'))),1);self.assert_no_native_mutations()
  def test_managed_malformed_or_symlink_state_never_native_fallback(self):
