@@ -1,9 +1,10 @@
 [Unit]
-Description=10-minute dead-session watchdog for ops Claude sessions
+Description=Check ops sessions within the five-minute standing-role grace window
 
 [Timer]
-OnCalendar=*:0/10
-RandomizedDelaySec=60
+OnCalendar=*:0/3
+RandomizedDelaySec=15s
+AccuracySec=5s
 Persistent=false
 
 [Install]

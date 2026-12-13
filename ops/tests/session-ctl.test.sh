@@ -96,6 +96,8 @@ if args and args[0]=='quota':
  print(q);sys.exit(0)
 if args[:2]==['sessions','start']:
  if os.environ.get('FAKE_START_REJECT')=='1':sys.exit(1)
+ if os.environ.get('FAKE_START_REJECT_ONCE')=='1' and not (root/'start-rejected').exists():
+  (root/'start-rejected').touch();sys.exit(1)
  key=option('--key');project=option('--repo');intake=option('--intake-task-id');workspace=option('--cwd')
  digest=hashlib.sha256(json.dumps({'intake_id':intake,'project_id':project},sort_keys=True).encode()).hexdigest()
  # An explicit --cwd runs exactly there (Hub exact_cwd); nested is the older Hub shape.
@@ -242,6 +244,49 @@ class ManagedOps(unittest.TestCase):
  def test_watchdog_resumes_original_brief_after_binding_loss_without_new_start(self):
   self.ctl(success=False,extra={'FAKE_SHOW_FAIL':'1'});self.assertFalse(self.record()['brief_sent'])
   self.ctl('check');self.assertEqual(self.count('start'),1);self.assertEqual(self.count('send'),1);self.assertTrue(self.record()['brief_sent'])
+ def test_watchdog_replays_missing_replacement_after_native_deadline(self):
+  self.ctl()
+  old=self.record()
+  session_path=self.fake/'session.json'
+  ended=json.loads(session_path.read_text())
+  ended.update(state='failed',reason='native_deadline_exceeded')
+  session_path.write_text(json.dumps(ended))
+  dispatch_path=self.fake/'dispatch.json'
+  task={'id':old['intake'],'project':old['project'],'status':'failed','session_id':old['id'],
+        'dispatch':{'id':old['id'],'state':'failed'}}
+  dispatch_path.write_text(json.dumps({'intake':task}))
+
+  # A single watchdog tick retires the terminal session and retries the same
+  # replacement request after the first POST failed before creating a session.
+  out=self.ctl('check',extra={'FAKE_STOP_REFUSED':'1','FAKE_START_REJECT_ONCE':'1','FAKE_ACK':'hub2'})
+  self.assertIn('owned terminal Hub session',out)
+  replacement=self.record()
+  self.assertNotEqual(replacement['key'],old['key'])
+  self.assertTrue(replacement['submitted'])
+  out=self.ctl('check')
+  self.assertIn('OK session=',out)
+  starts=[a for a in self.calls() if a[:2]==['sessions','start']]
+  self.assertEqual(len(starts),3)
+  self.assertEqual(starts[1],starts[2])
+  running=self.record()
+  self.assertEqual(running['id'],replacement['id'])
+  self.assertTrue(running['brief_sent'])
+  self.assertEqual(running['assignment']['epoch'],running['binding']['epoch'])
+  self.assertEqual(self.count('stop'),1)
+  self.assert_no_native_mutations()
+ def test_watchdog_resumes_existing_missing_request_after_outage(self):
+  self.ctl(success=False,extra={'FAKE_START_REJECT':'1'})
+  old=self.record()
+  (self.fake/'session.json').write_text(json.dumps({'id':'unrelated'}))
+  (self.fake/'dispatch.json').write_text(json.dumps({'intake':{
+   'id':old['intake'],'project':old['project'],'status':'open','session_id':None,'dispatch':None}}))
+  self.ctl('reconcile-only',success=False)
+  self.assertEqual(self.count('start'),1)
+  self.assertIn('OK session=',self.ctl('check'))
+  starts=[a for a in self.calls() if a[:2]==['sessions','start']]
+  self.assertEqual(starts,[starts[0],starts[0]])
+  self.assertEqual(self.record()['id'],old['id'])
+  self.assertTrue(self.record()['brief_sent'])
  def test_oncall_kickoff_waits_for_a_slow_native_ack(self):
   self.ctl(success=False,extra={'FAKE_SHOW_FAIL':'1'})
   self.ctl('reconcile-only')

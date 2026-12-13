@@ -574,13 +574,12 @@ oldest_oncall_inbox_item() {
 oncall_inbox_stalled() {
   [ "$ROLE" = oncall ] || return 1
   [[ "$MAX_ONCALL_INBOX_AGE" =~ ^[0-9]+$ ]] || return 1
-  local oldest ls_ts now
+  local oldest age now
   oldest=$(oldest_oncall_inbox_item)
   [[ "$oldest" =~ ^[0-9]+$ ]] || return 1
-  ls_ts=$(cat "$STATE/last_start" 2>/dev/null || echo 0)
-  [[ "$ls_ts" =~ ^[0-9]+$ ]] || ls_ts=0
-  [ "$oldest" -lt "$ls_ts" ] && oldest=$ls_ts
+  age=$(session_age_seconds inbox) || age=
   now=$(date +%s)
+  if [[ "$age" =~ ^[0-9]+$ ]] && [ "$oldest" -lt $((now-age)) ]; then oldest=$((now-age)); fi
   [ $((now-oldest)) -ge "$MAX_ONCALL_INBOX_AGE" ]
 }
 
@@ -594,12 +593,12 @@ try:
     if r.get("retired") is True:
         sys.exit(1)
     target=r.get("rebound") if isinstance(r.get("rebound"),dict) else r
-    ts=target.get("at",r.get("started_at",0))
+    ts=target.get("at",r.get("replayed_at",r.get("started_at",0) if sys.argv[2] != "inbox" else 0))
     if isinstance(ts,int) and ts>0:
         print(ts)
 except Exception:
     pass
-' "$STATE/managed/current.json" 2>/dev/null || echo 0)
+' "$STATE/managed/current.json" "${1:-}" 2>/dev/null || echo 0)
   fi
   if ! [[ "$started" =~ ^[1-9][0-9]*$ ]]; then
     started=$(cat "$STATE/last_start" 2>/dev/null || echo 0)
@@ -622,7 +621,7 @@ start() {
   prompt="Run the $ROLE check now: follow $RUNDIR/$SUB/hourly-check.md, starting with step 0 (skills sync, handoff, inbox). Hub scheduled prompts continue the recurring work for this role."
   [ "$ROLE" = orchestrator ] && prompt="Run the orchestrator tick now: follow $BRIEF (durable brief) and $RUNDIR/$SUB/CLAUDE.md; append one line to $TICKS. Hub scheduled prompts continue the recurring work for this role."
   local route
-  # Only a new submission uses the route; an unsubmitted ledger without one is held.
+  # Only a new request uses the current route selection; a replay uses its saved route.
   if route=$(managed_route); then
     log "Hub-managed route pinned: $route"
   else
@@ -634,7 +633,7 @@ start() {
   # submitted-but-unbound. Recreate it before any managed start that may submit.
   if [ ! -e "$RUNDIR/.git" ]; then prep_worktree || return 1; fi
   if [ -e "$STATE/managed/current.json" ] || [ -L "$STATE/managed/current.json" ]; then
-    # Reconcile a prior possible submission without repeating its start POST.
+    # Reconcile a prior submission. Only an absent, unbound request can replay.
     printf '%s' "$prompt" | OPS_MANAGED_ROUTE="$route" managed start
     return $?
   fi
@@ -776,6 +775,11 @@ check() {
       log "owned terminal Hub session; qualified STOP required before replacement"
       recover 1 "owned terminal Hub session"; return
     fi
+    if [ "$managed_status" = 13 ]; then
+      log "managed start needs submission; preserving its request key"
+      if ! start; then restart_failed start_unconfirmed; return 1; fi
+      managed_status=12
+    fi
     if [ "$managed_status" = 11 ]; then
       local ls_ts; ls_ts=$(cat "$STATE/last_start" 2>/dev/null || echo 0); [[ "$ls_ts" =~ ^[0-9]+$ ]] || ls_ts=0
       if [ $(( $(date +%s) - ls_ts )) -lt "$PROOF_WINDOW" ]; then
@@ -853,6 +857,7 @@ REBOUND_INBOX_GRACE=600
 PENDING_START_STATES=('queued','offered','claimed','starting')
 class Unknown(Exception):pass
 class SessionMissing(Unknown):pass
+class StartReplay(Unknown):pass
 class AckUnconfirmed(Unknown):pass
 class StopRefused(Unknown):
     # Hub answered the STOP with an explicit 409 session_not_running: the
@@ -911,6 +916,9 @@ def call(argv,timeout=20):
         # "Session HTTP request failed with status 409 (session_not_running)".
         try:err=p.stderr.decode('utf8','replace')
         except Exception:err=''
+        if argv[:2]==['sessions','start']:
+            refusal=re.match(r'^Session HTTP request failed with status [45][0-9]{2} \([a-z0-9_]+\)',err)
+            if refusal:print(refusal.group(),file=sys.stderr)
         if argv[:2]==['sessions','stop'] and 'session_not_running' in err:raise StopRefused()
         # Intake 120ee511 live shape is 404 (route_not_found); also accept the
         # bare not_found / session_not_found variants so a renamed Hub code
@@ -938,13 +946,21 @@ def session_identity(r,session_id,operation_pattern):
     require(not any(x in ('.','..') for x in resolved.split('/')))
     native=s.get('native_id');require(native is None or uid(native))
     return s,{'machine':machine,'epoch':s['epoch'],'native':native,'resolved':resolved}
-def rebind(r):
+def rebind(r,allow_replay):
     require(role=='oncall' and r.get('submitted') is True and r.get('stop_requested') is False)
     # The standing intake's current dispatch identifies its successor even
     # when the watchdog's separate start never materialized in Hub.
     task=call(['intake','show',intake]).get('intake')
     require(type(task) is dict and task.get('id')==intake and task.get('project')==project)
     dispatch=task.get('dispatch')
+    if allow_replay and r.get('rebound') is None and r.get('binding') is None and r.get('assignment') is None:
+        # A 404 alone also covers sessions hidden from the caller. Require the
+        # canonical intake to confirm there is no active or pending dispatch.
+        no_dispatch=dispatch is None and task.get('session_id') is None
+        ended_dispatch=(type(dispatch) is dict and dispatch.get('state') in ('failed','stopped','completed','expired')
+                        and uid(dispatch.get('id'))==task.get('session_id') and dispatch['id']!=r['id'])
+        if task.get('status') in ('open','failed') and (no_dispatch or ended_dispatch):
+            raise StartReplay()
     require(type(dispatch) is dict and dispatch.get('state')=='running')
     session_id=uid(dispatch.get('id'))
     require(task.get('session_id')==session_id and session_id!=managed_target(r)['id'])
@@ -961,7 +977,7 @@ def rebind(r):
     save(r)
     print(f"rebound missing managed oncall request {r['id']} to {session_id}",file=sys.stderr)
     return s
-def view(r,allow_rebind=False):
+def view(r,allow_rebind=False,allow_replay=False):
     chosen=managed_target(r)
     operation_pattern=re.escape(chosen['operation'])
     if chosen is r:
@@ -970,7 +986,7 @@ def view(r,allow_rebind=False):
     try:s,candidate=session_identity(r,chosen['id'],operation_pattern)
     except SessionMissing:
         if not allow_rebind:raise
-        return rebind(r)
+        return rebind(r,allow_replay)
     bound=chosen.get('binding')
     if chosen is not r:
         require(bound==candidate and s.get('interactive') is True)
@@ -1028,6 +1044,20 @@ def call_with_body(argv,body,*,timeout=35):
     except (OSError,subprocess.TimeoutExpired):raise Unknown() from None
     require(p.returncode==0 and len(p.stdout)<=65536)
     result=json.loads(p.stdout);require(type(result) is dict);return result
+def submit_start(r):
+    route=r['route']
+    engine,model,effort,policy=(route[field] for field in ('engine','model','effort','policy'))
+    require(engine in ('go','antigravity','zcodex') and effort in (None,'low','medium'))
+    require(re.fullmatch(r'[A-Za-z0-9_./-]{1,128}',model) and not re.search(r'opus|sonnet|fable|haiku|claude|argon|astra|high|max',model,re.I))
+    require(re.fullmatch(r'[a-z0-9-]{1,80}',policy))
+    if r['submitted']:r['replayed_at']=int(time.time())
+    r['submitted']=True
+    save(r) # record the attempt before any possible submission
+    # The exact request key, route and workspace make replay idempotent.
+    argv=['sessions','start','--repo',project,'--cwd',requested,'--name',name,'--machine',r['target_machine'],'--interactive','--purpose','implement','--intake-task-id',intake,'--key',r['key'],
+          '--engine',engine,'--model',model,*(['--effort',effort] if effort else []),'--reason','ops-watchdog '+role+' pinned route '+policy+' (non-Claude, non-Astra, no high effort)','--no-wait']
+    try:call(argv)
+    except Unknown:pass # The receipt may have been lost. Reconcile through Hub.
 try:
     trusted_parents()
     if action=='start':
@@ -1060,18 +1090,15 @@ try:
             route=os.environ.get('OPS_MANAGED_ROUTE','').split()
             require(len(route)==4)
             engine,model,effort,policy=route
-            require(engine in ('go','antigravity','zcodex') and effort in ('-','low','medium'))
-            require(re.fullmatch(r'[A-Za-z0-9_./-]{1,128}',model) and not re.search(r'opus|sonnet|fable|haiku|claude|argon|astra|high|max',model,re.I))
             r['route']={'engine':engine,'model':model,'effort':None if effort=='-' else effort,'policy':policy}
-            r['submitted']=True;save(r) # durable attempt BEFORE any possible start
-            # --cwd is the exact directory: Hub must not nest an intake worktree
-            # under ops/<role>, where CLAUDE.md and .claude/skills live.
-            argv=['sessions','start','--repo',project,'--cwd',requested,'--name',name,'--machine',r['target_machine'],'--interactive','--purpose','implement','--intake-task-id',intake,'--key',r['key'],
-                  '--engine',engine,'--model',model,*(['--effort',effort] if effort!='-' else []),'--reason','ops-watchdog '+role+' pinned route '+policy+' (non-Claude, non-Astra, no high effort)','--no-wait']
-            try:call(argv)
-            except Unknown:pass # read-only keyed reconciliation, never submit again
+            submit_start(r)
+        allow_replay=role=='oncall'
         while True:
-            s=view(r,allow_rebind=True)
+            try:s=view(r,allow_rebind=True,allow_replay=allow_replay)
+            except StartReplay:
+                submit_start(r)
+                allow_replay=False
+                continue
             if s.get('state')=='running':break
             require(s.get('state') in PENDING_START_STATES and deadline-time.monotonic()>1)
             time.sleep(min(1,deadline-time.monotonic()))
@@ -1081,7 +1108,9 @@ try:
     elif action in ('inspect','reconcile','resume'):
         r=load()
         if r['retired']:sys.exit(0)
-        s=view(r,allow_rebind=action in ('reconcile','resume'))
+        if action=='resume' and r.get('submitted') is False:sys.exit(13)
+        try:s=view(r,allow_rebind=action in ('reconcile','resume'),allow_replay=action=='resume')
+        except StartReplay:sys.exit(13)
         if action=='resume' and s.get('state') in ('failed','stopped','completed','expired'):
             # Typed control result only: a terminal row is NOT retirement proof.
             # The watchdog must still obtain a fresh owned qualified Hub STOP.
