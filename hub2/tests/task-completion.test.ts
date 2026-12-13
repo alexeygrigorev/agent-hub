@@ -2962,3 +2962,26 @@ test('a shell start never dispatches an absolute path to a host of another OS',a
     assert.equal(f.reservations.length,0,'nothing is reserved on a foreign-OS host');
   }finally{f.close();}
 });
+
+test('c9182de2: implement/fix starts unwrap a Hub worktree workspace to its parent checkout while exact_cwd and review preserve it',async()=>{
+  const f=fixture();
+  try{
+    const checkout='/home/alexey/git/telegram-writing-assistant';
+    const parentWorktree=`${checkout}/.local/hub-worktrees/${'25524561'.repeat(8)}`;
+    const child1=await createIntake(f,'c9182de2-child-implement');
+    assert.equal((await start(f,child1,'start-impl',{workspace:parentWorktree,purpose:'implement'})).status,201);
+    assert.equal(JSON.parse(activeSaga(f,child1).launch_spec_json).workspace,checkout);
+
+    const child2=await createIntake(f,'c9182de2-child-fix');
+    assert.equal((await start(f,child2,'start-fix',{workspace:parentWorktree+'/',purpose:'fix'})).status,201);
+    assert.equal(JSON.parse(activeSaga(f,child2).launch_spec_json).workspace,checkout);
+
+    const exact=await createIntake(f,'c9182de2-exact-cwd');
+    assert.equal((await start(f,exact,'start-exact',{workspace:parentWorktree,purpose:'implement',exact_cwd:true})).status,201);
+    assert.equal(JSON.parse(activeSaga(f,exact).launch_spec_json).workspace,parentWorktree);
+
+    const review=await createIntake(f,'c9182de2-review');
+    assert.equal((await start(f,review,'start-review',{workspace:parentWorktree,purpose:'review'})).status,201);
+    assert.equal(JSON.parse(activeSaga(f,review).launch_spec_json).workspace,parentWorktree);
+  }finally{f.close();}
+});

@@ -5,7 +5,7 @@ import { IntakeRelations } from './intake-relations';
 import {listProjectIntakes} from './intake-list';
 import {buildIntakeStats} from './intake-stats';
 import {buildProjectFunnel, FUNNEL_WINDOWS, startToMergeSamples, type FunnelWindow} from './outcome-funnel';
-import {boundWorkspace,checkoutWorkspace,mergeWorkspaceBinding,type WorkspaceBinding} from './workspace-binding';
+import {boundWorkspace,checkoutWorkspace,mergeWorkspaceBinding,unwrapHubWorktreePath,type WorkspaceBinding} from './workspace-binding';
 import { MeteredDb, initializeSchema } from './db';
 import { hostSupportsEngineMode } from './routing-pool';
 import { continuationRouteEnabled } from './continuation-policy';
@@ -1803,7 +1803,7 @@ if (url.pathname === '/api/intakes/funnel') {
     }
     const criteria = this.parse(intake.acceptance_criteria_json);
     if (!Array.isArray(criteria) || criteria.length === 0) return error('acceptance_criteria_required', 409);
-    const workspace = body.workspace;
+    const rawWorkspace = body.workspace;
     const machineInput = body.machine_id;
     const engineInput = body.engine;
     const modelInput = body.model;
@@ -1828,10 +1828,19 @@ if (url.pathname === '/api/intakes/funnel') {
     // instead of timing out mid-fix.
     const timeoutSeconds = body.timeout_seconds === undefined
       ? (isUrgentPriority(intake.priority) ? MAX_START_TIMEOUT_SECONDS : defaultTimeoutSeconds(purpose)) : body.timeout_seconds;
-    const absoluteWorkspace = typeof workspace === 'string' && (workspace.startsWith('/') || workspace.startsWith('\\\\') || /^[A-Za-z]:[\\/]/.test(workspace));
-    const workspaceLabel = typeof workspace === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(workspace);
-    if (typeof workspace !== 'string' || workspace.length > 1024
-      || (!absoluteWorkspace && !workspaceLabel) || workspace.includes('\0')) return error('invalid_workspace', 400);
+    const absoluteWorkspace = typeof rawWorkspace === 'string' && (rawWorkspace.startsWith('/') || rawWorkspace.startsWith('\\\\') || /^[A-Za-z]:[\\/]/.test(rawWorkspace));
+    const workspaceLabel = typeof rawWorkspace === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(rawWorkspace);
+    if (typeof rawWorkspace !== 'string' || rawWorkspace.length > 1024
+      || (!absoluteWorkspace && !workspaceLabel) || rawWorkspace.includes('\0')) return error('invalid_workspace', 400);
+    // Intake c9182de2: when starting an implement/fix session without --cwd
+    // (exact_cwd=false), a caller running inside a Hub worktree (e.g. a parent
+    // worker passing `--workspace "$PWD"`) names `<checkout>/.local/hub-worktrees/<id>`.
+    // Unwrap to the parent checkout so each intake prepares its own worktree
+    // instead of failing on the host with `implement_worktree_owner_conflict`.
+    // Same-intake continuations still reuse their own worktree offline via the
+    // derived digest under the parent checkout.
+    const workspace = (!exactCwd && absoluteWorkspace && (purpose === 'implement' || purpose === 'fix'))
+      ? unwrapHubWorktreePath(rawWorkspace) : rawWorkspace;
     const intakeWorktree = intake.project === 'hub/scratch' || workspace.toLowerCase() === 'scratch'
       ? undefined : intakeWorktreeInput;
     // Clone source for a repo-only start: only the exact registry origin of the
