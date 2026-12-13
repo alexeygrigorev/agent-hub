@@ -24,7 +24,7 @@ from .repository_clone import REPOSITORY_CLONE_CAPABILITY, clone_repository
 from .native_launch import (NativeLauncher, LOCAL_ROUTES, UUID_RE, canonical,
                             detect_antigravity_first_run_block, native_returncode,
                             same_workspace, spawn_environment)
-from .local_auth_readiness import EXPIRED, local_claude_missing_contexts, probe_local_claude_auth_status
+from .local_auth_readiness import EXPIRED, MISSING, _default_claude_auth_state, local_claude_missing_contexts, probe_local_claude_auth_status
 from .git_salvage import salvage_branch
 
 # Keep the live native-session census fresh for the global Hub session limit.
@@ -2766,11 +2766,24 @@ class Bridge:
             capabilities.append('workspace-preflight:v1')
         configuration = getattr(self.launcher, 'config', {})
         central_claude = self._central_claude_active()
+        # Known-negative default local Claude auth (no access AND no refresh
+        # material, no alternate source for the effective home/profile/env)
+        # must not be promoted into authenticated eligibility. The installed
+        # binary and configured local-delivery route stay advertised as
+        # engine/mode support; only the credentials:local source hint is
+        # withdrawn. Unknown cases (refresh material, overrides, keychain or
+        # non-linux platforms, unreadable files) stay unverified, never
+        # rejected on expiry alone. No network probes, refreshes or writes.
+        try:
+            claude_default_missing = (_default_claude_auth_state(spawn_environment(False)) == MISSING)
+        except Exception:
+            claude_default_missing = False
         claude_local_expired = (
             not central_claude
             and not configuration.get('private_provider_homes', False)
             and 'claude' in engines
             and configuration.get('routes', {}).get('claude') == LOCAL_ROUTES['claude']
+            and claude_default_missing
             and self._claude_auth_status_cached() == EXPIRED
         )
         if claude_local_expired:
@@ -2790,7 +2803,7 @@ class Bridge:
             for engine in engines:
                 if engine not in accounts or configuration.get('routes', {}).get(engine) != LOCAL_ROUTES[engine]:
                     continue
-                if engine == 'claude' and claude_local_expired:
+                if engine == 'claude' and (claude_local_expired or claude_default_missing):
                     continue
                 engine_accounts = ['shared-go'] + ([a for a in ('go-orin',) if a in go_accounts_configured]) if engine == 'go' else [accounts[engine]]
                 for acct in engine_accounts:

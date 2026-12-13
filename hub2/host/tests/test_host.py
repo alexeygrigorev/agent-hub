@@ -199,6 +199,7 @@ class HostTests(unittest.TestCase):
         self.assertEqual(captured[-1][1].get('engine_health_checks'), {'go': {'ok': True, 'checked_at': 1_800_000_000_000}})
 
     def test_scoped_missing_local_claude_keeps_engine_modes_and_unverified_source_hint(self):
+        from agent_hub_host import agent as agent_module
         from agent_hub_host.native_launch import LOCAL_ROUTES
         captured = []
         self.client.heartbeat = lambda *args, **kwargs: captured.append(args)
@@ -206,7 +207,10 @@ class HostTests(unittest.TestCase):
         self.bridge.engines = {'claude'}
         self.bridge.launcher.capabilities = lambda: {'claude': {'headless', 'interactive', 'effort'}}
         self.auth_observer.return_value = ['auth:missing:l:h:claude:' + 'x'*43 + ':1800000000']
-        self.bridge.heartbeat([], include_native_sessions=False)
+        # Unknown default auth (refresh material, overrides, keychain, unreadable)
+        # keeps the unverified source hint; only engine/mode support is asserted.
+        with patch.object(agent_module, '_default_claude_auth_state', return_value='unknown'):
+            self.bridge.heartbeat([], include_native_sessions=False)
         self.assertEqual(captured[-1][1], ['claude'])
         flags = captured[-1][2]
         self.assertIn('modes:v1:claude:hi', flags)
@@ -220,7 +224,8 @@ class HostTests(unittest.TestCase):
         # overflow sheds a credential hint and the auth observations instead
         # of dropping repo-only placement.
         self.bridge.launcher.capabilities = lambda: {'claude': {'headless','interactive', *('cap'+str(i) for i in range(27))}}
-        self.bridge.heartbeat([], include_native_sessions=False)
+        with patch.object(agent_module, '_default_claude_auth_state', return_value='unknown'):
+            self.bridge.heartbeat([], include_native_sessions=False)
         self.assertEqual(len(captured[-1][2]),32)
         self.assertIn('repo-identity:v1', captured[-1][2])
         self.assertIn('workspace-preflight:v1', captured[-1][2])
@@ -228,19 +233,69 @@ class HostTests(unittest.TestCase):
         self.assertNotIn('credentials:local:interactive:claude:claude',captured[-1][2])
         self.assertFalse(any(flag.startswith('auth:missing:') for flag in captured[-1][2]))
         self.bridge.launcher.capabilities = lambda: {'claude': {'headless','interactive', *('cap'+str(i) for i in range(40))}}
-        self.bridge.heartbeat([], include_native_sessions=False)
+        with patch.object(agent_module, '_default_claude_auth_state', return_value='unknown'):
+            self.bridge.heartbeat([], include_native_sessions=False)
         self.assertEqual(len(captured[-1][2]),32)
         self.assertFalse(any(flag.startswith('auth:missing:') for flag in captured[-1][2]))
         self.bridge.launcher.capabilities = lambda: {'claude': {'headless','interactive','effort'}}
         self.auth_observer.side_effect = RuntimeError('synthetic-secret')
-        self.bridge.heartbeat([], include_native_sessions=False)
+        with patch.object(agent_module, '_default_claude_auth_state', return_value='unknown'):
+            self.bridge.heartbeat([], include_native_sessions=False)
         self.assertIn('credentials:local:headless:claude:claude', captured[-1][2])
         self.assertFalse(any(flag.startswith('auth:missing:') for flag in captured[-1][2]))
         self.auth_observer.reset_mock()
+        self.auth_observer.side_effect = None
+        self.auth_observer.return_value = []
         self.bridge.launcher.config['routes']['claude'] = {'provider': 'claude', 'profile': 'custom'}
-        self.bridge.heartbeat([], include_native_sessions=False)
+        with patch.object(agent_module, '_default_claude_auth_state', return_value='unknown'):
+            self.bridge.heartbeat([], include_native_sessions=False)
         self.auth_observer.assert_not_called()
         self.assertFalse(any(flag.startswith('credentials:') for flag in captured[-1][2]))
+
+    def test_known_negative_default_claude_withdraws_source_hint_but_keeps_modes(self):
+        # Intake 7243b7c0: a known-negative default local Claude login (no
+        # access AND no refresh material, no alternate source for the effective
+        # home/profile/environment) must not be promoted into authenticated
+        # eligibility. Engine/mode support stays advertised for explicit
+        # requests; only the credentials:local source hint is withdrawn. No
+        # network probes, refreshes, writes, or expiry-only rejection: refresh
+        # material, overrides, keychain and unknown platforms stay unverified.
+        from agent_hub_host import agent as agent_module
+        from agent_hub_host.native_launch import LOCAL_ROUTES
+        captured = []
+        self.client.heartbeat = lambda *args, **kwargs: captured.append(args)
+        self.bridge.launcher.config = {'routes': {key: dict(value) for key, value in LOCAL_ROUTES.items()}}
+        self.bridge.engines = {'claude'}
+        self.bridge.launcher.capabilities = lambda: {'claude': {'headless', 'interactive', 'effort'}}
+        self.auth_observer.return_value = ['auth:missing:l:h:claude:' + 'x'*43 + ':1800000000']
+        with patch.object(agent_module, '_default_claude_auth_state', return_value='missing'):
+            self.bridge.heartbeat([], include_native_sessions=False)
+        flags = captured[-1][2]
+        self.assertEqual(captured[-1][1], ['claude'])
+        self.assertIn('modes:v1:claude:hi', flags)
+        self.assertIn(self.auth_observer.return_value[0], flags)
+        self.assertFalse(any(v.startswith('credentials:local:') and ':claude:' in v for v in flags))
+        # Refresh material stays unverified (not withdrawn on expiry alone).
+        for state in ('unknown',):
+            with patch.object(agent_module, '_default_claude_auth_state', return_value=state):
+                self.bridge.heartbeat([], include_native_sessions=False)
+            flags = captured[-1][2]
+            self.assertIn('credentials:local:headless:claude:claude', flags)
+            self.assertIn('credentials:local:interactive:claude:claude', flags)
+        # An expiry probe alone never rejects a refreshable/unknown login:
+        # expired is only emitted for a known-negative default.
+        import time as _time
+        with patch.object(agent_module, '_default_claude_auth_state', return_value='missing'):
+            self.bridge._claude_auth_cache = ('expired', _time.monotonic())
+            self.bridge._claude_auth_probing = False
+            self.bridge.heartbeat([], include_native_sessions=False)
+        self.assertIn('auth:expired:l:claude', captured[-1][2])
+        with patch.object(agent_module, '_default_claude_auth_state', return_value='unknown'):
+            self.bridge._claude_auth_cache = ('expired', _time.monotonic())
+            self.bridge._claude_auth_probing = False
+            self.bridge.heartbeat([], include_native_sessions=False)
+        self.assertNotIn('auth:expired:l:claude', captured[-1][2])
+        self.assertIn('credentials:local:headless:claude:claude', captured[-1][2])
 
     def test_full_engine_fleet_keeps_repository_identity_and_qualified_workspaces(self):
         # Intake a59390a6: hetzner-aplexer with zai/zcodex filled all 32 legacy slots with

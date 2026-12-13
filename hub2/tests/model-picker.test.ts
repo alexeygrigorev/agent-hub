@@ -196,7 +196,10 @@ bridge.heartbeat([],include_native_sessions=False)
   assert(machine.engines.includes('claude'));
   const expectedMarker=missingMarker(machine.workspace);
   assert(machine.capabilities.some((flag:string)=>flag.startsWith(expectedMarker.slice(0,expectedMarker.lastIndexOf(':')+1))));
-  assert(machine.capabilities.includes('credentials:local:headless:claude:claude'));
+  // Intake 7243b7c0: known-negative default local auth withdraws the
+  // credentials:local source hint (engine/mode support stays for explicit
+  // requests); the scoped missing marker still excludes automatic routing.
+  assert(!machine.capabilities.some((flag:string)=>flag.startsWith('credentials:local:')&&flag.includes(':claude:')));
   assert(!projectHelperMachine.capabilities.some((flag:string)=>flag.startsWith('auth:missing:')));
   const env=poolEnv({codex:true,claude:true},{codex:80,claude:80},['claude','codex'],pool.filter(row=>['codex-sol-medium','claude-sonnet-medium','claude-opus-medium'].includes(row.id)));
   env.MACHINES={idFromName:(id:string)=>id,get:()=>({fetch:async()=>Response.json(machine)})};
