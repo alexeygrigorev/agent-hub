@@ -2985,3 +2985,26 @@ test('c9182de2: implement/fix starts unwrap a Hub worktree workspace to its pare
     assert.equal(JSON.parse(activeSaga(f,review).launch_spec_json).workspace,parentWorktree);
   }finally{f.close();}
 });
+
+test('a review-purpose intake skips the merge gate after a verifier pass; a code intake still hits it',async()=>{
+  const f=fixture();
+  try{
+    const review=await createIntake(f,'review-only-gate',true);
+    await start(f,review,'first',{purpose:'review'});
+    const worker=await run(f,review);await claim(f,review,worker.session_id);await finish(f,worker,0);
+    await f.project.alarm();
+    const verifier=await run(f,review);await verify(f,review,verifier.session_id,'pass');await finish(f,verifier,0);
+    assert.equal(intakeRow(f,review).status,'accepted','no commit and no PR, yet the review closes');
+    assert(!events(f,review).some(e=>e.kind==='task_acceptance_verification_failed'));
+    assert.equal(gateAlerts(f,review).length,0,'no principal-ping');
+    assert.equal((await json(await f.call('/api/intakes/'+review+'/merge-state'))).merge_gate.required,false);
+
+    const code=await createIntake(f,'code-still-gated',true);
+    await start(f,code,'first');
+    const w2=await run(f,code);await claim(f,code,w2.session_id);await finish(f,w2,0);
+    await f.project.alarm();
+    const v2=await run(f,code);await verify(f,code,v2.session_id,'pass');await finish(f,v2,0);
+    assert.equal(intakeRow(f,code).status,'failed');
+    assert.equal(events(f,code).find(e=>e.kind==='task_acceptance_verification_failed').body.reason,'verifier_verdict_pass_merge_gate_blocked');
+  }finally{f.close();}
+});

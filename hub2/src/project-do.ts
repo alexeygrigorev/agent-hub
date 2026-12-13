@@ -984,7 +984,7 @@ if (url.pathname === '/api/intakes/funnel') {
     // Push first and re-record the state, or record a pr_resolution naming the
     // superseding work. Intakes with no recorded state stay fail-open for old
     // workers; the merge gate still decides acceptance.
-    if(codeTask(source)){
+    if(this.gateRequired(intake)){
       const gitState=this.latestExitGitState(intake.id);
       if(gitState){
         const problems=unmergedProblems(gitState);
@@ -1402,8 +1402,26 @@ if (url.pathname === '/api/intakes/funnel') {
     return prFixStarted(evidences,pr.repo,pr.number);
   }
 
+  /** Review-only by design: every non-verifier session ever started on the
+   * intake had purpose review/think (an independent review child), so no code
+   * or PR can be expected and the merge gate does not apply. */
+  private reviewOnlyIntake(intake:IntakeRow):boolean{
+    let seen=false;
+    for(const row of this.db.all<{launch_spec_json:string;routing_json:string|null}>('SELECT launch_spec_json,routing_json FROM dispatch_sagas WHERE intake_id=? LIMIT 200',intake.id)){
+      if((this.parse(row.routing_json??'{}') as JsonRecord|null)?.acceptance_verification===true)continue;
+      const purpose=(this.parse(row.launch_spec_json) as JsonRecord|null)?.purpose;
+      if(purpose!=='review'&&purpose!=='think')return false;
+      seen=true;
+    }
+    return seen;
+  }
+
+  private gateRequired(intake:IntakeRow):boolean{
+    return codeTask(this.parse(intake.source_json))&&!this.reviewOnlyIntake(intake);
+  }
+
   private intakeMergeGate(intake:IntakeRow){
-    const required=codeTask(this.parse(intake.source_json));
+    const required=this.gateRequired(intake);
     if(!required)return mergeGateAll(false,[]);
     // Citations: the intake text and worker-written records (notes, DONE records),
     // never merge observations or Hub's own refusal/alert records, which quote the URL.
@@ -3036,7 +3054,7 @@ if (url.pathname === '/api/intakes/funnel') {
     const priorVerifier=previous&&previous!==origin?previous:undefined;
     const gaps=[...(verdict?.gaps??[])];
     let mergeBlocked=false,passed=verdict?.verdict==='pass',lateGate=false;
-    if(codeTask(this.parse(intake.source_json))){
+    if(this.gateRequired(intake)){
       const gate=this.intakeMergeGate(intake);
       if(!gate.ok){
         if(passed){
