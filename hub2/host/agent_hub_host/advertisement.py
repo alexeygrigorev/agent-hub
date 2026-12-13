@@ -1,8 +1,11 @@
 """Enrolled host resources and discovered git checkout observations. These tags never confer a grant."""
-import re
+import os
 from pathlib import Path
+import re
 import stat
+import subprocess
 
+from . import isolated_process
 from .repository_identity import (MAX_CHECKOUT_CANDIDATES, MAX_ROOT_ENTRIES,
                                   QUALIFIED_WORKSPACE, canonical_repo_basename,
                                   read_git_origin, workspace_token_from_origin)
@@ -122,10 +125,18 @@ class Advertisement:
         return {} if overflow else clones
 
     @staticmethod
-    def _select_repository_path(origin, paths):
-        basename = canonical_repo_basename(origin)
-        ordered = sorted(paths, key=lambda path: (path.name.casefold() != (basename or '').casefold(), str(path)))
-        return ordered[0] if ordered else None
+    def _is_worktree_root(path):
+        # Inspect this checkout independently of any inherited Git context.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith('GIT_')}
+        try:
+            result = isolated_process.run(
+                ['git', '-C', str(path), 'rev-parse', '--is-inside-work-tree', '--show-prefix'],
+                capture_output=True, encoding='utf-8', errors='replace', timeout=5, env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        # A nonempty prefix means Git discovered a checkout above this path.
+        return result.returncode == 0 and result.stdout.splitlines() == ['true', '']
 
     def resolve_repository(self, token):
         """Resolve a qualified token from a fresh full-origin observation.
@@ -142,18 +153,18 @@ class Advertisement:
         if len(by_origin) != 1:
             raise ValueError('workspace_identity_unavailable')
         origin, paths = next(iter(by_origin.items()))
-        workspace = self._select_repository_path(origin, paths)
-        if workspace is None:
-            raise ValueError('workspace_identity_unavailable')
-        # Re-resolve and re-read origin at launch time after deterministic choice;
-        # tags are only observations and are never trusted as launch authority.
-        try:
-            current = self.allowed_path(str(workspace))
-        except (OSError, ValueError):
-            raise ValueError('workspace_identity_unavailable') from None
-        if read_git_origin(current, self.roots) != origin or workspace_token_from_origin(origin) != token:
-            raise ValueError('workspace_identity_unavailable')
-        return current
+        basename = (canonical_repo_basename(origin) or '').casefold()
+        ordered = sorted(paths, key=lambda path: (path.name.casefold() != basename, str(path)))
+        for path in ordered:
+            # Recheck bounded origin metadata before asking Git to inspect the
+            # candidate. A matching origin alone can describe a bare repo.
+            try:
+                current = self.allowed_path(str(path))
+            except ValueError:
+                continue
+            if read_git_origin(current, self.roots) == origin and self._is_worktree_root(current):
+                return current
+        raise ValueError('workspace_identity_unavailable')
 
     def repository_missing(self, token):
         """True only when a complete observation has no checkout for `token`.

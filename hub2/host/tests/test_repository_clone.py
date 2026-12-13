@@ -25,8 +25,9 @@ def fake_clone(origin=URL, returncode=0, calls=None):
             calls.append((argv, kwargs))
         if returncode == 0:
             target = Path(argv[-1])
-            (target / '.git').mkdir(parents=True)
-            (target / '.git' / 'config').write_text(f'[remote "origin"]\n\turl = {origin}\n', encoding='utf-8')
+            subprocess.run(['git', 'init', '--quiet', str(target)], check=True, capture_output=True)
+            subprocess.run(['git', '-C', str(target), 'remote', 'add', 'origin', origin],
+                           check=True, capture_output=True)
         return subprocess.CompletedProcess(argv, returncode, '', 'fatal: secret remote detail')
     return run
 

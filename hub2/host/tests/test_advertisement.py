@@ -191,8 +191,10 @@ class AdvertisementTests(unittest.TestCase):
         return path
 
     def clone_with_origin(self, root, name, origin):
-        path = self.clone(root, name)
-        (path / '.git' / 'config').write_text('[remote "origin"]\n\turl = "' + origin + '"\n', encoding='utf-8')
+        path = root / name
+        subprocess.run(['git', 'init', '--quiet', str(path)], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(path), 'remote', 'add', 'origin', origin],
+                       check=True, capture_output=True)
         return path
 
     def test_clone_created_after_enrollment_is_advertised_and_resolved(self):
@@ -310,17 +312,29 @@ class AdvertisementTests(unittest.TestCase):
         canonical_config.unlink()
         self.assertEqual(bridge.resolve_workspace(token), self.root / 'a-renamed')
 
+    def test_repo_workspace_skips_preferred_bare_repository_and_falls_back(self):
+        origin = 'https://github.com/org/project.git'
+        bare = self.root / 'project'
+        subprocess.run(['git', 'init', '--quiet', '--bare', str(bare / '.git')],
+                       check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(bare), 'remote', 'add', 'origin', origin],
+                       check=True, capture_output=True)
+        token = qualified_workspace(origin)
+        bridge = self.bridge()
+        self.assertEqual(read_git_origin(bare, [self.root]), normalize_git_origin(origin))
+        with self.assertRaisesRegex(ValueError, '^workspace_identity_unavailable$'):
+            bridge.resolve_workspace(token)
+
+        valid = self.clone_with_origin(self.root, 'renamed-checkout', origin)
+        with patch.dict(os.environ, {'GIT_DIR': str(bare / '.git'), 'GIT_WORK_TREE': str(self.home)}):
+            self.assertEqual(bridge.resolve_workspace(token), valid)
+
     def test_worktree_commondir_and_ssh_origin_match_registry_https(self):
-        main = self.root / 'main-checkout'
-        common = main / '.git'
-        worktree_admin = common / 'worktrees' / 'task'
-        worktree_admin.mkdir(parents=True)
-        main.mkdir(exist_ok=True)
-        (common / 'config').write_text('[remote "origin"]\n\turl = https://github.com/Org/Project.git\n', encoding='utf-8')
-        (worktree_admin / 'commondir').write_text('../..\n', encoding='utf-8')
+        main = self.clone_with_origin(self.root, 'main-checkout', 'git@github.com:Org/Project.git')
+        git = ['git', '-C', str(main), '-c', 'user.name=Test', '-c', 'user.email=test@example.com']
+        subprocess.run([*git, 'commit', '--allow-empty', '-m', 'init'], check=True, capture_output=True)
         worktree = self.root / 'project'
-        worktree.mkdir()
-        (worktree / '.git').write_text('gitdir: ../main-checkout/.git/worktrees/task\n', encoding='utf-8')
+        subprocess.run([*git, 'worktree', 'add', str(worktree)], check=True, capture_output=True)
         bridge = self.bridge()
         token = qualified_workspace('https://github.com/org/project')
         self.assertIn('workspace:' + token, bridge.advertisement.tags())
