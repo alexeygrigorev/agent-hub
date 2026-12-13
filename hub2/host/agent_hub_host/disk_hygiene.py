@@ -860,6 +860,24 @@ def run_hygiene(
     }
 
 
+def is_ignored_data_artifact(workspace: Path, path: Path) -> bool:
+    # A nested repository may track a path ignored by the containing workspace.
+    for parent in path.parents:
+        if parent == workspace:
+            break
+        marker = parent / '.git'
+        if marker.exists() or marker.is_symlink():
+            return False
+    try:
+        result = subprocess.run(
+            ['git', '-C', str(workspace), 'check-ignore', '-q', '--', str(path.relative_to(workspace))],
+            capture_output=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def data_artifacts(mount: Path, sessions: list[dict[str, Any]], now_s: float):
     deny = (*default_denylist(Path.home()),
             *(mount / name for name in ('archive', 'backup', 'backups', 'containerd', 'docker', 'staging')))
@@ -879,7 +897,8 @@ def data_artifacts(mount: Path, sessions: list[dict[str, Any]], now_s: float):
         if scratch.is_dir() and scratch.resolve() == scratch and not _is_git_tracked(workspace, scratch.relative_to(workspace)):
             paths.append((scratch, 'session_tmp'))
         for path, category in paths:
-            yield workspace, path, category
+            if is_ignored_data_artifact(workspace, path):
+                yield workspace, path, category
 
 
 def safe_artifact_tree(path: Path, device: int, mounts: set[Path], older_than: float) -> bool:

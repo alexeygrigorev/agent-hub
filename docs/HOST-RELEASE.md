@@ -235,7 +235,7 @@ space falls below the floor.
 Run `bash ops/install.sh --hetzner-data` as the Hetzner canary account to
 install the user timers. `hub-data-alert.timer` mails `dev@dtcdev.click`
 through the local `alerts` msmtp account when `/data` reaches 85% used.
-`hub-data-hygiene.timer` checks for rebuildable artifacts in workspaces
+`hub-data-hygiene.timer` checks for Git-ignored build and temporary artifacts in workspaces
 whose local aplexer sessions have exited and been idle for more than 24 hours,
 and staging dumps older than
 eight days with a byte-identical Storage Box copy. Run

@@ -26,10 +26,15 @@ class DiskHygieneTests(unittest.TestCase):
             data = Path(tmp).resolve()
             workspace = data / 'finished'
             _init_git_worktree(workspace)
+            (workspace / '.gitignore').write_text('target/\n.local/\nnested/\n', encoding='utf-8')
             target = workspace / 'target'
             target.mkdir()
+            (workspace / 'build').mkdir()
             scratch = workspace / '.local' / 'tmp'
             scratch.mkdir(parents=True)
+            nested = workspace / 'nested'
+            _init_git_worktree(nested)
+            (nested / 'target').mkdir()
             now = time.time() + 2 * 86400
             finished = {'workspace': str(workspace), 'state': 'completed', 'updated_at': now - 30 * 3600}
             paths = [path for _, path, _ in disk_hygiene.data_artifacts(data, [finished], now)]
