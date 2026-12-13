@@ -527,19 +527,6 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     for (const [id, weight] of weights) weights.set(id, MIN_SHARE * total + residual * weight);
   }
 
-  // A host that positively advertises its engines (a non-empty list) and omits
-  // an engine cannot run it: the host refuses the offer with
-  // engine_not_allowed. Drop such pairs before the draw so automatic
-  // placement prefers capable hosts. An explicit request (a pinned machine
-  // and/or engine) with no advertised host left fails closed with
-  // engine_not_advertised instead of placing a start the host is known to
-  // refuse (intake 4b6f6d3f: zcodex/glm-5.4 placed on DESKTOP-FP4OP26, which
-  // advertises only antigravity/claude/codex/shell).
-  const engineKnownAbsent = (machineId: string, engine: string): boolean => {
-    const engines = machines.get(machineId)?.engines;
-    return Array.isArray(engines) && engines.length > 0 && !engines.includes(engine);
-  };
-
   const options: Array<{ value: PickedRoute; weight: number }> = [];
   for (const { candidate, left, hosts: selectedHosts } of pool) {
     for (const machineId of selectedHosts) {
@@ -554,28 +541,13 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     }
   }
   if(!options.length)throw new HttpError('model_policy_unavailable',503);
-  const advertised = options.filter(option => !engineKnownAbsent(option.value.machine_id, option.value.engine));
-  if (advertised.length) {
-    for (const option of options) if (engineKnownAbsent(option.value.machine_id, option.value.engine)) dropped.push({
-      policy_id: option.value.policy_id, account_id: option.value.account_id, reason: 'engine_not_advertised',
-    });
-  } else if (override) {
-    throw new HttpError('engine_not_advertised', 503, JSON.stringify({
-      engine: input.engine ?? null, machine_id: input.machine_id ?? null,
-      candidates: [...new Map(pool.map(row => [row.candidate.id, row.candidate])).values()]
-        .map(candidate => ({ policy_id: candidate.id, engine: candidate.engine, model: candidate.model })),
-      machines: [...new Set(pool.flatMap(row => row.hosts))]
-        .map(id => ({ machine_id: id, engines: machines.get(id)?.engines ?? null })),
-    }));
-  }
-  const eligible = advertised.length ? advertised : options;
-  const total = eligible.reduce((sum, option) => sum + option.weight, 0);
+  const total = options.reduce((sum, option) => sum + option.weight, 0);
   const byPolicy = new Map<string, PickDiagnostics['pool'][number]>();
-  for (const { value, weight } of eligible) {
+  for (const { value, weight } of options) {
     const row = byPolicy.get(value.policy_id) || { policy_id: value.policy_id, engine: value.engine, model: value.model, effort: value.effort ?? null, weight: 0, share: 0 };
     row.weight += weight; row.share = row.weight / total; byPolicy.set(value.policy_id, row);
   }
-  return { options: eligible, diagnostics: { pool: [...byPolicy.values()], excluded: dropped, warnings, advisories,
+  return { options, diagnostics: { pool: [...byPolicy.values()], excluded: dropped, warnings, advisories,
     share_floor: { minimum_share: MIN_SHARE, applied: shareFloorApplied, reason: shareFloorApplied ? null : 'pool_too_large' as const },
     pool_degraded:new Set([...byPolicy.values()].map(row=>row.model)).size < 3 } };
 }

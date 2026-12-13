@@ -333,27 +333,3 @@ test('8146b538: an exhausted route is a typed HTTP refusal that keeps the exclud
  assert.ok(detail.excluded.every((row:any)=>policies.includes(row.policy_id)&&row.reason==='quota_exhausted'),JSON.stringify(detail));
  assert.ok(detail.excluded.some((row:any)=>row.policy_id==='claude-opus-medium'));
 });
-
-test('4b6f6d3f: a pinned host that omits the requested engine fails closed instead of placing engine_not_allowed',async()=>{
- const f=fixture();
- // DESKTOP-FP4OP26 advertises only antigravity/claude/codex/shell; a zcodex
- // route placed there is refused by the host with engine_not_allowed.
- f.machines.set('desktop',{machine_id:'desktop',connected:true,os:'windows',
-  engines:['antigravity','claude','codex','shell'],capabilities:flags()});
- // The zcodex account is credential-ready so the engine advertisement, not a
- // missing login, decides placement below.
- f.accountRows.get('zai-central').credential_usable=true;
- // An explicit engine on the pinned host fails closed when it is not advertised there.
- await assert.rejects(simulateModelRoutes(f.env,{interactive:false,engine:'zcodex',machine_id:'desktop'},1,()=>0),
-  (error:any)=>error.code==='engine_not_advertised'&&error.status===503);
- // Automatic placement on the pinned host never pairs zcodex with it.
- const pinned=buildRoutingPool(await loadRoutingSnapshot(f.env,{interactive:false,machine_id:'desktop'},true),{interactive:false,machine_id:'desktop'});
- assert.ok(pinned.options.length>0);
- assert.ok(pinned.options.every(row=>row.value.machine_id==='desktop'));
- assert.ok(!pinned.options.some(row=>row.value.engine==='zcodex'));
- assert.ok(pinned.diagnostics.excluded.some(row=>row.policy_id==='glm-flash-zcodex'&&row.reason==='engine_not_advertised'));
- // Unknown advertisement (an empty engine list) stays advisory: no positive refusal evidence.
- f.machines.set('quiet',{machine_id:'quiet',connected:true,engines:[],capabilities:[]});
- const unknown=buildRoutingPool(await loadRoutingSnapshot(f.env,{interactive:false,engine:'zcodex',machine_id:'quiet'},true),{interactive:false,engine:'zcodex',machine_id:'quiet'});
- assert.ok(unknown.options.some(row=>row.value.machine_id==='quiet'&&row.value.engine==='zcodex'));
-});
