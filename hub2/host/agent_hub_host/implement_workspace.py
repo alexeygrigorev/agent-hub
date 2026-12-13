@@ -124,8 +124,9 @@ def _is_plain_directory(root):
 
     A plain directory (e.g. the Windows `home` workspace, the user profile) has no
     Git state to isolate, so an intake worktree cannot and need not be created.
-    Every other Git failure (dubious ownership, missing git, timeouts) stays a
-    loud typed refusal. The probe forces the C locale so Git's message is stable.
+    A verified bare repository root can still create an isolated linked
+    worktree. Every other Git failure stays a typed refusal. The probe forces
+    the C locale so Git's message is stable.
     """
     try:
         result = isolated_process.run(['git', '-C', str(root), *_GIT_LONGPATHS_ARGS, 'rev-parse', '--is-inside-work-tree'],
@@ -137,9 +138,16 @@ def _is_plain_directory(root):
     except (OSError, isolated_process.ChildInterrupted):
         raise ValueError('implement_worktree_git_failed operation=rev-parse reason=unavailable') from None
     if result.returncode == 0:
-        if result.stdout.strip() != 'true':
-            raise ValueError('implement_worktree_git_failed operation=rev-parse reason=not_work_tree')
-        return False
+        if result.stdout.strip() == 'true':
+            return False
+        bare, _, admin = _git(root, 'rev-parse', '--is-bare-repository', '--absolute-git-dir').partition('\n')
+        # A bare repo can store its metadata at the root or in its own .git.
+        # A path inside that metadata must never become the workspace.
+        root = Path(root)
+        if (bare == 'true' and admin and root.name.casefold() != '.git'
+                and Path(admin).resolve() in (root, root / '.git')):
+            return False
+        raise ValueError('implement_worktree_git_failed operation=rev-parse reason=not_work_tree')
     # Only Git's discovery miss ("... (or any of the parent directories)" /
     # "(or any parent up to mount point ...)") proves a plain directory. A
     # dangling gitfile can print "not a git repository: <admin>" and must stay
