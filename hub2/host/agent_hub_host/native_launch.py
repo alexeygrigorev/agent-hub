@@ -994,6 +994,27 @@ def read_tombstone_output(native_id, expected_tag, expected_workspace, state_dir
     return {'retained_bytes': len(encoded), 'tail': tail}
 
 
+def tombstone_oversize_facts(native_id, state_dir=None):
+    """(observed, limit) byte counts of an oversize tombstone, else None.
+
+    Sizes only, never content: lets the host name how much output was
+    lost when aplexer retained no tail (intake 3e0dc527).
+    """
+    try:
+        canonical_id = native_id.strip().lower()
+        raw = _private_tombstone_bytes(native_state_directory(state_dir), canonical_id)
+        data = json.loads(raw, object_pairs_hook=_unique_pairs)
+    except (ValueError, TombstoneOutputError, AttributeError):
+        return None
+    output = data.get('output') if isinstance(data, dict) else None
+    if not isinstance(output, dict) or output.get('status') != 'oversize':
+        return None
+    observed, limit = output.get('observed_bytes'), output.get('limit_bytes')
+    if type(observed) is not int or type(limit) is not int or observed < 0 or limit <= 0:
+        return None
+    return {'observed_bytes': observed, 'limit_bytes': limit}
+
+
 def retirement_private_json(path, limit):
     """Read owner-private retirement evidence without following any path link."""
     if os.name != 'posix':

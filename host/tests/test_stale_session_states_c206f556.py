@@ -255,5 +255,87 @@ class KeyedReplayTests(unittest.TestCase):
         self.assertFalse(worktree_cli.hub_unavailable(refused))
 
 
+class GetRetryTests(unittest.TestCase):
+    """Intake 3e0dc527: idempotent reads survive a Hub restart blip.
+
+    Hub restarts/deploys answer GETs with 500/502/503/504 or drop the
+    connection, and every read used to fail at once with 'Session transport
+    failed: connection interrupted'. GETs retry outside request deadlines;
+    mutations keep their keyed replay and stay single-shot here.
+    """
+
+    def run_request(self, method, safe_http_json, payload=None):
+        with patch.object(session_control.config, 'load_config', return_value={'base_url': 'https://hub.test'}), \
+                patch.dict(os.environ, {'HUB_TOKEN': 'fixture-env-token'}), \
+                patch.object(session_control.api, 'safe_http_json', side_effect=safe_http_json), \
+                patch('agent_hub_host.api.KEYED_REPLAY_DELAYS', (0, 0)), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            try:
+                out = session_control.request(method, '/api/sessions', payload)
+            except ValueError as exc:
+                return exc, err.getvalue()
+            return out, err.getvalue()
+
+    def test_get_retries_transport_blip_then_returns(self):
+        calls = []
+
+        def safe_http_json(req, timeout=10.0):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError('boom')
+            return {'ok': True}
+        out, err = self.run_request('GET', safe_http_json)
+        self.assertEqual(out, {'ok': True})
+        self.assertEqual(len(calls), 2)
+        self.assertIn('replaying the same key', err)
+
+    def test_get_gives_up_after_delays(self):
+        calls = []
+
+        def safe_http_json(req, timeout=10.0):
+            calls.append(1)
+            raise OSError('boom')
+        exc, _ = self.run_request('GET', safe_http_json)
+        self.assertIsInstance(exc, session_control.SessionTransportError)
+        self.assertEqual(len(calls), 3)
+
+    def test_get_retries_hub_502_then_returns(self):
+        failure = urllib.error.HTTPError('https://hub.test/api/sessions', 502, 'err', {},
+                                         io.BytesIO(b'Bad Gateway'))
+        calls = []
+
+        def safe_http_json(req, timeout=10.0):
+            calls.append(1)
+            if len(calls) == 1:
+                raise failure
+            return {'ok': True}
+        out, _ = self.run_request('GET', safe_http_json)
+        self.assertEqual(out, {'ok': True})
+        self.assertEqual(len(calls), 2)
+
+    def test_get_does_not_retry_application_error(self):
+        failure = urllib.error.HTTPError('https://hub.test/api/sessions', 404, 'err', {},
+                                         io.BytesIO(b'{"error":"route_not_found"}'))
+        calls = []
+
+        def safe_http_json(req, timeout=10.0):
+            calls.append(1)
+            raise failure
+        exc, _ = self.run_request('GET', safe_http_json)
+        self.assertIsInstance(exc, session_control.SessionHTTPError)
+        self.assertEqual(len(calls), 1)
+
+    def test_post_stays_single_shot(self):
+        calls = []
+
+        def safe_http_json(req, timeout=10.0):
+            calls.append(1)
+            raise OSError('boom')
+        exc, _ = self.run_request('POST', safe_http_json, {'key': 'k1'})
+        self.assertIsInstance(exc, session_control.SessionTransportError)
+        self.assertIn('mutation outcome unknown', str(exc))
+        self.assertEqual(len(calls), 1)
+
+
 if __name__ == '__main__':
     unittest.main()

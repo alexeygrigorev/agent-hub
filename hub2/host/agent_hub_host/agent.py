@@ -1639,6 +1639,13 @@ class Bridge:
             found = native_launch.read_tombstone_output(
                 row['native_id'], row['tag'], row['workspace'], getattr(launcher, 'state_dir', None))
         except native_launch.TombstoneOutputError as error:
+            if str(error) == 'tombstone_oversize':
+                diagnostic['tombstone_output'] = 'tombstone_oversize'
+                facts = native_launch.tombstone_oversize_facts(
+                    row['native_id'], getattr(launcher, 'state_dir', None))
+                if facts:
+                    diagnostic['output_evidence'] = {'source': 'aplexer_tombstone', **facts}
+                return
             diagnostic['tombstone_output'] = str(error)
             return
         except (OSError, ValueError, KeyError):

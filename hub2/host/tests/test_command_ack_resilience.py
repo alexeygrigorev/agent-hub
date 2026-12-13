@@ -356,6 +356,17 @@ class InteractiveTombstoneDiagnosticTests(unittest.TestCase):
         path.write_text('x' * (1048576 + 1))
         self.assertEqual(self.diagnose()[0]['tombstone_output'], 'tombstone_too_large')
 
+    def test_oversize_tombstone_names_loss_with_sizes(self):
+        # Intake 3e0dc527: failed go sessions left >64 KiB with no retained
+        # tail. The loss is named with byte counts, never tombstone_invalid.
+        self.tombstone(output={'status': 'oversize', 'limit_bytes': 65536, 'observed_bytes': 108295})
+        diagnostic, _ = self.diagnose()
+        self.assertEqual(diagnostic['tombstone_output'], 'tombstone_oversize')
+        self.assertEqual(diagnostic['output_evidence'],
+                         {'source': 'aplexer_tombstone', 'observed_bytes': 108295, 'limit_bytes': 65536})
+        self.assertNotIn('output_tail', diagnostic)
+        json.dumps(diagnostic)
+
     @unittest.skipIf(os.name != 'posix', 'symlink fixture')
     def test_links_and_nonprivate_boundaries_are_refused(self):
         self.tombstone()
