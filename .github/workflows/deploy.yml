@@ -162,26 +162,7 @@ jobs:
           # previous release, which a shallow clone of the candidate cannot
           # reach.
           fetch-depth: 0
-      - name: Check that the candidate is still main
-        id: candidate
-        env:
-          DEPLOY_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          main_ref="$(git ls-remote --exit-code origin refs/heads/main)"
-          main_sha="${main_ref%%$'\t'*}"
-          [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]]
-          if [[ "$main_sha" != "$DEPLOY_SHA" ]]; then
-            echo "Skipping superseded candidate $DEPLOY_SHA (main is $main_sha)"
-            exit 0
-          fi
-          echo "current=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-python@v5
-        if: steps.candidate.outputs.current == 'true'
-        with:
-          python-version: '3.12'
       - name: Install VM deploy key
-        if: steps.candidate.outputs.current == 'true'
         env:
           VM_DEPLOY_KEY: ${{ secrets.AGENT_HUB_VM_DEPLOY_KEY }}
         run: |
@@ -195,6 +176,52 @@ jobs:
             echo "VM deploy key is not a valid unencrypted private key" >&2
             exit 1
           fi
+      - name: Read the deployed previous release identity from the VM
+        id: previous_release
+        env:
+          SSH_TARGET: ${{ secrets.AGENT_HUB_VM_USER }}@${{ secrets.AGENT_HUB_VM_HOST }}
+        run: |
+          set -euo pipefail
+          test -n "$SSH_TARGET" || { echo "VM SSH target is not configured" >&2; exit 2; }
+          deployed="$(ssh -i "$RUNNER_TEMP/agent-hub-ssh/hub_vm_key" \
+            -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
+            -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+            "$SSH_TARGET" bash -s -- current-sha < deploy/vm/deploy-release-transaction.sh)"
+          [[ "$deployed" =~ ^(none|[0-9a-f]{40})$ ]] \
+            || { echo "VM reported an invalid deployed release identity: $deployed" >&2; exit 2; }
+          echo "sha=$deployed" >> "$GITHUB_OUTPUT"
+      - name: Check that the candidate is main or newer than the live release
+        id: candidate
+        env:
+          DEPLOY_SHA: ${{ github.sha }}
+          LIVE_SHA: ${{ steps.previous_release.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # Intake 9a03d59a: requiring the exact main tip starved production
+          # while main advanced faster than CI. A green candidate on main that
+          # is strictly newer than the live release deploys; the production
+          # queue serializes runs, and the VM transaction re-checks this rule
+          # under its lock so an older queued candidate never rolls back.
+          git fetch --quiet --no-tags origin refs/heads/main
+          main_sha="$(git rev-parse --verify FETCH_HEAD)"
+          [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$main_sha" != "$DEPLOY_SHA" ]]; then
+            if ! git merge-base --is-ancestor "$DEPLOY_SHA" "$main_sha"; then
+              echo "Skipping candidate $DEPLOY_SHA: not on main ($main_sha)"
+              exit 0
+            fi
+            if [[ "$LIVE_SHA" != none ]] && { [[ "$LIVE_SHA" == "$DEPLOY_SHA" ]] \
+                || ! git merge-base --is-ancestor "$LIVE_SHA" "$DEPLOY_SHA" 2>/dev/null; }; then
+              echo "Skipping superseded candidate $DEPLOY_SHA (main is $main_sha, live is $LIVE_SHA)"
+              exit 0
+            fi
+            echo "Main advanced to $main_sha; deploying newer-than-live candidate $DEPLOY_SHA"
+          fi
+          echo "current=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        if: steps.candidate.outputs.current == 'true'
+        with:
+          python-version: '3.12'
       # Forward Node24 compatibility control for the application rollback path:
       # rollback keeps the OS runtime and restores the previous release source,
       # so the exact release the VM reports as deployed must rebuild its native
@@ -210,21 +237,6 @@ jobs:
           node --version | grep -Eq '^v24\.' \
             || { echo "::error::rollback compatibility must run on Node24; setup-node drifted" >&2; exit 1; }
           npm --version
-      - name: Read the deployed previous release identity from the VM
-        id: previous_release
-        if: steps.candidate.outputs.current == 'true'
-        env:
-          SSH_TARGET: ${{ secrets.AGENT_HUB_VM_USER }}@${{ secrets.AGENT_HUB_VM_HOST }}
-        run: |
-          set -euo pipefail
-          test -n "$SSH_TARGET" || { echo "VM SSH target is not configured" >&2; exit 2; }
-          deployed="$(ssh -i "$RUNNER_TEMP/agent-hub-ssh/hub_vm_key" \
-            -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
-            -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
-            "$SSH_TARGET" bash -s -- current-sha < deploy/vm/deploy-release-transaction.sh)"
-          [[ "$deployed" =~ ^(none|[0-9a-f]{40})$ ]] \
-            || { echo "VM reported an invalid deployed release identity: $deployed" >&2; exit 2; }
-          echo "sha=$deployed" >> "$GITHUB_OUTPUT"
       - name: Rebuild and start the exact deployed previous release on Node24
         if: steps.candidate.outputs.current == 'true'
         env:

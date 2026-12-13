@@ -395,13 +395,24 @@ git -C "$TEST_ROOT/seed" add deploy/hub.caddy
 git -C "$TEST_ROOT/seed" commit -qm 'invalid candidate without Hub upstream'
 git -C "$TEST_ROOT/seed" push -q origin main
 BAD_SHA="$(git -C "$TEST_ROOT/seed" rev-parse HEAD)"
+# Intake 9a03d59a: main advanced past CANDIDATE_SHA, but CANDIDATE_SHA is still
+# newer than the live release, so it must deploy instead of starving.
+run_transaction apply "$CANDIDATE_SHA" active >"$TEST_ROOT/behind-main.log" \
+  || fail 'green candidate behind main but newer than live did not deploy'
+[[ "$(git -C "$TEST_ROOT/work" rev-parse HEAD)" == "$CANDIDATE_SHA" ]] \
+  || fail 'candidate behind main was not selected'
+run_transaction rollback >/dev/null
+[[ "$(git -C "$TEST_ROOT/work" rev-parse HEAD)" == "$PREVIOUS_SHA" ]] || fail 'rollback after behind-main deploy missed old release'
+[[ ! -e "$TEST_ROOT/state" ]] || fail 'rollback after behind-main deploy retained transaction state'
+pass 'a candidate behind main but newer than the live release still deploys'
+
 result=0
-run_transaction apply "$CANDIDATE_SHA" active >"$TEST_ROOT/stale.log" || result=$?
+run_transaction apply "$PREVIOUS_SHA" active >"$TEST_ROOT/stale.log" || result=$?
 [[ "$result" == 78 ]] || fail 'superseded candidate did not return the skip status'
 grep -Fq 'Skipping superseded candidate' "$TEST_ROOT/stale.log" || fail 'stale deploy reason missing'
 [[ "$(git -C "$TEST_ROOT/work" rev-parse HEAD)" == "$PREVIOUS_SHA" ]] || fail 'stale candidate changed checkout'
 [[ ! -e "$TEST_ROOT/state" ]] || fail 'stale candidate created rollback state'
-pass 'a superseded candidate skips deployment without mutation'
+pass 'a superseded candidate not newer than the live release skips without mutation'
 
 if run_transaction apply "$BAD_SHA" active >/dev/null 2>&1; then
   fail 'candidate without Hub upstream passed pre-deploy validation'
@@ -427,9 +438,9 @@ stop_policy_server
 python3 - "$TEST_ROOT/policy-observations.json" "$CANDIDATE_SHA" <<'PY'
 import json, sys
 observed = json.load(open(sys.argv[1]))
-assert observed['current'] == {'version': 9, 'candidates': observed['prior']}
+assert observed['current'] == {'version': 11, 'candidates': observed['prior']}
 assert observed['issuances'] == 0, 'existing service must never be replaced by a new issuance'
-assert [row[0] for row in observed['writes']] == ['POST', 'PUT', 'POST', 'PUT']
+assert [row[0] for row in observed['writes']] == ['POST', 'PUT'] * 3
 assert all(row[2] == sys.argv[2] for row in observed['writes']), 'policy restore must precede old checkout'
 PY
 pass 'active applies use real canonical policy recovery and restore it before old checkout'

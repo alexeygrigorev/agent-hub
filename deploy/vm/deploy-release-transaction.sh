@@ -899,6 +899,21 @@ restore_previous_release() {
   fi
 }
 
+# Intake 9a03d59a: a green main candidate deploys when it is main's tip, or
+# when it is on main and strictly newer than the live release. Requiring the
+# exact tip starved production: while main advanced faster than CI, every green
+# run skipped and the live release (and CLI manifest) froze. The deploy lock
+# and the CI production queue serialize candidates, and the "newer than live"
+# rule stops an older queued candidate from rolling the release backwards.
+candidate_is_deployable() {
+  local deploy_sha="$1" main_sha="$2" live_sha
+  [[ "$deploy_sha" == "$main_sha" ]] && return 0
+  git -C "$REPO" merge-base --is-ancestor "$deploy_sha" "$main_sha" 2>/dev/null || return 1
+  live_sha="$(git -C "$REPO" rev-parse --verify HEAD 2>/dev/null)" || return 0
+  [[ "$live_sha" != "$deploy_sha" ]] || return 1
+  git -C "$REPO" merge-base --is-ancestor "$live_sha" "$deploy_sha" 2>/dev/null
+}
+
 apply_release() {
   local deploy_sha="$1" release_mode="$2" caddy_mode="$3" cli_mode="$4" provision_arg="${5:-}" qualified_previous_sha="${6:-}" previous_sha main_sha local_status publication_token schema_mode
   local -a asset_args=()
@@ -925,8 +940,8 @@ apply_release() {
   # preflight. Exit 78 means the transaction never started.
   git -C "$REPO" fetch --quiet --no-tags origin refs/heads/main
   main_sha="$(git -C "$REPO" rev-parse --verify FETCH_HEAD)"
-  if [[ "$deploy_sha" != "$main_sha" ]]; then
-    printf 'Skipping superseded candidate %s (main is %s).\n' "$deploy_sha" "$main_sha"
+  if ! candidate_is_deployable "$deploy_sha" "$main_sha"; then
+    printf 'Skipping superseded candidate %s (main is %s; not newer than the live release).\n' "$deploy_sha" "$main_sha"
     return 78
   fi
   run_root test ! -e "$TRANSACTION_DIR" \
@@ -1072,8 +1087,8 @@ apply_release() {
       --release-mode "$release_mode" --schema-migrations "$schema_mode" "${asset_args[@]}"
     git -C "$REPO" fetch --quiet --no-tags origin refs/heads/main
     main_sha="$(git -C "$REPO" rev-parse --verify FETCH_HEAD)"
-    if [[ "$main_sha" != "$deploy_sha" ]]; then
-      printf 'Skipping superseded candidate %s (main is %s).\n' "$deploy_sha" "$main_sha"
+    if ! candidate_is_deployable "$deploy_sha" "$main_sha"; then
+      printf 'Skipping superseded candidate %s (main is %s; not newer than the live release).\n' "$deploy_sha" "$main_sha"
       trap - ERR
       restore_previous_release || return 1
       return 78

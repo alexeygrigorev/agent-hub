@@ -179,10 +179,14 @@ Every push to `main` gets its own check runs. For production, the `deploy` job
 of the "Hub 2 production" workflow (`.github/workflows/deploy.yml`) requires
 its `test`, `hub2` and `distribution` jobs plus green Python host tests and
 release tooling for the same SHA. Deploy and rollback jobs share the
-`agent-hub-production` queue. Deploys check that the candidate is still the
-tip of `main` when they get the queue slot and again under the VM lock before
-starting the transaction. The VM repeats the check after staging and before
-reloading Caddy.
+`agent-hub-production` queue. Deploys check that the candidate is either the
+tip of `main`, or on `main` and strictly newer than the live release, when they
+get the queue slot and again under the VM lock before starting the
+transaction. The VM repeats the check after staging and before reloading
+Caddy. A candidate that is not newer than the live release skips, so an older
+queued run never rolls production back, and a fast-moving `main` no longer
+starves production: each green candidate newer than live deploys in queue
+order (intake 9a03d59a).
 
 The Python host workflow collects the legacy CLI tests once, then runs six
 timing-balanced shards. The required `legacy-cli-python` check verifies that
