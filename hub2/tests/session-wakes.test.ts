@@ -90,9 +90,11 @@ test('maintained worker grant schedules and reads only its own current-attempt w
  assert.equal((await workerWake(f,g,{key:'stale-grant',at:'now',prompt:'x'})).status,404);
  assert.equal((await workerWake(f,workerGrant(epoch+1,{generation:'worker:'+(epoch+1)+':replacement'}),{key:'moved',at:'now',prompt:'x'})).status,201);
 });
-test('worker-authorized owner keeps truthful headless due refusal and private history',async()=>{
+test('worker-authorized owner keeps truthful headless due refusal and private history',async(t)=>{
+ const now=Date.now();t.mock.timers.enable({apis:['Date'],now});
  const f=fixture();const epoch=await f.boot(false);await publish(f);const g=workerGrant(epoch);
  assert.equal((await workerWake(f,g,{key:'worker-headless',at:'now',prompt:'Wake me'})).status,201);
+ t.mock.timers.setTime(now+600_000);
  await (f.machine as any).wakes.sweep();
  const h=await(await workerWake(f,g,undefined,'GET')).json() as any;
  assert.equal(h.wakes[0].wake_state,'missed');assert.equal(h.wakes[0].reason,'headless_send_refused');
@@ -104,8 +106,11 @@ test('unknown or foreign native proof cannot satisfy a wake and host authority i
  assert.equal((await ack(f,c,r,admin)).status,403);assert.equal((await ack(f,{...c,epoch:c.epoch+1},r)).status,409);
  assert.equal((await ack(f,c,{...r,exception:'secret'})).status,400);assert.equal(command(f).state,'wake_pending');
 });
-test('headless due wake is a truthful missed handoff and never weakens send refusal',async()=>{
+test('headless due wake waits for grace before missed handoff and never weakens send refusal',async(t)=>{
+ const now=Date.now();t.mock.timers.enable({apis:['Date'],now});
  const f=fixture();await f.boot(false);await publish(f);assert.equal((await create(f)).status,201);assert.equal(command(f),undefined);
+ assert.equal((await history(f)).wakes[0].wake_state,'pending');
+ t.mock.timers.setTime(now+600_000);await (f.machine as any).wakes.sweep();
  const h=await history(f);assert.equal(h.wakes[0].wake_state,'missed');assert.equal(h.wakes[0].reason,'headless_send_refused');
  assert.equal((await f.call('/api/sessions/s1/commands','POST',{kind:'send',key:'normal',text:'x'})).status,409);
  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM machine_outbox WHERE kind='wake' AND json_extract(payload_json,'$.missed_at') IS NOT NULL").get()!.n,1);
@@ -118,9 +123,26 @@ test('due-time expiry and late qualified ACK preserve missed evidence without a 
  assert.equal((await ack(f,c,proof(c))).status,200);const h=await history(f);assert.equal(h.wakes[0].wake_state,'acked');assert.ok(h.wakes[0].missed_at);assert.equal(h.wakes[0].reason,'wake_not_acked_within_10m');assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM attention WHERE reason='missed_wake'").get()!.n,0);assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM session_commands').get()!.n,1);
  }finally{Date.now=original;}
 });
-test('terminal or replacement attempts do not inherit pending wake effects',async()=>{
- const f=fixture();await f.boot();await publish(f);await create(f,'future',new Date(Date.now()+1000).toISOString());f.edit("UPDATE sessions SET state='lost' WHERE id='s1'");await f.machine.alarm();assert.equal(command(f),undefined);assert.equal((await history(f)).wakes[0].wake_state,'missed');
- f.edit("UPDATE sessions SET state='running',operation_id='replacement',epoch=epoch+1 WHERE id='s1'");assert.equal((await create(f,'future','now')).status,200);assert.equal(command(f),undefined);
+test('a future wake on a lost or replaced attempt raises a missed alert only after its grace period',async(t)=>{
+ const start=Date.parse('2026-12-13T21:46:00Z'),due=Date.parse('2026-12-14T21:05:00Z'),deadline=due+600_000;
+ t.mock.timers.enable({apis:['Date'],now:start});
+ const f=fixture();await f.boot();await create(f,'future',new Date(due).toISOString());
+ f.edit("UPDATE sessions SET state='lost' WHERE id='s1'");
+ const missed=()=>f.events.filter(e=>e.body.state==='missed');
+ for(const now of [start,due-1,due,deadline-1]){
+  t.mock.timers.setTime(now);await f.machine.alarm();
+  const [wake]=(await history(f)).wakes;
+  assert.equal(wake.wake_state,'pending');assert.equal(wake.missed_at,null);
+  assert.equal(command(f),undefined);assert.equal(missed().length,0);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM attention WHERE reason='missed_wake'").get()!.n,0);
+ }
+ f.edit("UPDATE sessions SET state='running',operation_id='replacement',epoch=epoch+1 WHERE id='s1'");
+ f.restart();t.mock.timers.setTime(deadline);await f.machine.alarm();
+ const [wake]=(await history(f)).wakes;
+ assert.equal(wake.wake_state,'missed');assert.equal(wake.reason,'wake_session_gone');
+ assert.equal(wake.missed_at,new Date(deadline).toISOString());
+ assert.equal((await create(f,'future','now')).status,200);
+ assert.equal(command(f),undefined);assert.equal(missed().length,1);
 });
 test('partial creation durability failure is not acknowledged and exact-key retry repairs without duplication',async()=>{
  const f=fixture();await f.boot();const put=f.storage.put;let once=true;f.storage.put=async(k:string,v:any)=>{await put(k,v);if(once&&k.startsWith('session-wake-active/')){once=false;throw new Error('synthetic_after_commit');}};
@@ -128,9 +150,12 @@ test('partial creation durability failure is not acknowledged and exact-key retr
  const stored=[...f.kv.values()].find((v:any)=>v.request_key==='partial') as any;assert.ok(stored);
  f.restart();const response=await create(f,'partial',new Date(stored.wake_at_ms).toISOString());assert.equal(response.status,200);assert.equal((await response.json() as any).wake_id,stored.id);assert.equal(command(f),undefined);
 });
-test('KV await race cannot dispatch after the original incarnation changes',async()=>{
+test('KV await race cannot dispatch after the original incarnation changes',async(t)=>{
+ const now=Date.now();t.mock.timers.enable({apis:['Date'],now});
  const f=fixture();await f.boot();await publish(f);const put=f.storage.put;let once=true;f.storage.put=async(k:string,v:any)=>{await put(k,v);if(once&&k.startsWith('session-wake-active/')){once=false;f.edit("UPDATE sessions SET epoch=epoch+1 WHERE id='s1'");}};
- await create(f);assert.equal(command(f),undefined);assert.equal((await history(f)).wakes[0].wake_state,'missed');
+ await create(f);assert.equal(command(f),undefined);assert.equal((await history(f)).wakes[0].wake_state,'pending');
+ t.mock.timers.setTime(now+600_000);await (f.machine as any).wakes.sweep();
+ assert.equal(command(f),undefined);assert.equal((await history(f)).wakes[0].wake_state,'missed');
 });
 
 test('actual host Bridge guard receipt crosses the unchanged command ACK boundary',async()=>{
@@ -259,12 +284,12 @@ test('future wake crosses due and timely ACK without idle STOP until its immutab
  now=deadline;await fresh();await f.machine.alarm();assert.equal(stops(),1);assert.equal(f.db.prepare('SELECT state FROM sessions').get()!.state,'running');
  }finally{Date.now=original;}
 });
-test('qualified STOP and replacement immediately invalidate future wake scheduling and waiting',async()=>{
+test('qualified STOP and replacement remove the wait without scheduling a premature miss',async()=>{
  const original=Date.now;const now=original();Date.now=()=>now;
- try{for(const replacement of [false,true]){const f=fixture();await f.boot();await publish(f);await create(f,'future-terminal',new Date(now+8*3600_000).toISOString());
+ try{for(const replacement of [false,true]){const f=fixture();await f.boot();await publish(f);const due=now+8*3600_000;await create(f,'future-terminal',new Date(due).toISOString());
  if(replacement){f.edit("UPDATE sessions SET operation_id='replacement',epoch=epoch+1 WHERE id='s1'");await(f.machine as any).scheduleNext();}
  else{const response=await f.call('/api/sessions/s1/commands','POST',{kind:'stop',key:'normal-qualified-stop'});assert.equal(response.status,201);const c=(await response.json() as any).command;assert.equal((await f.call('/api/sessions/s1/commands/'+c.id+'/ack','POST',{epoch:c.epoch,result:{stopped:true,evidence:'native_exit',native_id:native}},host)).status,200);assert.equal(f.db.prepare('SELECT state FROM sessions').get()!.state,'stopped');}
- assert.ok(f.alarm!==null&&f.alarm<=now+1000);assert.equal((await history(f)).waiting_until,undefined);await f.machine.alarm();assert.equal(command(f),undefined);assert.equal((await history(f)).wakes[0].reason,'wake_session_gone');assert.equal(Number(f.db.prepare("SELECT COUNT(*) AS n FROM session_commands WHERE kind='stop'").get()!.n),replacement?0:1);
+ assert.equal((f.machine as any).wakes.due(),due+600_000);assert.equal((await history(f)).waiting_until,undefined);await f.machine.alarm();assert.equal(command(f),undefined);assert.equal((await history(f)).wakes[0].wake_state,'pending');assert.equal(Number(f.db.prepare("SELECT COUNT(*) AS n FROM session_commands WHERE kind='stop'").get()!.n),replacement?0:1);
  }}finally{Date.now=original;}
 });
 

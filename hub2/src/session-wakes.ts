@@ -38,7 +38,7 @@ export class SessionWakes{
  }
  private same(w:WakeRecord,s:WakeSession|undefined){return !!s&&s.operation_id===w.operation_id&&s.epoch===w.epoch&&s.machine_id===w.machine_id&&s.project_id===w.project_id&&s.intake_id===w.intake_id&&(!w.native_id||s.native_id===w.native_id);}
  private eligible(w:WakeRecord){const s=this.hooks.session(w.session_id);return this.same(w,s)&&!!s&&['running','claimed','offered'].includes(s.state);}
- private deadline(w:WakeRecord){return(w.delivered_at??w.wake_at_ms)+WAKE_ACK_MS;}
+ private deadline(w:WakeRecord,delivered=w.delivered_at){return Math.max(w.wake_at_ms,delivered??w.wake_at_ms)+WAKE_ACK_MS;}
  private ackHold(w:WakeRecord,now:number){return w.state==='acked'&&w.missed_at===null&&w.delivered_at!==null&&w.acked_at!==null&&w.acked_at<=this.deadline(w)&&now<this.deadline(w)&&this.eligible(w);}
  holdsIdle(session:string,now:number){return [...this.active.values()].some(w=>w.session_id===session&&this.eligible(w)&&now<this.deadline(w)&&(['pending','queued','delivered'].includes(w.state)||this.ackHold(w,now)));}
  async create(s:WakeSession,owner:string,key:string,at:unknown,prompt:unknown){return this.serial(async()=>{
@@ -60,10 +60,9 @@ export class SessionWakes{
   let w=structuredClone(saved);const now=Date.now();
   const current=this.hooks.session(w.session_id);
   if(w.state==='pending'&&(!this.same(w,current)||!current||!['running','claimed','offered'].includes(current.state)))w=this.miss(w,'wake_session_gone',now);
-  if(w.state==='pending'&&w.next_check<=now){
-   if(!this.same(w,current)||!current||!['running','claimed','offered'].includes(current.state)){w=this.miss(w,'wake_session_gone',now);}
-   else if(now>=w.wake_at_ms+WAKE_ACK_MS)w=this.miss(w,'wake_delivery_deadline_exceeded',now);
-   else if(!current.interactive)w=this.miss(w,'headless_send_refused',now);
+  else if(w.state==='pending'&&current&&Math.max(w.wake_at_ms,w.next_check)<=now){
+   if(!current.interactive)w=this.miss(w,'headless_send_refused',now);
+   else if(now>=this.deadline(w))w=this.miss(w,'wake_delivery_deadline_exceeded',now);
    else if(current.state==='running'&&current.native_id){
     if(w.native_id===null){w.native_id=current.native_id;w.workspace=current.workspace;}
     // Binding and deterministic command id are durable BEFORE any native dispatch.
@@ -77,10 +76,10 @@ export class SessionWakes{
    const command=this.hooks.command(w),result=command?.result;
    const inbox=result?.wake_delivered_at_ms;
    if(w.delivered_at===null&&typeof inbox==='number'&&inbox<=w.wake_at_ms+WAKE_ACK_MS){w.delivered_at=inbox;w.state='delivered';}
-   const deadline=w.delivered_at===null?w.wake_at_ms+WAKE_ACK_MS:w.delivered_at+WAKE_ACK_MS;
+   const deadline=this.deadline(w);
    if(command?.state==='acked'&&result?.wake_proof){
     const delivered=typeof result.delivered_at_ms==='number'?result.delivered_at_ms:command.updated_at;
-    if(delivered>w.wake_at_ms+WAKE_ACK_MS||command.updated_at>delivered+WAKE_ACK_MS)w=this.miss(w,'wake_ack_after_10m',now);
+    if(delivered>w.wake_at_ms+WAKE_ACK_MS||command.updated_at>this.deadline(w,delivered))w=this.miss(w,'wake_ack_after_10m',now);
     w.delivered_at=delivered;w.acked_at=command.updated_at;w.state='acked';
    }else if(!this.same(w,current)||!current||!['running','claimed','offered'].includes(current.state))w=this.miss(w,'wake_session_gone',now);
    else if(command?.state==='failed')w=this.miss(w,'wake_native_delivery_failed',now);
@@ -91,15 +90,28 @@ export class SessionWakes{
   if(w.state==='acked'&&w.missed_at===null&&!w.notified){await this.hooks.missed(w);w.notified=true;}
   await this.save(w);
  }});}
- private miss(w:WakeRecord,reason:string,now:number){return{...w,state:'missed',reason,missed_at:w.missed_at??now,updated_at:now,next_check:now+1000};}
- due(){let due:number|null=null;for(const w of this.active.values()){const n=this.eligible(w)?w.next_check:Date.now();if(due===null||n<due)due=n;}return due;}
+ private miss(w:WakeRecord,reason:string,now:number){
+  // An unavailable target cannot receive the wake, but its grace period still applies.
+  const deadline=this.deadline(w);
+  if(now<deadline)return{...w,next_check:deadline};
+  return{...w,state:'missed',reason,missed_at:w.missed_at??now,updated_at:now,next_check:now+1000};
+ }
+ due(){
+  const now=Date.now();let due:number|null=null;
+  for(const w of this.active.values()){
+   const n=this.eligible(w)?w.next_check:['acked','missed'].includes(w.state)?now:Math.max(now,this.deadline(w));
+   if(due===null||n<due)due=n;
+  }
+  return due;
+ }
  waiting(session:string){const rows=[...this.active.values()].filter(w=>w.session_id===session&&w.state==='pending'&&w.wake_at_ms>Date.now()&&this.eligible(w)).sort((a,b)=>a.wake_at_ms-b.wake_at_ms);return rows[0]?{waiting_until:new Date(rows[0].wake_at_ms).toISOString(),wake_id:rows[0].id}:{};}
  async lookup(session:string,id:string){return this.read(session+'/'+id);}
  async reconcile(session:string,id:string){return this.serial(async()=>{
   const stored=await this.read(session+'/'+id);if(!stored)return;
   const w=structuredClone(stored),c=this.hooks.command(w);if(c?.state!=='acked'||!c.result?.wake_proof)return;
   const delivered=typeof c.result.delivered_at_ms==='number'?c.result.delivered_at_ms:c.updated_at;
-  if(delivered>w.wake_at_ms+WAKE_ACK_MS||c.updated_at>delivered+WAKE_ACK_MS){w.missed_at??=Date.now();w.reason??='wake_ack_after_10m';w.notified=false;}
+  const now=Date.now();
+  if(now>=w.wake_at_ms+WAKE_ACK_MS&&(delivered>w.wake_at_ms+WAKE_ACK_MS||c.updated_at>this.deadline(w,delivered))){w.missed_at??=now;w.reason??='wake_ack_after_10m';w.notified=false;}
   w.delivered_at=delivered;w.acked_at=c.updated_at;w.state='acked';w.updated_at=Date.now();
   if(stored.state!=='acked'||!w.notified){await this.hooks.missed(w);w.notified=true;}
   await this.save(w);
