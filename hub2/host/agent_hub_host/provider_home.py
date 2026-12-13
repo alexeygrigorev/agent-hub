@@ -692,7 +692,8 @@ def session_binding(manifest, client, session_id, operation_id, epoch):
     if result.get('launch_allowed') is not True or result.get('model') != data['model']:
         raise ValueError('central_provider_binding_mismatch')
     deadline = result.get('runtime_deadline')
-    if type(deadline) is not int or not now < deadline <= now + 7200000:
+    # The longest start timeout (3 h implement default, intake 10d768d9).
+    if type(deadline) is not int or not now < deadline <= now + 10800000:
         raise ValueError('central_runtime_deadline_unverified')
     data['runtime_deadline'] = deadline
     return data

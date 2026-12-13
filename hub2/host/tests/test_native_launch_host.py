@@ -797,6 +797,25 @@ class SessionBindingTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ph.session_binding(manifest, client, 's1', 'op1', 2)
 
+    def test_session_binding_accepts_the_3h_start_limit_deadline(self):
+        # Fable P1 (intake 10d768d9): an implement session's runtime_deadline
+        # is 3 h out; the binding recheck must admit the start limit, not the
+        # old 2 h cap (which failed every 3 h launch as a bare
+        # native_dispatch_not_started in e2e-start-path).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'providers'
+            files = {ph.PATHS['zai']: json.dumps(ProviderHomeTest.zai_bundle)}
+            manifest = ph.materialize(str(root), 'zai-central', 'zai', 3, files, 'glm-5.3-flash')
+            now = time.time() * 1000
+            base = {'session_id': 's1', 'operation_id': 'op1', 'epoch': 2, 'account_id': 'zai-central',
+                    'launch_allowed': True, 'model': 'glm-5.3-flash', 'runtime_deadline': int(now + 10800000)}
+            client = mock.Mock()
+            client.request.return_value = base
+            self.assertEqual(ph.session_binding(manifest, client, 's1', 'op1', 2)['runtime_deadline'], base['runtime_deadline'])
+            client.request.return_value = base | {'runtime_deadline': int(now + 20000000)}
+            with self.assertRaises(ValueError):
+                ph.session_binding(manifest, client, 's1', 'op1', 2)
+
 
 class SpawnEnvironmentTest(unittest.TestCase):
     def test_fixed_credentials_always_stripped_provider_prefixes_only_with_central_home(self):
