@@ -81,7 +81,7 @@ async function refresh() {
     const observation = snapshot.observations.find(item => item.account === account.label);
     section.append(node('p', observation
       ? `Last recorded: ${berlin(observation.observed_at)} · ${observation.source}`
-      : 'Expiry unknown — record each available grant or confirm none.'));
+      : 'Expiry unknown. Record each available grant or confirm none.'));
     const grants = snapshot.grants.filter(grant => grant.account === account.label);
     for (const grant of grants) {
       section.append(node('p', `${grant.label} · ${berlin(grant.expires_at)} · ${grant.source}` +

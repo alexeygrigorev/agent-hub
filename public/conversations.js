@@ -1127,7 +1127,7 @@
       scroller.append(top);
     }
     if (!thread.messages.length && !outboxEntries(id).length) {
-      scroller.append(emptyNode(true, 'No messages yet', 'Say hello — the first message starts this conversation.'));
+      scroller.append(emptyNode(true, 'No messages yet', 'Say hello. The first message starts this conversation.'));
     }
     var lastDay = null;
     for (var message of allMessages(id)) {
@@ -1496,7 +1496,7 @@
           if (active) active.chosen = check.checked;
         });
         var row = el('label', 'conv-identity');
-        row.append(check, el('span', null, participant.displayName + ' — ' + participant.actor));
+        row.append(check, el('span', null, participant.displayName + ' (' + participant.actor + ')'));
         row.append(el('span', 'dk-badge conv-identity__kind', participant.kind === 'agent' ? 'Agent' : 'Human'));
         list.append(row);
       }
