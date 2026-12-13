@@ -1,0 +1,7 @@
+[Unit]
+Description=Mail ops when Hetzner /data reaches 85 percent usage
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/share/agent-hub-ops/disk_alert.py --mount /data --require-mount --mail-to dev@dtcdev.click --json
+TimeoutStartSec=45s

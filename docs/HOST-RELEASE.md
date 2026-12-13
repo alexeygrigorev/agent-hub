@@ -218,6 +218,30 @@ The first run of a host that predates this feature needs one manual
 bootstrap on the machine: `scripts/windows-host-update.ps1` (see
 [DEPLOY.md](DEPLOY.md#windows-tabo-session-host-arm64-under-x64-emulation)).
 
+## Hetzner live start canary admission
+
+The production deploy gate and the periodic full canary use the workspace
+configured in the root-owned `/etc/agent-hub/canary-workspace.json`. On Hetzner
+that workspace is on `/data`. Check it with `findmnt -T <workspace>` and
+`df -h /data`. Admission measures available bytes on the resolved workspace
+and its `.local/tmp` path once per filesystem.
+
+The canary reads the current Hub `resource_settings.disk_floor_gb` in GiB.
+It subtracts a 512 MiB start spike, 512 MiB for the new worker, and 512 MiB
+per potentially growing worker on the same filesystem, capped at 8 GiB for
+those other workers. It reports `disk_below_floor` when the remaining free
+space falls below the floor.
+
+Run `bash ops/install.sh --hetzner-data` as the Hetzner canary account to
+install the user timers. `hub-data-alert.timer` mails `dev@dtcdev.click`
+through the local `alerts` msmtp account when `/data` reaches 85% used.
+`hub-data-hygiene.timer` checks for rebuildable artifacts in workspaces
+whose local aplexer sessions have exited and been idle for more than 24 hours,
+and staging dumps older than
+eight days with a byte-identical Storage Box copy. Run
+`python3 hub2/host/agent_hub_host/disk_hygiene.py --hetzner-data` for a dry
+run. Inspect both user-service journals for delivery or cleanup failures.
+
 ## Windows package installs (immutable release trees): supported update path
 
 Hosts installed via `irm https://hub.dtcdev.click/host/install.ps1 | iex`

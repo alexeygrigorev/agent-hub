@@ -2,6 +2,17 @@
 # Install ops scripts + systemd user units. Safe to re-run after every change on main.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"; dest="$HOME/.local/share/agent-hub-ops"
+if [[ "${1:-}" == --hetzner-data ]]; then
+  # Install only the data-disk checks on the Hetzner canary host.
+  mountpoint -q /data
+  units="$HOME/.config/systemd/user"
+  mkdir -p "$dest" "$units"
+  install -m755 "$here/../hub2/host/agent_hub_host/"disk_{alert,hygiene}.py "$dest/"
+  install -m644 "$here"/systemd/hub-data-{alert,hygiene}.{service,timer} "$units/"
+  systemctl --user daemon-reload
+  systemctl --user enable --now hub-data-alert.timer hub-data-hygiene.timer
+  exit
+fi
 # send.sh resolves its controller beside the installed ~/bin wrappers.
 # Refuse an unknown pre-existing companion before ANY installation writes;
 # allow exact current bytes or an owned matching installed pair on upgrades.

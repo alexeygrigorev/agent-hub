@@ -13,6 +13,21 @@ SEND_SH = REPO_ROOT / 'ops' / 'lib' / 'send.sh'
 
 
 class DiskAlertAndSendTests(unittest.TestCase):
+    def test_data_mail_at_85_percent_and_retry_after_failed_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(disk_alert, 'measure_mount_used_pct',
+                                   return_value=(85.0, 15 * 1024**3, 100 * 1024**3)), \
+                    mock.patch.object(disk_alert.subprocess, 'run',
+                                      side_effect=[mock.Mock(returncode=1), mock.Mock(returncode=0)]) as send:
+                options = {'mount': Path('/data'), 'state_dir': Path(tmp), 'mail_to': 'dev@dtcdev.click'}
+                self.assertFalse(disk_alert.run_check(**options)['delivery']['ok'])
+                self.assertTrue(disk_alert.run_check(**options)['delivery']['ok'])
+                self.assertIsNone(disk_alert.run_check(**options)['delivery'])
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_args.args[0][-2:], ['--', 'dev@dtcdev.click'])
+            self.assertIn(b'[DISK WARN]', send.call_args.kwargs['input'])
+            self.assertIn(b'mount=/data', send.call_args.kwargs['input'])
+
     def test_early_warn_crit_and_24h_projected_fill_thresholds(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / 'state'

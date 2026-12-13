@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import filecmp
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -858,6 +860,150 @@ def run_hygiene(
     }
 
 
+def data_artifacts(mount: Path, sessions: list[dict[str, Any]], now_s: float):
+    deny = (*default_denylist(Path.home()),
+            *(mount / name for name in ('archive', 'backup', 'backups', 'containerd', 'docker', 'staging')))
+    workspaces = sorted({
+        resolved for session in sessions
+        if (raw := _session_workspace(session)) and (path := Path(raw)).is_absolute()
+        and (resolved := path.resolve()).is_relative_to(mount)
+    })
+    for workspace in workspaces:
+        if workspace == mount or is_denylisted(workspace, deny) or not _is_git_repo(workspace):
+            continue
+        eligible, _ = _session_finished_idle_ok(workspace, sessions, now_s=now_s, min_idle_hours=24)
+        if not eligible:
+            continue
+        scratch = workspace / '.local' / 'tmp'
+        paths = find_rebuildable_artifacts(workspace, (*deny, scratch))
+        if scratch.is_dir() and scratch.resolve() == scratch and not _is_git_tracked(workspace, scratch.relative_to(workspace)):
+            paths.append((scratch, 'session_tmp'))
+        for path, category in paths:
+            yield workspace, path, category
+
+
+def safe_artifact_tree(path: Path, device: int, mounts: set[Path], older_than: float) -> bool:
+    if path.resolve() != path or path.stat().st_dev != device or path.stat().st_uid != os.getuid():
+        return False
+    if any(mount.is_relative_to(path) or path.is_relative_to(mount) for mount in mounts):
+        return False
+    # Do not recurse into nested mounts, repositories, credentials or data files.
+    # Symlink entries are themselves removed by rmtree without following them.
+    pending = [path]
+    while pending:
+        directory = pending.pop()
+        if directory.stat().st_mtime >= older_than:
+            return False
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                child = Path(entry.path)
+                if child.name in PROTECTED_DIR_NAMES | {'backup', 'backups', 'postgres'} or is_denylisted(child, ()):
+                    return False
+                info = entry.stat(follow_symlinks=False)
+                if info.st_uid != os.getuid() or info.st_mtime >= older_than:
+                    return False
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(child)
+    return True
+
+
+STAGING_DUMP = re.compile(r'([a-zA-Z0-9_-]+)-(pg-shared|pg-relay|pg-umami)-(\d{4})(\d{2})(\d{2})T\d{4,6}[+-]\d{4}\.dump\.gz')
+
+
+def mirrored_dumps(stage: Path, mirror: Path, now_s: float):
+    if not stage.is_dir() or stage.resolve() != stage:
+        return
+    for source in sorted(stage.iterdir()):
+        m = STAGING_DUMP.fullmatch(source.name)
+        if not m or source.is_symlink() or not source.is_file():
+            continue
+        before = source.stat()
+        if before.st_nlink != 1 or max(before.st_mtime, before.st_ctime) >= now_s - 8 * 86400:
+            continue
+        database, stack, year, month, day = m.groups()
+        replica = mirror / stack / database / year / month / day / source.name
+        # Compare actual bytes every run. A partial upload or filename match is insufficient.
+        filecmp.clear_cache()
+        if replica.resolve() == replica and replica.is_file() and filecmp.cmp(source, replica, shallow=False):
+            yield source, before
+
+
+def dump_signature(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
+
+
+def native_session_inventory() -> list[dict[str, Any]]:
+    proc = subprocess.run(['a', 'list', '--all', '--json'], capture_output=True, timeout=30, check=True)
+    rows = json.loads(proc.stdout)
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError('invalid native session inventory')
+    sessions = []
+    for row in rows:
+        ended = (row.get('state') == 'exited' and row.get('worker_alive') is False
+                 and row.get('containment_empty') is True)
+        sessions.append({
+            'workspace': row.get('workspace'),
+            'state': 'completed' if ended else 'running',
+            'updated_at': row.get('updated_at_ms'),
+        })
+        if not ended and row.get('cwd') != row.get('workspace'):
+            sessions.append({'workspace': row.get('cwd'), 'state': 'running'})
+    return sessions
+
+
+def run_data_hygiene(*, apply: bool) -> int:
+    mount = Path('/data')
+    if not mount.is_mount():
+        raise OSError('/data is not mounted')
+    if measure_mount_used_pct(mount) < 85:
+        print('/data usage is below 85%')
+        return 0
+    now_s = time.time()
+    stage = mount / 'staging' / 'storagebox-sync-dumps'
+    storagebox = Path.home() / 'storagebox'
+    mountinfo = Path('/proc/self/mountinfo').read_text(encoding='utf-8')
+    mounts = {
+        Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), line.split()[4]))
+        for line in mountinfo.splitlines()
+    }
+    data_submounts = {child for child in mounts if child != mount and child.is_relative_to(mount)}
+    try:
+        candidates = list(data_artifacts(mount, native_session_inventory(), now_s))
+        failures = False
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        candidates = []
+        failures = True
+        print(f'Native session inventory unavailable: {type(exc).__name__}', file=sys.stderr)
+    opened, complete = scan_open_paths([*(workspace for workspace, _, _ in candidates), stage])
+    if not complete:
+        raise OSError('open path scan incomplete')
+    for workspace, path, category in candidates:
+        if workspace in opened:
+            continue
+        try:
+            if not safe_artifact_tree(path, mount.stat().st_dev, data_submounts, now_s - 86400):
+                continue
+        except FileNotFoundError:
+            continue
+        print(f'{"REMOVE" if apply else "WOULD_REMOVE"} {category} {path}', flush=True)
+        if apply:
+            shutil.rmtree(path)
+    if (stage not in opened and storagebox.is_mount()
+            and not any(stage.is_relative_to(child) for child in data_submounts)):
+        mirror = storagebox / 'backups' / 's3' / 'coolify' / 'postgres'
+        for source, before in mirrored_dumps(stage, mirror, now_s):
+            if source.is_symlink() or dump_signature(source.stat()) != dump_signature(before):
+                continue
+            print(f'{"REMOVE" if apply else "WOULD_REMOVE"} mirrored_staging_dump {source}', flush=True)
+            if apply:
+                source.unlink()
+    elif not storagebox.is_mount():
+        print('Storage Box is not mounted; retaining staging dumps', file=sys.stderr)
+        failures = True
+    print(f'/data available after hygiene: {shutil.disk_usage(mount).free / 1024**3:.2f} GiB')
+    return int(failures)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Hub host disk hygiene (dry-run by default)')
     parser.add_argument('--apply', action='store_true', help='Actually delete allowlisted artifacts')
@@ -866,8 +1012,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--min-idle-hours', type=float, default=24.0)
     parser.add_argument('--min-used-pct', type=float, default=None, help='Only run cleanup when root usage >= pct')
     parser.add_argument('--no-docker', action='store_true', help='Skip docker image/build-cache pruning')
+    parser.add_argument('--hetzner-data', action='store_true', help='Use the /data finished-session and mirrored-dump policy')
     parser.add_argument('--json', action='store_true', help='Print JSON result')
     args = parser.parse_args(argv)
+    if args.hetzner_data:
+        return run_data_hygiene(apply=bool(args.apply and not args.dry_run))
     result = run_hygiene(
         apply=bool(args.apply and not args.dry_run),
         sessions_json=args.sessions_json,

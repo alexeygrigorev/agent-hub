@@ -1,0 +1,10 @@
+[Unit]
+Description=Reclaim finished-session artifacts and mirrored staging dumps on Hetzner /data
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/.local/share/agent-hub-ops/disk_hygiene.py --hetzner-data --apply
+TimeoutStartSec=10min
+Nice=10
+IOSchedulingClass=idle

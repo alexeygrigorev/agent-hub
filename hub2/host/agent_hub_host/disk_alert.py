@@ -16,6 +16,7 @@ import socket
 import subprocess
 import time
 import urllib.request
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
@@ -145,6 +146,7 @@ def dispatch_alert(
     *,
     oncall_bin: str | None = None,
     http_url: str | None = None,
+    mail_to: str | None = None,
 ) -> dict[str, Any]:
     msg = (
         f"[DISK {report['level']}] {report['host']} mount={report['mount']} "
@@ -153,6 +155,21 @@ def dispatch_alert(
     )
     if report.get('forced'):
         msg += ' [FORCED_THRESHOLD_TEST]'
+
+    if mail_to:
+        message = EmailMessage()
+        message['From'] = 'alerts@dtcdev.click'
+        message['To'] = mail_to
+        message['Subject'] = msg
+        message.set_content(msg)
+        try:
+            proc = subprocess.run(
+                ['msmtp', '-a', 'alerts', '-f', 'alerts@dtcdev.click', '--', mail_to],
+                input=message.as_bytes(), capture_output=True, timeout=30, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {'ok': False, 'via': 'msmtp', 'error': type(exc).__name__}
+        return {'ok': proc.returncode == 0, 'via': 'msmtp', 'rc': proc.returncode}
 
     cmd = oncall_bin or os.environ.get('HUB_DISK_ALERT_ONCALL_BIN') or str(Path.home() / 'bin' / 'oncall-send')
     if os.path.isfile(cmd) and os.access(cmd, os.X_OK):
@@ -182,6 +199,7 @@ def run_check(
     force_fill_hours: float | None = None,
     oncall_bin: str | None = None,
     http_url: str | None = None,
+    mail_to: str | None = None,
     now_s: float | None = None,
 ) -> dict[str, Any]:
     now_s = time.time() if now_s is None else now_s
@@ -202,7 +220,7 @@ def run_check(
     if report['level'] in ('WARN', 'CRIT'):
         escalated = prev.get('level') == 'WARN' and report['level'] == 'CRIT'
         if report['forced'] or escalated or prev.get('level') == 'OK' or not prev:
-            delivery = dispatch_alert(report, oncall_bin=oncall_bin, http_url=http_url)
+            delivery = dispatch_alert(report, oncall_bin=oncall_bin, http_url=http_url, mail_to=mail_to)
             if delivery.get('ok') and not report['forced']:
                 state_file.write_text(json.dumps({'level': report['level'], 'last_sent_ts': now_s}), encoding='utf-8')
     elif prev.get('level') in ('WARN', 'CRIT'):
@@ -214,12 +232,20 @@ def run_check(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Early disk check and tmpfs-safe oncall alert')
     parser.add_argument('--mount', type=Path, default=Path('/'))
+    parser.add_argument('--require-mount', action='store_true')
+    parser.add_argument('--state-dir', type=Path)
+    parser.add_argument('--mail-to')
     parser.add_argument('--force-used-pct', type=float, default=None)
     parser.add_argument('--force-fill-hours', type=float, default=None)
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
+    if args.require_mount and not args.mount.is_mount():
+        parser.exit(1, f'{args.mount} is not mounted\n')
+    state_dir = args.state_dir
+    if state_dir is None and args.mount != Path('/'):
+        state_dir = default_state_dir() / args.mount.resolve().as_posix().lstrip('/')
     res = run_check(
-        mount=args.mount,
+        mount=args.mount, state_dir=state_dir, mail_to=args.mail_to,
         force_used_pct=args.force_used_pct,
         force_fill_hours=args.force_fill_hours,
     )
@@ -228,6 +254,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         r = res['report']
         print(f"level={r['level']} mount={r['mount']} used={r['used_pct']}% avail={r['avail_gb']}GiB")
+    if args.mail_to:
+        return int(res['delivery'] is not None and not res['delivery']['ok'])
     return 1 if res['report']['level'] in ('WARN', 'CRIT') and not res['report']['forced'] else 0
 
 
