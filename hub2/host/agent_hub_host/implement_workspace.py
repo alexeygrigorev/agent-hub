@@ -39,6 +39,15 @@ _HUB_WORKTREE_NAME_RE = re.compile(r'^(?:[0-9a-f]{64}|detached-[0-9a-f]{24})$')
 # flag on every Git invocation; it is a no-op on other platforms.
 _GIT_LONGPATHS_ARGS = ('-c', 'core.longpaths=true')
 
+# Git can inherit another checkout's context from a hook or parent process.
+# These values can override `git -C` or redirect its refs, objects and index.
+_GIT_REPOSITORY_ENV = frozenset({
+    'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_IMPLICIT_WORK_TREE',
+    'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+    'GIT_PREFIX', 'GIT_NAMESPACE', 'GIT_SHALLOW_FILE', 'GIT_GRAFT_FILE',
+    'GIT_REPLACE_REF_BASE', 'GIT_NO_REPLACE_OBJECTS',
+})
+
 # Closed, secret-free classification of Git stderr for host launch detail.
 # Never forward raw stderr (remote URLs may contain credentials); only these
 # lowercase substring matches become `reason=<closed>` facts that already pass
@@ -79,6 +88,12 @@ _RECORD_SOURCES = frozenset({'prepare', 'legacy_worktree_bootstrap', 'operator_l
                              'legacy_pristine_adoption'})
 
 
+def _workspace_git_env():
+    env = {key: value for key, value in os.environ.items() if key not in _GIT_REPOSITORY_ENV}
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    return env
+
+
 def _run_git(root, args, allowed=(0,)):
     # Never propagate Git's argv/stderr (remote URLs may contain credentials).
     # Only the operation, exit code and a closed stderr classification travel.
@@ -88,7 +103,7 @@ def _run_git(root, args, allowed=(0,)):
     try:
         result = isolated_process.run(['git', '-C', str(root), *_GIT_LONGPATHS_ARGS, *args], capture_output=True,
                                 text=True, timeout=120, check=False,
-                                env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
+                                env=_workspace_git_env())
     except subprocess.TimeoutExpired:
         raise ValueError(f'implement_worktree_git_failed operation={operation} reason=timeout') from None
     except (OSError, isolated_process.ChildInterrupted):
@@ -115,7 +130,7 @@ def _is_plain_directory(root):
     try:
         result = isolated_process.run(['git', '-C', str(root), *_GIT_LONGPATHS_ARGS, 'rev-parse', '--is-inside-work-tree'],
                                 capture_output=True, text=True, timeout=120, check=False,
-                                env={**os.environ, 'GIT_TERMINAL_PROMPT': '0', 'LC_ALL': 'C',
+                                env={**_workspace_git_env(), 'LC_ALL': 'C',
                                      'LANG': 'C', 'LANGUAGE': 'C'})
     except subprocess.TimeoutExpired:
         raise ValueError('implement_worktree_git_failed operation=rev-parse reason=timeout') from None
@@ -127,8 +142,9 @@ def _is_plain_directory(root):
         return False
     # Only Git's discovery miss ("... (or any of the parent directories)" /
     # "(or any parent up to mount point ...)") proves a plain directory. A
-    # dangling gitfile or GIT_DIR prints "not a git repository: <admin>" and
-    # must stay loud: that is a retired worktree husk, never a plain directory.
+    # dangling gitfile can print "not a git repository: <admin>" and must stay
+    # loud. If an ignored directory override is present and discovery fails,
+    # also refuse rather than potentially running an implement session in place.
     parts = Path(root).parts
     husk = any(parts[i:i + 2] == ('.local', 'hub-worktrees') for i in range(len(parts) - 1))
     if (result.returncode == 128 and 'not a git repository (or any' in (result.stderr or '').lower()
