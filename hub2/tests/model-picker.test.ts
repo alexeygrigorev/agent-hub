@@ -1299,7 +1299,11 @@ published=[]
 bridge.client=types.SimpleNamespace(heartbeat=lambda labels,engines,capabilities:published.append({'machine_id':'h1','connected':True,'engines':engines,'capabilities':capabilities}))
 with patch('agent_hub_host.native_launch.shutil.which',return_value='/synthetic/installed'),patch('agent_hub_host.native_launch.codex_launch_wrapper',return_value='/synthetic/verified-wrapper'),patch.object(bridge.launcher,'codex_exec_readiness',return_value=None):
  bridge.heartbeat([],include_native_sessions=False)
- for count in (29,30,31):
+ # Intake 2a10faf7 (f64e7341) reserves repo-identity:v1 and
+ # workspace-preflight:v1 before the sheddable credential hints, so the
+ # full/partial/resource-only overflow tiers shift down by those two slots
+ # (was 29/30/31 before the reservation).
+ for count in (27,28,29):
   tags=['tool:accepted-'+str(i) for i in range(count)]
   bridge.advertisement=Advertisement([],tags)
   bridge.heartbeat([],include_native_sessions=False)
@@ -1309,11 +1313,15 @@ print(json.dumps(published))
    encoding:'utf8',timeout:120_000,maxBuffer:65536,env:{HOME:home,TMPDIR:home,PATH:process.env.PATH || '/usr/bin:/bin'}});
   assert.equal(child.status,0,child.stderr);
   const [machine,fullDeclarations,partialDeclarations,resourceOnly]=JSON.parse(child.stdout);
-  for(const [observed,count] of [[fullDeclarations,29],[partialDeclarations,30],[resourceOnly,31]] as const){
+  for(const [observed,count] of [[fullDeclarations,27],[partialDeclarations,28],[resourceOnly,29]] as const){
    assert.equal(observed.capabilities.length,32);
    assert.deepEqual(observed.capabilities.slice(0,count),Array.from({length:count},(_,i)=>'tool:accepted-'+i).sort());
    for(const marker of observed.capabilities.filter((v:string)=>v.startsWith('modes:')))
     assert.match(marker,/^modes:v1:(codex|zai):(i|hi)$/,'declarations are indivisible, never truncated pairs');
+   // Intake 2a10faf7: the reserved protocol markers survive every overflow
+   // tier instead of being shed with the engine tail.
+   assert(observed.capabilities.includes('repo-identity:v1'),'reserved marker survives accepted-tag overflow');
+   assert(observed.capabilities.includes('workspace-preflight:v1'),'reserved marker survives accepted-tag overflow');
   }
   assert(fullDeclarations.capabilities.includes('modes:v1:codex:i'));
   assert(fullDeclarations.capabilities.includes('modes:v1:zai:hi'));
