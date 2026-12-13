@@ -68,6 +68,16 @@ class AdapterArgvTest(unittest.TestCase):
         self.assertIn('--dangerously-skip-permissions', argv)
         self.assertIn('-p', argv)
 
+    def test_fable_alias_matches_full_model_id(self):
+        # Hub policy uses the short `fable` alias while the managed binary
+        # smoke and some aplexer versions report `claude-fable-5-2`.
+        self.assertTrue(nl.same_native_model('fable', 'fable'))
+        self.assertTrue(nl.same_native_model('claude-fable-5-2', 'claude-fable-5-2'))
+        self.assertTrue(nl.same_native_model('fable', 'claude-fable-5-2'))
+        self.assertTrue(nl.same_native_model('claude-fable-5-2', 'fable'))
+        self.assertFalse(nl.same_native_model('fable', 'sonnet'))
+        self.assertFalse(nl.same_native_model('claude-fable-5-2', 'sonnet'))
+
 
 class EffortAndInteractiveTest(unittest.TestCase):
     def test_go_interactive_matches_native_mini_flag_contract(self):

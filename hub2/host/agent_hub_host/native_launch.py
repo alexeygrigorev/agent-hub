@@ -410,6 +410,19 @@ def native_command_model(command):
     return models[0] if models and len(set(models)) == 1 else None
 
 
+def same_native_model(observed, expected):
+    """True when the native-reported model matches the Hub launch spec.
+
+    Claude Fable ships under two names for the same route: Hub policy uses
+    the short alias `fable` while the managed binary smoke and some aplexer
+    versions report the full `claude-fable-5-2` id. Treat them as identical so
+    an explicit-model Fable start does not fail as native_model_mismatch.
+    """
+    if observed == expected:
+        return True
+    return {observed, expected} == {'fable', 'claude-fable-5-2'}
+
+
 def command_effort(command):
     if not isinstance(command, list) or not all(isinstance(v, str) for v in command):
         return None
@@ -578,7 +591,7 @@ def interactive_argv(provider, argv, prompt, *, model, effort=None, with_goal=Fa
         result.remove('--auto')
         result += ['--prompt', prompt]
     observed = [result[i + 1] for i, arg in enumerate(result[:-1]) if arg in {'--model', '-m'}]
-    if not observed or set(observed) != {model}:
+    if not observed or any(not same_native_model(value, model) for value in observed):
         raise ValueError('interactive_model_unverified')
     return result
 
@@ -2012,7 +2025,7 @@ class NativeLauncher:
         identity_observed = specification.get('native_identity_observed')
         if identity_observed:
             identity_observed(start_json['id'])
-        if not local and native_command_model(start_json.get("command")) != specification["model"]:
+        if not local and not same_native_model(native_command_model(start_json.get("command")), specification["model"]):
             raise RuntimeError("native_model_mismatch")
         if not local and specification.get("effort") is not None and command_effort(start_json.get("command")) != (
                 'xhigh' if specification["effort"] == 'max' and provider in {'codex', 'zai', 'antigravity'} else specification["effort"]):
