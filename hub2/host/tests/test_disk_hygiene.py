@@ -68,6 +68,30 @@ class DiskHygieneTests(unittest.TestCase):
                 self.assertFalse(disk_hygiene.safe_artifact_tree(target, device, set(), now - 86400))
                 (target / name).unlink()
 
+    def test_retired_scratch_restores_existing_handles_and_blocks_new_opens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / 'session-tmp'
+            path.mkdir()
+            build_output = path / 'build-output'
+            build_output.write_bytes(b'build evidence')
+            device = path.stat().st_dev
+            cutoff = time.time() + 60
+            with build_output.open('rb') as previous:
+                self.assertFalse(disk_hygiene.reclaim_data_artifact(path, device, set(), cutoff))
+                self.assertEqual(previous.read(), build_output.read_bytes())
+
+            def open_after_snapshot(paths):
+                result = real_scan(paths)
+                self.assertEqual(result, (set(), True))
+                with self.assertRaises(FileNotFoundError):
+                    build_output.open('rb')
+                return result
+
+            real_scan = disk_hygiene.scan_open_paths
+            with mock.patch.object(disk_hygiene, 'scan_open_paths', side_effect=open_after_snapshot):
+                self.assertTrue(disk_hygiene.reclaim_data_artifact(path, device, set(), cutoff))
+            self.assertFalse(path.exists())
+
     def test_only_old_flat_dumps_with_matching_storagebox_bytes_are_candidates(self):
         with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp) / 'staging'
@@ -88,7 +112,9 @@ class DiskHygieneTests(unittest.TestCase):
             self.assertEqual(disk_hygiene.dump_signature(candidates[0][1]),
                              disk_hygiene.dump_signature(source.stat()))
             copy.unlink()
-            retained, identity = disk_hygiene.retain_staged_dump(source, candidates[0][1], Path(tmp) / 'archive')
+            retained, identity = disk_hygiene.retain_staged_dump(
+                source, candidates[0][1], Path(tmp) / 'archive' / 'agent-hub-data-staging',
+            )
             self.assertEqual(retained.read_bytes(), b'local')
             self.assertEqual(disk_hygiene.dump_signature(retained.stat()), identity)
             self.assertTrue(source.is_file())

@@ -7,6 +7,7 @@ not referenced by any running session. Dry-run is the default; ``--apply`` is ex
 from __future__ import annotations
 
 import argparse
+import ctypes
 import datetime
 import filecmp
 import glob
@@ -977,6 +978,44 @@ def safe_artifact_tree(path: Path, device: int, mounts: set[Path], older_than: f
     return True
 
 
+def rename_without_replace(source: Path, destination: Path) -> None:
+    # Linux renameat2 with AT_FDCWD and RENAME_NOREPLACE. Both paths are absolute.
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    if rename(-100, os.fsencode(source), -100, os.fsencode(destination), 1) != 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number), str(destination))
+
+
+def reclaim_data_artifact(path: Path, device: int, mounts: set[Path], older_than: float) -> bool:
+    """Retire the session's published path before the final open-file check."""
+    original = path.lstat()
+    holding = Path(tempfile.mkdtemp(prefix='.hub-data-retired-', dir=path.parent))
+    retired = holding / 'scratch'
+    try:
+        path.rename(retired)
+        moved = retired.lstat()
+        if (moved.st_dev, moved.st_ino) != (original.st_dev, original.st_ino):
+            return False
+        if not safe_artifact_tree(retired, device, mounts, older_than):
+            return False
+        # New opens by the launcher or tools using the original TMPDIR cannot
+        # reach the retired inode. Existing directory and file handles now
+        # resolve under the private holding path and veto deletion.
+        opened, complete = scan_open_paths([retired])
+        if not complete or opened:
+            return False
+        shutil.rmtree(retired)
+        return True
+    finally:
+        if retired.exists() or retired.is_symlink():
+            try:
+                rename_without_replace(retired, path)
+            except (OSError, AttributeError) as exc:
+                raise OSError(f'scratch preserved at {retired}; original path could not be restored') from exc
+        holding.rmdir()
+
+
 STAGING_DUMP = re.compile(r'([a-zA-Z0-9_-]+)-(pg-shared|pg-relay|pg-umami)-(\d{4})(\d{2})(\d{2})T\d{4,6}[+-]\d{4}\.dump\.gz')
 
 
@@ -1016,6 +1055,7 @@ def retain_staged_dump(source: Path, before: os.stat_result, archive: Path) -> t
         raise OSError('staging dump changed before archiving')
     if archive.resolve() != archive:
         raise OSError('staging archive resolved outside its configured path')
+    archive.parent.mkdir(mode=0o700, exist_ok=True)
     archive.mkdir(mode=0o700, exist_ok=True)
     folder = Path(tempfile.mkdtemp(dir=archive))
     partial = folder / 'partial'
@@ -1073,12 +1113,8 @@ def run_data_hygiene(*, apply: bool) -> int:
             continue
         if not hub_session_finished(row, workspace):
             continue
-        if apply:
-            # Late open-path check after the filesystem walk and Hub read.
-            in_use, checked = scan_open_paths([path])
-            if not checked or in_use:
-                continue
-            shutil.rmtree(path)
+        if apply and not reclaim_data_artifact(path, mount.stat().st_dev, data_submounts, now_s - 86400):
+            continue
         print(f'{"REMOVED" if apply else "WOULD_REMOVE"} session_tmp {path}', flush=True)
     if (stage not in opened and storagebox.is_mount()
             and not any(stage.is_relative_to(child) or child.is_relative_to(stage) for child in data_submounts)):

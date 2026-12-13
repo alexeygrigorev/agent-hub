@@ -238,7 +238,8 @@ through the local `alerts` msmtp account when `/data` reaches 85% used.
 `hub-data-hygiene.timer` checks each finished session's dedicated Hub
 `TMPDIR` for temporary and build artifacts after 24 hours of inactivity.
 It requires matching Hub terminal and native exit records and keeps trees
-containing databases, dumps, archives or links. Staging dumps older than nine
+containing databases, dumps, archives or links. It retires the original scratch
+path before checking for open handles and restores busy scratch. Staging dumps older than nine
 days qualify when their Storage Box mirror matches byte for byte. Cleanup
 first writes and verifies a retained copy under
 `storagebox/archive/agent-hub-data-staging`, outside the rotating mirror. Run
