@@ -2305,7 +2305,7 @@ export class MachineDO {
             WHERE a.operation_id=s.operation_id AND a.session_id=s.id AND a.epoch=s.epoch))
         ))
       ) ${stop?"AND c.kind='stop'":''}
-      ORDER BY CASE WHEN c.kind='stop' THEN 0 WHEN c.kind='wake_send' THEN 2 ELSE 1 END,c.created_at,c.id LIMIT 500`,machineId,strictWakes?1:0,inboxWakes?1:0,supportsWakes?1:0,Date.now());
+      ORDER BY CASE WHEN c.kind='stop' THEN 0 WHEN c.kind='wake_send' THEN 2 ELSE 1 END,c.created_at,c.rowid,c.id LIMIT 500`,machineId,strictWakes?1:0,inboxWakes?1:0,supportsWakes?1:0,Date.now());
     if(!stop){
       const native=this.nativeCommands.next();
       if(native&&await this.authorizedAttachment(socket,'machine:offer',true,env)){
