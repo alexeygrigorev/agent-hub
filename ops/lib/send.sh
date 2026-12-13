@@ -41,6 +41,10 @@ drain_tmpfs_inbox() {
   fi
 }
 
+usage() {
+  echo "usage: $(basename "$0") \"text\" | $(basename "$0") --file F | echo text | $(basename "$0") - | $(basename "$0") --drain" >&2
+}
+
 if [ "${1:-}" = "--drain" ]; then
   drain_tmpfs_inbox
   exit 0
@@ -48,6 +52,8 @@ fi
 
 case "${1:-}" in
   --file) [ -r "${2:-}" ] || { echo "STATUS=error cannot read file" >&2; exit 1; }; body=$(cat "$2") ;;
+  --) shift; if [ "$#" -eq 0 ]; then body=$(cat); else body="$*"; fi ;;
+  --help|-h|--*|-?*) usage; echo "STATUS=error unknown option: $1" >&2; exit 64 ;;
   -|"")   body=$(cat) ;;
   *)      body="$*" ;;
 esac
