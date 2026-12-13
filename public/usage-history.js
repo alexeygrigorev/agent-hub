@@ -150,7 +150,7 @@
     if (Array.isArray(sources)) {
       const items = el('ul', '', 'metrics-legend');
       for (const s of sources) {
-        items.append(el('li', `${s.engine}: ${s.supported ? 'native history: ' + s.detail : 'not collected: ' + s.detail}`));
+        items.append(el('li', `${s.engine}: ${s.supported ? 'native history — ' + s.detail : 'not collected — ' + s.detail}`));
       }
       notes.append(el('p', 'Per-engine token provenance (quota percentages are never converted into tokens):', 'metrics-chart-note'), items);
     }

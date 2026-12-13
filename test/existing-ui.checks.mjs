@@ -8,7 +8,7 @@ import {checkColors} from '../public/vendor/dakit/check-colors.mjs';
 import {checkScale} from '../public/vendor/dakit/check-scale.mjs';
 const root=resolve(import.meta.dirname,'..'),vendor=resolve(root,'public/vendor/dakit');
 const lock=JSON.parse(await readFile(resolve(vendor,'dakit.lock.json'),'utf8'));
-assert.equal(lock.version,'0.2.0');assert.equal(lock.commit,'f9efd32');
+assert.equal(lock.version,'0.2.0');assert.equal(lock.commit,'0e283cd');
 for(const [path,hash] of Object.entries(lock.files))assert.equal(createHash('sha256').update(await readFile(resolve(vendor,path))).digest('hex'),hash,'Reviewed kit drift: '+path);
 const paths=[
   'public/index.html',
@@ -21,4 +21,4 @@ const paths=[
   'public/auth.css','public/auth.js'
 ].map(p=>resolve(root,p));
 assert.deepEqual(checkColors(paths),[]);assert.deepEqual(checkBorders(paths),[]);assert.deepEqual(checkScale(paths).failures,[]);
-console.log('PASS reviewed official dakit lock (23 files), semantic colors, neutral borders and type/space scales');
+console.log('PASS reviewed official dakit lock (21 files), semantic colors, neutral borders and type/space scales');

@@ -534,14 +534,7 @@ function isVendoredDakit(fullPath) {
   return false;
 }
 
-// `ignored` maps absolute paths passed with --ignore to whether discovery met
-// them. An ignored file or directory is skipped as a whole.
-export function collectFiles(targetPath, out = [], ignored = new Map()) {
-  const abs = resolve(targetPath);
-  if (ignored.has(abs)) {
-    ignored.set(abs, true);
-    return out;
-  }
+export function collectFiles(targetPath, out = []) {
   const stat = statSync(targetPath);
   if (stat.isFile()) {
     const ext = extname(targetPath).toLowerCase();
@@ -560,47 +553,11 @@ export function collectFiles(targetPath, out = [], ignored = new Map()) {
       if (SKIP_DIRS.has(entry)) continue;
       const sub = join(targetPath, entry);
       if (isVendoredDakit(sub)) continue;
-      collectFiles(sub, out, ignored);
+      collectFiles(sub, out);
     }
   }
 
   return out;
-}
-
-// Explicit exemptions (--ignore <path>, repeatable): a file or directory,
-// resolved against the working directory like the scanned paths. Exact paths
-// only, no globs, so every exemption is spelled out. An ignore that matches
-// nothing under the scanned paths is an error: a typo or a moved directory
-// must not leave a stale exemption behind.
-export function discoverFiles(paths = [], ignore = []) {
-  const ignored = new Map(ignore.map((p) => [resolve(p), false]));
-  const files = [];
-  for (const p of paths) collectFiles(p, files, ignored);
-  const unmatched = ignore.filter((p) => !ignored.get(resolve(p)));
-  return { files, unmatched };
-}
-
-export function unmatchedIgnoreViolations(unmatched) {
-  return unmatched.map((p) => ({ file: p, line: 0, reason: "--ignore path matched nothing under the scanned paths" }));
-}
-
-// Splits `--ignore <path>` (repeatable) out of argv; the rest is returned as is.
-export function parseIgnoreArgs(args) {
-  const ignore = [];
-  const rest = [];
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--ignore") {
-      const value = args[++i];
-      if (!value || value.startsWith("--")) throw new Error("--ignore needs a path");
-      ignore.push(value);
-    } else rest.push(args[i]);
-  }
-  return { ignore, rest };
-}
-
-// Exemptions are never silent: every run lists them.
-export function printIgnored(ignore) {
-  for (const p of ignore) console.log(`ignored: ${p}`);
 }
 
 // --- Border & Outline Validator ---------------------------------------------
@@ -858,10 +815,13 @@ function checkDeclaration(decl, customProps) {
 
 // --- Main Engine ------------------------------------------------------------
 
-export function checkBorders(paths = [], { ignore = [] } = {}) {
+export function checkBorders(paths = []) {
   if (paths.length === 0) return [];
 
-  const { files: allFiles, unmatched } = discoverFiles(paths, ignore);
+  const allFiles = [];
+  for (const p of paths) {
+    collectFiles(p, allFiles);
+  }
 
   // Pass 1: Collect site-local custom property definitions across all files
   const customProps = new Map();
@@ -885,7 +845,7 @@ export function checkBorders(paths = [], { ignore = [] } = {}) {
   }
 
   // Pass 2: Validate each declaration against border rules
-  const violations = unmatchedIgnoreViolations(unmatched);
+  const violations = [];
   for (const decl of fileDeclarations) {
     const violation = checkDeclaration(decl, customProps);
     if (violation) {
@@ -899,20 +859,13 @@ export function checkBorders(paths = [], { ignore = [] } = {}) {
 // --- CLI Runner -------------------------------------------------------------
 
 function runCli() {
-  let parsed;
-  try {
-    parsed = parseIgnoreArgs(process.argv.slice(2));
-  } catch {
-    parsed = { rest: [] };
-  }
-  const { ignore, rest: args } = parsed;
+  const args = process.argv.slice(2);
   if (args.length === 0) {
-    console.error("Usage: node scripts/check-borders.mjs [--ignore <path>]... <paths...>");
+    console.error("Usage: node scripts/check-borders.mjs <paths...>");
     process.exit(1);
   }
 
-  printIgnored(ignore);
-  const violations = checkBorders(args, { ignore });
+  const violations = checkBorders(args);
 
   if (violations.length > 0) {
     for (const v of violations) {

@@ -14,12 +14,12 @@
 // removed; it refuses to add or raise an entry.
 //
 // Same file discovery as check-borders.mjs (vendored dakit assets are
-// skipped): node check-scale.mjs [--ignore <path>]... [--baseline <file>] <paths...>
+// skipped): node check-scale.mjs [--baseline <file>] <paths...>
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { discoverFiles, extractDeclarations, parseIgnoreArgs, printIgnored } from "./check-borders.mjs";
+import { collectFiles, extractDeclarations } from "./check-borders.mjs";
 
 const TEMPLATE_PROPS = /(padding|margin|gap|inset|font-size)[a-z-]*\s*:/i;
 const SPACING = /^(?:padding|margin|gap|row-gap|column-gap|inset)(?:-(?:top|right|bottom|left|block|inline|block-start|block-end|inline-start|inline-end))?$/;
@@ -48,12 +48,9 @@ export function scaleReasons(property, value) {
   return reasons;
 }
 
-export function scaleViolations(paths = [], { ignore = [] } = {}) {
-  return scan(paths, ignore).violations;
-}
-
-function scan(paths, ignore) {
-  const { files, unmatched } = discoverFiles(paths, ignore);
+export function scaleViolations(paths = []) {
+  const files = [];
+  for (const p of paths) collectFiles(p, files);
 
   const violations = [];
   for (const file of files) {
@@ -71,7 +68,7 @@ function scan(paths, ignore) {
       }
     }
   }
-  return { violations, unmatched };
+  return violations;
 }
 
 // Baseline: { "<file relative to the baseline>": { "<property>: <value>": count } }
@@ -90,17 +87,14 @@ function readBaseline(file) {
   return JSON.parse(readFileSync(file, "utf8"));
 }
 
-export function checkScale(paths = [], { baseline, ignore = [] } = {}) {
-  const { violations, unmatched } = scan(paths, ignore);
-  const failures = unmatched.map((p) => `${p}:0: --ignore path matched nothing under the scanned paths`);
-  if (!baseline) {
-    failures.push(...violations.map((v) => `${v.file}:${v.line}: ${v.reason}`));
-    return { failures, violations, counts: {} };
-  }
+export function checkScale(paths = [], { baseline } = {}) {
+  const violations = scaleViolations(paths);
+  if (!baseline) return { failures: violations.map((v) => `${v.file}:${v.line}: ${v.reason}`), violations, counts: {} };
 
   const base = dirname(resolve(baseline));
   const allowed = readBaseline(baseline);
   const counts = tally(violations, base);
+  const failures = [];
   const seen = new Map();
   for (const v of violations) {
     const file = relative(base, v.file).split(sep).join("/");
@@ -118,9 +112,9 @@ export function checkScale(paths = [], { baseline, ignore = [] } = {}) {
   return { failures, violations, counts };
 }
 
-export function writeBaseline(paths, file, { ignore = [] } = {}) {
+export function writeBaseline(paths, file) {
   const base = dirname(resolve(file));
-  const counts = tally(scaleViolations(paths, { ignore }), base);
+  const counts = tally(scaleViolations(paths), base);
   if (existsSync(file)) {
     const old = readBaseline(file);
     for (const [path, entries] of Object.entries(counts)) {
@@ -139,13 +133,7 @@ export function writeBaseline(paths, file, { ignore = [] } = {}) {
 }
 
 function runCli() {
-  let parsed;
-  try {
-    parsed = parseIgnoreArgs(process.argv.slice(2));
-  } catch {
-    parsed = { ignore: [], rest: [] };
-  }
-  const { ignore, rest: args } = parsed;
+  const args = process.argv.slice(2);
   let baseline;
   let write;
   const paths = [];
@@ -155,14 +143,13 @@ function runCli() {
     else paths.push(args[i]);
   }
   if (paths.length === 0 || (args.includes("--baseline") && !baseline) || (args.includes("--write-baseline") && !write)) {
-    console.error("Usage: node check-scale.mjs [--ignore <path>]... [--baseline <file> | --write-baseline <file>] <paths...>");
+    console.error("Usage: node check-scale.mjs [--baseline <file> | --write-baseline <file>] <paths...>");
     process.exit(1);
   }
 
-  printIgnored(ignore);
   if (write) {
     try {
-      const out = writeBaseline(paths, write, { ignore });
+      const out = writeBaseline(paths, write);
       const total = Object.values(out).reduce((a, e) => a + Object.values(e).reduce((x, y) => x + y, 0), 0);
       console.log(`Wrote ${write}: ${total} baselined violation(s) in ${Object.keys(out).length} file(s).`);
     } catch (err) {
@@ -172,7 +159,7 @@ function runCli() {
     return;
   }
 
-  const { failures, violations } = checkScale(paths, { baseline, ignore });
+  const { failures, violations } = checkScale(paths, { baseline });
   if (failures.length > 0) {
     for (const f of failures) console.error(f);
     console.error(`\nFAIL: ${failures.length} scale problem(s).`);

@@ -21,7 +21,7 @@
 
   function coverage(data, surface) {
     const code = data.coverage?.[surface] || 'unknown';
-    return `Coverage: ${code}${code === 'partial' ? ' (observed portion only; missing work is unknown)' : ''}${data.stale || data.status === 'stale' ? ' · stale snapshot' : ''}.`;
+    return `Coverage: ${code}${code === 'partial' ? ' — observed portion only; missing work is unknown' : ''}${data.stale || data.status === 'stale' ? ' · stale snapshot' : ''}.`;
   }
 
   function lineChart(title, series, start) {
@@ -36,7 +36,7 @@
     }
     figure.append(counts);
     if (!values.length) {
-      figure.append(el('p', 'Unknown: no proven hourly measurements for this selection.', 'metrics-chart-empty'));
+      figure.append(el('p', 'Unknown — no proven hourly measurements for this selection.', 'metrics-chart-empty'));
       return figure;
     }
     // The shared UTC grid prevents a missing bucket from shifting later points.
@@ -93,13 +93,13 @@
     root.append(note);
     const asOf = Date.parse(data.as_of);
     if (!Number.isFinite(asOf)) {
-      root.append(el('p', 'Unknown: no valid 24-hour window.', 'metrics-chart-empty'));
+      root.append(el('p', 'Unknown — no valid 24-hour window.', 'metrics-chart-empty'));
       return;
     }
     const start = asOf - 24 * HOUR;
     root.append(el('p', `${utc(start)} → ${utc(asOf)} (end excluded)`, 'metrics-window'));
     if (!projects.length) {
-      root.append(el('p', 'Unknown: no projects reported.', 'metrics-chart-empty'));
+      root.append(el('p', 'Unknown — no projects reported.', 'metrics-chart-empty'));
       return;
     }
     if (selectedProject !== '*' && !projects.some(([p]) => p === selectedProject)) selectedProject = '*';
@@ -143,11 +143,11 @@
     const values = projects.flatMap(([, p]) => fields.map(([, f]) => p?.unknown === false && body.unknown !== true ? p[f] : null)).filter(number);
     const max = Math.max(1, ...values);
     root.append(el('p', '24-hour window totals by project. Hourly history is not supplied for this metric.', 'metrics-chart-note'));
-    if (!projects.length) root.append(el('p', 'Unknown: no project measurements reported.', 'metrics-chart-empty'));
+    if (!projects.length) root.append(el('p', 'Unknown — no project measurements reported.', 'metrics-chart-empty'));
     for (const [project, p] of projects) {
       const group = el('div', '', 'metrics-bar-group');
       group.append(el('h3', project));
-      if (p?.has_unknown_tokens) group.append(el('p', 'Partial token coverage: reported counts only; additional usage is unknown.', 'metrics-chart-note'));
+      if (p?.has_unknown_tokens) group.append(el('p', 'Partial token coverage — reported counts only; additional usage is unknown.', 'metrics-chart-note'));
       fields.forEach(([label, field], index) => {
         const value = p?.unknown === false && body.unknown !== true ? p[field] : null;
         const row = el('div', '', `metrics-bar-row metrics-series metrics-series-${index}`);

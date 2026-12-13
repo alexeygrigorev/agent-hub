@@ -620,7 +620,7 @@ function renderSessionDetail(session, commands = []) {
           : `Captured ${ts}`;
       }
     } else if (pendingCapture) {
-      termOutEl.textContent = `Capture command queued (${pendingCapture.state}). Waiting for host agent to report terminal output…`;
+      termOutEl.textContent = `Capture command queued (${pendingCapture.state}) — waiting for host agent to report terminal output…`;
       if (termMetaEl) termMetaEl.textContent = `State: ${pendingCapture.state}`;
     } else if (isRunning) {
       termOutEl.textContent = 'No terminal capture recorded yet. Tap "Capture log" or "Capture screen" above to fetch live output from the host.';

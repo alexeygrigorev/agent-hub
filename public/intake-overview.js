@@ -9,7 +9,7 @@
       const data = await response.json();
       if (!Number.isInteger(data.forgotten_count)) throw new Error('invalid');
       node.textContent = 'Forgotten: ' + data.forgotten_count;
-    } catch { node.textContent = 'Forgotten: unavailable. Sign in or retry.'; }
+    } catch { node.textContent = 'Forgotten: unavailable — sign in or retry'; }
   }
   /* Merge gate (2e00e01f): intakes whose work is not merged and deployed. */
   const unmergedNode = document.getElementById('intake-unmerged'), unmergedList = document.getElementById('intake-unmerged-list');
@@ -30,7 +30,7 @@
         row.append(link, ` · ${item.state} · requeues ${item.requeues} · ${(item.problems || []).join('; ')}`);
         unmergedList.append(row);
       }
-    } catch { unmergedNode.textContent = 'Unmerged: unavailable. Sign in or retry.'; }
+    } catch { unmergedNode.textContent = 'Unmerged: unavailable — sign in or retry'; }
   }
   updateUnmerged();
   setInterval(() => { if (!document.hidden) updateUnmerged(); }, 60000); // Intake 94186660: hidden tabs skip the 60s poll.
@@ -93,7 +93,7 @@
               });
               if (!response.ok) throw new Error('unavailable');
               await updateQueue('');
-            } catch { promote.disabled = false; promote.textContent = 'Promote failed. Try again.'; }
+            } catch { promote.disabled = false; promote.textContent = 'Promote failed — retry'; }
           };
           row.append(promote);
         }
@@ -118,7 +118,7 @@
         const next = document.createElement('button');
         next.textContent = 'Next page'; next.onclick = () => updateQueue(data.next_cursor); queue.append(next);
       }
-    } catch { if (generation === queueGeneration) queue.textContent = 'Queue unavailable. Sign in or retry.'; }
+    } catch { if (generation === queueGeneration) queue.textContent = 'Queue unavailable — sign in or retry'; }
   }
   const throughput = document.getElementById('intake-throughput');
   async function updateThroughput() {
@@ -134,7 +134,7 @@
         ` · automatic active/capacity ${capacity.active_sessions ?? '?'}/${capacity.effective_capacity ?? '?'} · holds: ${holds}` +
         (data.complete === false ? ' · partial metrics: observation limit reached' : '') +
         (data.alert ? ` · ⚠ ${data.alert}` : '');
-    } catch { throughput.textContent = '24h throughput: unavailable. Sign in or retry.'; }
+    } catch { throughput.textContent = '24h throughput: unavailable — sign in or retry'; }
   }
   updateThroughput();
   setInterval(() => { if (!document.hidden) updateThroughput(); }, 60000);

@@ -70,7 +70,7 @@
     const target = num(pool.target_burn_rate_tpm);
     const current = num(pool.current_burn_rate_tpm);
     if (total === null || remaining === null || reset === null || !(reset > nowMs)) {
-      fig.append(el('p', 'Unknown: pool needs total, remaining and a future reset to project pace.', 'metrics-chart-empty'));
+      fig.append(el('p', 'Unknown — pool needs total, remaining and a future reset to project pace.', 'metrics-chart-empty'));
       return fig;
     }
     const W = 760; const H = 220; const L = 56; const R = 16; const T = 14; const B = 44;

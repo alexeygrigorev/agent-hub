@@ -187,7 +187,7 @@ async function createRoute(event) {
     heading.textContent = `Route created. Ingest URL: ${location.origin}${result.url_path}`;
     created.appendChild(heading);
     const secretNote = document.createElement('p');
-    secretNote.textContent = 'Secret (shown once, copy it now; never logs/reports):';
+    secretNote.textContent = 'Secret (shown once, copy it now — never logs/reports):';
     created.appendChild(secretNote);
     const secretCode = document.createElement('code');
     secretCode.className = 'dk-mono';

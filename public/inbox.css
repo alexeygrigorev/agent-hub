@@ -19,7 +19,7 @@
   text-align: left;
   padding: 10px 36px 10px 14px;
   border: 0;
-  border-bottom: 1px solid var(--dk-border-default);
+  border-bottom: 1px solid var(--dk-border, rgba(128, 128, 128, 0.25));
   background: transparent;
   color: inherit;
   cursor: pointer;
@@ -49,16 +49,16 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.inbox-row__meta { display: block; margin-top: 2px; font-size: var(--dk-text-sm, 0.75rem); opacity: 0.6; }
+.inbox-row__meta { display: block; margin-top: 2px; font-size: var(--dk-text-xs, 0.75rem); opacity: 0.6; }
 
 .inbox-detail-body { display: flex; flex-direction: column; gap: 16px; }
 .inbox-msg__head, .inbox-msg__meta, .inbox-msg__ref { margin: 0 0 6px; }
 .inbox-msg__meta { font-size: var(--dk-text-sm, 0.8rem); opacity: 0.7; }
-.inbox-msg__ref code { word-break: break-all; font-size: var(--dk-text-sm, 0.75rem); }
+.inbox-msg__ref code { word-break: break-all; font-size: var(--dk-text-xs, 0.75rem); }
 .inbox-msg__body {
   margin: 0;
   padding: 12px;
-  border: 1px solid var(--dk-border-default);
+  border: 1px solid var(--dk-border, rgba(128, 128, 128, 0.25));
   border-radius: 8px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -67,9 +67,9 @@
 }
 
 .inbox-reply { display: flex; flex-direction: column; gap: 8px; }
-.inbox-reply__label { margin: 0; font-weight: var(--dk-weight-bold); }
+.inbox-reply__label { margin: 0; font-weight: 600; }
 .inbox-reply__row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.inbox-reply__hint { font-size: var(--dk-text-sm, 0.75rem); opacity: 0.7; }
+.inbox-reply__hint { font-size: var(--dk-text-xs, 0.75rem); opacity: 0.7; }
 
 /* Phone width: single column, detail slides under the list. */
 @media (max-width: 720px) {
@@ -82,10 +82,10 @@
 [hidden] { display: none !important; }
 .messages-nav { display: flex; gap: .5rem; }
 .messages-nav a { padding: .5rem .75rem; border: 1px solid var(--dk-border-default); border-radius: .5rem; text-decoration: none; color: inherit; }
-.messages-nav a[aria-current] { background: var(--dk-accent-soft); font-weight: var(--dk-weight-bold); }
+.messages-nav a[aria-current] { background: var(--dk-accent-soft); font-weight: 600; }
 .messages-purpose { margin-block: .5rem; color: var(--dk-text-muted); font-size: var(--dk-text-sm); }
 .dk-main, .dk-main__inner, .dk-split, .dk-split__list, .dk-split__detail { min-width: 0; }
-.conv-sort-label { display: flex; align-items: center; gap: .4rem; font-size: var(--dk-text-sm); }
+.conv-sort-label { display: flex; align-items: center; gap: .4rem; font-size: var(--dk-text-xs); }
 .conv-sort-label select { width: auto; max-width: 9rem; }
 .inbox-routing summary, .inbox-delivery summary { cursor: pointer; }
 .inbox-routing select { margin-top: .5rem; }

@@ -1,6 +1,6 @@
 /* Schedules page (intake a839dfb6) — layout only, dakit provides the theme. */
 .sc-form { display: flex; flex-wrap: wrap; gap: 0.75rem 1rem; align-items: end; }
-.sc-form label { display: flex; flex-direction: column; gap: 0.25rem; font-size: var(--dk-text-body); }
+.sc-form label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.85rem; }
 .sc-form input, .sc-form select, .sc-form textarea { min-width: 10rem; }
 .sc-form .sc-wide { flex-basis: 100%; }
 .sc-form textarea { min-width: 24rem; width: 100%; }
@@ -15,8 +15,8 @@
 .dk-page-head__lede { color: var(--dk-text-muted); margin-bottom: 1rem; }
 .secondary-nav { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: 1rem; }
 .secondary-nav a { display: inline-block; padding: .5rem .75rem; border: 1px solid var(--dk-border-default); border-radius: .5rem; color: inherit; text-decoration: none; }
-.secondary-nav a[aria-current] { background: var(--dk-accent-soft); font-weight: var(--dk-weight-bold); }
-.secondary-create > summary, .secondary-advanced > summary { cursor: pointer; font-weight: var(--dk-weight-bold); padding-block: .5rem; }
+.secondary-nav a[aria-current] { background: var(--dk-accent-soft); font-weight: 600; }
+.secondary-create > summary, .secondary-advanced > summary { cursor: pointer; font-weight: 600; padding-block: .5rem; }
 .secondary-advanced { width: 100%; }
 .secondary-advanced > div { padding-block: .75rem; }
 :is(.sc-form,.wh-form) :is(input,textarea,select) { max-width: 100%; min-width: 0; border: 1px solid var(--dk-border-default); border-radius: .35rem; background: var(--dk-bg-surface); color: inherit; font: inherit; padding: .5rem; }
@@ -35,8 +35,8 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .dk-table thead { display: none; }
   .dk-table tr { border: 1px solid var(--dk-border-default); border-radius: .5rem; margin-bottom: .75rem; padding: .5rem; }
   .dk-table td { border: 0; white-space: normal; padding: .3rem; }
-  .dk-table td::before { content: attr(data-label); display: block; color: var(--dk-text-muted); font-family: var(--dk-font-sans); font-size: var(--dk-text-sm); }
-  .dk-table td:first-child { font-weight: var(--dk-weight-bold); }
+  .dk-table td::before { content: attr(data-label); display: block; color: var(--dk-text-muted); font-family: var(--dk-font-sans); font-size: var(--dk-text-xs); }
+  .dk-table td:first-child { font-weight: 600; }
   .dk-table td:last-child { display: flex; flex-wrap: wrap; gap: .5rem; }
   .dk-table td:last-child::before { flex-basis: 100%; }
 }
