@@ -85,8 +85,8 @@ the retained mechanism. Fix-forward and revert work follow the current PR, revie
   `--dry-run` to print the selection). It runs scope guard, workflow validation
   if `.github/workflows` or `scripts/ci` changed, then inside ONE slot: typecheck
   (if TS changed), Vitest on the affected files, pytest on the affected files
-  with a disposable HOME and scrubbed session env, and the Worker dry-run build
-  (if `src/` or wrangler changed).
+  with a disposable HOME and scrubbed session env, and the Node build
+  (`npm run build` if `src/` or `hub2/` changed).
 - Required CI is split across `.github/workflows/deploy.yml`, `hub2.yml`
   (including integrated start-path e2e), and `python-tests.yml` (host/CLI and
   release tooling), with their configured triggers and reusable jobs. Deploy
@@ -96,9 +96,10 @@ the retained mechanism. Fix-forward and revert work follow the current PR, revie
   starts with the changed module's stem; tests that mention the changed path or
   import the module (`agent_hub_host.X`, `from agent_hub_host import X`,
   `import X`, `X.py/.ts/.js/.html`). Docs-only changes select nothing.
-- BROAD (exit 4): `package.json`, lockfiles, `vitest.config.ts`, `wrangler.jsonc`,
-  `tsconfig*`, `pyproject.toml`, `uv.lock`, `host/tests/conftest.py`, the heavy-test
-  gate/scripts. Run those broad/full checks in CI, not locally on Hetzner.
+- BROAD (exit 4): `package.json`, lockfiles, `vitest.config.ts`,
+  `tsconfig*`, `pyproject.toml`, `uv.lock`, `host/tests/conftest.py`,
+  `test/heavy-slot.global-setup.mjs`, the heavy-test gate/scripts. Run those
+  broad/full checks in CI, not locally on Hetzner.
 - Use the shared `AGENT_HUB_HEAVY_TEST_DIR`; its live `slots` file controls
   admission under the maintained cap. Never change it or unlink live locks to
   admit a run. A targeted run holds a slot ~40 s instead of 10+ min.

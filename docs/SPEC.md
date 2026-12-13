@@ -48,6 +48,10 @@ Non-goals: running model processes in the cloud; replacing the Agent Quota Launc
 
 ## 3. Platform
 
+> Historical Oct 2026 Cloudflare Free-tier design, preserved for milestone
+> context. Current production is the Node 24/SQLite VM runtime; follow the
+> header links for the current procedure.
+
 Cloudflare Workers **Free** plan:
 
 - One Worker `agent-hub` (HTTP API + cron + static dashboard via Workers Static Assets).
@@ -91,7 +95,7 @@ DO duration: ~14k requests × ~20 ms ≈ 280 s × 0.128 GB ≈ 36 GB-s/day (0.3%
 4. **Hub CLI** (`hub`, same Python package): `hub login` (device flow), `hub send/inbox/show/ack/reply`, `hub claim/release`, `hub status`, `hub machines available`, `hub jobs`, `hub lease root`. Used by root runs, principals, heads and scripts.
 5. **Job runners** (host side, thin wrappers over the launcher): `root-run`, `writer-run`, `head-recovery`, `principal-wake`, `custom`.
 6. **Dashboard** (static assets under `public/`, plain JS, no framework needed).
-7. **Deploy kit** (`scripts/deploy.sh`, `docs/DEPLOY.md`): prepared, not executed. Root asks Alexey before the first deploy.
+7. **Deploy kit** (`scripts/deploy.sh`, `docs/DEPLOY.md`): prepared, not executed. Root asks Alexey before the first deploy. (Historical entry: `scripts/deploy.sh` is retired; the current deploy path is the CI transaction in [VM deployment](NODE-VM-DEPLOY.md).)
 
 ## 5. Auth
 
@@ -259,7 +263,7 @@ Static pages, DTC login required:
 1. **Launcher profile for root/writer runs.** The launcher v0.1 supports grok/antigravity/zai only, rejects Codex, and has a 7200 s max timeout (fine). Needs a `root-run` profile (prompt file, no worktree, repo cwd, network) and a supported way to pass job env. File in `alexeygrigorev/agent-quota-launcher` and tell `quota-launcher-head`.
 2. **Windows execution.** Whether Win35/laptop have aplexer + launcher + `quse` is unverified. Until a Windows host advertises `root-run`, root runs land on Hetzner only; the hub still registers and monitors home machines and carries their bus traffic.
 3. **DTC app client** for the hub (Alexey / DTC AWS).
-4. **Cloudflare account** for the deploy: which account, `workers.dev` subdomain, API token for `wrangler deploy` (Alexey).
+4. **Cloudflare account** for the deploy (historical Oct 2026 decision; the Cloudflare path was retired 2026-11-21, see [DEPLOY.md](DEPLOY.md)): which account, `workers.dev` subdomain, API token for `wrangler deploy` (Alexey).
 
 ## 12. Migration plan
 

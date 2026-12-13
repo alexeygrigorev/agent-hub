@@ -44,9 +44,11 @@ Omit `--formal` for this mode. The original evidence file has this shape:
 ```
 
 Paths identify actual retained receipts; hashes establish byte identity, not
-provenance. Independently verify their real deployment and CI origin. A native
-aplexer release is a separate component: retain its source/build/rollout proof
-without substituting its SHA for the Hub canary commit.
+provenance. Independently verify their real deployment and CI origin. The
+driver accepts `canary.status` and `ci_e2e.status` values `success`, `green`,
+`passed` or `pass` (see `phase7_original_work.checked_evidence`); both
+receipts must name the same full commit and hash-match the retained receipt
+bytes. A native aplexer release is a separate component: retain its source/build/rollout proof without substituting its SHA for the Hub canary commit.
 
 The driver makes ten model-less interactive starts on Hetzner, with no forced
 variety or replacement draws. Each must return running within 150 seconds;

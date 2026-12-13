@@ -18,12 +18,23 @@ browser/host ──HTTPS──> CloudFront (EYWL8OW5EM1UL, ACM hub.dtcdev.click)
                             ▼
                         caddy (VM :80)
                             ▼  reverse proxy
-                        agent-hub-hub2.service
+                        Hub2 deployment slot (loopback 8791/8792 after the
+                        first handoff from the legacy 8787 unit)
                         node --experimental-transform-types hub2/node/main.ts
                             │
                             ▼
                         /var/lib/agent-hub/hub2-db/*.sqlite   (one file per DO)
 ```
+
+After the first slot cutover, production alternates between the two loopback
+slots on ports 8791 and 8792; a durable active-port file authorizes SQLite
+initialization and the alarm sweep so only one process owns the databases at
+a time, and WebSocket clients reconnect during a handoff. The CI transaction
+renders the Caddy site for the standby/active pair, waits for standby
+readiness, reloads Caddy, samples the public endpoint (any HTTP 502 fails the
+deploy), and rolls back on failure. See [host
+releases](HUB2-RELEASES.md#automatic-production-deploy-after-green-main-ci-intake-bf07f437)
+for the slot handoff, queue, and canary evidence.
 
 | Piece | Where | IaC |
 | --- | --- | --- |
