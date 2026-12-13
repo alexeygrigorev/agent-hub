@@ -459,7 +459,6 @@ const AUTH_FALLBACK_REASONS=new Set(['provider_auth_failed','provider_unauthoriz
   'provider_refresh_invalid_client','provider_refresh_invalid_request','provider_refresh_access_denied','provider_refresh_superseded',
   'child_credential_unavailable','child_credential_unverified','credential_key_unavailable','credential_decryption_failed',
   'credential_missing','refresh_refused','refresh_invalid','refresh_in_progress','refresh_outcome_uncertain','generation_conflict',
-  'workspace_label_ambiguous','workspace_label_unavailable','workspace_unavailable',
   'host_not_approved']);
 
 const ENGINE_UPDATE_JOBS_SCHEMA = [
