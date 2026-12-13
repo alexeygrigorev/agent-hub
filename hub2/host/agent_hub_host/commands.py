@@ -29,7 +29,7 @@ def add_commands(subparsers):
         parser.add_argument("identity", nargs="?")
         for flag in ("project", "status", "after", "cursor", "search", "title", "text", "text-file", "acceptance-criteria-file",
                      "intake-task-id", "machine", "machine-id", "key", "body-file", "prompt", "file", "to",
-                     "body", "mailbox", "thread", "state", "workspace", "tier", "engine", "model", "effort", "reason", "at", "repo", "pr", "code-task", "note", "parent", "ask-id"):
+                     "body", "mailbox", "thread", "state", "workspace", "tier", "engine", "model", "effort", "reason", "at", "repo", "pr", "sha", "code-task", "note", "parent", "ask-id"):
             parser.add_argument("--" + flag)
         parser.add_argument("--acceptance-criteria", "--ac", action="append", default=[])
         parser.add_argument("--required-capability", action="append", default=[])
@@ -150,8 +150,15 @@ def execute(client, args, config):
         elif action == "merge-check":
             if not identity:
                 raise ValueError("intake required")
-            from .merge_evidence import collect
-            evidence = collect(args.repo, args.pr)
+            sha = getattr(args, "sha", None)
+            if sha and args.pr:
+                raise ValueError("merge-check takes either --sha or --pr, not both")
+            if sha:
+                from .merge_evidence import collect_direct
+                evidence = collect_direct(args.repo, sha)
+            else:
+                from .merge_evidence import collect
+                evidence = collect(args.repo, args.pr)
             path += "/merge-evidence"
             method = "POST"
             body = {"key": key, "evidence": evidence}

@@ -282,6 +282,7 @@ export class ProjectDO {
         if (!await this.dispatchSaga(row.operation_id)) break;
       }
       await this.runCompletionActions(now);
+      await this.autoArchiveCanaryStarts(now);
       await this.runFailedIntakeRetries(now);
       await this.runLandedCommitSweep(now);
       await this.runProgressWatchdog(now);
@@ -1119,7 +1120,8 @@ export class ProjectDO {
     if(!v||v.state!=='failed')return false;
     if(v.merge_gate_only===true)return true;
     // Records written before merge_gate_only existed: Hub's own verification
-    // event says the merge gate blocked, and every gap is a Hub merge-gate gap.
+    // event says the merge gate blocked, and every gap is a Hub merge-gate gap
+    // (either the current suffix or the pre-Dec-2026 PR-era suffix).
     const event=this.db.one<{body_json:string}>("SELECT body_json FROM intake_events WHERE task_id=? AND kind='task_acceptance_verification_failed' ORDER BY seq DESC LIMIT 1",intake.id);
     const body=event?this.parse(event.body_json) as JsonRecord|null:null;
     return body?.merge_gate_blocked===true&&Array.isArray(v.gaps)&&v.gaps.length>0
@@ -3235,6 +3237,10 @@ export class ProjectDO {
   }
   /** Reopen intakes awaiting review whose native session died without a completion claim. */
   private reopenRetiredUnverifiedIntakes(now=Date.now()):void{
+    // G-REOPEN: retirement evidence reopens only completed-awaiting-review
+    // intakes that never got a verdict. Terminal closed states (archived,
+    // accepted) and failed intakes (which own their retry path) are never
+    // reopened here; only an operator reopens those.
     const cutoff=now-14*86_400_000;
     const rows=this.db.all<IntakeRow>(
       `SELECT * FROM intakes WHERE updated_at>=? AND schedule_id IS NULL AND session_id IS NOT NULL
@@ -3278,6 +3284,32 @@ export class ProjectDO {
       }
     });
   }
+  /** G-CODETASK: a start-canary launch carries no completion contract, so an
+   * exit-0 canary in completed-awaiting-review can never produce a completion
+   * claim. Archive it with a note instead of leaving it open or routing it
+   * through the code merge gate. Nonzero canary exits still fail loudly. */
+  private autoArchiveCanaryStarts(now:number):void{
+    const rows=this.db.all<IntakeRow>(
+      `SELECT * FROM intakes WHERE status='completed-awaiting-review' AND session_id IS NOT NULL AND updated_at>=? ORDER BY updated_at,id LIMIT 64`,now-14*86_400_000);
+    if(!rows.length)return;
+    this.transaction(()=>{
+      for(const intake of rows){
+        if(!intake.session_id)continue;
+        const saga=this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE session_id=? AND intake_id=?',intake.session_id,intake.id);
+        const launch=saga?this.parse(saga.launch_spec_json) as JsonRecord|null:null;
+        if(!saga||saga.state!=='complete'||launch?.start_canary!==true)continue;
+        const evidence=(this.parse(intake.final_evidence_json??'{}') as JsonRecord|null)??{};
+        if(evidence.exit_code!==0)continue;
+        const completion=evidence.completion as CompletionRecord|undefined;
+        if(completion&&(completion.verification?.state==='pending'||completion.continuation?.state==='pending'||completion.delivery?.state==='pending'))continue;
+        const at=Math.max(now,intake.updated_at+1);
+        this.db.run("UPDATE intakes SET status='archived',updated_at=? WHERE id=?",at,intake.id);
+        this.appendEvent(intake.id,'auto-archive-canary:'+saga.operation_id,COMPLETION_ACTOR,'intake_updated',
+          {status:'archived',note:'canary auto-archive: an exit-0 start-canary run carries no completion contract, so no claim or merge gate can follow'},at);
+      }
+    });
+  }
+
   private failedRetryDueRows():FailedRetryRow[]{
     return this.db.all<FailedRetryRow>(FAILED_RETRY_DUE);
   }

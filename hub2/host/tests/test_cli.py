@@ -135,6 +135,20 @@ class CliTests(unittest.TestCase):
         self.assertEqual((method, urlsplit(path).path), ("POST", "/api/intakes/task-1/merge-evidence"))
         self.assertEqual(body, {"key": "merge-check-1", "evidence": proof})
 
+    def test_intake_merge_check_with_sha_collects_direct_evidence(self):
+        from agent_hub_host import merge_evidence
+
+        proof = {"kind": "merge_gate", "merge_path": "direct_main", "repository": "org/repo",
+                 "checked_at": "2026-11-13T10:00:00Z"}
+        with patch.object(merge_evidence, "collect_direct", return_value=proof) as direct:
+            code, _ = self.invoke("intake", "merge-check", "task-1", "--project", "org/repo",
+                                  "--sha", "abc1234", "--key", "merge-check-2")
+        self.assertEqual(code, 0)
+        direct.assert_called_once_with(None, "abc1234")
+        method, path, body, _ = Handler.calls[-1]
+        self.assertEqual((method, urlsplit(path).path), ("POST", "/api/intakes/task-1/merge-evidence"))
+        self.assertEqual(body, {"key": "merge-check-2", "evidence": proof})
+
     def test_sessions_finish_requires_a_matching_record_and_posts_to_intake_finish_route(self):
         event = Path(self.temp.name) / "finished.json"
         event.write_text(json.dumps({"kind": "session_finished", "session_id": "session-1", "summary": "Done",

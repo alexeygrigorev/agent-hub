@@ -674,7 +674,7 @@ def _record_finish_merge_evidence(intake_id, session_id):
 
 
 def _hub2_merge_check(args, intake):
-    """Hub2: collect GitHub evidence for the intake's PR and record it (merge gate)."""
+    """Hub2: collect GitHub evidence for the intake's work and record it (merge gate)."""
     from . import hub2_merge_evidence
     intake_id = safe_id(str(intake.get('id') or args.id))
     repository = str(intake.get('project') or '')

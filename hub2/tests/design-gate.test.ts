@@ -365,8 +365,23 @@ test('readOnlyBrief treats negated delivery and research/report-only phrasing as
   for (const [title, text, criteria] of [
     ['Cache fix', 'Do not implement X; implement Y and open a PR.', ['Tests pass']],
     ['Speed fix', 'Implement caching on /events/past.', ['Latency < 100ms']],
+    ['Canary deploy', 'Roll out the canary deployment to 5% of traffic.', ['Error budget holds']],
   ] as const) {
     assert.equal(readOnlyBrief(title, text, [...criteria]), false, `expected code task: ${text}`);
+  }
+});
+
+// G-CODETASK: canary, throwaway and diagnostic/probe briefs never deliver code,
+// so they default to non-code tasks instead of blocking at the merge gate.
+test('readOnlyBrief treats canary/throwaway/diagnostic briefs as non-code', () => {
+  for (const [title, text, criteria] of [
+    ['hub-canary-full-7c748976b23e', 'Print the canary marker and wait.', ['Marker observed']],
+    ['hub-canary-shell-abc123', 'Shell launch probe.', ['Exit 0']],
+    ['Placement canary', 'Run a start canary to verify hub placement.', ['Session starts']],
+    ['Burst probe', 'Throwaway dry-run probe of the queue.', ['Starts and exits']],
+    ['Redirect diagnostic', 'Diagnostic only: report the redirect chain, no code.', ['Attach findings']],
+  ] as const) {
+    assert.equal(readOnlyBrief(title, text, [...criteria]), true, `expected non-code task: ${title} ${text}`);
   }
 });
 

@@ -528,26 +528,40 @@ def collect_direct(repository: str, sha: str, runner: Callable = subprocess.run,
     ancestry in main, and main's GitHub ``protected`` flag (``main_protected``,
     informational: a protected branch can still admit our push, and the SHA in
     main proves it did). Direct-to-main is the default; only an intake that
-    explicitly requests a PR must go through one.
+    explicitly requests a PR must go through one. ``sha`` may be a full SHA or
+    a short (7+ hex chars) prefix, resolved to the full SHA against the
+    repository.
     """
     checked_at = now().isoformat().replace('+00:00', 'Z')
     if not isinstance(repository, str) or not REPO.fullmatch(repository):
         return {'kind': 'merge_gate', 'repository': 'unknown/unknown', 'checked_at': checked_at,
                 'observation_error': 'the intake project is not a GitHub owner/name repository'}
-    sha = str(sha or '').lower()
+    raw = str(sha or '').lower().strip()
+    sha = raw
+    errors = []
+    if not SHA.fullmatch(sha):
+        # Short-SHA convenience: resolve 7+ hex chars via the GitHub commits API.
+        if re.fullmatch(r'[0-9a-f]{7,39}', sha):
+            resolved = _gh(runner, ['api', f'repos/{repository}/commits/{sha}'])
+            got = str(resolved.get('sha') or '').lower() if isinstance(resolved, dict) else ''
+            if SHA.fullmatch(got):
+                sha = got
+            else:
+                errors.append(f'commit {raw} of {repository} could not be resolved to a full SHA')
+        else:
+            errors.append('--sha must be a full commit SHA (or a 7+ char prefix) for direct-to-main evidence')
     evidence = {'kind': 'merge_gate', 'merge_path': 'direct_main', 'repository': repository, 'checked_at': checked_at,
-                'base_ref': '', 'default_branch': '', 'merged_at': None, 'head_sha': sha, 'checks_head_sha': '', 'checks_state': 'unknown',
+                'base_ref': '', 'default_branch': '', 'merged_at': None, 'head_sha': sha if SHA.fullmatch(sha) else '', 'checks_head_sha': '', 'checks_state': 'unknown',
                 'checks_total': 0, 'checks_successful': 0, 'checks_pending': 0, 'checks_failed': 0, 'checks_superseded': 0,
                 'merge_commit_sha': '', 'main_head_sha': '', 'default_head_sha': '', 'merge_commit_in_main': False, 'main_protected': True}
-    errors = []
     default, default_error = default_branch(repository, runner)
     evidence['default_branch'] = default
     evidence['base_ref'] = default
     if default_error:
         errors.append(default_error)
     if not SHA.fullmatch(sha):
+        # Unresolvable input: resolution already recorded the error above.
         evidence['head_sha'] = ''
-        errors.append('--sha must be a full commit SHA for direct-to-main evidence')
     else:
         commit = _gh(runner, ['api', f'repos/{repository}/commits/{sha}'])
         got = str(commit.get('sha') or '').lower() if isinstance(commit, dict) else ''

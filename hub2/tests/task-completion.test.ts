@@ -172,6 +172,29 @@ test('a full deploy canary can archive its intake after native retirement and th
   }finally{f.close();}
 });
 
+test('an exit-0 start canary auto-archives on the alarm instead of waiting for a claim',async()=>{
+  const f=fixture();
+  try{
+    const key='canary-8d749476b23e',prompt='Print the canary marker and wait.';
+    const created=await f.call('/api/intakes?project=org/completion','POST',{
+      key:key+':intake',title:'hub-canary-full-8d749476b23e',text:prompt,acceptance_criteria:AC,
+    },admin,{'Idempotency-Key':key});
+    assert.equal(created.status,201);
+    const id=(await json(created)).intake.id;
+    assert.equal((await start(f,id,key,{machine_id:'h1',purpose:'review',prompt})).status,201);
+    const binding=await run(f,id);
+    const finished=await f.call('/_internal/finish','POST',{
+      ...binding,exit_code:0,native_exit_confirmed:true,evidence:{source:'aplexer_retirement'},
+    });
+    assert.equal(finished.status,200,await finished.clone().text());
+    assert.equal(intakeRow(f,id).status,'completed-awaiting-review');
+    await f.project.alarm();
+    assert.equal(intakeRow(f,id).status,'archived');
+    assert(events(f,id).some(e=>e.kind==='intake_updated'&&e.body.status==='archived'&&/canary auto-archive/.test(e.body.note??'')));
+    assert.equal(sagas(f,id).length,1,'no verifier or recovery session starts for a canary');
+  }finally{f.close();}
+});
+
 test('a scoped review session cannot opt out of completion by matching the canary naming convention',async()=>{
   const f=fixture();
   try{

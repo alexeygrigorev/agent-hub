@@ -187,8 +187,10 @@ const NEGATED_AFTER = /^\W*(?:\w+ ){0,3}(?:is |are |was |must be |will be )?(?:n
 export const isDirectMain = (e: Record<string, unknown>): boolean => e.merge_path === 'direct_main';
 
 /** Direct-to-main observation: the exact SHA is an ancestor of the default branch
- * with green checks on that same SHA, and the intake orders direct pushes. There
- * is no PR, so none is invented. GitHub's branch `protected` flag is not a
+ * with green checks on that same SHA. Direct pushes are allowed by default
+ * (standing no-PR policy, Dec 2026): an exact SHA in origin/<default> with
+ * green checks on that SHA is sufficient, no magic brief phrase required.
+ * There is no PR, so none is invented. GitHub's branch `protected` flag is not a
  * condition (t4013u): protection rules may still let our identity push, and a
  * SHA that already reached origin/<default> without a PR proves the push was
  * permitted. Unknown observations, red/pending checks and a SHA outside the
@@ -239,7 +241,7 @@ export function mergeEvidenceError(value: unknown): string | undefined {
   return undefined;
 }
 
-export function mergeGate(required: boolean, value: unknown, expectedRepository?: string, directAllowed = false): MergeGateResult {
+export function mergeGate(required: boolean, value: unknown, expectedRepository?: string, directAllowed = true): MergeGateResult {
   if (!required) return {required:false,ok:true,problems:[]};
   const shape = mergeEvidenceShapeError(value);
   if (shape) return {required:true,ok:false,problems:[shape]};
@@ -286,12 +288,12 @@ export function mergeGate(required: boolean, value: unknown, expectedRepository?
  * observation that identified no pull request is superseded only by a newer
  * observation that did, so a first `merge-check` against the wrong default
  * repository never blocks the intake forever, while a newer "no PR" still
- * blocks an older pass. On an intake that orders direct pushes to main, a "no
- * PR" observation is expected and never supersedes that repository's direct
- * exact-SHA evidence. A PR outside the intake's project must also be cited
+ * blocks an older pass. A "no PR" observation never supersedes direct
+ * exact-SHA evidence (direct-to-main is allowed by default, no PR needed).
+ * A PR outside the intake's project must also be cited
  * in the intake (its text, a note or a DONE record), tying it to this work. */
 export function mergeGateAll(required: boolean, newestFirst: unknown[], expectedRepository?: string,
-  cited: (prUrl: string) => boolean = () => true, directAllowed = false): MergeGateResult {
+  cited: (prUrl: string) => boolean = () => true, directAllowed = true): MergeGateResult {
   if (!required) return {required:false,ok:true,problems:[]};
   const records = newestFirst.filter(v => !mergeEvidenceShapeError(v)) as Record<string, unknown>[];
   if (!records.length) return mergeGate(true, newestFirst[0], expectedRepository);

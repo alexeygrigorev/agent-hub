@@ -378,6 +378,25 @@ class DirectMainTests(unittest.TestCase):
         pr.assert_not_called()
         self.assertTrue(result['dry_run'])
 
+    def test_short_sha_is_resolved_to_the_full_sha_against_the_repo(self):
+        short = HEAD[:8]
+
+        def runner(argv, **kw):
+            if argv[-1].endswith('/commits/' + short):
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(
+                    {'sha': HEAD, 'commit': {'committer': {'date': '2026-12-01T00:00:00Z'}}}), stderr='')
+            return self.Gh()(argv, **kw)
+        e = hme.collect_direct(REPO, short, runner=runner, now=NOW)
+        self.assertEqual(e['head_sha'], HEAD)
+        self.assertEqual(e['merge_commit_sha'], HEAD)
+        self.assertEqual(e['checks_state'], 'success')
+        self.assertNotIn('observation_error', e)
+
+    def test_unresolvable_short_sha_is_a_failed_observation(self):
+        e = hme.collect_direct(REPO, HEAD[:8], runner=self.Gh(), now=NOW)
+        self.assertIn('could not be resolved', e['observation_error'])
+        self.assertEqual(e['head_sha'], '')
+
 
 class DirectMainRecheckTests(unittest.TestCase):
     """Follow-up of 9bcb59c5 (PocketShell intakes 5a97fea9, 3f796940): exact-SHA direct-main
@@ -568,6 +587,26 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIn('fix:', kept)
         short = 'fix: one line\n\n' + trailer + '\n'
         self.assertEqual(hme.commit_message_for_evidence(short), short.strip())
+
+
+class CrossRepoOverrideTests(unittest.TestCase):
+    def test_repo_override_names_a_cross_repo_push(self):
+        def fake(method, path, payload=None, **kw):
+            if '/history' in path:
+                return {'events': [], 'next': None}
+            return {'intake': {'id': 'i-1', 'project': REPO}}
+        parser = argparse.ArgumentParser()
+        intake.add_commands(parser.add_subparsers(dest='cmd', required=True))
+        args = parser.parse_args(['intake', 'merge-check', 'i-1', '--repo', 'org/other', '--dry-run'])
+        with patch.object(intake, 'request', side_effect=fake), \
+                patch.object(intake, '_hub2_bare_target', return_value=None) as bare, \
+                patch.object(hme, 'collect', return_value={'kind': 'merge_gate'}) as collect, \
+                patch.object(hme, 'collect_direct') as direct:
+            result = intake.execute(args)
+        bare.assert_called_once_with('org/other', [], intake_id='i-1')
+        collect.assert_called_once_with('org/other', None)
+        direct.assert_not_called()
+        self.assertTrue(result['dry_run'])
 
 
 class SupersededRunsTests(unittest.TestCase):

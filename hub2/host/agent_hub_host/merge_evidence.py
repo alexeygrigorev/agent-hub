@@ -337,3 +337,73 @@ def collect(repo_path: Optional[str] = None, pr: Optional[str] = None,
             ancestor = _run(runner, ['git', 'merge-base', '--is-ancestor', evidence['merge_commit_sha'], target_ref], cwd)
             evidence['merge_commit_in_main'] = ancestor is not None and ancestor.returncode == 0
     return evidence
+
+
+def collect_direct(repo_path: Optional[str] = None, sha: Optional[str] = None,
+                   runner: Callable = subprocess.run, now: Callable = lambda: datetime.now(timezone.utc)) -> dict:
+    """Evidence for work pushed straight to main: no PR exists, none is invented.
+
+    Direct pushes are allowed by default (standing no-PR policy): the exact SHA
+    must be present in origin/<default branch> with green checks on that same
+    SHA. ``sha`` may be a full SHA or a short (7+ hex chars) prefix, resolved
+    to the full SHA with ``git rev-parse`` against the checkout.
+    """
+    cwd = os.path.abspath(repo_path or os.getcwd())
+    checked_at = now().isoformat().replace('+00:00', 'Z')
+    root_proc = _run(runner, ['git', 'rev-parse', '--show-toplevel'], cwd)
+    if root_proc is None or root_proc.returncode != 0:
+        return {'kind': 'merge_gate', 'repository': 'unknown/unknown', 'checked_at': checked_at,
+                'observation_error': 'current directory is not a git repository'}
+    cwd = (root_proc.stdout or '').strip()
+    remote_proc = _run(runner, ['git', 'remote', 'get-url', 'origin'], cwd)
+    repository = _repo_from_remote((remote_proc.stdout or '') if remote_proc and remote_proc.returncode == 0 else '')
+    if not repository:
+        return {'kind': 'merge_gate', 'repository': 'unknown/unknown', 'checked_at': checked_at,
+                'observation_error': 'origin is not a GitHub repository'}
+    raw = str(sha or '').strip().lower()
+    full = raw
+    if not SHA.fullmatch(full) and re.fullmatch(r'[0-9a-f]{7,39}', full):
+        resolved = _run(runner, ['git', 'rev-parse', '--verify', full + '^{commit}'], cwd)
+        candidate = (resolved.stdout or '').strip().lower() if resolved and resolved.returncode == 0 else ''
+        if SHA.fullmatch(candidate):
+            full = candidate
+    evidence = {'kind': 'merge_gate', 'merge_path': 'direct_main', 'repository': repository, 'checked_at': checked_at,
+                'base_ref': '', 'default_branch': '', 'merged_at': None, 'head_sha': full if SHA.fullmatch(full) else '',
+                'checks_head_sha': '', 'checks_state': 'unknown', 'checks_total': 0, 'checks_successful': 0,
+                'checks_pending': 0, 'checks_failed': 0, 'checks_superseded': 0, 'merge_commit_sha': '',
+                'main_head_sha': '', 'default_head_sha': '', 'merge_commit_in_main': False}
+    errors = []
+    if not SHA.fullmatch(full):
+        errors.append('--sha must be a full commit SHA (or a 7+ char prefix) for direct-to-main evidence')
+    target_branch, default_error = default_branch(cwd, runner)
+    evidence['default_branch'] = target_branch
+    evidence['base_ref'] = target_branch
+    if default_error:
+        errors.append(default_error)
+    if SHA.fullmatch(full):
+        evidence['merge_commit_sha'] = full
+        dated = _run(runner, ['git', 'show', '-s', '--format=%cI', full], cwd)
+        if dated is not None and dated.returncode == 0 and (dated.stdout or '').strip():
+            try:
+                evidence['merged_at'] = datetime.strptime((dated.stdout or '').strip()[:19], '%Y-%m-%dT%H:%M:%S').replace(tzinfo=timezone.utc).isoformat().replace('+00:00', 'Z')
+            except ValueError:
+                evidence['merged_at'] = None
+        checks = _checks(repository, full, cwd, runner)
+        if checks.get('observation_error'):
+            errors.append(checks.pop('observation_error'))
+        evidence.update(checks)
+    target_ref = f'refs/remotes/origin/{target_branch}'
+    fetch = _run(runner, ['git', 'fetch', '--quiet', 'origin', target_branch], cwd, 120)
+    main = _run(runner, ['git', 'rev-parse', '--verify', f'{target_ref}^{{commit}}'], cwd)
+    if fetch is None or fetch.returncode != 0 or main is None or main.returncode != 0:
+        errors.append(f'origin/{target_branch} could not be fetched and verified')
+    elif SHA.fullmatch(full):
+        evidence['main_head_sha'] = (main.stdout or '').strip().lower()
+        evidence['default_head_sha'] = evidence['main_head_sha']
+        ancestor = _run(runner, ['git', 'merge-base', '--is-ancestor', full, target_ref], cwd)
+        evidence['merge_commit_in_main'] = ancestor is not None and ancestor.returncode == 0
+        if not evidence['merge_commit_in_main']:
+            errors.append(f'the pushed SHA is not present in origin/{target_branch}')
+    if errors:
+        evidence['observation_error'] = '; '.join(errors)[:1000]
+    return evidence

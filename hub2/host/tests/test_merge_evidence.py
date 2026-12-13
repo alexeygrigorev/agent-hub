@@ -4,7 +4,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from agent_hub_host.merge_evidence import _checks, _current_runs, collect
+from agent_hub_host.merge_evidence import _checks, _current_runs, collect, collect_direct
 from agent_hub_host.git_noninteractive import noninteractive_env
 
 
@@ -99,6 +99,60 @@ class MergeEvidenceTests(unittest.TestCase):
         self.assertIn("pull request could not be read", evidence["observation_error"])
         self.assertNotIn("private diagnostic", json.dumps(evidence))
         self.assertFalse(evidence["merge_commit_in_main"])
+
+    def test_collect_direct_resolves_short_sha_and_records_green_exact_sha(self):
+        head, main = "a" * 40, "c" * 40
+
+        def runner(argv, **kwargs):
+            if argv == ["git", "rev-parse", "--show-toplevel"]:
+                return subprocess.CompletedProcess(argv, 0, "/repo\n", "")
+            if argv == ["git", "remote", "get-url", "origin"]:
+                return subprocess.CompletedProcess(argv, 0, "git@github.com:org/repo.git\n", "")
+            if argv == ["git", "rev-parse", "--verify", head[:8] + "^{commit}"]:
+                return subprocess.CompletedProcess(argv, 0, head + "\n", "")
+            if argv == ["git", "symbolic-ref", "refs/remotes/origin/HEAD"]:
+                return subprocess.CompletedProcess(argv, 0, "refs/remotes/origin/main\n", "")
+            if argv == ["git", "show", "-s", "--format=%cI", head]:
+                return subprocess.CompletedProcess(argv, 0, "2026-12-13T10:00:00+00:00\n", "")
+            if argv[:4] == ["gh", "api", "--paginate", "--slurp"]:
+                runs = [{"check_runs": [{"status": "completed", "conclusion": "success", "name": "CI"}]}]
+                return subprocess.CompletedProcess(argv, 0, json.dumps(runs), "")
+            if argv[:2] == ["gh", "api"] and argv[-1].endswith("/status"):
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"state": "success", "statuses": []}), "")
+            if argv == ["git", "fetch", "--quiet", "origin", "main"]:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv == ["git", "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]:
+                return subprocess.CompletedProcess(argv, 0, main + "\n", "")
+            if argv == ["git", "merge-base", "--is-ancestor", head, "refs/remotes/origin/main"]:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            raise AssertionError(argv)
+
+        evidence = collect_direct("/repo", head[:8], runner,
+                                  lambda: datetime(2026, 11, 13, 10, 1, tzinfo=timezone.utc))
+        self.assertEqual(evidence["merge_path"], "direct_main")
+        self.assertEqual(evidence["head_sha"], head)
+        self.assertEqual(evidence["checks_state"], "success")
+        self.assertEqual(evidence["checks_total"], 1)
+        self.assertTrue(evidence["merge_commit_in_main"])
+        self.assertNotIn("observation_error", evidence)
+
+    def test_collect_direct_rejects_garbage_sha(self):
+        def runner(argv, **kwargs):
+            if argv == ["git", "rev-parse", "--show-toplevel"]:
+                return subprocess.CompletedProcess(argv, 0, "/repo\n", "")
+            if argv == ["git", "remote", "get-url", "origin"]:
+                return subprocess.CompletedProcess(argv, 0, "git@github.com:org/repo.git\n", "")
+            if argv == ["git", "symbolic-ref", "refs/remotes/origin/HEAD"]:
+                return subprocess.CompletedProcess(argv, 0, "refs/remotes/origin/main\n", "")
+            if argv == ["git", "fetch", "--quiet", "origin", "main"]:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv == ["git", "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]:
+                return subprocess.CompletedProcess(argv, 0, "c" * 40 + "\n", "")
+            raise AssertionError(argv)
+
+        evidence = collect_direct("/repo", "not-a-sha", runner,
+                                  lambda: datetime(2026, 11, 13, 10, 1, tzinfo=timezone.utc))
+        self.assertIn("full commit SHA", evidence["observation_error"])
 
     def test_non_github_origin_fails_closed_without_running_gh(self):
         calls = []
