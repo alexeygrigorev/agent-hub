@@ -77,6 +77,21 @@ export function boundWorkspace(launch:JsonRecord,stored:unknown=launch[WORKSPACE
   return mergeWorkspaceBinding(launch.workspace,stored)?.resolved_workspace??launch.workspace;
 }
 
+/** Strip one or more trailing `.local/hub-worktrees/<64-hex|detached-24-hex>`
+ * layers from an absolute path, returning the parent checkout path. Paths that
+ * are not Hub worktrees (including workspace labels) are returned unchanged. */
+export function unwrapHubWorktreePath(value:string):string {
+  const sep=value.includes('\\')?'\\':'/';
+  let current=value.length>3?value.replace(/[\\/]+$/,''):value;
+  if(!retainedIntakeWorktree(current))return value;
+  while(retainedIntakeWorktree(current)){
+    const next=current.split(/[\\/]/).slice(0,-3).join(sep);
+    if(!next||next===current)break;
+    current=next;
+  }
+  return current;
+}
+
 /** When a bound workspace is an ephemeral `.local/hub-worktrees/<64-hex>` or
  * `.local/hub-worktrees/detached-<24-hex>` worktree (including legacy nested
  * worktrees) beneath an absolute checkout, continuations and verifiers target
@@ -86,12 +101,5 @@ export function boundWorkspace(launch:JsonRecord,stored:unknown=launch[WORKSPACE
 export function checkoutWorkspace(launch:JsonRecord,stored:unknown=launch[WORKSPACE_BINDING_FIELD]):unknown {
   const bound=boundWorkspace(launch,stored);
   if(typeof bound!=='string')return bound;
-  let current=bound;
-  const sep=bound.includes('\\')?'\\':'/';
-  while(retainedIntakeWorktree(current)){
-    const next=current.split(/[\\/]/).slice(0,-3).join(sep);
-    if(!next||next===current)break;
-    current=next;
-  }
-  return current;
+  return unwrapHubWorktreePath(bound);
 }

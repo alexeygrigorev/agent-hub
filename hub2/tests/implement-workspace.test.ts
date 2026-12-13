@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mergeWorkspaceBinding,boundWorkspace,checkoutWorkspace} from '../src/workspace-binding';
+import {mergeWorkspaceBinding,boundWorkspace,checkoutWorkspace,unwrapHubWorktreePath} from '../src/workspace-binding';
 
 test('host can bind a label or absolute checkout to its intake worktree and keep continuation binding',()=>{
  for(const requested of ['agent-hub','/work/agent-hub','C:\\work\\agent-hub']){
@@ -52,4 +52,17 @@ test('forward-slash Windows requested paths bind cleanly to backslash resolved p
  const wt={version:1,requested_workspace:requested,resolved_workspace:resolved+'\\.local\\hub-worktrees\\'+digest};
  assert.deepEqual(mergeWorkspaceBinding(requested,undefined,wt),wt);
  assert.equal(checkoutWorkspace({workspace:requested},wt),resolved);
+});
+
+test('unwrapHubWorktreePath strips trailing Hub worktree layers including trailing slashes and leaves other paths intact',()=>{
+ const digest='2'.repeat(64);
+ const detached='detached-'+'3'.repeat(24);
+ assert.equal(unwrapHubWorktreePath(`/home/alexey/git/app/.local/hub-worktrees/${digest}`),'/home/alexey/git/app');
+ assert.equal(unwrapHubWorktreePath(`/home/alexey/git/app/.local/hub-worktrees/${digest}/`),'/home/alexey/git/app');
+ assert.equal(unwrapHubWorktreePath(`C:\\work\\app\\.local\\hub-worktrees\\${digest}\\`),'C:\\work\\app');
+ assert.equal(unwrapHubWorktreePath(`/home/alexey/git/app/.local/hub-worktrees/${detached}/.local/hub-worktrees/${digest}`),'/home/alexey/git/app');
+ assert.equal(unwrapHubWorktreePath('/home/alexey/git/app'),'/home/alexey/git/app');
+ assert.equal(unwrapHubWorktreePath('/home/alexey/git/app/'),'/home/alexey/git/app/');
+ assert.equal(unwrapHubWorktreePath('repo-label'),'repo-label');
+ assert.equal(unwrapHubWorktreePath(`/work/x/../y/.local/hub-worktrees/${digest}`),`/work/x/../y/.local/hub-worktrees/${digest}`);
 });
