@@ -49,7 +49,7 @@ def reap(bridge, row, native=None):
                     or labels.get('hub.attempt') != bridge.attempt_label(row['session_id'], row['operation_id'], row['epoch'])):
                 return False
         db = bridge.journal.db
-        if native.get('phase', native.get('state')) != 'exiting':
+        if (native.get('phase') or native.get('state')) != 'exiting':
             with db:
                 db.execute('DELETE FROM exiting_windows WHERE operation_id=?', (row['operation_id'],))
             return False

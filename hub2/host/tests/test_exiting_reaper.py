@@ -85,6 +85,12 @@ class ExitingReaperTests(unittest.TestCase):
             self.assertFalse(reaper.reap(self.bridge, self.row))
             self.assertEqual(self.bridge.native.call_count, 1)
 
+    def test_null_phase_falls_back_to_exiting_state(self):
+        null_phase = {**self.native, 'phase': None, 'state': 'exiting'}
+        self.assertFalse(self.reap(2000, null_phase))
+        self.assertTrue(self.reap(62000, null_phase))
+        self.bridge.native.assert_called_once_with('kill', 'native', '--grace-ms', '1000', timeout=5)
+
 
 if __name__ == '__main__':
     unittest.main()
