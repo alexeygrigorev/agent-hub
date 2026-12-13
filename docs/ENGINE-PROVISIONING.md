@@ -251,7 +251,10 @@ imported bundle is only the install snapshot; the current credential lives in
   generation; there is no per-host provider login.
 
 Claude gets its own Hub-owned token family through a central login (never a copy
-of a machine's `~/.claude`, whose rotation would invalidate the other copy):
+of a machine's `~/.claude`, whose rotation would invalidate the other copy).
+Run the browser step on the owner desktop Chrome, never in a Hetzner box
+browser. When a Hetzner native login already exists, prefer
+`hub engines import-native` on Hetzner over any new login.
 
 ```bash
 hub engines login --provider claude --label hub-claude   # open the URL, paste the code (not echoed)

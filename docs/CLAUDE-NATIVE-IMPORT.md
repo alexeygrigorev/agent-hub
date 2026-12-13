@@ -52,3 +52,39 @@ If acknowledgement fails after upload, the central import remains saved; inspect
 `hub engines list` before retrying. A saved import or acknowledgement does not prove
 provider health: acceptance requires a real managed Claude Opus invocation with a
 harmless prompt through the normal quota-gated launch path.
+
+## Diagnosis: Hetzner native login versus the managed hub-claude route
+
+A native `~/.claude/.credentials.json` login on Hetzner is host-local evidence
+only. It is on the Hub managed `hub-claude` route only when Hub central holds
+the same account at a newer generation and the host has acknowledged it:
+
+```bash
+hub engines list
+```
+
+Compare, for label `hub-claude`, the central `generation`, per-host
+`acked_generation`, `status` (`current`/`invalid`/expiry) and `last_sync_at`
+against the host native file (`~/.claude/.credentials.json` expiry and OAuth
+contents). Managed sync/upload never reads a `managed-engines` home as a
+native source, and an older native expiry never replaces a fresher central
+credential. If central `generation` did not advance and `acked_generation`
+still equals the old generation after the native login, the Hetzner login was
+never imported: run `import-native` on Hetzner (below). Do not start a new
+box login to diagnose this.
+
+## Recovery policy: owner desktop, not the box (t3040u)
+
+Claude recovery never uses a box browser login on Hetzner. When the Hetzner
+native login already exists, the supported recovery is the Hub command on
+Hetzner that imports those native credentials (no browser, no new login):
+
+```bash
+hub engines import-native --provider claude --label hub-claude
+hub engines list
+```
+
+When a genuinely new Claude login is needed later (central expiry or
+provider revocation), that login happens on the owner desktop Chrome, not on
+the box. The desktop path does not ask permission again; owner passkey/2FA
+steps still need Alexey himself.

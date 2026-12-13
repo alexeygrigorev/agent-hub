@@ -785,6 +785,19 @@ class EngineUnhealthyAlertTest(RecoveryAlertTest):
         self.assertEqual(poller.deliver(StubTransport(owner='human:x', machines=machines), self.state, self.helper),
                          {'sent': 0, 'errors': 0})
 
+    def test_claude_preflight_failure_directs_desktop_recovery_never_box_browser(self):
+        failed = {'engine': 'claude', 'reason': 'engine_auth_expired', 'session_id': '62867a7a-095d',
+                  'failed_at': 1_800_000_000_000, 'until': 1_800_001_800_000}
+        machines = [{'machine_id': 'hetzner-aplexer', 'connected': True, 'unhealthy_engines': [failed]}]
+        transport = StubTransport(owner='human:x', machines=machines)
+        self.assertEqual(poller.deliver(transport, self.state, self.helper), {'sent': 1, 'errors': 0})
+        _, message = self.log.read_text().splitlines()[0].split('|', 1)
+        self.assertIn('Hub2 engine claude failed its auth/preflight check on hetzner-aplexer', message)
+        self.assertIn('owner desktop', message)
+        self.assertIn('never a box browser', message)
+        self.assertIn('hub engines import-native --provider claude --label hub-claude', message)
+        self.assertNotIn('opencode auth login', message)
+
 
 if __name__ == '__main__':
     unittest.main()

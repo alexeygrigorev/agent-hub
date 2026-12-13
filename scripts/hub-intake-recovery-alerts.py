@@ -293,11 +293,19 @@ def render_engine(machine, entry):
     session = entry.get('session_id') if isinstance(entry.get('session_id'), str) and re.fullmatch(r'[0-9a-f-]{1,40}', entry['session_id']) else 'unknown'
     detail = entry.get('detail') if isinstance(entry.get('detail'), str) and entry['detail'].strip() else ''
     detail_part = (' Detail: ' + ' '.join(detail.split())[:240] + '.') if detail else ''
+    engine = entry.get('engine')
+    if engine == 'claude':
+        fix = ('Claude recovery uses the owner desktop, never a box browser: re-login from owner desktop Chrome, '
+               'then on Hetzner run hub engines import-native --provider claude --label hub-claude (or resume the saved generation); '
+               'do not start a new box-browser login. ')
+    else:
+        fix = 'Fix the engine login on the host (OpenCode: opencode auth login opencode --method device). '
     return ('Hub2 engine {engine} failed its auth/preflight check on {machine} at {stamp} ({reason}; session {session}).{detail_part} '
             'Hub gated it out of the picker on that host until a real health check passes, and repicks another engine for new starts and recoveries. '
-            'Fix the engine login on the host (OpenCode: opencode auth login opencode --method device). '
+            '{fix}'
             'Status: hub routing-machines.').format(engine=entry['engine'], machine=machine.get('machine_id'),
-                                                     stamp=stamp, reason=reason, session=session, detail_part=detail_part)
+                                                     stamp=stamp, reason=reason, session=session, detail_part=detail_part,
+                                                     fix=fix)
 
 
 def render_host(machine, alert, now=None):

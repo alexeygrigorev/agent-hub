@@ -519,7 +519,7 @@ export class ProvisioningService {
     return reply({ status: 'recorded', generation: row.generation });
   }
 
-  /** Hub-central provider login: Hub owns the resulting token family; no host ever logs in. */
+  /** Hub-central provider login: Hub owns the resulting token family; no host ever logs in. The browser consent step runs on the owner desktop, never in a Hetzner box browser. */
   private async handleCredentialLogin(request: Request, path: string, admin: boolean): Promise<Response | null> {
     const m = /^\/api\/engines\/credential-logins(?:\/([a-f0-9-]{36}))?$/.exec(path);
     if (!m) return null;

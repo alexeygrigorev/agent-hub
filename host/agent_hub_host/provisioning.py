@@ -4069,7 +4069,7 @@ def add_commands(sub):
     remove = commands.add_parser('remove')
     remove.add_argument('label')
     commands.add_parser('sync', help='Reconcile this enrolled machine now')
-    login = commands.add_parser('login', help='Hub-central provider login: Hub owns the token; no host ever logs in')
+    login = commands.add_parser('login', help='Hub-central provider login (owner desktop browser step, never a Hetzner box browser): Hub owns the token; no host ever logs in')
     login.add_argument('--provider', choices=['claude'], required=True)
     login.add_argument('--label', required=True)
     login.add_argument('--version', help='Exact engine version for a new account (default: tested version)')
@@ -4130,7 +4130,7 @@ def central_login(args, prompt=None):
     if args.adopt:
         body['adopt'] = True
     started = bus._do_request('POST', '/api/engines/credential-logins', body)
-    print('Open this URL, approve, then paste the code shown:\n' + started['url'], file=sys.stderr)
+    print('Open this URL on the owner desktop (Chrome), never in a Hetzner box browser, approve, then paste the code shown:\n' + started['url'], file=sys.stderr)
     print('This login expires at ' + login_expiry_text(started) + '; paste the code before then.', file=sys.stderr)
     code = (prompt or getpass.getpass)('Code: ').strip()
     path = '/api/engines/credential-logins/' + started['id']
