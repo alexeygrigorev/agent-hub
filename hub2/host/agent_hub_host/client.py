@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+MAX_TASK_TIMEOUT_SECONDS = 10_800
 
 # Accepted protocol capacity is deliberately independent of capture emission.
 # Stage A keeps old 4KiB producers but can replay a future Stage B receipt.
@@ -185,6 +186,9 @@ class Client:
         from .transport import WebSocket
         parsed = urllib.parse.urlsplit(self.base_url)
         query = "safety=operator_stop" if safety else _release_query()
+        if not safety:
+            capability = urllib.parse.urlencode({"max_task_timeout_seconds": MAX_TASK_TIMEOUT_SECONDS})
+            query = "&".join(filter(None, (query, capability)))
         endpoint = urllib.parse.urlunsplit(("wss" if parsed.scheme == "https" else "ws",
                                             parsed.netloc, parsed.path + "/api/connect", query, ""))
         return WebSocket(endpoint, self.token, self.timeout)
