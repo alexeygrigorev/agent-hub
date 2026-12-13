@@ -10,6 +10,7 @@ import { hostSupportsEngineMode } from './routing-pool';
 import { continuationRouteEnabled } from './continuation-policy';
 import { SqlReceiptMeter, SQL_PROBE_HEADER, wrapSqlNamespaces } from './sql-receipt';
 import { sha256Hex } from './crypto';
+import { operatorPhase, operatorStepOf, validateOperatorStepInput, type OperatorStep } from './operator-step';
 import { QUALIFIED_REPOSITORY_WORKSPACE, qualifiedRepositoryWorkspace, repositoryCloneUrl } from './repository-identity';
 import { actorFrom, bodyObject, boundedString, error, forbiddenScope, hasScope, HttpError, json } from './http';
 import { advanceDispatch } from './dispatch';
@@ -241,7 +242,7 @@ export class ProjectDO {
       }
       const prerequisites = url.pathname.match(/^\/_internal\/prerequisites\/([^/]+)$/);
       if (prerequisites && request.method === 'GET') return this.relations.internalPrerequisites(decodeURIComponent(prerequisites[1]));
-      const match = url.pathname.match(/^\/api\/intakes\/([^/]+)(?:\/(start|history|append|amend|events|context|audit|discard|finished|merge-evidence|merge-state|reevaluate|rearm|stats|promote))?$/);
+      const match = url.pathname.match(/^\/api\/intakes\/([^/]+)(?:\/(start|history|append|amend|events|context|audit|discard|finished|merge-evidence|merge-state|reevaluate|rearm|stats|promote|operator-step))?$/);
       if (!match) return error('not_found', 404);
       const intakeId = this.resolveIntakeRef(actorFrom(request), decodeURIComponent(match[1]));
       if (match[2] === 'start' && request.method === 'POST') return await this.startIntake(request, intakeId);
@@ -256,6 +257,7 @@ export class ProjectDO {
       if(match[2]==='rearm')return request.method==='POST'?await this.rearmContinuation(request,intakeId):error('method_not_allowed',405);
       if(match[2]==='stats')return request.method==='GET'?this.statsIntake(request,intakeId):error('method_not_allowed',405);
       if(match[2]==='promote')return request.method==='POST'?await this.promoteIntake(request,intakeId):error('method_not_allowed',405);
+      if(match[2]==='operator-step')return request.method==='POST'?await this.operatorStepUpdate(request,intakeId):error('method_not_allowed',405);
       if(match[2]==='events'&&request.method==='POST')return await this.eventsCompat(request,intakeId);
       if(match[2]==='context'&&request.method==='GET')return this.contextView(request,intakeId);
       if(match[2]==='audit'&&request.method==='GET')return this.history(request,intakeId);
@@ -282,6 +284,7 @@ export class ProjectDO {
         if (!await this.dispatchSaga(row.operation_id)) break;
       }
       await this.runCompletionActions(now);
+      this.runOperatorStepQueue(now);
       await this.autoArchiveCanaryStarts(now);
       await this.runFailedIntakeRetries(now);
       await this.runLandedCommitSweep(now);
@@ -308,6 +311,8 @@ export class ProjectDO {
     }
     if (body.code_task !== undefined && typeof body.code_task !== 'boolean') return error('invalid_code_task',400);
     if (body.ui !== undefined && typeof body.ui !== 'boolean') return error('invalid_ui_flag', 400);
+    const operatorParsed = validateOperatorStepInput(body.operator_step);
+    if (operatorParsed.error) return error('invalid_operator_step', 400, operatorParsed.error);
     const priority = body.priority === undefined ? DEFAULT_INTAKE_PRIORITY : parseIntakePriority(body.priority);
     if (priority === null) return error('invalid_priority', 400);
     // Urgency buys longer limits, extra continuations and route switching; a
@@ -343,6 +348,7 @@ export class ProjectDO {
       ...(changedNorm.paths?.length ? { changed_files: changedNorm.paths } : {}),
       ...(body.parent_intake_id !== undefined ? { parent_intake_id: body.parent_intake_id } : {}),
       ...(body.model_constraints !== undefined ? { model_constraints: body.model_constraints } : {}),
+      ...(operatorParsed.step ? { operator_step: { kind: operatorParsed.step.kind, command: operatorParsed.step.command, target: operatorParsed.step.target } } : {}),
       ...(priority !== DEFAULT_INTAKE_PRIORITY ? { priority } : {}),
     };
     const digest = await sha256Hex(JSON.stringify(normalized));
@@ -370,8 +376,8 @@ export class ProjectDO {
         && !this.canProject(actor, project, 'intake:write') ? actor.resource_id : null);
     this.transaction(() => {
       this.db.run(`INSERT INTO intakes(id, project, title, text, acceptance_criteria_json, status, assigned_machine_id, assigned_actor_id, session_id, final_evidence_json, created_at, updated_at, owner_actor_id, route_registered, route_next_action_at,original_title,original_text,source_json,priority,parent_intake_id)
-        VALUES (?, ?, ?, ?, ?, 'open', NULL, ?, NULL, NULL, ?, ?, ?, 0, ?,?,?,?,?,?)`, id, project, normalized.title, normalized.text, JSON.stringify(normalized.acceptance_criteria), actor?.id || 'operator', now, now, actor?.id || 'operator', now,normalized.title,normalized.text,JSON.stringify({type:'user',code_task:normalized.code_task,...(uiCheck.ui||body.ui!==undefined?{ui_task:uiCheck.ui}:{}),...(body.ui!==undefined?{ui_explicit:body.ui}:{}),...(uiCheck.reasons.length?{ui_reasons:uiCheck.reasons}:{}),...(normalized.model_constraints?{model_constraints:normalized.model_constraints}:{})}),priority,parentIntakeId);
-      this.appendEvent(id, `intake:${id}:created`, actor?.id || 'operator', 'created', { title: normalized.title, acceptance_criteria: normalized.acceptance_criteria, ...(ensuredDesign.added ? { design_ac_added: true, ui_reasons: uiCheck.reasons } : {}) }, now);
+        VALUES (?, ?, ?, ?, ?, 'open', NULL, ?, NULL, NULL, ?, ?, ?, 0, ?,?,?,?,?,?)`, id, project, normalized.title, normalized.text, JSON.stringify(normalized.acceptance_criteria), actor?.id || 'operator', now, now, actor?.id || 'operator', now,normalized.title,normalized.text,JSON.stringify({type:'user',code_task:normalized.code_task,...(uiCheck.ui||body.ui!==undefined?{ui_task:uiCheck.ui}:{}),...(body.ui!==undefined?{ui_explicit:body.ui}:{}),...(uiCheck.reasons.length?{ui_reasons:uiCheck.reasons}:{}),...(normalized.model_constraints?{model_constraints:normalized.model_constraints}:{}),...((normalized as Record<string,unknown>).operator_step?{operator_step:{...((normalized as Record<string,unknown>).operator_step as Record<string,unknown>),state:'queued',queued_at:now}}:{})}),priority,parentIntakeId);
+      this.appendEvent(id, `intake:${id}:created`, actor?.id || 'operator', 'created', { title: normalized.title, acceptance_criteria: normalized.acceptance_criteria, ...(ensuredDesign.added ? { design_ac_added: true, ui_reasons: uiCheck.reasons } : {}), ...((normalized as Record<string,unknown>).operator_step ? { operator_step: (normalized as Record<string,unknown>).operator_step } : {}) }, now);
       this.db.run('INSERT INTO idempotency(scope, request_key, request_digest, response_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
         'intake:create', key, digest, JSON.stringify({ id }), now, now + 180 * 24 * 60 * 60_000);
     });
@@ -472,6 +478,130 @@ export class ProjectDO {
       const updated = { ...row, source_json: sourceJson, updated_at: at } as IntakeRow;
       return json({ intake: this.viewIntake(updated), task: this.taskCompat(updated) });
     });
+  }
+
+  /** Operator step (Hub P6): read the step config from intake source JSON. */
+  private intakeOperatorStep(row: IntakeRow): OperatorStep | null {
+    return operatorStepOf(this.parse(row.source_json));
+  }
+
+  /** True while an operator step is configured and not yet marked done. */
+  private operatorStepPending(row: IntakeRow): OperatorStep | null {
+    const step = this.intakeOperatorStep(row);
+    return step && step.state !== 'done' ? step : null;
+  }
+
+  /**
+   * `POST /api/intakes/:id/operator-step`: operator-only. Records a new step
+   * ({operator_step:{kind,command,target}}) or marks the queued step done
+   * ({state:'done'}). Marking done releases the held verification run.
+   */
+  private async operatorStepUpdate(request: Request, intakeId: string): Promise<Response> {
+    const actor = actorFrom(request);
+    const body = await bodyObject(request, 8192);
+    const key = this.idempotencyKey(request, body);
+    if (!key) return error('idempotency_key_required', 400);
+    if (!hasScope(actor, 'operator:admin')) return error('forbidden', 403);
+    if (Object.keys(body).some(k => !['key', 'state', 'operator_step', 'note'].includes(k)))
+      return error('invalid_operator_step', 400, 'expected {state:"done"} or {operator_step:{kind,command,target}}');
+    const digest = await sha256Hex(JSON.stringify(body));
+    const scope = 'intake:operator-step:' + intakeId;
+    const replay = this.idempotent(scope, key, digest);
+    if (replay instanceof Response) return replay;
+    return this.transaction(() => {
+      const row = this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id = ?', intakeId);
+      if (!row) return error('intake_not_found', 404);
+      if (replay) return json({ intake: this.viewIntake(row), duplicate: true });
+      const source = { ...((this.parse(row.source_json) as JsonRecord | null) ?? {}) };
+      const at = Math.max(Date.now(), row.updated_at + 1);
+      if (body.operator_step !== undefined) {
+        const parsed = validateOperatorStepInput(body.operator_step);
+        if (parsed.error || !parsed.step) return error('invalid_operator_step', 400, parsed.error);
+        source.operator_step = { kind: parsed.step.kind, command: parsed.step.command, target: parsed.step.target, state: 'queued', queued_at: at };
+        this.db.run('UPDATE intakes SET source_json=?, updated_at=? WHERE id=?', JSON.stringify(source), at, row.id);
+        this.appendEvent(row.id, 'operator-step-set:' + row.id + ':' + key, actor!.id, 'operator_step_set',
+          { operator_step: source.operator_step }, at);
+        this.db.run('INSERT INTO idempotency(scope,request_key,request_digest,response_json,created_at,expires_at) VALUES(?,?,?,?,?,?)',
+          scope, key, digest, JSON.stringify({ id: row.id }), at, at + 180 * 86400000);
+        return json({ intake: this.viewIntake({ ...row, source_json: JSON.stringify(source), updated_at: at }) });
+      }
+      if (body.state !== 'done') return error('invalid_operator_step', 400, `state must be 'done'`);
+      const step = operatorStepOf(source);
+      if (!step) return error('operator_step_missing', 409, 'this intake carries no operator step');
+      if (step.state === 'done') return json({ intake: this.viewIntake(row), duplicate: true });
+      source.operator_step = { ...step, state: 'done', done_at: at };
+      const evidence = (this.parse(row.final_evidence_json ?? '{}') as JsonRecord | null) ?? {};
+      const completion = evidence.completion as CompletionRecord | undefined;
+      let released = false;
+      if (completion?.controlled === true && completion.verification?.state === 'pending') {
+        completion.verification.next_action_at = at;
+        released = true;
+      }
+      this.db.run('UPDATE intakes SET source_json=?, final_evidence_json=?, updated_at=? WHERE id=?',
+        JSON.stringify(source), JSON.stringify({ ...evidence, ...(completion ? { completion } : {}) }), at, row.id);
+      this.appendEvent(row.id, 'operator-step-done:' + row.id + ':' + key, actor!.id, 'operator_step_done',
+        { operator_step: source.operator_step, ...(released ? { verification_released: true } : {}) }, at);
+      this.db.run('INSERT INTO idempotency(scope,request_key,request_digest,response_json,created_at,expires_at) VALUES(?,?,?,?,?,?)',
+        scope, key, digest, JSON.stringify({ id: row.id }), at, at + 180 * 86400000);
+      return json({ intake: this.viewIntake({ ...row, source_json: JSON.stringify(source), updated_at: at }) });
+    });
+  }
+
+  /**
+   * Queue the operator step to the developer owner exactly once per intake.
+   * The alert carries the exact command to run. Idempotent via the
+   * `operator-step-queued:<id>` event key: replays append nothing.
+   */
+  private queueOperatorStepAlert(intakeId: string, sessionId: string, step: OperatorStep, now: number): boolean {
+    const key = 'operator-step-queued:' + intakeId;
+    if (this.db.one('SELECT event_key FROM intake_events WHERE event_key=?', key)) return false;
+    const alert = {
+      recipient: DEVELOPER_ALERT_RECIPIENT, kind: 'operator_step_queued',
+      session_id: sessionId, operator_step: { kind: step.kind, command: step.command, target: step.target },
+      command: step.command, target: step.target,
+    };
+    this.appendEvent(intakeId, key, COMPLETION_ACTOR, 'developer_alert_raised', alert, now);
+    this.appendEvent(intakeId, 'operator-owner:' + intakeId, COMPLETION_ACTOR, 'intake_context_updated',
+      {
+        ...this.intakeContext(intakeId), owner: DEVELOPER_ALERT_RECIPIENT,
+        current_state: `Worker criteria claimed; waiting on operator step (${step.kind} ${step.target}). Verification starts after the step is marked done.`,
+        next_step: `Developer: run \`${step.command}\` (${step.kind} ${step.target}), then mark it done: hub intake operator-step ${intakeId} --state done.`,
+      }, now);
+    console.error('[hub2] OPERATOR_STEP_QUEUED alert=' + DEVELOPER_ALERT_RECIPIENT, JSON.stringify({ intake_id: intakeId, ...alert }));
+    return true;
+  }
+
+  /** Held verification runs waiting on an operator step (verification pending, step not done). */
+  private operatorStepHeldRows(now: number): IntakeRow[] {
+    void now;
+    return this.db.all<IntakeRow>(
+      `SELECT * FROM intakes WHERE status='completed-awaiting-review'
+        AND json_extract(final_evidence_json,'$.completion.controlled')=1
+        AND json_extract(final_evidence_json,'$.completion.session_id')=session_id
+        AND json_extract(final_evidence_json,'$.completion.verification.state')='pending'
+        AND json_extract(source_json,'$.operator_step.kind') IN ('deploy','apply')
+        AND COALESCE(json_extract(source_json,'$.operator_step.state'),'queued')<>'done'
+        ORDER BY updated_at,id LIMIT 8`);
+  }
+
+  /** Queue alerts for held operator steps. Never touches continuations: waiting spends none. */
+  private runOperatorStepQueue(now: number): void {
+    for (const row of this.operatorStepHeldRows(now)) {
+      const step = this.operatorStepPending(row);
+      if (!step || !row.session_id) continue;
+      this.transaction(() => this.queueOperatorStepAlert(row.id, row.session_id!, step, Math.max(now, row.updated_at + 1)));
+    }
+  }
+
+  private operatorStepNextDeadline(): number | undefined {
+    const row = this.db.one<{ due: number | null }>(
+      `SELECT MIN(updated_at) AS due FROM intakes WHERE status='completed-awaiting-review'
+        AND json_extract(final_evidence_json,'$.completion.controlled')=1
+        AND json_extract(final_evidence_json,'$.completion.verification.state')='pending'
+        AND json_extract(source_json,'$.operator_step.kind') IN ('deploy','apply')
+        AND COALESCE(json_extract(source_json,'$.operator_step.state'),'queued')<>'done'
+        AND NOT EXISTS(SELECT 1 FROM intake_events WHERE event_key=('operator-step-queued:'||intakes.id))`);
+    return typeof row?.due === 'number' ? row.due : undefined;
   }
 
   /** `hub intake context`: the intake plus its most recent events, bounded. */
@@ -1132,7 +1262,7 @@ export class ProjectDO {
     const actor=actorFrom(request),body=await bodyObject(request,65_536),key=this.idempotencyKey(request,body);normalizeCriteria(body);
     if(body.priority!==undefined){const priority=parseIntakePriority(body.priority);if(priority===null)return error('invalid_intake_edit',400);body.priority=priority;}
     if(!key)return error('idempotency_key_required',400);
-    const editable=['title','text','acceptance_criteria','status','priority','note','project','code_task','ui','paths','changed_files','parent_intake_id','model_constraints',...INTAKE_CONTEXT_FIELDS],allowed=['key','expected_updated_at','force','archive_reason',...editable];
+    const editable=['title','text','acceptance_criteria','status','priority','note','project','code_task','ui','paths','changed_files','parent_intake_id','model_constraints','operator_step',...INTAKE_CONTEXT_FIELDS],allowed=['key','expected_updated_at','force','archive_reason',...editable];
     if(!editable.some(k=>body[k]!==undefined)||Object.keys(body).some(k=>!allowed.includes(k)))return error('unknown_intake_field',400);
     if(body.code_task!==undefined&&typeof body.code_task!=='boolean')return error('invalid_code_task',400);
     if(body.ui!==undefined&&typeof body.ui!=='boolean')return error('invalid_ui_flag',400);
@@ -1156,6 +1286,11 @@ export class ProjectDO {
       return error('invalid_intake_edit',400,`status ${String(body.status).slice(0,40)} is not settable; use open, archived, needs_attention or accepted. Verify finished work: hub intake reevaluate ${intakeId}; continue it: hub sessions start --intake-task-id ${intakeId}`);
     if(INTAKE_CONTEXT_FIELDS.some(field=>body[field]!==undefined&&body[field]!==null&&(typeof body[field]!=='string'||new TextEncoder().encode(body[field] as string).length>8192)))return error('invalid_intake_context',400);
     if(body.acceptance_criteria!==undefined){const problem=criteriaError(body.acceptance_criteria);if(problem)return problem;}
+    if(body.operator_step!==undefined&&body.operator_step!==null){
+      const parsed=validateOperatorStepInput(body.operator_step);
+      if(parsed.error||!parsed.step)return error('invalid_operator_step',400,parsed.error);
+      body.operator_step={kind:parsed.step.kind,command:parsed.step.command,target:parsed.step.target};
+    }
     const digest=await sha256Hex(JSON.stringify(body)),scope='intake:edit:'+intakeId;
     const replay=this.idempotent(scope,key,digest);if(replay instanceof Response)return replay;
     const result=this.transaction(()=>{
@@ -1275,7 +1410,7 @@ export class ProjectDO {
         for(const field of INTAKE_CONTEXT_FIELDS)if(body[field]!==undefined)context[field]=body[field];
         this.appendEvent(row.id,'context:'+row.id+':'+key,actor!.id,'intake_context_updated',context,at);
       }
-      if(typeof body.code_task==='boolean'||typeof body.ui==='boolean'||uiCheck.ui!==Boolean(sourceObj.ui_task)||body.model_constraints!==undefined){
+      if(typeof body.code_task==='boolean'||typeof body.ui==='boolean'||uiCheck.ui!==Boolean(sourceObj.ui_task)||body.model_constraints!==undefined||body.operator_step!==undefined){
         const source={...sourceObj},was=codeTask(source);
         if(typeof body.code_task==='boolean')source.code_task=body.code_task;
         if(typeof body.ui==='boolean')source.ui_explicit=body.ui;
@@ -1286,10 +1421,15 @@ export class ProjectDO {
           if(body.model_constraints===null)delete source.model_constraints;
           else source.model_constraints=body.model_constraints;
         }
+        if(body.operator_step!==undefined){
+          if(body.operator_step===null)delete source.operator_step;
+          else source.operator_step={...(body.operator_step as Record<string,unknown>),state:'queued',queued_at:at};
+        }
         row.source_json=JSON.stringify(source);
         this.db.run('UPDATE intakes SET source_json=? WHERE id=?',row.source_json,row.id);
         if(typeof body.code_task==='boolean')this.appendEvent(row.id,'code-task:'+row.id+':'+key,actor!.id,'intake_reclassified',{code_task:body.code_task,was,...(body.note?{note:body.note}:{})},at);
         if(body.model_constraints!==undefined)this.appendEvent(row.id,'model-constraints:'+row.id+':'+key,actor!.id,'intake_model_constraints_updated',{model_constraints:body.model_constraints},at);
+        if(body.operator_step!==undefined)this.appendEvent(row.id,'operator-step-set:'+row.id+':'+key,actor!.id,'operator_step_set',{operator_step:source.operator_step??null},at);
       }
       this.appendEvent(row.id,'edit:'+row.id+':'+key,actor!.id,'intake_updated',{...next,...(body.note?{note:body.note}:{})},at);
       this.db.run('INSERT INTO idempotency(scope,request_key,request_digest,response_json,created_at,expires_at) VALUES(?,?,?,?,?,?)',scope,key,digest,JSON.stringify({id:row.id}),at,at+180*86400000);
@@ -2748,8 +2888,12 @@ export class ProjectDO {
     const record:CompletionRecord={controlled:true,session_id:saga.session_id,outcome:claim?'claimed':'unfinished',
       reason:claim?'completion_claimed':contractOmitted?'completion_contract_omitted_launch_budget':hard?'blocked_'+blocker!.cause:reason,depth,
       ...(claim?.summary?{summary:claim.summary}:{}),...(claim?{verification:{state:'pending',key:'verify:'+saga.operation_id,attempts:0,tries:0,
-        next_action_at:now,original_session_id:saga.session_id,summary:claim.summary,excluded_policy_ids:[]}}:{}),
+        next_action_at:this.operatorStepPending(intake)?null:now,original_session_id:saga.session_id,summary:claim.summary,excluded_policy_ids:[]}}:{}),
       ...(unfinished?{cause:unfinished.cause}:{}),...(blocker?{blocker}:{})};
+    // P6: a claimed intake with a pending operator step holds verification until
+    // the step is done. No continuation is scheduled while waiting.
+    const heldStep = claim ? this.operatorStepPending(intake) : null;
+    if (heldStep) this.queueOperatorStepAlert(intake.id, saga.session_id, heldStep, now);
     // A fresh session cannot clear a permission, credential or external blocker:
     // never spend the bounded continuations on one. A running job gets time first.
     // Urgent intakes get a higher bound (fresh deadlines each attempt); deadline,
@@ -2779,7 +2923,8 @@ export class ProjectDO {
     if(!claim&&!record.continuation&&!['stop_requested','session_stop_confirmed'].includes(record.reason))
       this.raiseDeveloperAlert(intake.id,saga.session_id,silent&&!hard?'session_ended_no_output':hard?'blocked':continuable&&!contractOmitted?'recovery_exhausted':'not_recoverable',record.reason,depth,now,unfinished);
     this.appendEvent(intake.id,'completion:'+saga.operation_id,COMPLETION_ACTOR,claim?'task_completion_claimed':'task_unfinished',
-      {session_id:saga.session_id,reason:record.reason,depth,next:record.continuation?'continue':record.delivery?'deliver':'none',
+      {session_id:saga.session_id,reason:record.reason,depth,next:heldStep?'operator-step-wait':record.continuation?'continue':record.delivery?'deliver':record.verification?'verify':'none',
+        ...(heldStep?{operator_step:{kind:heldStep.kind,command:heldStep.command,target:heldStep.target}}:{}),
         ...(unfinished?{cause:unfinished.cause}:{}),...(blocker?{blocker}:{}),
         ...(claim?{criteria_met:claim.met,...(claim.summary?{summary:claim.summary}:{})}:{})},now);
     return record;
@@ -2871,6 +3016,17 @@ export class ProjectDO {
   /** Start a read-only verifier as a normal durable Hub session. The stable
    * idempotency key means a crash after dispatch cannot start a duplicate. */
   private async startVerification(intake:IntakeRow,record:CompletionRecord):Promise<void>{
+    // P6: verification never starts while the operator step is pending. The
+    // wait spends no continuation: keep the verification pending with no
+    // deadline and make sure exactly one alert names the command to run.
+    const held = this.operatorStepPending(intake);
+    if (held) {
+      this.transaction(() => this.queueOperatorStepAlert(intake.id, record.session_id, held, Date.now()));
+      this.saveCompletion(intake, next => {
+        if (next.verification?.state === 'pending') next.verification.next_action_at = null;
+      });
+      return;
+    }
     const action=record.verification!,origin=this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE session_id=? AND intake_id=?',action.original_session_id,intake.id);
     const previous=this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE session_id=? AND intake_id=?',record.session_id,intake.id);
     if(!origin||!previous||intake.session_id!==record.session_id){
@@ -3680,6 +3836,7 @@ export class ProjectDO {
       this.failedRetryNextDeadline(),
       this.landedSweepNextDeadline(),
       this.watchdogNextDeadline(),
+      this.operatorStepNextDeadline(),
     ].filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value));
     const due = deadlines.length ? Math.min(...deadlines) : null;
     this.db.alarmOperation();
@@ -3759,6 +3916,12 @@ export class ProjectDO {
   private viewIntake(row: IntakeRow): JsonRecord {
     const saga = row.session_id ? this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE session_id = ?', row.session_id) : undefined;
     const source = this.parse(row.source_json) as JsonRecord | null;
+    const step = operatorStepOf(source);
+    const evidence = (this.parse(row.final_evidence_json ?? '{}') as JsonRecord | null) ?? {};
+    const verificationState = (evidence.completion as { verification?: { state?: string } } | undefined)?.verification?.state ?? null;
+    const phase = operatorPhase({
+      status: row.status, hasStep: !!step, stepDone: step?.state === 'done', verificationState,
+    });
     return {
       id: row.id, project: row.project, title: row.title, text: row.text,
       ...this.intakeContext(row.id),
@@ -3770,6 +3933,7 @@ export class ProjectDO {
       linked_sessions: this.sessionLinks.links(row.id),
       dispatch: saga ? this.sagaView(saga, row.status) : undefined,
       priority:row.priority??2,promoted_at:this.promotedAt(row),original_ask:{title:row.original_title??row.title,text:row.original_text??row.text},provenance:source,parent_intake_id:row.parent_intake_id??null,schedule_id:row.schedule_id??null,occurrence_id:row.occurrence_id??null,final_evidence: this.parse(row.final_evidence_json), created_at: row.created_at, updated_at: row.updated_at,
+      ...(step ? { operator_step: step, operator_phase: phase } : {}),
     };
   }
 

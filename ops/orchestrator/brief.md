@@ -24,6 +24,26 @@ At the first tick at or after 23:30 Europe/Berlin on 29 Oct (and every night at 
 ## Hard rules
 Never approve prod deploys or GitHub environment gates. Never delete prod data or backups. Never print or commit secrets. Never send email, Slack or other messages to people. Never start a second orchestrator. Do not touch Alexey's own sessions. Worktrees from origin/main, push to main, no PRs.
 
+## Operator steps: deploy and apply are never worker criteria (Hub P6, intake 221a396f)
+A task-scoped worker session cannot deploy, apply model policy, read sibling
+intakes, or create a test intake (403). Sessions a770e69d, 4e3ad32c (intake
+aaeee7b1) and 74e4d4d2 each spent a restart on exactly this. Write every new
+intake this way:
+- Worker acceptance criteria cover code + tests + evidence only. Never end AC
+  with "deploy", "deploy, live verify", "apply model policy", or any live
+  production step.
+- Put the deploy/apply work in the intake's operator step instead:
+  `hub intake create --operator-kind deploy --operator-command "<exact command>" --operator-target "<target>" ...`
+  (kind is `deploy` or `apply`; command is the exact command, target names what
+  it acts on). Same flags work on `hub intake update`.
+- When the worker's criteria are claimed, Hub queues the operator step to the
+  developer owner (exactly one alert, with the command to run), holds
+  independent verification until the step is marked done, and spends no
+  continuation while waiting: claimed -> waiting-operator -> verifying -> done.
+- After running the command, mark the step done so verification starts:
+  `hub intake operator-step <id> --state done` (operator-only). Check progress
+  with `hub intake show <id>` (`operator_step` + `operator_phase`).
+
 ## Current standing items (29 Oct steering)
 - Load cap: keep at most 3 concurrent heavy test suites (vitest/workerd/playwright) on Hetzner; above load cores×1.5 (=18) do not start new sessions, tell running ones to run targeted tests only. Overload admission fix = intake afad40db (wins over e1ed7abe; note that on e1ed7abe).
 - Tabo (Windows, shared-codex): until intake 6cbb862a is fixed, run the stopgap `C:\Users\alexe\tmp\fix-shared-codex.ps1` on Tabo before any shared-codex start there. Tabo memory is tight (4.7/15.6 GB free); 3 sessions stuck uncertain on launcher_memory_reserve.

@@ -7,7 +7,7 @@ from urllib.parse import quote, urlencode
 
 
 ACTIONS = {
-    "repos": "list show edit hold release holds", "intake": "create list show history context append amend update assign depend blocker forgotten merge-check",
+    "repos": "list show edit hold release holds", "intake": "create list show history context append amend update assign depend blocker forgotten merge-check operator-step",
     "sessions": "start list show send commands capture stop wake finish count tree",
     "msg": "send inbox show reply ack status readdress", "quota": "show banked",
     "auth": "status login refresh logout", "schedules": "list create pause resume", "driver": "start status",
@@ -29,7 +29,8 @@ def add_commands(subparsers):
         parser.add_argument("identity", nargs="?")
         for flag in ("project", "status", "after", "cursor", "search", "title", "text", "text-file", "acceptance-criteria-file",
                      "intake-task-id", "machine", "machine-id", "key", "body-file", "prompt", "file", "to",
-                     "body", "mailbox", "thread", "state", "workspace", "tier", "engine", "model", "effort", "reason", "at", "repo", "pr", "sha", "code-task", "note", "parent", "ask-id"):
+                     "body", "mailbox", "thread", "state", "workspace", "tier", "engine", "model", "effort", "reason", "at", "repo", "pr", "sha", "code-task", "note", "parent", "ask-id",
+                     "operator-kind", "operator-command", "operator-target", "operator-state"):
             parser.add_argument("--" + flag)
         parser.add_argument("--acceptance-criteria", "--ac", action="append", default=[])
         parser.add_argument("--required-capability", action="append", default=[])
@@ -108,6 +109,13 @@ def execute(client, args, config):
                 body["code_task"] = parse_bool(args.code_task)
             if getattr(args, "ui", None) is not None:
                 body["ui"] = args.ui
+            operator_kind = getattr(args, "operator_kind", None)
+            if operator_kind is not None:
+                body["operator_step"] = {
+                    "kind": operator_kind,
+                    "command": getattr(args, "operator_command", None) or "",
+                    "target": getattr(args, "operator_target", None) or "",
+                }
             if args.parent is not None:
                 body["parent_intake_id"] = None if args.parent.lower() in {"", "none", "null"} else args.parent
             method = "POST"
@@ -115,6 +123,13 @@ def execute(client, args, config):
             method = "PATCH"
             body.setdefault("key", key)
             body.update({k: v for k, v in {"status": args.status, "title": args.title, "text": text, "note": args.note}.items() if v is not None})
+            operator_kind = getattr(args, "operator_kind", None)
+            if operator_kind is not None:
+                body["operator_step"] = {
+                    "kind": operator_kind,
+                    "command": getattr(args, "operator_command", None) or "",
+                    "target": getattr(args, "operator_target", None) or "",
+                }
             criteria = list(args.acceptance_criteria)
             if args.acceptance_criteria_file:
                 raw = file_text(args.acceptance_criteria_file)
@@ -162,6 +177,23 @@ def execute(client, args, config):
             path += "/merge-evidence"
             method = "POST"
             body = {"key": key, "evidence": evidence}
+        elif action == "operator-step":
+            if not identity:
+                raise ValueError("intake required")
+            path += "/operator-step"
+            method = "POST"
+            body = {"key": key}
+            operator_kind = getattr(args, "operator_kind", None)
+            if operator_kind is not None:
+                body["operator_step"] = {
+                    "kind": operator_kind,
+                    "command": getattr(args, "operator_command", None) or "",
+                    "target": getattr(args, "operator_target", None) or "",
+                }
+            if getattr(args, "operator_state", None) is not None:
+                body["state"] = args.operator_state
+            if getattr(args, "note", None) is not None:
+                body["note"] = args.note
         elif action not in {"list", "show"}:
             path += "/" + action
             if action not in {"history", "context", "forgotten"}:
