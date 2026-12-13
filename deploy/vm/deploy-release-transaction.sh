@@ -434,8 +434,9 @@ try:
                     'schema','request_id','target_sha','base_url','label','purpose','prior_output_sha256','phase'})
                 identity = module['request_id'](intent['request_id'])
                 module['source_sha'](intent['target_sha'])
+                allowed_bases = {base, 'http://127.0.0.1:8787', 'http://127.0.0.1:8791', 'http://127.0.0.1:8792'}
                 module['require'](intent['schema']=='hub2-model-policy-service-intent-v1'
-                    and intent['base_url']==base and intent['label']==module['LABEL']
+                    and intent['base_url'] in allowed_bases and intent['label']==module['LABEL']
                     and intent['purpose']=='model-policy' and intent['phase']=='issuance_started'
                     and (intent['prior_output_sha256'] is None or isinstance(intent['prior_output_sha256'],str)
                          and re.fullmatch('[0-9a-f]{64}',intent['prior_output_sha256'])))

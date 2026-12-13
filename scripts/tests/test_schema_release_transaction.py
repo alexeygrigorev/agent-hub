@@ -878,6 +878,29 @@ os.execv(sys.executable,[sys.executable,*args])
             while ready.exists() and not outcome.exists() and time.monotonic() < deadline:
                 time.sleep(.01)
 
+    def test_rollback_allows_prior_completed_service_intent_from_different_hub_slot_port(self):
+        request_id, _, _ = self.bootstrap()
+        self.transaction('apply')
+        self.transaction('rollback')
+        intent_path = self.credential.with_name('model-policy-service-intent.json')
+        for prior_url in ('http://127.0.0.1:8787', 'http://127.0.0.1:8791', 'http://127.0.0.1:8792'):
+            intent = json.loads(intent_path.read_text())
+            intent['base_url'] = prior_url
+            intent_path.write_text(json.dumps(intent))
+            os.chmod(intent_path, 0o600)
+            self.transaction('apply')
+            self.transaction('rollback')
+            self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD'), self.previous)
+            self.assertFalse(self.state.exists())
+        intent = json.loads(intent_path.read_text())
+        intent['base_url'] = 'http://127.0.0.1:9999'
+        intent_path.write_text(json.dumps(intent))
+        os.chmod(intent_path, 0o600)
+        self.transaction('apply')
+        result = self.transaction('rollback', success=False)
+        self.assertIn('service_issuance_unconfirmed', result.stdout + result.stderr)
+        self.assertIn('deployment:' + request_id, result.stdout + result.stderr)
+
     def test_bootstrap_deploy_never_requires_or_applies_canonical_policy(self):
         self.credential.unlink()
         self.transaction('apply', release_mode='bootstrap')
