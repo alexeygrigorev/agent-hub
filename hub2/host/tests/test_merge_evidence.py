@@ -363,9 +363,9 @@ class SupersededRunsTests(unittest.TestCase):
     """Intake bd66a140, the same rule as the zipapp CLI (host/agent_hub_host/hub2_merge_evidence.py):
     GitHub keeps the check run of every workflow run on a commit, so a workflow dispatched
     again on the same head left its older attempt red for good. A workflow check is
-    (producer app id, workflow id, trigger event, head branch, check name). An execution of
-    it is left out only when one from another run began after it completed. Nothing else is
-    ever left out."""
+    (producer app id, workflow id, head branch, check name): the trigger event never
+    identifies it. An execution of it is left out only when one from another run began
+    after it completed and ran the same thing. Nothing else is ever left out."""
 
     def checks(self, runs, *workflow_runs, **kw):
         routes = {f"repos/{REPO}/commits/{HEAD}/check-runs": [{"check_runs": runs}],
@@ -481,20 +481,32 @@ class SupersededRunsTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(state(self.checks(listed, *workflow_runs)), ("failure", 2, 1, 0, 1, 0))
 
-    def test_a_different_trigger_or_branch_is_a_different_workflow_check(self):
+    def test_a_failed_push_is_superseded_by_a_later_green_dispatch(self):
         red, green = check_run(1, "deploy", "failure", suite=11), check_run(2, "deploy", suite=12)
-        cases = {
-            "a failed push next to a green dispatch": workflow_run(102, 12, event="workflow_dispatch"),
+        superseded = ("success", 1, 1, 0, 0, 1)
+        self.assertEqual(state(self.checks([red, green], workflow_run(101, 11),
+                                           workflow_run(102, 12, event="workflow_dispatch"))), superseded)
+        self.assertEqual(state(self.checks([red, green], workflow_run(101, 11),
+                                           workflow_run(102, 12, event=None))), superseded)
+        counted = ("failure", 2, 1, 0, 1, 0)
+        for name, later in {
             "the same commit on another branch": workflow_run(102, 12, branch="release"),
-            "a run without its trigger": workflow_run(102, 12, event=None),
             "a run without its branch": workflow_run(102, 12, branch=[]),
-        }
-        for name, later in cases.items():
+        }.items():
             with self.subTest(name):
-                self.assertEqual(state(self.checks([red, green], workflow_run(101, 11), later)), ("failure", 2, 1, 0, 1, 0))
+                self.assertEqual(state(self.checks([red, green], workflow_run(101, 11), later)), counted)
         # The reported blocker: a content sync dispatched again supersedes the failed dispatches before it.
         dispatches = (workflow_run(101, 11, event="workflow_dispatch"), workflow_run(102, 12, event="workflow_dispatch"))
-        self.assertEqual(state(self.checks([red, green], *dispatches)), ("success", 1, 1, 0, 0, 1))
+        self.assertEqual(state(self.checks([red, green], *dispatches)), superseded)
+
+    def test_push_failure_superseded_by_dispatch_success_despite_run_titles(self):
+        # Regression for ac111817: across events only the job name, runner and
+        # steps are compared.
+        red = check_run(1, "deploy", "failure", suite=11)
+        green = check_run(2, "deploy", suite=12)
+        push = workflow_run(101, 11, event="push", title="fix(deploy): accept prior Hub slot base_url in service_exchange_rollback_safe")
+        dispatch = workflow_run(102, 12, event="workflow_dispatch", title="Hub 2 production")
+        self.assertEqual(state(self.checks([red, green], push, dispatch)), ("success", 1, 1, 0, 0, 1))
 
     def test_distinct_same_name_checks_are_never_superseded(self):
         cases = {
@@ -524,7 +536,6 @@ class SupersededRunsTests(unittest.TestCase):
             "check suite shared by two workflow runs": ([workflow_run(101, 11), workflow_run(102, 11), workflow_run(103, 12)], {}),
             "workflow run without a workflow id": ([{key: value for key, value in workflow_run(run, suite).items() if key != "workflow_id"}
                                                      for run, suite in ((101, 11), (102, 12))], {}),
-            "both workflow runs without a trigger": ([workflow_run(101, 11, event=None), workflow_run(102, 12, event=None)], {}),
             "both workflow runs without a branch": ([workflow_run(101, 11, branch=[]), workflow_run(102, 12, branch=[])], {}),
             "a second run of the red check suite without a readable start": (
                 [workflow_run(999, 11, created=""), workflow_run(101, 11), workflow_run(102, 12)], {}),

@@ -63,6 +63,20 @@ test('a later completed rerun supersedes an older red execution', () => {
   assert.deepEqual([t.checks_total, t.checks_successful, t.checks_failed], [1, 1, 0]);
 });
 
+test('a later workflow_dispatch success supersedes a push failure on the same SHA (ac111817)', () => {
+  const oldRun = run({ id: 1, name: 'deploy', conclusion: 'failure', completed_at: '2026-12-13T00:48:37Z' });
+  const newRun = run({
+    id: 2, name: 'deploy', check_suite: { id: 11 }, conclusion: 'success',
+    started_at: '2026-12-13T01:03:39Z', completed_at: '2026-12-13T01:06:11Z',
+  });
+  const push = wf({ id: 49046574897, check_suite_id: 10, event: 'push', created_at: '2026-12-13T00:36:36Z' });
+  const dispatch = wf({ id: 49048321853, check_suite_id: 11, event: 'workflow_dispatch', created_at: '2026-12-13T00:56:00Z' });
+  const t = tallyChecks(SHA, [oldRun, newRun], [], 'success', [push, dispatch]);
+  assert.equal(t.checks_state, 'success');
+  assert.equal(t.checks_superseded, 1);
+  assert.deepEqual([t.checks_total, t.checks_successful, t.checks_failed], [1, 1, 0]);
+});
+
 test('same-run duplicate check names all count (no silent drop)', () => {
   const dupe = (id: number) => run({ id, name: 'matrix' });
   const t = tallyChecks(SHA, [dupe(1), dupe(2)], [], 'success', [wf()]);

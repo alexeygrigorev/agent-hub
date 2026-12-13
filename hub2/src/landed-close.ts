@@ -14,14 +14,16 @@
  * Checks aggregation mirrors the Hub CLI collector (`_checks` /
  * `_current_runs` in host/agent_hub_host/hub2_merge_evidence.py) with one
  * documented deviation: supersede is decided per (producer app, workflow,
- * trigger event, head branch, check name) by execution order alone, without
- * the jobs-listing "ran the same thing" refinement. A completed execution is
- * left out only when a completed execution of the same check from a different
- * workflow run demonstrably started after it finished; pending executions,
- * same-second or missing timestamps, same-run duplicates, and checks whose
- * suite maps to no Actions run on this SHA always count. Like the CLI, a
- * `skipped`/`neutral` conclusion counts as successful but only a strict
- * `success` (or a successful legacy status) can make the state green.
+ * head branch, check name) by execution order alone, without the jobs-listing
+ * "ran the same thing" refinement. The trigger event never identifies the
+ * check: a later-completed execution on the same head SHA supersedes an older
+ * one whatever event (push, workflow_dispatch, ...) produced either of them. A
+ * completed execution is left out only when a completed execution of the same
+ * check from a different workflow run demonstrably started after it finished;
+ * pending executions, same-second or missing timestamps, same-run duplicates,
+ * and checks whose suite maps to no Actions run on this SHA always count. Like
+ * the CLI, a `skipped`/`neutral` conclusion counts as successful but only a
+ * strict `success` (or a successful legacy status) can make the state green.
  */
 
 const SHA_RE = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/i;
@@ -234,14 +236,16 @@ export function commitMessageForEvidence(message: string): string {
 interface SuiteOwner {
   runId: number;
   workflow: number;
-  event: string;
+  event: unknown;
   branch: string;
   created: number;
 }
 
 /** `check suite id -> owning Actions run`, mirroring the CLI `_suite_owners`:
  * a suite shared by several runs (or a run without identity fields) maps to
- * nothing usable, so its check runs always count. */
+ * nothing usable, so its check runs always count. The trigger event is carried
+ * but never identifies the check: a later green execution on the same head SHA
+ * supersedes an older red one whatever event produced either of them. */
 export function suiteOwners(sha: string, workflowRuns: WorkflowRun[]): Map<number, SuiteOwner | null> {
   const owners = new Map<number, SuiteOwner | null>();
   const seen = new Set<number>();
@@ -251,9 +255,9 @@ export function suiteOwners(sha: string, workflowRuns: WorkflowRun[]): Map<numbe
     if ((asText(run.head_sha)?.toLowerCase() ?? '') !== sha.toLowerCase()) continue;
     seen.add(runId);
     const workflow = asInt(run.workflow_id);
-    const event = asText(run.event), branch = asText(run.head_branch);
+    const event = (run as Record<string, unknown>).event, branch = asText(run.head_branch);
     const created = asText(run.created_at) ? Date.parse(asText(run.created_at) as string) : NaN;
-    const identified = workflow !== undefined && event !== undefined && branch !== undefined && Number.isFinite(created)
+    const identified = workflow !== undefined && branch !== undefined && Number.isFinite(created)
       ? { runId, workflow, event, branch, created } : null;
     owners.set(suite, owners.has(suite) ? null : identified);
   }
@@ -271,7 +275,8 @@ export interface ChecksTally {
 }
 
 /** Aggregate exact-SHA checks the way the CLI collector does (minus its
- * jobs-listing refinement: see the module note). */
+ * jobs-listing refinement: see the module note). A check is (producer app,
+ * workflow, head branch, check name): the trigger event never identifies it. */
 export function tallyChecks(sha: string, runs: CheckRun[], statuses: CommitStatus[],
   combinedState: string | undefined, workflowRuns: WorkflowRun[]): ChecksTally {
   const owners = suiteOwners(sha, workflowRuns);
@@ -283,7 +288,7 @@ export function tallyChecks(sha: string, runs: CheckRun[], statuses: CommitStatu
     const suite = (typeof run.check_suite === 'object' && run.check_suite !== null) ? asInt((run.check_suite as Record<string, unknown>).id) : undefined;
     const owner = app !== undefined && suite !== undefined && name !== undefined ? (owners.get(suite) ?? null) : null;
     if (owner === null || name === undefined) { singletons.push({ owner: null, run }); continue; }
-    const key = `${app}|${owner.workflow}|${owner.event}|${owner.branch}|${name}`;
+    const key = `${app}|${owner.workflow}|${owner.branch}|${name}`;
     const group = groups.get(key);
     if (group) group.push({ owner, run });
     else groups.set(key, [{ owner, run }]);

@@ -304,11 +304,14 @@ def _time(value) -> Optional[datetime]:
 
 
 def _suite_owners(sha: str, workflow_pages) -> dict:
-    """``check suite id -> (workflow run id, (workflow id, event, head branch), created_at, display title)``
+    """``check suite id -> (workflow run id, (workflow id, head branch), created_at, display title, trigger event)``
     of the Actions runs of this exact SHA. A suite shared by several runs maps to
     None: which of them a check run of that suite executed cannot be told. So does
     a run without the identity fields or without a readable ``created_at``: it
-    leaves its suite to no run."""
+    leaves its suite to no run. The trigger event is carried for the same-thing
+    comparison but never identifies the check: a later green execution on the
+    same head SHA supersedes an older red one whatever event (push,
+    workflow_dispatch, ...) produced either of them."""
     owners, seen = {}, set()
     for run in _pages(workflow_pages, 'workflow_runs'):
         run_id, suite = _id(run.get('id')), _id(run.get('check_suite_id'))
@@ -317,8 +320,8 @@ def _suite_owners(sha: str, workflow_pages) -> dict:
         seen.add(run_id)
         workflow, created = _id(run.get('workflow_id')), _time(run.get('created_at'))
         event, branch = run.get('event'), run.get('head_branch')
-        identified = (None if workflow is None or created is None or not isinstance(event, str) or not isinstance(branch, str)
-                      else (run_id, (workflow, event, branch), created, run.get('display_title')))
+        identified = (None if workflow is None or created is None or not isinstance(branch, str)
+                      else (run_id, (workflow, branch), created, run.get('display_title'), event))
         owners[suite] = identified if suite not in owners else None
     return owners
 
@@ -357,32 +360,51 @@ def _definition(owner: tuple, run: dict, records: Optional[dict]) -> Optional[tu
     return title, run['name'], tuple(sorted(labels)), tuple(step['name'] for step in steps)
 
 
+def _same_execution(ran: Optional[tuple], other: Optional[tuple], event: object, other_event: object) -> bool:
+    """Whether two job definitions show the same execution. The run title names
+    the trigger (a push shows the commit message, a dispatch shows the workflow
+    name), so across different trigger events only the job name, runner labels
+    and step names are compared; within one event the title must match too, so
+    a ``run-name`` that shows dispatch inputs keeps those dispatches apart."""
+    if ran is None or other is None:
+        return False
+    if event != other_event:
+        return ran[1:] == other[1:]
+    return ran == other
+
+
 def _current_runs(sha: str, pages: list, workflow_pages, read_jobs: Optional[Callable] = None) -> tuple:
     """``(current check runs, number superseded)``: the executions that still count.
 
     GitHub keeps every check run of every workflow run on a commit, so a workflow
     dispatched again on the same head (a retried content sync, say) leaves the older
     attempt red next to the newer success. A workflow check is identified by
-    (producer app id, workflow id, trigger event, head branch, check name): the
-    workflow, event and branch are those of the Actions run that owns the check
-    run's check suite, never a guess from the check name or URL.
+    (producer app id, workflow id, head branch, check name): the workflow and
+    branch are those of the Actions run that owns the check run's check suite,
+    never a guess from the check name or URL. The trigger event never identifies
+    the check: a later-completed execution on the same head SHA supersedes an
+    older one whatever event (push, workflow_dispatch, ...) produced either of
+    them.
 
     An execution is left out only when another one demonstrably replaces it: it
     has completed, and a completed execution of the same check from a different
     workflow run began strictly after that (its ``started_at``, or the start of its
     run when it has none) and ran the same thing. The same thing is what GitHub
-    recorded for both: the run's title, the job name, the runner labels and the
-    step names of each job record (``read_jobs(run id)`` returns a run's jobs
-    listing). The inputs of a ``workflow_dispatch`` are not recorded, so a dispatch
-    that picks another runner or steps is another check, and an unreadable or
-    incomplete job record supersedes nothing. Run ids are no execution order: a run
-    re-run after a newer run is the latest execution whatever its state, so it
-    counts and supersedes. Nothing else is left out: a pending execution, one
-    replaced only by a pending execution, executions that overlap each other,
-    same-second or missing timestamps, other producers, a check suite with no
-    matching Actions run on this exact SHA, and a check name that occurs more than
-    once in one workflow run (distinct jobs of it: which a later run re-executed
-    is not tellable, so the whole group counts).
+    recorded for both: the job name, the runner labels and the step names of each
+    job record (``read_jobs(run id)`` returns a run's jobs listing), plus the
+    run's title within one trigger event (a ``run-name`` showing dispatch inputs
+    keeps those dispatches apart; across events the title names the trigger
+    itself, so it is not compared). The inputs of a ``workflow_dispatch`` are not
+    recorded, so a dispatch that picks another runner or steps is another check,
+    and an unreadable or incomplete job record supersedes nothing. Run ids are no
+    execution order: a run re-run after a newer run is the latest execution
+    whatever its state, so it counts and supersedes. Nothing else is left out: a
+    pending execution, one replaced only by a pending execution, executions that
+    overlap each other, same-second or missing timestamps, other producers,
+    other branches and workflows, a check suite with no matching Actions run on
+    this exact SHA, and a check name that occurs more than once in one workflow
+    run (distinct jobs of it: which a later run re-executed is not tellable, so
+    the whole group counts).
     """
     owners = _suite_owners(sha, workflow_pages)
     groups: dict = {}
@@ -413,7 +435,8 @@ def _current_runs(sha: str, pages: list, workflow_pages, read_jobs: Optional[Cal
                 and (_time(other.get('started_at')) or other_owner[2]) is not None
                 and (_time(other.get('started_at')) or other_owner[2]) > finished]
             ran = definition(owner, run) if later else None
-            if ran is not None and any(definition(other_owner, other) == ran for other_owner, other in later):
+            if ran is not None and any(_same_execution(ran, definition(other_owner, other), owner[4], other_owner[4])
+                                       for other_owner, other in later):
                 superseded += 1
             else:
                 current.append(run)

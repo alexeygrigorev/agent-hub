@@ -612,9 +612,11 @@ class CrossRepoOverrideTests(unittest.TestCase):
 class SupersededRunsTests(unittest.TestCase):
     """Intake bd66a140: GitHub keeps the check run of every workflow run on a commit, so
     a workflow dispatched again on the same head left its older attempt red for good.
-    A workflow check is (producer app id, workflow id, trigger event, head branch, check
-    name). An execution of it is left out only when one from another run began after it
-    completed. Nothing else is ever left out."""
+    A workflow check is (producer app id, workflow id, head branch, check
+    name): the trigger event never identifies it. An execution of it is left out
+    only when one from another run began after it completed and ran the same
+    thing (across events the run title is not compared). Nothing else is ever
+    left out."""
 
     def checks(self, runs, *workflow_runs, **kw):
         kw.setdefault('workflow_runs', workflow_pages(*workflow_runs) if workflow_runs else None)
@@ -696,20 +698,44 @@ class SupersededRunsTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self.state(self.checks(listed, *workflow_runs)), ('failure', 2, 1, 0, 1, 0))
 
-    def test_a_different_trigger_or_branch_is_a_different_workflow_check(self):
+    def test_a_failed_push_is_superseded_by_a_later_green_dispatch(self):
+        # Intake 9a03d59a (ac111817): the Hub 2 production deploy failed in the
+        # push run and passed in a later workflow_dispatch run on the same head
+        # SHA. The trigger event never identifies the check, so the green
+        # dispatch supersedes the red push. Only a different branch (or an
+        # unverifiable owner) keeps the executions apart.
         red, green = check_run(1, 'deploy', 'failure', suite=11), check_run(2, 'deploy', suite=12)
-        cases = {
-            'a failed push next to a green dispatch': workflow_run(102, 12, event='workflow_dispatch'),
+        superseded = ('success', 1, 1, 0, 0, 1)
+        self.assertEqual(self.state(self.checks([red, green], workflow_run(101, 11),
+                                                workflow_run(102, 12, event='workflow_dispatch'))), superseded)
+        self.assertEqual(self.state(self.checks([red, green], workflow_run(101, 11),
+                                                workflow_run(102, 12, event=None))), superseded)
+        counted = ('failure', 2, 1, 0, 1, 0)
+        for name, later in {
             'the same commit on another branch': workflow_run(102, 12, branch='release'),
-            'a run without its trigger': workflow_run(102, 12, event=None),
             'a run without its branch': workflow_run(102, 12, branch=[]),
-        }
-        for name, later in cases.items():
+        }.items():
             with self.subTest(name):
-                self.assertEqual(self.state(self.checks([red, green], workflow_run(101, 11), later)), ('failure', 2, 1, 0, 1, 0))
+                self.assertEqual(self.state(self.checks([red, green], workflow_run(101, 11), later)), counted)
         # The reported blocker: a content sync dispatched again supersedes the failed dispatches before it.
         dispatches = (workflow_run(101, 11, event='workflow_dispatch'), workflow_run(102, 12, event='workflow_dispatch'))
-        self.assertEqual(self.state(self.checks([red, green], *dispatches)), ('success', 1, 1, 0, 0, 1))
+        self.assertEqual(self.state(self.checks([red, green], *dispatches)), superseded)
+
+    def test_push_failure_superseded_by_dispatch_success_despite_run_titles(self):
+        # Regression for ac111817: a push names its run with the commit message
+        # while a dispatch names it with the workflow name, so the recorded
+        # titles can never match. Across events only the job name, runner and
+        # steps are compared, and the identical deploy job supersedes.
+        red = check_run(1, 'deploy', 'failure', suite=11)
+        green = check_run(2, 'deploy', suite=12)
+        push = workflow_run(101, 11, event='push', title='fix(deploy): accept prior Hub slot base_url in service_exchange_rollback_safe')
+        dispatch = workflow_run(102, 12, event='workflow_dispatch', title='Hub 2 production')
+        self.assertEqual(self.state(self.checks([red, green], push, dispatch)), ('success', 1, 1, 0, 0, 1))
+        # Within one event the title still keeps differently-named runs apart.
+        titled = (workflow_run(101, 11, event='workflow_dispatch', title='Verify linux'),
+                  workflow_run(102, 12, event='workflow_dispatch', title='Verify windows'))
+        linux, windows = check_run(1, 'Verify', 'failure', suite=11), check_run(2, 'Verify', suite=12)
+        self.assertEqual(self.state(self.checks([linux, windows], *titled)), ('failure', 2, 1, 0, 1, 0))
 
     def test_distinct_same_name_checks_are_never_superseded(self):
         cases = {
@@ -738,7 +764,6 @@ class SupersededRunsTests(unittest.TestCase):
             'check suite shared by two workflow runs': dict(workflow_runs=workflow_pages(workflow_run(101, 11), workflow_run(102, 11), workflow_run(103, 12))),
             'workflow run without a workflow id': dict(workflow_runs=workflow_pages(
                 *[{key: value for key, value in workflow_run(run, suite).items() if key != 'workflow_id'} for run, suite in ((101, 11), (102, 12))])),
-            'both workflow runs without a trigger': dict(workflow_runs=workflow_pages(workflow_run(101, 11, event=None), workflow_run(102, 12, event=None))),
             'both workflow runs without a branch': dict(workflow_runs=workflow_pages(workflow_run(101, 11, branch=[]), workflow_run(102, 12, branch=[]))),
             'a second run of the red check suite without a readable start': dict(
                 workflow_runs=workflow_pages(workflow_run(999, 11, created=''), workflow_run(101, 11), workflow_run(102, 12))),

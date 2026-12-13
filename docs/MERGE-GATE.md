@@ -129,19 +129,24 @@ dispatched again on the same head (the retried Website Content Sync) left its
 older attempt red for good. Both Hub2 collectors (`hub intake merge-check` in
 the CLI zipapp and the host wheel's `intake merge-check`) read the Actions runs
 of the exact SHA and leave out the executions that a later one demonstrably
-replaces. A workflow check is (producer app id, workflow id, trigger event,
-head branch, check name): the workflow, event and branch are those of the run
+replaces. A workflow check is (producer app id, workflow id,
+head branch, check name): the workflow and branch are those of the run
 that owns the check run's check suite, never a guess from the check name or
-URL. An execution is left out only when it has completed and a completed
-execution of the same check from another run began strictly after that and ran
-the same thing: GitHub's job records of both (the run's jobs listing, every
-attempt) show the same run title, job name, runner labels and step names. Run
+URL. The trigger event never identifies the check: a later-completed execution
+on the same head SHA supersedes an older one whatever event (push,
+workflow_dispatch, ...) produced either of them. An execution is left out only
+when it has completed and a completed execution of the same check from another
+run began strictly after that and ran the same thing: GitHub's job records of
+both (the run's jobs listing, every attempt) show the same job name, runner
+labels and step names, plus the same run title within one trigger event (a
+`run-name` showing dispatch inputs keeps those dispatches apart; across events
+the title names the trigger itself, so it is not compared). Run
 ids are no execution order: a run re-run after a newer run is the latest
 execution and counts, whatever its state, and so does a newer failed or
 cancelled one; a newer pending one blocks next to the older result until it
 completes. Everything GitHub does not demonstrate that exactly is still counted
 in full: a pending execution, executions that overlap each other or have no
-usable timestamps, other triggers and branches, other producers, a check suite
+usable timestamps, other branches and workflows, other producers, a check suite
 with no matching run on that SHA, an unreadable run listing, an unreadable,
 missing or incomplete job record or one without any step (a job that failed
 before its first step, or one skipped by its `if:`), and a check name that occurs more than once in
