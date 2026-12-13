@@ -72,7 +72,7 @@ class BudgetTests(unittest.TestCase):
         bridge.reconcile.assert_called_once();bridge.client.socket.assert_not_called()
         bridge.journal.flush.assert_not_called();bridge.heartbeat.assert_not_called()
 
-    def test_real_websocket_handshake_reports_release_only_on_normal_socket(self):
+    def test_real_websocket_handshake_reports_release_and_timeout_on_normal_socket(self):
         deadline=int(time.time()*1000)+60000;seen=[]
         class Handler(BaseHTTPRequestHandler):
             protocol_version='HTTP/1.1'
@@ -88,12 +88,13 @@ class BudgetTests(unittest.TestCase):
             client=Client(f'http://127.0.0.1:{server.server_port}','private-bearer')
             sha='a'*40
             release=SimpleNamespace(HOST_VERSION=sha,PROTOCOL_VERSION=2)
+            normal='/api/connect?max_task_timeout_seconds=10800'
             cases=[
-                (release,False,f'/api/connect?host_version={sha}&protocol_version=2'),
+                (release,False,f'/api/connect?host_version={sha}&protocol_version=2&max_task_timeout_seconds=10800'),
                 (release,True,'/api/connect?safety=operator_stop'),
-                (None,False,'/api/connect'),
-                (SimpleNamespace(HOST_VERSION=sha,PROTOCOL_VERSION=True),False,'/api/connect'),
-                (SimpleNamespace(HOST_VERSION='bad',PROTOCOL_VERSION=1),False,'/api/connect'),
+                (None,False,normal),
+                (SimpleNamespace(HOST_VERSION=sha,PROTOCOL_VERSION=True),False,normal),
+                (SimpleNamespace(HOST_VERSION='bad',PROTOCOL_VERSION=1),False,normal),
             ]
             for module,safety,path in cases:
                 with self.subTest(path=path,module=module), patch.dict(sys.modules,{'agent_hub_host._release':module}):
