@@ -43,6 +43,9 @@ import {inheritedModelConstraints,normalizeModelConstraint,remoteAncestors,type 
 import { codeTask, commitCitesIntake, directMainAllowed, mergeEvidenceShapeError, mergeGateAll, mergeGaps, prOnlyOrdered, readOnlyBrief } from './merge-gate';
 import { githubClient, hubGitHubToken, observeLandedCommit, readSweepMarker, sweepDue,
   LANDED_SWEEP_MAX_INTAKES_PER_ALARM, LANDED_SWEEP_MIN_INTERVAL_MS, type FetchImpl, type LandedSweepMarker } from './landed-close';
+import { completionGitReference, exitGitStateShapeError, prResolutionShapeError, readUnmergedSweepMarker,
+  unmergedProblems, unmergedSweepDue, UNMERGED_SWEEP_INTERVAL_MS, UNMERGED_SWEEP_MAX_FINDINGS_PER_INTAKE,
+  STALE_PR_AGE_MS, type ExitGitState, type UnmergedSweepMarker } from './unmerged-sweep';
 import { designReviewEvidenceShapeError, detectUiTask, ensureDesignAc, evaluateDesignGate, extractChangedFilesFromEvents, normalizePathList, type DesignGateEvent } from './design-gate';
 import { nativeReturncode } from './native-exit';
 import { HOST_INVENTORY_LOST_MS } from './session-liveness';
@@ -292,6 +295,7 @@ if (url.pathname === '/api/intakes/funnel') {
       await this.autoArchiveCanaryStarts(now);
       await this.runFailedIntakeRetries(now);
       await this.runLandedCommitSweep(now);
+      await this.runUnmergedWorkSweep(now);
       await this.runProgressWatchdog(now);
     } catch (caught) {
       console.error('[hub2] project alarm failed:', caught);
@@ -794,7 +798,7 @@ if (url.pathname === '/api/intakes/funnel') {
       const claimKind=(body.evidence as JsonRecord|undefined)?.kind;
       // A child's session reports progress to its parent; it never writes records the parent's gates read.
       if(!hasScope(actor,'operator:admin')&&actor.resource_id!==intake.id&&claimKind!==undefined
-        &&['merge_gate','task_complete','session_finished','task_blocked','acceptance_verification'].includes(String(claimKind)))
+        &&['merge_gate','exit_git_state','pr_resolution','task_complete','session_finished','task_blocked','acceptance_verification'].includes(String(claimKind)))
         return forbiddenScope('operator:admin',`a child-intake worker session may append notes and evidence to parent ${intake.id}, not ${String(claimKind)} records`);
       const claimed=['task_complete','session_finished'].includes(String(claimKind))?(body.evidence as JsonRecord).session_id:undefined;
       if(claimed!==undefined&&!hasScope(actor,'operator:admin')&&actor.id!=='session:'+String(claimed))return error('completion_claim_forbidden',403);
@@ -815,6 +819,14 @@ if (url.pathname === '/api/intakes/funnel') {
       if(claimKind==='merge_gate'){
         const problem=mergeEvidenceShapeError(body.evidence);
         if(problem)return error('invalid_merge_evidence',400,problem);
+      }
+      if(claimKind==='exit_git_state'){
+        const problem=exitGitStateShapeError(body.evidence);
+        if(problem)return error('invalid_exit_git_state',400,problem);
+      }
+      if(claimKind==='pr_resolution'){
+        const problem=prResolutionShapeError(body.evidence);
+        if(problem)return error('invalid_pr_resolution',400,problem);
       }
       if(claimKind==='design_review'){
         const problem=designReviewEvidenceShapeError(body.evidence);
@@ -944,6 +956,19 @@ if (url.pathname === '/api/intakes/funnel') {
     }
     if(body.kind!=='session_finished'||typeof body.session_id!=='string'
       ||!completionClaim(body,body.session_id,criteria.length))return error('invalid_session_finished',400);
+    // Unmerged-work gate (AC1, intake d1f280b9): a worker that reports local
+    // commits on no remote ref, or an open/red/conflicting PR, cannot finish.
+    // Push first and re-record the state, or record a pr_resolution naming the
+    // superseding work. Intakes with no recorded state stay fail-open for old
+    // workers; the merge gate still decides acceptance.
+    if(codeTask(source)){
+      const gitState=this.latestExitGitState(intake.id);
+      if(gitState){
+        const problems=unmergedProblems(gitState);
+        if(problems.length)return error('unmerged_work_pending',409,JSON.stringify({problems,
+          next_step:'Push local commits and merge the PR (or record a pr_resolution with the superseding commit), then re-record exit_git_state with hub intake append and finish again.'}));
+      }
+    }
     if(uiCheck.ui){
       const gate=evaluateDesignGate({
         ui:true,
@@ -1021,10 +1046,21 @@ if (url.pathname === '/api/intakes/funnel') {
     if(!this.canReadIntake(actor,intake)&&!(this.isWorkerParent(actor,intake)&&hasScope(actor,'intake:read')))return this.intakeReadDenied(intake);
     const gate=this.intakeMergeGate(intake);
     const completion=(this.parse(intake.final_evidence_json??'{}') as JsonRecord|null)?.completion as CompletionRecord|undefined;
-    const landedSweep=readSweepMarker(intake.final_evidence_json)??null;
+    const landedCloseSweep=readSweepMarker(intake.final_evidence_json)??null;
+    const unmergedSweep=readUnmergedSweepMarker(intake.final_evidence_json)??null;
+    const gitState=this.latestExitGitState(intake.id);
+    const unmergedProblemsFound=gitState?unmergedProblems(gitState):[];
+    const resolutions=this.prResolutionRecords(intake.id);
+    const lastClaim=this.latestCompletionClaim(intake.id);
+    const gitReference=lastClaim?completionGitReference(lastClaim.summary,lastClaim.acceptance):{ok:false};
     return json({intake_id:intake.id,project:intake.project,status:intake.status,code_task:gate.required,
       merge_gate:{required:gate.required,ok:gate.ok,problems:gate.problems,evidence:gate.evidence??null},
-      ...(landedSweep?{landed_sweep:landedSweep}:{}),
+      ...(landedCloseSweep?{landed_sweep:landedCloseSweep}:{}),
+      ...(unmergedSweep?{unmerged_sweep:unmergedSweep}:{}),
+      unmerged:{exit_git_state_recorded:!!gitState,problems:unmergedProblemsFound,
+        ...(gitState?{state:gitState}:{}),
+        resolutions:resolutions.map(r=>({pr_url:r.pr_url,resolution:r.resolution,reason:r.reason}))},
+      git_reference:gitReference,
       verification:completion?.verification?{state:completion.verification.state,attempts:completion.verification.attempts,
         ...(completion.verification.gaps?{gaps:completion.verification.gaps}:{}),...(completion.verification.last_reason?{last_reason:completion.verification.last_reason}:{})}:null,
       next_step:!gate.required?'Not a code intake: no merge evidence is required.'
@@ -1244,6 +1280,49 @@ if (url.pathname === '/api/intakes/funnel') {
     return found;
   }
 
+  /** Latest worker-reported end-of-work git/PR state, if the worker recorded one. */
+  private latestExitGitState(intakeId:string):ExitGitState|undefined{
+    for(const row of this.db.all<{body_json:string}>("SELECT body_json FROM intake_events WHERE task_id=? AND kind='worker_append' ORDER BY seq DESC LIMIT 200",intakeId)){
+      const append=this.parse(row.body_json) as JsonRecord|null,evidence=append?.evidence as JsonRecord|undefined;
+      if(evidence?.kind==='exit_git_state'&&!exitGitStateShapeError(evidence))return evidence as unknown as ExitGitState;
+    }
+    return undefined;
+  }
+
+  /** Explicit PR close/supersede records, newest first. */
+  private prResolutionRecords(intakeId:string):JsonRecord[]{
+    const found:JsonRecord[]=[];
+    for(const row of this.db.all<{body_json:string}>("SELECT body_json FROM intake_events WHERE task_id=? AND kind='worker_append' ORDER BY seq DESC LIMIT 200",intakeId)){
+      const append=this.parse(row.body_json) as JsonRecord|null,evidence=append?.evidence as JsonRecord|undefined;
+      if(evidence?.kind==='pr_resolution'&&!prResolutionShapeError(evidence))found.push(evidence);
+    }
+    return found;
+  }
+
+  /** Latest worker completion claim (session_finished/task_complete), for the
+   * git-reference flag on merge-state: the record must name its merge. */
+  private latestCompletionClaim(intakeId:string):{summary?:string;acceptance?:unknown}|undefined{
+    for(const row of this.db.all<{body_json:string}>("SELECT body_json FROM intake_events WHERE task_id=? AND kind='worker_append' ORDER BY seq DESC LIMIT 200",intakeId)){
+      const append=this.parse(row.body_json) as JsonRecord|null,evidence=append?.evidence as JsonRecord|undefined;
+      if(evidence&&(evidence.kind==='session_finished'||evidence.kind==='task_complete'))
+        return {summary:typeof evidence.summary==='string'?evidence.summary:undefined,acceptance:evidence.acceptance};
+    }
+    return undefined;
+  }
+
+  /** An explicit close/supersede with a real reason satisfies the merge gate
+   * at acceptance: the verifier already passed every criterion, and the
+   * resolution names why no merge was needed (superseding commit/PR or why
+   * the work became obsolete). A bare "closed" without a reason never counts. */
+  private prResolutionSatisfies(intakeId:string):JsonRecord|undefined{
+    for(const rec of this.prResolutionRecords(intakeId)){
+      if((rec.resolution==='closed_superseded'||rec.resolution==='closed_obsolete')
+        &&typeof rec.reason==='string'&&rec.reason.trim().length>=10)return rec;
+      if(rec.resolution==='merged')return rec;
+    }
+    return undefined;
+  }
+
   private intakeMergeGate(intake:IntakeRow){
     const required=codeTask(this.parse(intake.source_json));
     if(!required)return mergeGateAll(false,[]);
@@ -1289,7 +1368,16 @@ if (url.pathname === '/api/intakes/funnel') {
     // Direct-to-main is the default: allowed unless the intake explicitly
     // requests a PR. An explicit direct-push order always wins.
     const directAllowed=directMainAllowed(intake.title,intake.text,criteria)||!prOnlyOrdered(intake.title,intake.text,criteria);
-    return mergeGateAll(true,records,intake.project,cited,directAllowed);
+    const gate=mergeGateAll(true,records,intake.project,cited,directAllowed);
+    // Explicit close/supersede (intake d1f280b9 AC1): the verifier already
+    // passed every criterion in the merge_gate_only lane; a recorded reason
+    // naming the superseding work (or why it became obsolete) stands in for
+    // the merge. Without it the gate stays fail-closed.
+    if(!gate.ok){
+      const resolution=this.prResolutionSatisfies(intake.id);
+      if(resolution)return {required:true,ok:true,evidence:gate.evidence,problems:[] as string[]};
+    }
+    return gate;
   }
 
   /** A close-only edit from the intake's own worker session (G-403): only a
@@ -3666,6 +3754,79 @@ if (url.pathname === '/api/intakes/funnel') {
       JSON.stringify({ ...marker, at: now }), now, intakeId);
   }
 
+  /** Daily unmerged-work sweep (intake d1f280b9 AC2): open agent work older
+   * than 24 h with no running owner session that is still unpushed, red,
+   * conflicting or otherwise merge-blocked gets flagged on its owning
+   * intake. A failed intake with fresh findings moves to needs_attention so
+   * it resurfaces instead of rotting; the flag event uses its own journal
+   * kind so Hub's own quoted PR URLs never count as worker citations in the
+   * merge gate. Throttled to once per day per intake. */
+  private async runUnmergedWorkSweep(now: number): Promise<void> {
+    const rows = this.db.all<IntakeRow>(`SELECT * FROM intakes WHERE status IN ('open','failed') ORDER BY updated_at DESC LIMIT 100`);
+    let swept = 0;
+    for (const row of rows) {
+      if (swept >= UNMERGED_SWEEP_MAX_FINDINGS_PER_INTAKE) break;
+      if (!codeTask(this.parse(row.source_json))) continue;
+      // A live dispatch owns the intake: only idle intakes are stale leftovers.
+      if (!this.intakeIdle(row.id)) continue;
+      if (!unmergedSweepDue(readUnmergedSweepMarker(row.final_evidence_json), now)) continue;
+      const findings: string[] = [];
+      const gitState = this.latestExitGitState(row.id);
+      if (gitState) {
+        for (const problem of unmergedProblems(gitState)) {
+          if (findings.length < UNMERGED_SWEEP_MAX_FINDINGS_PER_INTAKE) findings.push(problem);
+        }
+      }
+      const gate = this.intakeMergeGate(row);
+      if (gate.required && !gate.ok && !this.prResolutionSatisfies(row.id)) {
+        const newest = this.mergeEvidenceRecords(row.id)[0] as Record<string, unknown> | undefined;
+        const checkedAt = typeof newest?.checked_at === 'string' ? Date.parse(newest.checked_at) : NaN;
+        const stale = Number.isFinite(checkedAt) && now - checkedAt >= STALE_PR_AGE_MS;
+        if (stale && findings.length < UNMERGED_SWEEP_MAX_FINDINGS_PER_INTAKE)
+          findings.push(`merge evidence older than 24h still failing: ${gate.problems[0] ?? 'unknown'}`.slice(0, 300));
+      }
+      const at = Math.max(now, row.updated_at + 1);
+      if (!findings.length) {
+        this.transaction(() => {
+          this.writeUnmergedSweepMarker(row.id, { result: 'clean' }, at);
+        });
+        continue;
+      }
+      swept++;
+      this.transaction(() => {
+        this.appendEvent(row.id, `unmerged-sweep:${row.id}:${at}`, COMPLETION_ACTOR, 'unmerged_sweep_flag',
+          { findings: findings.slice(0, UNMERGED_SWEEP_MAX_FINDINGS_PER_INTAKE) }, at);
+        if (row.status === 'failed')
+          this.db.run("UPDATE intakes SET status='needs_attention',updated_at=? WHERE id=? AND status='failed'", at, row.id);
+        this.writeUnmergedSweepMarker(row.id, { result: 'flagged', findings: findings.length }, at);
+        if (row.status === 'failed')
+          this.appendEvent(row.id, `unmerged-sweep-reopen:${row.id}:${at}`, COMPLETION_ACTOR, 'intake_updated',
+            { status: 'needs_attention', note: 'Hub unmerged-work sweep: stale open/red/conflicting or unpushed work with no running owner; see the latest unmerged_sweep_flag event.' }, at);
+      });
+    }
+  }
+
+  private writeUnmergedSweepMarker(intakeId: string, marker: Omit<UnmergedSweepMarker, 'at'>, now: number): void {
+    this.db.run(`UPDATE intakes SET final_evidence_json=json_set(COALESCE(final_evidence_json,'{}'),'$.unmerged_sweep',json(?)),updated_at=? WHERE id=?`,
+      JSON.stringify({ ...marker, at: now }), now, intakeId);
+  }
+
+  /** Next due unmerged-work sweep over idle code intakes whose throttle expired. */
+  private unmergedSweepNextDeadline(): number | undefined {
+    const now = Date.now();
+    let due: number | undefined;
+    const rows = this.db.all<IntakeRow>(`SELECT * FROM intakes WHERE status IN ('open','failed') ORDER BY updated_at DESC LIMIT 100`);
+    for (const row of rows) {
+      if (!codeTask(this.parse(row.source_json))) continue;
+      if (!this.intakeIdle(row.id)) continue;
+      const marker = readUnmergedSweepMarker(row.final_evidence_json);
+      const next = !marker ? now : marker.at + UNMERGED_SWEEP_INTERVAL_MS;
+      if (next <= now) return now;
+      due = due === undefined ? next : Math.min(due, next);
+    }
+    return due;
+  }
+
   /** Next due sweep over merge-gate-blocked intakes whose throttle expired
    * (or that were never swept). Keeps the alarm firing while such intakes
    * exist, so the commit-landing trigger needs no CLI and no operator. */
@@ -3896,6 +4057,7 @@ if (url.pathname === '/api/intakes/funnel') {
       this.completionNextDeadline(),
       this.failedRetryNextDeadline(),
       this.landedSweepNextDeadline(),
+      this.unmergedSweepNextDeadline(),
       this.watchdogNextDeadline(),
       this.operatorStepNextDeadline(),
     ].filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value));
