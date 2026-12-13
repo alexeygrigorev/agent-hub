@@ -109,6 +109,8 @@ if args[:2]==['sessions','start']:
 if args[:2]==['sessions','show']:
  if os.environ.get('FAKE_SHOW_FAIL')=='1':sys.exit(124)
  s=load();case=os.environ.get('FAKE_FOREIGN','')
+ if os.environ.get('FAKE_FIRST_SHOW_CLAIMED')=='1' and not (root/'claimed').exists():
+  (root/'claimed').touch();s.update(state='claimed',native_id=None)
  if (root/'dispatch.json').exists() and args[2]!=s['id']:
   code=os.environ.get('FAKE_404_CODE','route_not_found')
   print(f'Session HTTP request failed with status 404 ({code})',file=sys.stderr);sys.exit(1)
@@ -133,6 +135,9 @@ if args[:2]==['sessions','send']:
  body=sys.stdin.read();key=option('--key');effects=root/'effects.json';v=json.loads(effects.read_text()) if effects.exists() else {};v.setdefault(key,body);effects.write_text(json.dumps(v))
  if '--wait' not in args:print(json.dumps({'command_id':'queued-command'}));sys.exit(0)
  if os.environ.get('FAKE_SEND_FAIL')=='1':sys.exit(124)
+ ack_latency=os.environ.get('FAKE_ACK_LATENCY')
+ if ack_latency and float(option('--timeout'))<float(ack_latency):
+  print('Command wait timed out; re-check status with the same key, do not blind-retry',file=sys.stderr);sys.exit(1)
  if os.environ.get('FAKE_ACK')=='hub2':print(json.dumps({'command_wait':{'state':'acked','ack':{'delivery':'native_acknowledged'}}}));sys.exit(0)
  if os.environ.get('FAKE_ACK')=='held':print(json.dumps({'command_wait':{'state':'acked','ack':{'delivery':'composer_held'}}}));sys.exit(0)
  print(json.dumps({'command_wait':{'state':'acked','ack':{'outcome':'delivered'}}}));sys.exit(0)
@@ -236,6 +241,25 @@ class ManagedOps(unittest.TestCase):
  def test_watchdog_resumes_original_brief_after_binding_loss_without_new_start(self):
   self.ctl(success=False,extra={'FAKE_SHOW_FAIL':'1'});self.assertFalse(self.record()['brief_sent'])
   self.ctl('check');self.assertEqual(self.count('start'),1);self.assertEqual(self.count('send'),1);self.assertTrue(self.record()['brief_sent'])
+ def test_oncall_kickoff_waits_for_a_slow_native_ack(self):
+  self.ctl(success=False,extra={'FAKE_SHOW_FAIL':'1'})
+  self.ctl('reconcile-only')
+  row=self.record();self.assertFalse(row['brief_sent'])
+  (self.state()/'restart_failures').write_text('1\n')
+  out=self.ctl('check',extra={'FAKE_ACK_LATENCY':'42','FAKE_ACK':'hub2'})
+  self.assertIn('OK session=',out)
+  self.assertEqual((self.state()/'restart_failures').read_text(),'0\n')
+  self.assertFalse(any((self.home/'tmp/agent-reports/oncall/inbox').glob('watchdog-*.md')))
+  confirmed=self.record();self.assertTrue(confirmed['brief_sent']);self.assertEqual(confirmed['id'],row['id'])
+  self.assertEqual(self.count('start'),1);self.assertEqual(self.count('stop'),0)
+  send=next(a for a in self.calls() if a[:2]==['sessions','send'])
+  self.assertEqual(self.opt(send,'--key'),row['key']+'-brief')
+  self.assert_no_native_mutations()
+ def test_oncall_start_waits_for_claimed_hub_session(self):
+  self.ctl(extra={'FAKE_FIRST_SHOW_CLAIMED':'1'})
+  self.assertTrue(self.record()['brief_sent'])
+  self.assertEqual(self.count('start'),1);self.assertEqual(self.count('send'),1)
+  self.assert_no_native_mutations()
  def missing_start_with_live_dispatch(self):
   self.ctl(success=False,extra={'FAKE_START_REJECT':'1'})
   old=self.record()

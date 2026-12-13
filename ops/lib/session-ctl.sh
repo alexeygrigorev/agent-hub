@@ -802,6 +802,7 @@ role,state,requested,intake,name,action,*arguments=sys.argv[1:]
 root=pathlib.Path(state)/'managed'; current=root/'current.json'; project='alexeygrigorev/agent-hub'
 deadline=time.monotonic()+({'stop':60,'queue-send':7}.get(action,150))
 REBOUND_INBOX_GRACE=600
+PENDING_START_STATES=('queued','offered','claimed','starting')
 class Unknown(Exception):pass
 class SessionMissing(Unknown):pass
 class StopRefused(Unknown):
@@ -945,7 +946,13 @@ def read_body():
     require(body);bytes(body).decode('utf8');return bytes(body)
 def brief(r):
     f=root/(r['key']+'.brief');private(f);raw=f.read_bytes();require(len(raw)<=16384 and hashlib.sha256(raw).hexdigest()==r['brief_sha256']);return raw
-def deliver(r,body,key,wait=True):
+def deliver_brief(r):
+    # The host can wait for an interactive turn to settle, submit the prompt,
+    # and verify it cleared the composer. That took 42s in an oncall recovery.
+    deliver(r,brief(r),r['key']+'-brief',ack_timeout=90 if role=='oncall' else 30)
+    r['brief_sent']=True
+    save(r)
+def deliver(r,body,key,wait=True,*,ack_timeout=30):
     s=view(r);require(s.get('state')=='running' and managed_target(r).get('binding') is not None)
     require(type(key) is str and re.fullmatch(r'[A-Za-z0-9_.:-]{1,120}',key))
     # Body is private stdin, not a command argument or a log field.
@@ -955,15 +962,15 @@ def deliver(r,body,key,wait=True):
         require(type(receipt.get('command_id')) is str and receipt['command_id'])
         return
     remaining=deadline-time.monotonic();require(remaining>0)
-    result=call_with_body([*argv,'--wait','--timeout',str(min(30,remaining))],body)
+    result=call_with_body([*argv,'--wait','--timeout',str(min(ack_timeout,remaining))],body,timeout=ack_timeout+5)
     receipt=result.get('command_wait') or {}
     # Hub2 acks a delivered prompt as {'delivery':'native_acknowledged'} (host wake_send);
     # the older {'outcome':'delivered'} shape stays accepted. Same rule as hub2/public/index.html.
     ack=receipt.get('ack') or {};require(receipt.get('state')=='acked' and type(ack) is dict and (ack.get('outcome')=='delivered' or ack.get('delivery')=='native_acknowledged'))
     view(r)
-def call_with_body(argv,body):
+def call_with_body(argv,body,*,timeout=35):
     remaining=deadline-time.monotonic();require(remaining>0)
-    try:p=subprocess.run(['hub',*argv],input=body,capture_output=True,timeout=min(35,remaining))
+    try:p=subprocess.run(['hub',*argv],input=body,capture_output=True,timeout=min(timeout,remaining))
     except (OSError,subprocess.TimeoutExpired):raise Unknown() from None
     require(p.returncode==0 and len(p.stdout)<=65536)
     result=json.loads(p.stdout);require(type(result) is dict);return result
@@ -1012,10 +1019,10 @@ try:
         while True:
             s=view(r,allow_rebind=True)
             if s.get('state')=='running':break
-            require(s.get('state') in ('queued','offered','starting') and deadline-time.monotonic()>1)
+            require(s.get('state') in PENDING_START_STATES and deadline-time.monotonic()>1)
             time.sleep(min(1,deadline-time.monotonic()))
         if not r['brief_sent']:
-            deliver(r,brief(r),r['key']+'-brief');r['brief_sent']=True;save(r)
+            deliver_brief(r)
         print(managed_target(r)['binding']['native'])
     elif action in ('inspect','reconcile','resume'):
         r=load()
@@ -1025,13 +1032,13 @@ try:
             # Typed control result only: a terminal row is NOT retirement proof.
             # The watchdog must still obtain a fresh owned qualified Hub STOP.
             sys.exit(10)
-        if action=='resume' and s.get('state') in ('queued','offered','starting'):
+        if action=='resume' and s.get('state') in PENDING_START_STATES:
             # Hub has not launched it yet: not a reconciliation failure (the
             # watchdog bounds how long a start may stay pending).
             print(s.get('state'));sys.exit(11)
         require(s.get('state')=='running' and managed_target(r).get('binding') is not None)
         if action=='resume' and not r['brief_sent']:
-            deliver(r,brief(r),r['key']+'-brief');r['brief_sent']=True;save(r)
+            deliver_brief(r)
         if action=='inspect':require(r.get('brief_sent') is True)
         print(managed_target(r)['binding']['native'])
         if action=='resume' and 'rebound' in r and time.time()-managed_target(r)['at']<REBOUND_INBOX_GRACE:sys.exit(12)
