@@ -2754,6 +2754,16 @@ class Bridge:
         # never an accepted tag, and never with an exception before the
         # socket/heartbeat connection.
         capabilities = list(dict.fromkeys(resource_tags + capabilities))
+        # Intake 2a10faf7: repo-identity:v1 and workspace-preflight:v1 are
+        # reserved protocol markers, not opportunistic fills. They join the
+        # payload before the sheddable credential/auth hints below, so a
+        # 32-slot overflow sheds those hints instead of dropping the markers
+        # and every workspace:repo-* token (which made the Hub refuse
+        # repo-only starts with 503 repository_workspace_unavailable).
+        if REPOSITORY_IDENTITY_CAPABILITY not in capabilities:
+            capabilities.append(REPOSITORY_IDENTITY_CAPABILITY)
+        if 'workspace-preflight:v1' not in capabilities:
+            capabilities.append('workspace-preflight:v1')
         configuration = getattr(self.launcher, 'config', {})
         central_claude = self._central_claude_active()
         claude_local_expired = (
@@ -2788,6 +2798,13 @@ class Bridge:
                         if mode in available[engine]:
                             capabilities.append('credentials:local:' + mode + ':' + engine + ':' + acct)
         capabilities = capabilities[:32]
+        missing_markers = [marker for marker in (REPOSITORY_IDENTITY_CAPABILITY, 'workspace-preflight:v1')
+                           if marker not in capabilities]
+        if missing_markers:
+            # Resource tags plus engine declarations alone overflow the bound:
+            # evict the lowest-priority engine tail to restore the reserved
+            # markers rather than silently losing repo-only placement.
+            capabilities = capabilities[:32 - len(missing_markers)] + missing_markers
         if (len(capabilities) < 32 and 'claude' in engines and not central_claude
                 and not configuration.get('private_provider_homes', False)
                 and configuration.get('routes', {}).get('claude') == LOCAL_ROUTES['claude']):
@@ -2813,12 +2830,11 @@ class Bridge:
                     self._managed_code_ready = True
             except Exception:
                 pass  # Code readiness is an optional observation, never a heartbeat gate.
-        if len(capabilities) < 32:
-            # This fixed, non-configurable marker fences new repo-only routing
-            # from old hosts that could otherwise advertise a matching alias.
-            capabilities.append(REPOSITORY_IDENTITY_CAPABILITY)
-            if len(capabilities) < 32:
-                capabilities.append('workspace-preflight:v1')
+        # The reserved markers above are always present here, so qualified
+        # repo-only tokens always ride along in the workspace allowance
+        # (intake 2a10faf7). Only a defensive failure to reserve falls back
+        # to dropping them with an explicit overflow signal.
+        if REPOSITORY_IDENTITY_CAPABILITY in capabilities and 'workspace-preflight:v1' in capabilities:
             if len(capabilities) < 32:
                 # Intake 6b3b340c (operation 35e2b548:0): hosts with the
                 # orchestrate workspace fix advertise it. Routing selects only

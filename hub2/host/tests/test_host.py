@@ -216,13 +216,17 @@ class HostTests(unittest.TestCase):
         self.assertIn('credentials:local:interactive:claude:claude', flags)
         self.assertLessEqual(len(flags), 32)
         self.auth_observer.return_value *= 2
-        # Leave one auth-observation slot after the complete engine-mode declaration.
+        # Intake 2a10faf7: the two protocol markers are reserved, so this
+        # overflow sheds a credential hint and the auth observations instead
+        # of dropping repo-only placement.
         self.bridge.launcher.capabilities = lambda: {'claude': {'headless','interactive', *('cap'+str(i) for i in range(27))}}
         self.bridge.heartbeat([], include_native_sessions=False)
         self.assertEqual(len(captured[-1][2]),32)
-        self.assertEqual(sum(flag.startswith('auth:missing:') for flag in captured[-1][2]),1)
+        self.assertIn('repo-identity:v1', captured[-1][2])
+        self.assertIn('workspace-preflight:v1', captured[-1][2])
         self.assertIn('credentials:local:headless:claude:claude',captured[-1][2])
-        self.assertIn('credentials:local:interactive:claude:claude',captured[-1][2])
+        self.assertNotIn('credentials:local:interactive:claude:claude',captured[-1][2])
+        self.assertFalse(any(flag.startswith('auth:missing:') for flag in captured[-1][2]))
         self.bridge.launcher.capabilities = lambda: {'claude': {'headless','interactive', *('cap'+str(i) for i in range(40))}}
         self.bridge.heartbeat([], include_native_sessions=False)
         self.assertEqual(len(captured[-1][2]),32)
@@ -272,6 +276,53 @@ class HostTests(unittest.TestCase):
             self.assertNotIn('interactive:' + engine, flags)
         self.assertIn('modes:v1:zcodex:hi', flags)
         self.assertIn('modes:v1:shell:h', flags)
+
+    def test_overflowed_heartbeat_reserves_repository_markers_and_qualified_workspaces(self):
+        # Intake 2a10faf7: engine/credential/resource hints past the 32
+        # legacy slots shed the hints, never repo-identity:v1,
+        # workspace-preflight:v1 or the qualified workspace:repo-* tokens.
+        from agent_hub_host.native_launch import LOCAL_ROUTES
+        captured = []
+        self.client.heartbeat = lambda *args, **kwargs: captured.append(args)
+        self.bridge.launcher.config = {'routes': {key: dict(value) for key, value in LOCAL_ROUTES.items()}}
+        self.auth_observer.return_value = []
+        engines = ['antigravity', 'claude', 'codex', 'go', 'shell', 'zai', 'zcodex']
+        full = {'headless', 'interactive', 'effort', 'goal'}
+        self.bridge.engines = set(engines)
+        self.bridge.launcher.capabilities = lambda: {'antigravity': {'headless', 'interactive', 'effort'},
+            'claude': set(full), 'codex': set(full), 'go': {'headless', 'interactive'}, 'shell': {'headless'},
+            'zai': set(full), 'zcodex': set(full)}
+        qualified = ['workspace:repo-' + 'a' * 59, 'workspace:repo-' + 'b' * 59]
+        resource_tags = ['resource-fixture:' + str(i) for i in range(8)]
+        class Advertisement:
+            def tags(self):
+                return list(resource_tags) + ['workspace:relay'] + qualified
+        self.bridge.advertisement = Advertisement()
+        self.bridge.heartbeat([], include_native_sessions=False)
+        flags = captured[-1][2]
+        legacy = [flag for flag in flags if not flag.startswith('workspace:')]
+        self.assertLessEqual(len(legacy), 32)
+        self.assertIn('repo-identity:v1', flags)
+        self.assertIn('workspace-preflight:v1', flags)
+        for token in qualified:
+            self.assertIn(token, flags)
+        self.assertNotIn('workspace:inventory-overflow', flags)
+        # The overflow shed credential hints (10 without overflow), not markers.
+        self.assertLess(len([flag for flag in legacy if flag.startswith('credentials:local:')]), 10)
+        # Engine declarations alone overflow the bound: the reserved markers
+        # are restored by evicting the engine tail, never by dropping
+        # repo-only placement.
+        self.bridge.engines = {'shell'}
+        self.bridge.launcher.capabilities = lambda: {'shell': {'headless'} | {'cap%d' % i for i in range(40)}}
+        self.bridge.heartbeat([], include_native_sessions=False)
+        flags = captured[-1][2]
+        legacy = [flag for flag in flags if not flag.startswith('workspace:')]
+        self.assertLessEqual(len(legacy), 32)
+        self.assertIn('repo-identity:v1', flags)
+        self.assertIn('workspace-preflight:v1', flags)
+        for token in qualified:
+            self.assertIn(token, flags)
+        self.assertNotIn('workspace:inventory-overflow', flags)
 
     def test_optional_wake_negotiation_uses_only_spare_legacy_slots_and_preserves_workspaces(self):
         probes = []
@@ -2721,13 +2772,15 @@ class ManagedClaudeHostTests(unittest.TestCase):
         self.assertNotIn('worker-token',repr(intent));self.assertNotIn('token',repr(intent))
 
     def test_capability_budget_preserves_existing_tags_and_does_not_probe_when_full(self):
+        # Intake 2a10faf7: the two protocol markers are reserved even past a
+        # full accepted budget; only the accepted tail is shed to fit them.
         self.configure();captured=[]
         self.client.heartbeat=lambda *args,**kw:captured.append(args)
         tags=['reserved-'+str(i) for i in range(32)]
         self.bridge.advertisement.tags=lambda:tags
         with patch.object(self.bridge.launcher,'managed_claude_readiness') as ready:
             self.bridge.heartbeat([],include_native_sessions=False)
-        self.assertEqual(captured[-1][2],tags);ready.assert_not_called()
+        self.assertEqual(captured[-1][2],tags[:30]+['repo-identity:v1','workspace-preflight:v1']);ready.assert_not_called()
 
     def test_linux_local_mode_uses_central_claude_when_managed_ready(self):
         from agent_hub_host.native_launch import LOCAL_ROUTES

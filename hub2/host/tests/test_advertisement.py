@@ -155,25 +155,33 @@ class AdvertisementTests(unittest.TestCase):
         legacy.heartbeat([], include_native_sessions=False)
         self.assertNotIn('workspace:home', legacy.client.heartbeat.call_args.args[2])
 
-    def test_capability_overflow_still_connects_and_preserves_accepted_tags(self):
+    def test_capability_overflow_still_connects_and_reserves_repository_markers(self):
+        # Intake 2a10faf7: a full 32-slot legacy budget sheds derived engine
+        # hints (and, as a last resort, accepted overflow) before it drops
+        # repo-identity:v1, workspace-preflight:v1 or repo-only placement.
         bridge = self.bridge(capabilities=['tool:item' + str(i) for i in range(31)])
         bridge.heartbeat(['desktop'], include_native_sessions=False)
         bridge.client.heartbeat.assert_called()
         tags = bridge.client.heartbeat.call_args.args[2]
         self.assertEqual(len(tags), 32)
-        self.assertTrue({'tool:item' + str(i) for i in range(31)} <= set(tags))
-        self.assertIn('headless', tags)
-        self.assertNotIn(REPOSITORY_IDENTITY_CAPABILITY, tags)
+        self.assertEqual(sorted(tags), sorted(sorted('tool:item' + str(i) for i in range(31))[:30]
+                                              + [REPOSITORY_IDENTITY_CAPABILITY, 'workspace-preflight:v1']))
 
-    def test_full_nonworkspace_budget_disables_repo_identity_without_losing_bare_labels(self):
+    def test_full_nonworkspace_budget_reserves_repo_identity_and_qualified_tokens(self):
+        # Intake 2a10faf7: even with 31 accepted tags, the reserved markers
+        # keep every qualified workspace:repo-* token instead of signalling
+        # inventory overflow and refusing repo-only starts with 503.
         self.clone_with_origin(self.root, 'legacy-name', 'https://github.com/org/legacy-name.git')
         bridge = self.bridge(capabilities=['tool:item' + str(i) for i in range(31)])
         bridge.heartbeat([], include_native_sessions=False)
         tags = bridge.client.heartbeat.call_args.args[2]
+        legacy = [tag for tag in tags if not tag.startswith('workspace:')]
+        self.assertLessEqual(len(legacy), 32)
+        self.assertIn(REPOSITORY_IDENTITY_CAPABILITY, tags)
+        self.assertIn('workspace-preflight:v1', tags)
         self.assertIn('workspace:legacy-name', tags)
-        self.assertIn(INVENTORY_OVERFLOW_TAG, tags)
-        self.assertNotIn('workspace:' + qualified_workspace('https://github.com/org/legacy-name'), tags)
-        self.assertNotIn(REPOSITORY_IDENTITY_CAPABILITY, tags)
+        self.assertIn('workspace:' + qualified_workspace('https://github.com/org/legacy-name'), tags)
+        self.assertNotIn(INVENTORY_OVERFLOW_TAG, tags)
 
 
     def clone(self, root, name):
