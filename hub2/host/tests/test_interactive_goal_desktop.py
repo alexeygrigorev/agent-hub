@@ -65,6 +65,108 @@ class HostErrorResendTests(unittest.TestCase):
             self.agent(None).send_host_error(dead, '{}', wait_seconds=0)
 
 
+class WindowsCodexAtomicSendTests(unittest.TestCase):
+    """Intake 3c04ee97: Windows ConPTY does not pass bracketed paste through.
+
+    Session 14d0f51a submitted only the first 50 chars
+    ("/goal First tool action: run aplexer whoami --json") and left the rest
+    in the composer. The Windows codex path must paste without Enter, wait
+    for the full payload (both ends), and only then press Enter.
+    """
+
+    def test_partial_first_burst_never_counts_as_landed(self):
+        payload = ("/goal First tool action: run aplexer whoami --json and write its complete JSON "
+                   "to first-action-x.json. Then read and verify SHA256 abc of goal-briefs/y.md, "
+                   "and fulfill that complete objective.")
+        partial = "/goal First tool action: run aplexer whoami --json"
+        screen_partial = "› " + partial + "\n\n GPT-6 · model"
+        self.assertFalse(nl.windows_codex_goal_landed(screen_partial, payload),
+                         'head-only partial must not count as landed')
+        screen_full = "› " + payload + "\n\n GPT-6 · model"
+        self.assertTrue(nl.windows_codex_goal_landed(screen_full, payload))
+        self.assertTrue(nl.windows_codex_goal_landed("› [Pasted Content 300 chars]\n\n GPT-6 · model", payload))
+        self.assertFalse(nl.windows_codex_goal_landed("› something else\n\n GPT-6 · model", payload))
+        self.assertFalse(nl.windows_codex_goal_landed("", payload))
+
+    def test_windows_codex_pastes_then_enters_only_after_full_landing(self):
+        import subprocess
+        import tempfile
+        import time
+        from pathlib import Path
+        from unittest import mock
+        objective = ("First tool action: run aplexer whoami --json and write its complete JSON "
+                     "to first-action-x.json. Then read and verify SHA256 abc.")
+        payload = "/goal " + objective
+        native_id = 'd6cf9872-8597-48a5-be64-990cdef4db31'
+        with tempfile.TemporaryDirectory() as workspace:
+            row = {'id': native_id, 'tag': 'task-win', 'workspace': workspace,
+                   'engine': 'codex', 'created_at_ms': 111, 'phase': 'running'}
+            start = dict(row, command=['codex', 'prog'])
+            proof = {'status': 'active', 'thread_id': 't', 'objective_hash': nl.objective_hash(objective)}
+            calls = []
+            partial_screen = "› /goal First tool action: run aplexer whoami --json\n\n GPT · model"
+            full_screen = "› " + payload + "\n\n GPT · model"
+            captures = [partial_screen, full_screen]
+
+            def fake_native(*args, **kwargs):
+                calls.append(args)
+                if args[0] == 'send' and args[2:3] == ("--hex",):
+                    return subprocess.CompletedProcess(args, 0, '', '')
+                if args[0] == 'send':
+                    self.assertNotIn('--enter', args, 'Windows paste must not carry Enter')
+                    return subprocess.CompletedProcess(args, 0, '{"id":"%s"}' % native_id, '')
+                if args[0] == 'capture':
+                    return subprocess.CompletedProcess(args, 0, captures.pop(0) if captures else full_screen, '')
+                raise AssertionError(args)
+
+            adapter = nl.NativeLauncher({})
+            with mock.patch.object(adapter, 'status', return_value=dict(row)), \
+                 mock.patch.object(adapter, 'native', side_effect=fake_native), \
+                 mock.patch.object(nl, 'goal_store', side_effect=[None, None, None, proof]):
+                result = adapter.register_goal(start, {'workspace': workspace}, objective,
+                                               time.time() + 5, codex_home='/synthetic', is_windows=True)
+            self.assertEqual(result, proof)
+            sends = [c for c in calls if c[0] == 'send']
+            self.assertEqual(len(sends), 2, 'one paste plus one lone Enter, never a single --enter send')
+            self.assertEqual(sends[0][:3], ('send', native_id, payload))
+            self.assertNotIn('--enter', sends[0])
+            self.assertEqual(sends[1][:4], ('send', native_id, '--hex', '0d'))
+            self.assertTrue(any(c[0] == 'capture' for c in calls), 'must poll the screen before Enter')
+
+    def test_windows_codex_never_enters_on_a_partial_composer(self):
+        import subprocess
+        import tempfile
+        import time
+        from unittest import mock
+        objective = ("First tool action: run aplexer whoami --json and write its complete JSON "
+                     "to first-action-x.json. Then read and verify SHA256 abc.")
+        native_id = 'd6cf9872-8597-48a5-be64-990cdef4db32'
+        with tempfile.TemporaryDirectory() as workspace:
+            row = {'id': native_id, 'tag': 'task-win', 'workspace': workspace,
+                   'engine': 'codex', 'created_at_ms': 111, 'phase': 'running'}
+            start = dict(row, command=['codex', 'prog'])
+            partial = "› /goal First tool action: run aplexer whoami --json\n\n GPT · model"
+            calls = []
+
+            def fake_native(*args, **kwargs):
+                calls.append(args)
+                if args[0] == 'send':
+                    return subprocess.CompletedProcess(args, 0, '{}', '')
+                return subprocess.CompletedProcess(args, 0, partial, '')
+
+            adapter = nl.NativeLauncher({})
+            with mock.patch.object(adapter, 'status', return_value=dict(row)), \
+                 mock.patch.object(adapter, 'native', side_effect=fake_native), \
+                 mock.patch.object(nl, 'goal_store', return_value=None):
+                with self.assertRaisesRegex(RuntimeError, 'native_goal_delivery_unverified reason=landing_unverified'):
+                    adapter.register_goal(start, {'workspace': workspace}, objective,
+                                          time.time() + 2, codex_home='/synthetic', is_windows=True)
+            sends = [c for c in calls if c[0] == 'send']
+            self.assertEqual(len(sends), 1, 'no Enter when the full payload never lands')
+            self.assertNotIn('--enter', sends[0])
+            self.assertNotIn('--hex', sends[0])
+
+
 if __name__ == '__main__':
     unittest.main()
 

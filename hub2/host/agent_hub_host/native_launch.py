@@ -753,6 +753,31 @@ GOAL_PROOF_WINDOW_SECONDS = 30
 _GOAL_FACT_RE = re.compile(r'[a-z][a-z_]{0,39}\Z')
 
 
+def windows_codex_goal_landed(screen_text, payload):
+    """True when a Windows ConPTY screen shows the full /goal payload.
+
+    Intake 3c04ee97: ConPTY does not pass ESC[200~/ESC[201~ bracketed paste
+    through to codex (crossterm reads console key events), so the single
+    `a send --enter` races: codex submits the first burst (50 chars live)
+    and leaves the rest in the composer. The Windows path therefore pastes
+    without Enter and only presses Enter after the full payload is observed.
+    A collapsed `[PastedContent...]` marker counts as landed (atomic);
+    otherwise both the first and last 32 whitespace-stripped chars must be
+    present, so a partial first burst never counts.
+    """
+    if not isinstance(screen_text, str) or not isinstance(payload, str):
+        return False
+    cleaned = re.sub(r'\s+', '', _ANSI_ESCAPE_RE.sub(' ', screen_text[-16384:]))
+    target = re.sub(r'\s+', '', payload)
+    if not target:
+        return False
+    if '[PastedContent' in cleaned:
+        return True
+    head = target[:32]
+    tail = target[-32:] if len(target) >= 32 else target
+    return head in cleaned and tail in cleaned
+
+
 def claude_goal_screen_class(screen_text, workspace):
     """Closed classification of a pane after a failed goal send; never the text."""
     if not isinstance(screen_text, str) or not screen_text.strip():
@@ -2113,7 +2138,8 @@ class NativeLauncher:
             sleep(min(2.0, max(0.0, deadline - time.time())))
         raise RuntimeError("native_first_action_unverified")
 
-    def register_goal(self, start_json, specification, prompt, deadline, claude_config_dir=None, codex_home=None):
+    def register_goal(self, start_json, specification, prompt, deadline, claude_config_dir=None, codex_home=None,
+                      is_windows=None):
         """One guarded /goal send plus the exact engine conversation's proof."""
         engine = start_json.get("engine")
         if engine not in {"codex", "zcodex", "claude"} or '\r' in prompt or '\n' in prompt:
@@ -2154,6 +2180,9 @@ class NativeLauncher:
                 start_json["id"], specification["workspace"]))
         remaining = deadline - time.time()
         ready_timeout = min(GOAL_READY_TIMEOUT_SECONDS, max(1, int(remaining - GOAL_DELIVERY_ALLOWANCE_SECONDS) - 1))
+        if engine in {"codex", "zcodex"} and (os.name == 'nt' if is_windows is None else is_windows):
+            return self._register_goal_windows_codex(start_json, specification, prompt, deadline, row,
+                                                     matching, read_goal, ready_timeout, remaining)
         failure = None
         try:
             result = self.native("send", start_json["id"], "/goal " + prompt, "--enter", "--json", "--wait-ack", "0",
@@ -2175,6 +2204,93 @@ class NativeLauncher:
                 time.sleep(0.5)
             if engine == 'claude':
                 failure.append('failure=' + self._goal_screen(start_json["id"], specification["workspace"]))
+            raise RuntimeError(' '.join(["native_goal_delivery_unverified", *failure]))
+        while time.time() < deadline:
+            proof = matching(read_goal(row))
+            if proof:
+                return proof
+            time.sleep(0.5)
+        raise RuntimeError("native_goal_registration_unverified")
+
+    def _register_goal_windows_codex(self, start_json, specification, prompt, deadline, row,
+                                     matching, read_goal, ready_timeout, remaining):
+        """Atomic /goal send on Windows ConPTY (intake 3c04ee97).
+
+        ConPTY does not pass ESC[200~/ESC[201~ bracketed paste through to
+        codex (crossterm reads console key events), so the single
+        `a send --enter` races: codex submits the first burst (50 chars live
+        in session 14d0f51a) and leaves the rest in the composer, storing the
+        wrong objective. The Windows path therefore pastes without Enter,
+        polls the screen until the full payload is observed
+        (windows_codex_goal_landed requires both ends, never just the head),
+        and only then presses Enter as a lone raw CR. No resends: text already
+        in the composer or a partial submit is proven only by the pane's own
+        rollout store, else delivery_unverified with closed facts.
+        """
+        native_id, workspace, payload = start_json["id"], specification["workspace"], "/goal " + prompt
+        try:
+            paste = self.native("send", native_id, payload, "--json",
+                                timeout=max(5, min(ready_timeout + GOAL_DELIVERY_ALLOWANCE_SECONDS, remaining)),
+                                workspace=workspace, allow_failure=True)
+        except subprocess.TimeoutExpired:
+            failure = ['reason=send_timeout']
+        else:
+            if paste.returncode != 0:
+                code = paste.returncode
+                failure = ['reason=send_failed']
+                if type(code) is int and -999999 <= code <= 999999 and code:
+                    failure.append('exit_code=%d' % code)
+            else:
+                failure = None
+        if failure:
+            while time.time() < deadline:
+                proof = matching(read_goal(row))
+                if proof:
+                    return proof
+                time.sleep(0.5)
+            raise RuntimeError(' '.join(["native_goal_delivery_unverified", *failure]))
+        landed = False
+        while time.time() < deadline:
+            proof = matching(read_goal(row))
+            if proof:
+                return proof
+            try:
+                capture = self.native('capture', native_id, '--screen', '--plain',
+                                      allow_failure=True, timeout=5, workspace=workspace)
+            except subprocess.TimeoutExpired:
+                capture = None
+            if capture is not None and capture.returncode == 0 \
+                    and windows_codex_goal_landed(capture.stdout, payload):
+                landed = True
+                break
+            time.sleep(0.2)
+        if not landed:
+            while time.time() < deadline:
+                proof = matching(read_goal(row))
+                if proof:
+                    return proof
+                time.sleep(0.5)
+            raise RuntimeError("native_goal_delivery_unverified reason=landing_unverified")
+        try:
+            enter = self.native("send", native_id, "--hex", "0d",
+                                timeout=max(5, min(10, deadline - time.time())),
+                                workspace=workspace, allow_failure=True)
+        except subprocess.TimeoutExpired:
+            failure = ['reason=enter_timeout']
+        else:
+            if enter.returncode != 0:
+                code = enter.returncode
+                failure = ['reason=enter_failed']
+                if type(code) is int and -999999 <= code <= 999999 and code:
+                    failure.append('exit_code=%d' % code)
+            else:
+                failure = None
+        if failure:
+            while time.time() < deadline:
+                proof = matching(read_goal(row))
+                if proof:
+                    return proof
+                time.sleep(0.5)
             raise RuntimeError(' '.join(["native_goal_delivery_unverified", *failure]))
         while time.time() < deadline:
             proof = matching(read_goal(row))
