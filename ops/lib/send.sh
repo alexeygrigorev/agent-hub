@@ -109,8 +109,12 @@ if [ -e "$state" ] || [ -L "$state" ]; then
     fi
     echo 'DELIVERY=not-delivered (managed enqueue unconfirmed; inbox retained)'; exit 2
   fi
-  if printf '%s' "$msg" | "$ctl" "$ROLE" managed-send "inbox-$id" >/dev/null 2>&1; then
+  printf '%s' "$msg" | "$ctl" "$ROLE" managed-send "inbox-$id" >/dev/null 2>&1
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
     echo "DELIVERY=delivered to $ROLE via Hub (bound managed identity)"; exit 0
+  elif [ "$rc" -eq 10 ]; then
+    echo "DELIVERY=queued for $ROLE via Hub (bound managed identity)"; exit 2
   fi
   echo 'DELIVERY=not-delivered (managed binding or ACK unconfirmed; inbox retained)'; exit 2
 fi

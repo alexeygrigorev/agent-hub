@@ -33,6 +33,7 @@ BRIEF="$HOME/tmp/briefs/orchestrator-main.md"
 MIN_RESTART_GAP="${MIN_RESTART_GAP:-600}"
 PROOF_WINDOW="${PROOF_WINDOW:-600}"                      # a restart must produce a fresh tick within 10 min
 MAX_ONCALL_INBOX_AGE="${MAX_ONCALL_INBOX_AGE:-1200}"
+MAX_SESSION_AGE="${MAX_SESSION_AGE:-6300}"               # proactive graceful rotation before the 2h (7200s) deadline; 0 disables
 ENGINE_EXCLUDE=""
 ENGINE_SELECTED="${ENGINE_SELECTED:-0}"
 STATE="$REPORTS/state"; mkdir -p "$REPORTS/inbox/processed" "$REPORTS/history" "$STATE"
@@ -583,6 +584,39 @@ oncall_inbox_stalled() {
   [ $((now-oldest)) -ge "$MAX_ONCALL_INBOX_AGE" ]
 }
 
+session_age_seconds() {
+  local started=0 now
+  if [ -f "$STATE/managed/current.json" ] && [ ! -L "$STATE/managed/current.json" ]; then
+    started=$(python3 -c '
+import json,sys
+try:
+    r=json.load(open(sys.argv[1]))
+    if r.get("retired") is True:
+        sys.exit(1)
+    target=r.get("rebound") if isinstance(r.get("rebound"),dict) else r
+    ts=target.get("at",r.get("started_at",0))
+    if isinstance(ts,int) and ts>0:
+        print(ts)
+except Exception:
+    pass
+' "$STATE/managed/current.json" 2>/dev/null || echo 0)
+  fi
+  if ! [[ "$started" =~ ^[1-9][0-9]*$ ]]; then
+    started=$(cat "$STATE/last_start" 2>/dev/null || echo 0)
+  fi
+  [[ "$started" =~ ^[1-9][0-9]*$ ]] || return 1
+  now=$(date +%s)
+  [ "$now" -ge "$started" ] && echo $((now - started)) || echo 0
+}
+
+rotate() {  # $1 = reason; graceful pre-deadline rotation (handoff note + inbox retained)
+  local reason="${1:-planned pre-deadline rotation}"
+  log "graceful rotation starting ($reason)"
+  make_handoff "$reason"
+  stop_old || return 1
+  start
+}
+
 start() {
   local current prompt
   prompt="Run the $ROLE check now: follow $RUNDIR/$SUB/hourly-check.md, starting with step 0 (skills sync, handoff, inbox). Hub scheduled prompts continue the recurring work for this role."
@@ -777,6 +811,20 @@ check() {
     fi
     arm_timer deadline "$((tk + MAX_TICK_AGE - now))"
   fi
+  if [ -n "$id" ] && [[ "$MAX_SESSION_AGE" =~ ^[1-9][0-9]*$ ]]; then
+    local age
+    if age=$(session_age_seconds) && [[ "$age" =~ ^[0-9]+$ ]] && [ "$age" -ge "$MAX_SESSION_AGE" ]; then
+      log "ROTATE session=$id: age ${age}s >= ${MAX_SESSION_AGE}s (pre-deadline graceful rotation)"
+      if rotate "planned pre-deadline rotation (age ${age}s >= ${MAX_SESSION_AGE}s)"; then
+        local new_id; new_id=$(find_session) || new_id=""
+        if [ -n "$new_id" ]; then
+          echo 0 > "$STATE/restart_failures"
+          log "rotated session=$new_id"; hub_report ok; return 0
+        fi
+      fi
+      restart_failed rotate_failed; return 1
+    fi
+  fi
   if [ -n "$id" ]; then
     echo 0 > "$STATE/restart_failures"
     log "OK session=$id"; hub_report ok; return 0
@@ -805,6 +853,7 @@ REBOUND_INBOX_GRACE=600
 PENDING_START_STATES=('queued','offered','claimed','starting')
 class Unknown(Exception):pass
 class SessionMissing(Unknown):pass
+class AckUnconfirmed(Unknown):pass
 class StopRefused(Unknown):
     # Hub answered the STOP with an explicit 409 session_not_running: the
     # session is already terminal on the Hub side and can take no fresh STOP.
@@ -962,11 +1011,16 @@ def deliver(r,body,key,wait=True,*,ack_timeout=30):
         require(type(receipt.get('command_id')) is str and receipt['command_id'])
         return
     remaining=deadline-time.monotonic();require(remaining>0)
-    result=call_with_body([*argv,'--wait','--timeout',str(min(ack_timeout,remaining))],body,timeout=ack_timeout+5)
+    try:
+        result=call_with_body([*argv,'--wait','--timeout',str(min(ack_timeout,remaining))],body,timeout=ack_timeout+5)
+    except Unknown:
+        raise AckUnconfirmed() from None
     receipt=result.get('command_wait') or {}
     # Hub2 acks a delivered prompt as {'delivery':'native_acknowledged'} (host wake_send);
     # the older {'outcome':'delivered'} shape stays accepted. Same rule as hub2/public/index.html.
-    ack=receipt.get('ack') or {};require(receipt.get('state')=='acked' and type(ack) is dict and (ack.get('outcome')=='delivered' or ack.get('delivery')=='native_acknowledged'))
+    ack=receipt.get('ack') or {}
+    if not (receipt.get('state')=='acked' and type(ack) is dict and (ack.get('outcome')=='delivered' or ack.get('delivery')=='native_acknowledged')):
+        raise AckUnconfirmed()
     view(r)
 def call_with_body(argv,body,*,timeout=35):
     remaining=deadline-time.monotonic();require(remaining>0)
@@ -1043,9 +1097,25 @@ try:
         print(managed_target(r)['binding']['native'])
         if action=='resume' and 'rebound' in r and time.time()-managed_target(r)['at']<REBOUND_INBOX_GRACE:sys.exit(12)
     elif action in ('send','queue-send'):
-        r=load();require(not r['retired']);body=read_body()
+        body=read_body()
         wait=action=='send'
-        deliver(r,body,arguments[0],wait=wait);print('delivered' if wait else 'queued')
+        bind_wait=int(os.environ.get('OPS_SEND_BIND_WAIT','60' if wait else '0'))
+        bind_deadline=min(deadline,time.monotonic()+max(0,bind_wait))
+        while True:
+            r=load();require(not r['retired'])
+            s=view(r,allow_rebind=wait)
+            if s.get('state')=='running' and managed_target(r).get('binding') is not None:break
+            require(wait and s.get('state') in PENDING_START_STATES and bind_deadline-time.monotonic()>0.5)
+            time.sleep(min(1,bind_deadline-time.monotonic()))
+        if not wait:
+            deliver(r,body,arguments[0],wait=False);print('queued')
+        else:
+            try:
+                deliver(r,body,arguments[0],wait=True);print('delivered')
+            except AckUnconfirmed:
+                # Session is bound & running, but immediate ACK did not arrive in time;
+                # enqueue durably with the same idempotency key so Hub delivers once ready.
+                deliver(r,body,arguments[0],wait=False);print('queued');sys.exit(10)
     elif action=='capture':
         r=load();s=view(r);binding=managed_target(r).get('binding')
         require(s.get('state')=='running' and binding is not None and binding['native']==arguments[0])
@@ -1089,6 +1159,7 @@ case "$CMD" in
   ensure|check) role_lock || exit 75; check ;;
   status) role_lock || exit 75; id=$(find_session); [ -n "$id" ] && { log "running $id"; echo "attach: a attach $id   (or: a open $TAG --workspace $RUNDIR)"; } || { log "not running"; exit 1; } ;;
   restart) role_lock || exit 75; FORCE=1 restart "manual" ;;
+  rotate) role_lock || exit 75; rotate "manual graceful rotation" ;;
   handoff-restart)  # called BY the session itself after writing handoff.md; detaches so it survives the kill
     FORCE=1 setsid nohup bash -c "sleep 5; '$0' $ROLE restart" >>"$STATE/restart.log" 2>&1 < /dev/null 9>&- & log "restart scheduled in 5s" ;;
   reconcile-only) role_lock || exit 75; managed reconcile ;;

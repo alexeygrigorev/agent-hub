@@ -560,6 +560,40 @@ class ManagedOps(unittest.TestCase):
   with self.assertRaises(OSError):
    with owned_fixture_parent(repo,None):self.fail('symlink accepted')
   self.assertEqual(list(unsafe.iterdir()),[]);self.assertEqual(unsafe.stat().st_mode&0o777,0o775)
+ def test_pre_deadline_rotation_writes_handoff_retains_inbox_and_replaces_cleanly(self):
+  self.ctl()
+  old=self.record()
+  # Backdate started_at past MAX_SESSION_AGE and drop an unprocessed inbox item.
+  old['started_at']=int(time.time())-120
+  (self.state()/'managed/current.json').write_text(json.dumps(old))
+  (self.state()/'last_start').write_text(str(old['started_at'])+'\n')
+  inbox_item=self.home/'tmp/agent-reports/oncall/inbox/pending-alert.md'
+  inbox_item.write_text('alert body\n')
+  out=self.ctl('check',extra={'MAX_SESSION_AGE':'60','MAX_ONCALL_INBOX_AGE':'99999'})
+  self.assertIn('pre-deadline graceful rotation',out)
+  self.assertEqual(self.count('stop'),1);self.assertEqual(self.count('start'),2)
+  self.assertNotEqual(old['key'],self.record()['key'])
+  handoff=(self.home/'tmp/agent-reports/oncall/handoff.md').read_text()
+  self.assertIn('planned pre-deadline rotation',handoff)
+  self.assertIn('pending-alert.md',handoff)
+  self.assertTrue(inbox_item.exists(),'inbox item must be retained across rotation')
+  self.assertEqual((self.state()/'restart_failures').read_text().strip(),'0')
+  self.assert_no_native_mutations()
+ def test_oncall_send_waits_for_pending_replacement_to_bind_and_delivers_with_ack(self):
+  self.ctl()
+  # Simulate replacement in pending 'claimed' state on first show, then 'running' on second show.
+  r=self.record();r['binding']=None;(self.state()/'managed/current.json').write_text(json.dumps(r))
+  out=self.invoke([str(self.bin/'oncall-send'),'alert during replacement bind'],extra={'FAKE_FIRST_SHOW_CLAIMED':'1','FAKE_ACK':'hub2','OPS_SEND_BIND_WAIT':'10'})
+  self.assertIn('DELIVERY=delivered',out)
+  self.assertEqual(self.count('send'),2)
+  self.assertIsNotNone(self.record()['binding'])
+  self.assertEqual(len(list((self.home/'tmp/agent-reports/oncall/inbox').glob('*.md'))),1)
+ def test_oncall_send_falls_back_to_queued_when_bound_ack_unconfirmed(self):
+  self.ctl()
+  result=subprocess.run([str(self.bin/'oncall-send'),'busy session alert'],text=True,capture_output=True,env={**self.env,'FAKE_SEND_FAIL':'1'})
+  self.assertEqual(result.returncode,2)
+  self.assertIn('DELIVERY=queued',result.stdout)
+  self.assertEqual(len(list((self.home/'tmp/agent-reports/oncall/inbox').glob('*.md'))),1)
  def test_hourly_inbox_instruction_retained(self):
   self.assertIn('Never put DataOps/dapier access in `NEEDS_ALEXEY.md`',(REPO/'ops/oncall/hourly-check.md').read_text())
 if __name__=='__main__':

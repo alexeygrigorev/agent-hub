@@ -99,6 +99,12 @@ class RecoveryAlertTest(unittest.TestCase):
         self.assertIn('Cause: blocked (permission): hub model-policy returns HTTP 403 for this worker Next: Root', message)
         self.assertNotIn('Cause:', poller.render({'id': 'abc-1'}, ALERT), 'older alerts without a cause still render')
 
+    def test_render_clamps_max_continuations_to_never_exceed_depth(self):
+        alert = dict(ALERT, reason='native_exit_1', depth=4, max_continuations=2)
+        message = poller.render({'id': 'abc-1', 'project': 'o/r', 'title': 'T', 'status': 'failed'}, alert)
+        self.assertIn('4 of 4 recovery sessions used', message)
+        self.assertNotIn('4 of 2', message)
+
     def test_batches_one_failure_window_and_records_every_receipt(self):
         matching = dict(ALERT, cause='shared infrastructure failure')
         start = 1_800_000_000_000

@@ -323,13 +323,17 @@ def render_host(machine, alert, now=None):
 
 
 def render(item, alert):
+    depth = alert.get('depth')
+    max_continuations = alert.get('max_continuations')
+    if isinstance(depth, int) and isinstance(max_continuations, int) and depth > max_continuations:
+        max_continuations = depth
     return ('Hub could not recover intake {id} ({project}): "{title}". Alert {kind} ({reason}) after '
             'session {session}; {depth} of {max} recovery sessions used. Status {status}. {cause}'
             'Inspect: hub intake context {id}; restart: hub intake start {id}.').format(
         cause=('Cause: ' + ' '.join(str(alert['cause']).split())[:1000] + '. ') if alert.get('cause') else '',
         id=item.get('id'), project=item.get('project'), title=str(item.get('title', ''))[:200],
         kind=alert.get('kind'), reason=alert.get('reason'), session=alert.get('session_id'),
-        depth=alert.get('depth'), max=alert.get('max_continuations'), status=item.get('status'))
+        depth=depth, max=max_continuations, status=item.get('status'))
 
 
 def recovery_groups(rows, cutoff):

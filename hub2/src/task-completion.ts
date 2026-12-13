@@ -97,6 +97,25 @@ export function nativeSilent(lastActivityAt: unknown, now: number): boolean {
  * completion contract (operator shells and legacy attempts). Controlled
  * sessions are bounded by MAX_AUTO_CONTINUATIONS instead. */
 export const MAX_AUTO_RETRIES = 2;
+/** Grace window before a standing-role intake (managed by ops-watchdog via
+ * ops/lib/session-ctl.sh) raises a developer alert when no replacement session
+ * starts after a deadline exit or crash. */
+export const STANDING_ROLE_GRACE_MS = 5 * 60_000;
+/** Recognizes a standing-role session managed by ops-watchdog via
+ * ops/lib/session-ctl.sh: interactive launch with an ops-<role>-<hex> key or
+ * ops-watchdog start_reason (or explicit standing_role: true). */
+export function isStandingRoleLaunch(input: {
+  interactive?: unknown;
+  key?: unknown;
+  reason?: unknown;
+  standing_role?: unknown;
+}): boolean {
+  if (input.standing_role === true) return true;
+  if (input.interactive !== true) return false;
+  if (typeof input.key === 'string' && /^ops-(?:oncall|orchestrator)-[0-9a-f]{32}$/.test(input.key)) return true;
+  if (typeof input.reason === 'string' && input.reason.startsWith('ops-watchdog ')) return true;
+  return false;
+}
 /** Hub developer alerts go here, never to the requester's channels. */
 export const DEVELOPER_ALERT_RECIPIENT = 'dev@dtcdev.click';
 export const MAX_CONTINUATION_TRIES = 3;
