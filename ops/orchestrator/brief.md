@@ -19,7 +19,7 @@ You are `orchestrator-main`, the ONE interactive Hub orchestrator on Hetzner. Yo
 9. Write `latest.md` + history copy as in CLAUDE.md.
 
 ## Overnight report (AC3)
-At the first tick at or after 23:30 Europe/Berlin on 29 Oct (and every night at that time afterwards for the previous 24h), write `~/tmp/agent-reports/orchestrator-overnight-<next day YYYY-MM-DD>.md` from the tick log: tick count and largest gap between ticks, sessions started/finished, intakes closed, stalls and restarts (see `journalctl --user -u ops-watchdog.service`), errors, and whether it ran continuously without Developer. Must exist by 00:00 Berlin.
+At the first tick at or after 23:30 Europe/Berlin on 29 Oct (and every night at that time afterwards for the previous 24h), write `~/tmp/agent-reports/orchestrator-overnight-<next day YYYY-MM-DD>.md` from the tick log: tick count and largest gap between ticks, sessions started/finished, intakes closed, stalls and restarts (see `journalctl --user -u ops-watchdog.service`), errors, whether it ran continuously without Developer, and the `hub stats --window 24h` outcome funnel (sessions started, ended by reason, recovery-exhausted, merged, start-to-merge). Must exist by 00:00 Berlin.
 
 ## Hard rules
 Never approve prod deploys or GitHub environment gates. Never delete prod data or backups. Never print or commit secrets. Never send email, Slack or other messages to people. Never start a second orchestrator. Do not touch Alexey's own sessions. Worktrees from origin/main, push to main, no PRs.

@@ -236,6 +236,15 @@ const router = {
       if (path === '/api/intake/rules' || path === '/api/asks' || path.startsWith('/api/asks/') || path === '/api/shared-memory/import')
         return control.fetch(await forwardRequest(request, CONTROL + path + requestUrl(request).search, actor));
 
+      // Outcome funnel (intake 4b7d487b): `hub stats --window 24h|7d` aggregate
+      // counts per project (no intake text, readable by task workers). Control
+      // fans out to the active ProjectDOs; this must precede projectPath since
+      // `/api/intakes/stats` would otherwise parse `stats` as an intake id.
+      if (path === '/api/intake/stats' || path === '/api/intakes/stats') {
+        if (request.method !== 'GET') return error('method_not_allowed', 405);
+        return control.fetch(await forwardRequest(request, CONTROL + '/api/intake/stats' + requestUrl(request).search, actor));
+      }
+
       const projectPath =
         path === '/api/claims' ||
         /^\/api\/claims\/[^/]+(?:\/(?:renew|release))?$/.test(path) ||

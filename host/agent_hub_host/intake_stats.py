@@ -14,7 +14,7 @@ def options(command, individual=False):
     else:
         command.add_argument('--window', choices=['24h', '7d', '30d', 'all'], default='all')
         command.add_argument('--project')
-        command.add_argument('--sort', choices=['created_at', 'done_at', 'lead_time_ms', 'cycle_time_ms', 'attempt_count', 'blocker_count'], default='attempt_count')
+        command.add_argument('--sort', choices=['sessions_started', 'ended_total', 'intakes_merged', 'intakes_recovery_exhausted', 'project'], default='sessions_started')
         command.add_argument('--order', choices=['asc', 'desc'], default='desc')
     command.add_argument('--json', action='store_true', help='Structured JSON output (also the default)')
 

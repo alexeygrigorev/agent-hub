@@ -14,6 +14,16 @@ import { randomToken, safeEqual, sha256Hex } from './crypto';
 import { credentialKey, openCredential, sealCredential } from './credential-crypto';
 import { actorFrom, bodyObject, boundedString, boundedText, error, forbiddenScope, hasScope, HttpError, HUB2_FORWARD_BODY_LIMIT, json } from './http';
 import { modelPolicyCandidateViolation, type ModelPolicyRoute } from './model-policy';
+import {
+  FUNNEL_WINDOWS,
+  mergeProjectFunnels,
+  parseFunnelOrder,
+  parseFunnelSort,
+  parseFunnelWindow,
+  sortProjectFunnels,
+  type FunnelWindow,
+  type ProjectFunnel,
+} from './outcome-funnel';
 import { isLiveActiveSession, MAX_ACTIVE_SESSIONS } from './session-liveness';
 
 /** GrokBot <1% fallback (intake 408b585e): sanitized quota-evidence export,
@@ -224,6 +234,9 @@ export class ControlDO {
       if (url.pathname === '/api/enrollments/complete' && request.method === 'POST') return await this.completePairing(request);
       if (url.pathname === '/_metrics' && request.method === 'GET') return json({ counts: this.db.snapshot() });
       if (url.pathname === '/api/repos' && request.method === 'GET') return this.listRepos(request);
+      if ((url.pathname === '/api/intake/stats' || url.pathname === '/api/intakes/stats')) {
+        return request.method === 'GET' ? await this.funnelStats(request) : error('method_not_allowed', 405);
+      }
       if (url.pathname === '/api/push-holds' && request.method === 'GET') return this.pushHolds(request);
       const repoMatch = url.pathname.match(/^\/api\/repos\/([^/]+)$/);
       if (repoMatch && request.method === 'GET') return this.showRepo(request, decodeURIComponent(repoMatch[1]));
@@ -1307,6 +1320,108 @@ export class ControlDO {
     const page = rows.slice(0, limit);
     const next = hasMore ? String(page[page.length - 1]?.canonical_name || '') : null;
     return json({ items: page.map(row => this.repoView(row)), next });
+  }
+
+  /**
+   * `hub stats --window 24h|7d`: the daily outcome funnel (intake 4b7d487b).
+   * Counts per project: sessions started, sessions ended by reason
+   * (completion_claimed, exit_without_completion_claim, deadline_exceeded,
+   * launch_failed, blocked kinds), intakes recovery_exhausted, intakes with
+   * merged PR evidence, and start-to-merge timing. Counts only — no intake
+   * text, titles or ids — so task-scoped workers holding `intake:read` may
+   * read the aggregate. Per-project slices come from each ProjectDO; a failed
+   * slice fails the request closed (503) rather than silently omitting a
+   * project.
+   */
+  private async funnelStats(request: Request): Promise<Response> {
+    const actor = actorFrom(request);
+    if (!actor) return error('unauthorized', 401);
+    if (!hasScope(actor, 'intake:read') && !hasScope(actor, 'operator:admin')) {
+      return forbiddenScope('intake:read', 'the outcome funnel needs intake:read or operator:admin (counts only, no intake text)');
+    }
+    const query = new URL(request.url).searchParams;
+    const window = parseFunnelWindow(query.get('window'));
+    if (!window) return error('invalid_stats_window', 400, 'window must be 24h, 7d, 30d or all');
+    const sort = parseFunnelSort(query.get('sort'));
+    if (!sort) return error('invalid_stats_sort', 400, 'sort must be sessions_started, ended_total, intakes_merged, intakes_recovery_exhausted or project');
+    const order = parseFunnelOrder(query.get('order'));
+    if (!order) return error('invalid_stats_order', 400, 'order must be asc or desc');
+    const rawProject = query.get('project');
+    let projects: string[];
+    if (rawProject !== null && rawProject !== '') {
+      const canonical = this.resolveRepoName(rawProject);
+      if (!canonical) return error('project_not_found_or_forbidden', 404, `pass --project <owner/name> (a repo from \`hub repos list\`)`);
+      const status = this.db.one<{ status: string }>('SELECT status FROM repos WHERE canonical_name = ?', canonical)?.status;
+      if (status !== 'active') return error('project_inactive', 409, `project ${canonical} is not active`);
+      projects = [canonical];
+    } else {
+      projects = this.db.all<{ canonical_name: string }>(
+        "SELECT canonical_name FROM repos WHERE status = 'active' ORDER BY canonical_name LIMIT 500",
+      ).map(row => row.canonical_name);
+    }
+    const now = Date.now();
+    const rows: ProjectFunnel[] = [];
+    const samples: number[][] = [];
+    for (const project of projects) {
+      const response = await this.env.PROJECTS.get(this.env.PROJECTS.idFromName(project)).fetch(
+        new Request('https://project.internal/api/intakes/funnel?window=' + encodeURIComponent(window), {
+          headers: { 'x-hub2-actor': JSON.stringify(actor) },
+        }),
+      );
+      if (!response.ok) {
+        return error('funnel_unavailable', 503, `outcome funnel for project ${project} failed with ${response.status}; retry`);
+      }
+      const body = (await response.json()) as {
+        sessions_started?: unknown; sessions_ended?: unknown; ended_by_reason?: unknown;
+        intakes_recovery_exhausted?: unknown; intakes_merged?: unknown; start_to_merge_ms?: unknown;
+        start_to_merge_samples?: unknown;
+      };
+      if (typeof body !== 'object' || body === null) {
+        return error('funnel_unavailable', 503, `outcome funnel for project ${project} returned no projection; retry`);
+      }
+      const numeric = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0);
+      const reasons: Record<string, number> = {};
+      if (body.ended_by_reason && typeof body.ended_by_reason === 'object' && !Array.isArray(body.ended_by_reason)) {
+        for (const [bucket, count] of Object.entries(body.ended_by_reason as Record<string, unknown>)) {
+          if (typeof bucket === 'string' && bucket.length <= 80) reasons[bucket] = numeric(count);
+        }
+      }
+      const timing = (body.start_to_merge_ms && typeof body.start_to_merge_ms === 'object' ? body.start_to_merge_ms : {}) as {
+        measured?: unknown; avg_ms?: unknown; p50_ms?: unknown; max_ms?: unknown;
+      };
+      const timed = (value: unknown): number | null =>
+        typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+      rows.push({
+        project,
+        sessions_started: numeric(body.sessions_started),
+        sessions_ended: numeric(body.sessions_ended),
+        ended_by_reason: reasons,
+        intakes_recovery_exhausted: numeric(body.intakes_recovery_exhausted),
+        intakes_merged: numeric(body.intakes_merged),
+        start_to_merge_ms: {
+          measured: numeric(timing.measured),
+          avg_ms: timed(timing.avg_ms),
+          p50_ms: timed(timing.p50_ms),
+          max_ms: timed(timing.max_ms),
+        },
+      });
+      samples.push(Array.isArray(body.start_to_merge_samples)
+        ? body.start_to_merge_samples.filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0).slice(0, 5000)
+        : []);
+    }
+    return json({
+      window: window as FunnelWindow,
+      window_ms: window === 'all' ? null : FUNNEL_WINDOWS[window],
+      since: window === 'all' ? 0 : now - FUNNEL_WINDOWS[window],
+      as_of: now,
+      project_filter: projects.length === 1 && rawProject ? projects[0] : null,
+      projects: sortProjectFunnels(rows, sort, order),
+      totals: mergeProjectFunnels(rows, samples),
+      sort,
+      order,
+      authorized_scope: 'aggregate_counts_no_intake_text',
+      provenance: 'hub2_control_funnel',
+    });
   }
 
   /**

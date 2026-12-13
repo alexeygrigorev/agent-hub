@@ -18,7 +18,7 @@ class IntakeStatsTests(unittest.TestCase):
             request.assert_called_once_with('GET', '/api/intake/tasks/abcdef/stats')
 
     def test_global_options_are_encoded(self):
-        args = self.parser().parse_args(['stats', '--window', '7d', '--project', 'a&b', '--sort', 'lead_time_ms', '--order', 'asc', '--json'])
+        args = self.parser().parse_args(['stats', '--window', '7d', '--project', 'a&b', '--sort', 'intakes_merged', '--order', 'asc', '--json'])
         with patch.object(intake, 'request', return_value={}) as request:
             intake_stats.execute(args)
             self.assertIn('project=a%26b', request.call_args.args[1])

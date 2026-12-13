@@ -4,6 +4,7 @@ import { SessionIntakeLink } from './session-intake-link';
 import { IntakeRelations } from './intake-relations';
 import {listProjectIntakes} from './intake-list';
 import {buildIntakeStats} from './intake-stats';
+import {buildProjectFunnel, FUNNEL_WINDOWS, startToMergeSamples, type FunnelWindow} from './outcome-funnel';
 import {boundWorkspace,checkoutWorkspace,mergeWorkspaceBinding,type WorkspaceBinding} from './workspace-binding';
 import { MeteredDb, initializeSchema } from './db';
 import { hostSupportsEngineMode } from './routing-pool';
@@ -242,6 +243,9 @@ export class ProjectDO {
       }
       const prerequisites = url.pathname.match(/^\/_internal\/prerequisites\/([^/]+)$/);
       if (prerequisites && request.method === 'GET') return this.relations.internalPrerequisites(decodeURIComponent(prerequisites[1]));
+if (url.pathname === '/api/intakes/funnel') {
+        return request.method === 'GET' ? this.funnelIntake(request) : error('method_not_allowed', 405);
+      }
       const match = url.pathname.match(/^\/api\/intakes\/([^/]+)(?:\/(start|history|append|amend|events|context|audit|discard|finished|merge-evidence|merge-state|reevaluate|rearm|stats|promote|operator-step))?$/);
       if (!match) return error('not_found', 404);
       const intakeId = this.resolveIntakeRef(actorFrom(request), decodeURIComponent(match[1]));
@@ -430,6 +434,63 @@ export class ProjectDO {
     );
     const dependencies = this.relations.prerequisites(row.id);
     return json({ stats: buildIntakeStats(row, sagas, events, dependencies.length, Date.now()) });
+  }
+
+  /** `hub stats`: one project's outcome funnel for a window. Counts only — no
+   *  intake text, titles or ids — so any holder of `intake:read` (including a
+   *  task-scoped worker) may read it. The control aggregate fans out here. */
+  private funnelIntake(request: Request): Response {
+    const actor = actorFrom(request);
+    if (!actor) return error('unauthorized', 401);
+    if (!hasScope(actor, 'intake:read') && !hasScope(actor, 'operator:admin')) {
+      return forbiddenScope('intake:read', 'the outcome funnel needs intake:read or operator:admin (counts only, no intake text)');
+    }
+    const query = new URL(request.url).searchParams;
+    const rawWindow = query.get('window') ?? '24h';
+    if (!(Object.keys(FUNNEL_WINDOWS) as string[]).includes(rawWindow)) {
+      return error('invalid_stats_window', 400, 'window must be 24h, 7d, 30d or all');
+    }
+    const window = rawWindow as FunnelWindow;
+    const now = Date.now();
+    const since = window === 'all' ? 0 : now - FUNNEL_WINDOWS[window];
+    const sagas = this.db.all<{ intake_id: string; session_id: string; created_at: number }>(
+      'SELECT intake_id, session_id, created_at FROM dispatch_sagas WHERE created_at >= ? AND created_at <= ?',
+      since, now,
+    );
+    const completions = this.db.all<{ body_json: string; at: number }>(
+      "SELECT body_json, at FROM intake_events WHERE kind IN ('task_completion_claimed','task_unfinished') AND at >= ? AND at <= ?",
+      since, now,
+    ).map(row => ({ reason: String((this.parse(row.body_json) as JsonRecord | null)?.reason ?? 'unknown'), at: row.at }));
+    const recoveryExhausted = this.db.all<{ task_id: string; at: number }>(
+      `SELECT task_id, at FROM intake_events WHERE kind = 'developer_alert_raised' AND at >= ? AND at <= ?
+       AND json_extract(body_json, '$.kind') = 'recovery_exhausted'`,
+      since, now,
+    );
+    const merges = this.db.all<{ task_id: string; at: number }>(
+      `SELECT task_id, at FROM intake_events WHERE kind = 'worker_append' AND at >= ? AND at <= ?
+       AND json_extract(body_json, '$.evidence.kind') = 'merge_gate'`,
+      since, now,
+    );
+    const mergedIds = [...new Set(merges.map(row => row.task_id).filter(Boolean))];
+    const starts = mergedIds.length
+      ? this.db.all<{ task_id: string; at: number }>(
+        `SELECT task_id, MIN(at) AS at FROM intake_events WHERE kind = 'native_session_started' AND at <= ?
+         AND task_id IN (${mergedIds.map(() => '?').join(',')}) GROUP BY task_id`,
+        now, ...mergedIds,
+      )
+      : [];
+    const funnel = buildProjectFunnel({
+      project: '', sagas, completions, recoveryExhausted, merges, starts, now,
+    });
+    return json({
+      ...funnel,
+      window,
+      window_ms: window === 'all' ? null : FUNNEL_WINDOWS[window],
+      since,
+      as_of: now,
+      start_to_merge_samples: startToMergeSamples(merges, starts, now),
+      provenance: 'hub2_project_do_funnel',
+    });
   }
 
   /** `hub intake promote <id>`: stamp promoted_at on a queueable intake with CAS and idempotency. */
