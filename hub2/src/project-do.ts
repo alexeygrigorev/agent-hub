@@ -41,12 +41,18 @@ import {buildStartPickerEvidence, normalizeStartPickerEvidence} from './start-pi
 import { isOrchestratorLaunch, sessionPurpose, defaultTimeoutSeconds } from './session-purpose';
 import {inheritedModelConstraints,normalizeModelConstraint,remoteAncestors,type InheritedModelConstraint,type Parent as ConstraintAncestor} from './intake-model-constraints';
 import { codeTask, commitCitesIntake, directMainAllowed, mergeEvidenceShapeError, mergeGateAll, mergeGaps, prOnlyOrdered, readOnlyBrief } from './merge-gate';
-import { githubClient, hubGitHubToken, observeLandedCommit, readSweepMarker, sweepDue,
-  LANDED_SWEEP_MAX_INTAKES_PER_ALARM, LANDED_SWEEP_MIN_INTERVAL_MS, type FetchImpl, type LandedSweepMarker } from './landed-close';
+import { githubClient, hubGitHubToken, observeLandedCommit, readSweepMarker, sweepDue, tallyChecks,
+  LANDED_SWEEP_MAX_INTAKES_PER_ALARM, LANDED_SWEEP_MIN_INTERVAL_MS, type FetchImpl, type GitHubClient, type LandedSweepMarker } from './landed-close';
 import { completionGitReference, exitGitStateShapeError, prResolutionShapeError, readUnmergedSweepMarker,
   unmergedProblems, unmergedSweepDue, UNMERGED_SWEEP_INTERVAL_MS, UNMERGED_SWEEP_MAX_FINDINGS_PER_INTAKE,
   STALE_PR_AGE_MS, type ExitGitState, type UnmergedSweepMarker } from './unmerged-sweep';
 import { designReviewEvidenceShapeError, detectUiTask, ensureDesignAc, evaluateDesignGate, extractChangedFilesFromEvents, normalizePathList, type DesignGateEvent } from './design-gate';
+import {
+  PR_FIX_STARTED_KIND, PR_OPENED_KIND, PR_STEWARD_MARK_INTERVAL_MS, PR_STEWARD_MAX_PRS_PER_ALARM,
+  livePrStewardGitHub, prClaimRefusal, prFixPrompt, prFixStarted, prOpenedShapeError, recordedPrListText, recordedPrs,
+  stewardPass, unmergedPrs,
+  type FixStart, type PrHeadState, type PrStewardGitHub, type RecordedPr, type StewardOutcome,
+} from './pr-steward';
 import { nativeReturncode } from './native-exit';
 import { HOST_INVENTORY_LOST_MS } from './session-liveness';
 import { PROJECT_WORK_SCHEMA, ProjectWork, type ProjectWorkHooks } from './project-work';
@@ -296,6 +302,7 @@ if (url.pathname === '/api/intakes/funnel') {
       await this.runFailedIntakeRetries(now);
       await this.runLandedCommitSweep(now);
       await this.runUnmergedWorkSweep(now);
+      await this.runPrSteward(now);
       await this.runProgressWatchdog(now);
     } catch (caught) {
       console.error('[hub2] project alarm failed:', caught);
@@ -798,11 +805,24 @@ if (url.pathname === '/api/intakes/funnel') {
       const claimKind=(body.evidence as JsonRecord|undefined)?.kind;
       // A child's session reports progress to its parent; it never writes records the parent's gates read.
       if(!hasScope(actor,'operator:admin')&&actor.resource_id!==intake.id&&claimKind!==undefined
-        &&['merge_gate','exit_git_state','pr_resolution','task_complete','session_finished','task_blocked','acceptance_verification'].includes(String(claimKind)))
+        &&['merge_gate','exit_git_state','pr_resolution','task_complete','session_finished','task_blocked','acceptance_verification',PR_OPENED_KIND].includes(String(claimKind)))
         return forbiddenScope('operator:admin',`a child-intake worker session may append notes and evidence to parent ${intake.id}, not ${String(claimKind)} records`);
       const claimed=['task_complete','session_finished'].includes(String(claimKind))?(body.evidence as JsonRecord).session_id:undefined;
       if(claimed!==undefined&&!hasScope(actor,'operator:admin')&&actor.id!=='session:'+String(claimed))return error('completion_claim_forbidden',403);
       if(claimed!==undefined&&intake.session_id!==claimed)return error('completion_claim_stale',409);
+      if(claimKind===PR_OPENED_KIND){
+        const problem=prOpenedShapeError(body.evidence);
+        if(problem)return error('invalid_pr_opened',400,problem);
+        const prSession=(body.evidence as JsonRecord).session_id;
+        if(!hasScope(actor,'operator:admin')){
+          if(typeof prSession!=='string'||actor.id!=='session:'+prSession)return error('pr_opened_forbidden',403);
+          if(intake.session_id!==prSession)return error('pr_opened_stale',409);
+        }
+      }
+      if(claimKind==='task_complete'||claimKind==='session_finished'){
+        const unmerged=this.openRecordedPrs(intake.id);
+        if(unmerged.length)return error('pr_not_merged',409,prClaimRefusal(unmerged));
+      }
       const blockedBy=(body.evidence as JsonRecord|undefined)?.kind==='task_blocked'?(body.evidence as JsonRecord).session_id:undefined;
       if(blockedBy!==undefined&&!hasScope(actor,'operator:admin')&&actor.id!=='session:'+String(blockedBy))return error('blocker_record_forbidden',403);
       if(blockedBy!==undefined&&intake.session_id!==blockedBy)return error('blocker_record_stale',409);
@@ -931,6 +951,8 @@ if (url.pathname === '/api/intakes/funnel') {
     const intake=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',intakeId);
     if(!intake)return error('intake_not_found',404);
     if(!['queued','running'].includes(intake.status)||intake.session_id!==body.session_id)return error('session_finish_stale',409);
+    const unmerged=this.openRecordedPrs(intake.id);
+    if(unmerged.length)return error('pr_not_merged',409,prClaimRefusal(unmerged));
     const designEvents=this.designGateEvents(intake.id);
     const parsedCriteria=this.parse(intake.acceptance_criteria_json);
     const currentCriteria=Array.isArray(parsedCriteria)?parsedCriteria.filter((c:unknown):c is string=>typeof c==='string'):[];
@@ -1045,6 +1067,10 @@ if (url.pathname === '/api/intakes/funnel') {
     if(!intake)return error('intake_not_found',404);
     if(!this.canReadIntake(actor,intake)&&!(this.isWorkerParent(actor,intake)&&hasScope(actor,'intake:read')))return this.intakeReadDenied(intake);
     const gate=this.intakeMergeGate(intake);
+    const recorded=this.recordedIntakePrs(intake.id);
+    const openKeys=new Set(this.unmergedRecordedPrs(intake.id).map(pr=>pr.repo.toLowerCase()+'#'+pr.number));
+    const recordedPrsView=recorded.map(pr=>({repo:pr.repo,number:pr.number,pr_url:pr.pr_url,
+      merged:!openKeys.has(pr.repo.toLowerCase()+'#'+pr.number)}));
     const completion=(this.parse(intake.final_evidence_json??'{}') as JsonRecord|null)?.completion as CompletionRecord|undefined;
     const landedCloseSweep=readSweepMarker(intake.final_evidence_json)??null;
     const unmergedSweep=readUnmergedSweepMarker(intake.final_evidence_json)??null;
@@ -1055,6 +1081,7 @@ if (url.pathname === '/api/intakes/funnel') {
     const gitReference=lastClaim?completionGitReference(lastClaim.summary,lastClaim.acceptance):{ok:false};
     return json({intake_id:intake.id,project:intake.project,status:intake.status,code_task:gate.required,
       merge_gate:{required:gate.required,ok:gate.ok,problems:gate.problems,evidence:gate.evidence??null},
+      recorded_prs:recordedPrsView,
       ...(landedCloseSweep?{landed_sweep:landedCloseSweep}:{}),
       ...(unmergedSweep?{unmerged_sweep:unmergedSweep}:{}),
       unmerged:{exit_git_state_recorded:!!gitState,problems:unmergedProblemsFound,
@@ -1323,6 +1350,57 @@ if (url.pathname === '/api/intakes/funnel') {
     return undefined;
   }
 
+  /** Whether this intake orders work through a pull request: only then does
+   * the completion contract carry the PR-recording paragraph. */
+  private prOrderedWork(intake: IntakeRow): boolean {
+    const parsed = this.parse(intake.acceptance_criteria_json);
+    return prOnlyOrdered(intake.title, intake.text, Array.isArray(parsed) ? parsed.filter((c): c is string => typeof c === 'string') : []);
+  }
+
+  /** Every `pr_opened` record on the intake (newest record per repo#number). */
+  private recordedIntakePrs(intakeId:string):RecordedPr[]{
+    const evidences:unknown[]=[];
+    for(const row of this.db.all<{body_json:string}>("SELECT body_json FROM intake_events WHERE task_id=? AND kind='worker_append' ORDER BY seq ASC LIMIT 2000",intakeId)){
+      const body=this.parse(row.body_json) as JsonRecord|null;
+      if(body&&body.evidence!==undefined)evidences.push(body.evidence);
+    }
+    return recordedPrs(evidences);
+  }
+
+  /** Recorded PRs with no merged merge_gate observation. */
+  private unmergedRecordedPrs(intakeId:string):RecordedPr[]{
+    return unmergedPrs(this.recordedIntakePrs(intakeId),this.mergeEvidenceRecords(intakeId));
+  }
+
+  /** Recorded PRs still owed a merge: unmerged and not covered by a
+   * satisfying explicit close/supersede (intake d1f280b9 `pr_resolution`
+   * with a real reason stands in for the merge). */
+  private openRecordedPrs(intakeId:string):RecordedPr[]{
+    const open=this.unmergedRecordedPrs(intakeId);
+    if(!open.length)return open;
+    const resolved=new Set<string>();
+    for(const rec of this.prResolutionRecords(intakeId)){
+      if(typeof rec.pr_url!=='string')continue;
+      if(rec.resolution==='merged')resolved.add(rec.pr_url.toLowerCase().split(/[?#]/)[0]);
+      else if((rec.resolution==='closed_superseded'||rec.resolution==='closed_obsolete')
+        &&typeof rec.reason==='string'&&rec.reason.trim().length>=10)
+        resolved.add(rec.pr_url.toLowerCase().split(/[?#]/)[0]);
+    }
+    if(!resolved.size)return open;
+    return open.filter(pr=>!resolved.has(pr.pr_url.toLowerCase()));
+  }
+
+  /** Whether a fix session already started for this PR (bounded to one). */
+  private prFixSessionStarted(intakeId:string,pr:RecordedPr):boolean{
+    const evidences:unknown[]=[];
+    for(const row of this.db.all<{body_json:string}>(`SELECT body_json FROM intake_events WHERE task_id=? AND kind='worker_append'
+      AND json_extract(body_json,'$.evidence.kind')=? ORDER BY seq ASC LIMIT 200`,intakeId,PR_FIX_STARTED_KIND)){
+      const body=this.parse(row.body_json) as JsonRecord|null;
+      if(body&&body.evidence!==undefined)evidences.push(body.evidence);
+    }
+    return prFixStarted(evidences,pr.repo,pr.number);
+  }
+
   private intakeMergeGate(intake:IntakeRow){
     const required=codeTask(this.parse(intake.source_json));
     if(!required)return mergeGateAll(false,[]);
@@ -1377,7 +1455,14 @@ if (url.pathname === '/api/intakes/funnel') {
       const resolution=this.prResolutionSatisfies(intake.id);
       if(resolution)return {required:true,ok:true,evidence:gate.evidence,problems:[] as string[]};
     }
-    return gate;
+    // A recorded PR is a merge the intake owns: the gate holds until every
+    // recorded PR is merged or explicitly resolved, on every acceptance path
+    // (claim, verifier, operator done, auto-close).
+    const unmerged=this.openRecordedPrs(intake.id);
+    if(!unmerged.length)return gate;
+    const problems=[...gate.problems,...unmerged.map(pr=>
+      `recorded PR ${pr.pr_url} is not merged; the Hub PR steward merges it once its checks are green, or merge it and run hub intake merge-check ${intake.id} --pr ${pr.pr_url}`)];
+    return {required:true as const,ok:false as const,problems,...(gate.evidence?{evidence:gate.evidence}:{})};
   }
 
   /** A close-only edit from the intake's own worker session (G-403): only a
@@ -2038,7 +2123,7 @@ if (url.pathname === '/api/intakes/funnel') {
       const rev = this.acRevision(this.parse(intake.source_json) as JsonRecord | null);
       launchSpec.prompt = verificationOf!==undefined
         ? fitPromptToLaunchBudget(prompt, { ...launchSpec, prompt: '' }, intakeId, rev)
-        : promptWithContract(prompt, { ...launchSpec, prompt: '' }, intakeId, sessionId, criteria as string[], rev);
+        : promptWithContract(prompt, { ...launchSpec, prompt: '' }, intakeId, sessionId, criteria as string[], rev, this.prOrderedWork(intake));
       // The Machine counts the escaped JSON; a start that fits today must still fit.
       if (new TextEncoder().encode(JSON.stringify(launchSpec)).byteLength > LAUNCH_SPEC_LIMIT) { launchSpec.prompt = fitPromptToLaunchBudget(prompt, { ...launchSpec, prompt: '' }, intakeId, rev); contractOmitted = true; }
     }
@@ -3453,9 +3538,10 @@ if (url.pathname === '/api/intakes/funnel') {
       // Budget the whole continuation launch (same fields the start builds) in
       // escaped-JSON bytes so the complete contract still fits the Machine limit.
       const criteria=this.parse(intake.acceptance_criteria_json),next={...launch,workspace:body.workspace,timeout_seconds:body.timeout_seconds,prompt:''};
-      const budget=continuationBudget(next,intake.id,Array.isArray(criteria)?criteria.map(String):[]);
+      const budget=continuationBudget(next,intake.id,Array.isArray(criteria)?criteria.map(String):[],this.prOrderedWork(intake));
       const reason=fixingVerification?`${record.reason}: ${record.cause??record.verification?.gaps?.join(' | ')??'acceptance criteria were not met'}`:record.reason;
-      body.prompt=continuationPrompt(intake.id,depth,record.session_id,reason,basePrompt(String(launch.prompt??''))||intake.text,this.continuationSnapshot(intake,action.snapshot_seq??this.latestSeq(intake.id)),budget);
+      body.prompt=continuationPrompt(intake.id,depth,record.session_id,reason,basePrompt(String(launch.prompt??''))||intake.text,this.continuationSnapshot(intake,action.snapshot_seq??this.latestSeq(intake.id)),budget,
+        recordedPrListText(this.unmergedRecordedPrs(intake.id)));
       const actor:Actor={id:COMPLETION_ACTOR,kind:'agent',resource_id:intake.project,scopes:['session:start','intake:read','project:'+intake.project]};
       const response=await this.startIntake(new Request('https://project.internal/api/intakes/'+encodeURIComponent(intake.id)+'/start',{method:'POST',
         headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify(body)}),intake.id,launch);
@@ -3828,6 +3914,238 @@ if (url.pathname === '/api/intakes/funnel') {
     return due;
   }
 
+  /** Hub PR steward (intake 998228e4): every recorded open intake PR gets one
+   * pass per alarm turn. Green and mergeable with no session alive is merged
+   * (with merge evidence journaled so the gate can close); a behind branch is
+   * updated; a red or conflicting PR starts one bounded fix session. Without
+   * a GitHub token the steward stays quiet (fail-closed). */
+  private async runPrSteward(now: number): Promise<void> {
+    const token = hubGitHubToken();
+    if (!token) return;
+    const fetchImpl: FetchImpl = async (url, init) => {
+      const res = await fetch(url, init);
+      return {
+        ok: res.ok, status: res.status,
+        headers: { get: (name: string) => res.headers.get(name) },
+        json: () => res.json() as Promise<unknown>,
+      };
+    };
+    const gh = githubClient(fetchImpl, token);
+    const live = livePrStewardGitHub(async (url, init) => {
+      const res = await fetch(url, init);
+      return { ok: res.ok, status: res.status, json: () => res.json() as Promise<unknown> };
+    }, token, gh);
+    const rows = this.db.all<IntakeRow>(`SELECT i.* FROM intakes i JOIN intake_events e ON e.task_id=i.id
+      WHERE i.status IN ('open','failed','completed-awaiting-review')
+      AND e.kind='worker_append' AND json_extract(e.body_json,'$.evidence.kind')='pr_opened'
+      GROUP BY i.id ORDER BY i.updated_at DESC LIMIT 8`);
+    let remaining = PR_STEWARD_MAX_PRS_PER_ALARM;
+    for (const row of rows) {
+      if (remaining <= 0) break;
+      try {
+        remaining -= await this.stewardIntakePrs(row.id, live, gh, now, remaining);
+      } catch (error) {
+        console.error('[hub2] pr steward intake failed:', error);
+      }
+    }
+  }
+
+  private async stewardIntakePrs(intakeId: string, live: PrStewardGitHub, gh: GitHubClient, now: number, remaining: number): Promise<number> {
+    const intake = this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?', intakeId);
+    if (!intake || !['open', 'failed', 'completed-awaiting-review'].includes(intake.status)) return 0;
+    const unmerged = this.openRecordedPrs(intake.id);
+    if (!unmerged.length) return 0;
+    const marks = this.prStewardMarks(intake.id);
+    const due = unmerged.filter(pr => {
+      const mark = marks[pr.repo.toLowerCase() + '#' + pr.number];
+      return !mark || now - mark.at >= PR_STEWARD_MARK_INTERVAL_MS;
+    }).slice(0, remaining);
+    if (!due.length) return 0;
+    const idle = this.intakeIdle(intake.id);
+    let outcomes: StewardOutcome[];
+    try {
+      outcomes = await stewardPass({
+        prs: due, sessionAlive: !idle, fixStarted: pr => this.prFixSessionStarted(intake.id, pr),
+        github: live, startFix: (pr, pull, reason) => this.startPrFixSession(intake.id, pr, pull, reason),
+      });
+    } catch (error) {
+      console.error('[hub2] pr steward pass failed:', error);
+      return 0;
+    }
+    let actions = 0;
+    for (const outcome of outcomes) {
+      try {
+        if (await this.applyStewardOutcome(intake.id, outcome, gh, live)
+          && (outcome.decision.action === 'merge' || outcome.decision.action === 'update_branch' || outcome.decision.action === 'start_fix')) actions++;
+      } catch (error) {
+        console.error('[hub2] pr steward outcome failed:', error);
+      }
+    }
+    return actions;
+  }
+
+  /** Journal one steward outcome; returns true when a bounded action (merge,
+   * branch update or fix start) was consumed. Wait/skip outcomes only refresh
+   * the re-check throttle. */
+  private async applyStewardOutcome(intakeId: string, outcome: StewardOutcome, gh: GitHubClient, live: PrStewardGitHub): Promise<boolean> {
+    const { pr, decision } = outcome;
+    const key = pr.repo.toLowerCase() + '#' + pr.number;
+    const at = Math.max(Date.now(), (this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?', intakeId)?.updated_at ?? 0) + 1);
+    if (decision.action === 'merge' && outcome.ok) {
+      let merged: PrHeadState | undefined;
+      try { merged = await live.getPull(pr.repo, pr.number); } catch { merged = undefined; }
+      const evidence = merged?.merged ? await this.observeStewardMerge(gh, pr, merged) : undefined;
+      const digest = await sha256Hex(JSON.stringify([null, evidence ?? null]));
+      this.transaction(() => {
+        if (evidence) {
+          this.appendEvent(intakeId, `pr-steward-merge:${intakeId}:${key}`, COMPLETION_ACTOR, 'worker_append',
+            { evidence, request_digest: digest }, at);
+        } else {
+          this.appendEvent(intakeId, `pr-steward-merge:${intakeId}:${key}`, COMPLETION_ACTOR, 'worker_append',
+            { note: `Hub PR steward merged recorded PR ${pr.pr_url} but could not observe merge evidence; run hub intake merge-check ${intakeId} --pr ${pr.pr_url}.`, request_digest: digest }, at);
+        }
+      });
+      if (evidence) {
+        this.autoAcceptMergeGateOnly(intakeId);
+        await this.resolveIntakeAttention(intakeId, 'intake_closed');
+      }
+      this.writePrStewardMark(intakeId, key, evidence ? 'merged' : 'merge_observation_error');
+      return true;
+    }
+    if (decision.action === 'update_branch' && outcome.ok) {
+      this.transaction(() => {
+        this.appendEvent(intakeId, `pr-steward-branch:${intakeId}:${key}:${at}`, COMPLETION_ACTOR, 'worker_append',
+          { note: `Hub PR steward updated the branch of recorded PR ${pr.pr_url} (${decision.reason}).` }, at);
+      });
+      this.writePrStewardMark(intakeId, key, 'branch_updated');
+      return true;
+    }
+    if (decision.action === 'start_fix') {
+      this.transaction(() => {
+        if (outcome.ok) {
+          this.appendEvent(intakeId, `pr-steward-fix:${intakeId}:${key}`, COMPLETION_ACTOR, 'worker_append',
+            {
+              evidence: {
+                kind: PR_FIX_STARTED_KIND, repo: pr.repo, number: pr.number,
+                ...(outcome.session_id ? { session_id: outcome.session_id } : {}), reason: decision.reason,
+              },
+            }, at);
+        } else {
+          this.appendEvent(intakeId, `pr-steward-fix:${intakeId}:${key}:${at}`, COMPLETION_ACTOR, 'worker_append',
+            { note: `Hub PR steward could not start a fix session for recorded PR ${pr.pr_url} (${decision.reason}): ${outcome.detail ?? 'unknown'}. Bounded to one attempt; the intake keeps its normal recovery path.` }, at);
+        }
+      });
+      this.writePrStewardMark(intakeId, key, outcome.ok ? 'fix_started' : 'fix_refused');
+      return true;
+    }
+    this.writePrStewardMark(intakeId, key, outcome.ok ? decision.action : (outcome.detail ?? 'wait'));
+    return false;
+  }
+
+  /** Observe a steward-merged PR into merge_gate evidence so the gate can
+   * close without a CLI run. Returns undefined when the observation is not
+   * gate-valid (fail-closed: the merge itself already happened). */
+  private async observeStewardMerge(gh: GitHubClient, pr: RecordedPr, pull: PrHeadState): Promise<JsonRecord | undefined> {
+    try {
+      const headSha = pull.head_sha;
+      if (!headSha) return undefined;
+      const runs = await gh.checkRuns(pr.repo, headSha);
+      if (runs.rateLimited || runs.error) return undefined;
+      const wf = await gh.workflowRuns(pr.repo, headSha);
+      if (wf.rateLimited || wf.error) return undefined;
+      const tally = tallyChecks(headSha, runs.runs ?? [], runs.statuses ?? [], runs.combinedState, wf.runs ?? []);
+      const def = await gh.repoDefaultBranch(pr.repo);
+      const base = pull.base_ref ?? (typeof def.branch === 'string' ? def.branch : 'main');
+      const head = await gh.branchHead(pr.repo, base);
+      if (!head.sha || head.rateLimited) return undefined;
+      const mergeSha = pull.merge_commit_sha;
+      if (!mergeSha) return undefined;
+      const cmp = await gh.compare(pr.repo, mergeSha, head.sha);
+      const evidence = {
+        kind: 'merge_gate', repository: pr.repo, pr_url: pr.pr_url, base_ref: base,
+        ...(typeof def.branch === 'string' ? { default_branch: def.branch, default_head_sha: head.sha } : {}),
+        merged_at: pull.merged_at ?? new Date().toISOString(),
+        head_sha: headSha, checks_head_sha: tally.checks_head_sha,
+        checks_state: tally.checks_total === 0 ? 'none' : tally.checks_state,
+        checks_total: tally.checks_total, checks_successful: tally.checks_successful,
+        checks_pending: tally.checks_pending, checks_failed: tally.checks_failed,
+        ...(tally.checks_superseded ? { checks_superseded: tally.checks_superseded } : {}),
+        merge_commit_sha: mergeSha, main_head_sha: head.sha,
+        merge_commit_in_main: cmp.status === 'ahead' || cmp.status === 'identical',
+        checked_at: new Date().toISOString(),
+      };
+      return mergeEvidenceShapeError(evidence) ? undefined : evidence as unknown as JsonRecord;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Start the single bounded fix session for a red or conflicting recorded
+   * PR, from the intake's last launch spec with a fix prompt. */
+  private async startPrFixSession(intakeId: string, pr: RecordedPr, pull: PrHeadState, reason: string): Promise<FixStart> {
+    const intake = this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?', intakeId);
+    if (!intake || !['open', 'failed'].includes(intake.status) || !this.intakeIdle(intake.id))
+      return { started: false, detail: 'intake is not startable' };
+    const lastSaga = this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE intake_id=? ORDER BY created_at DESC, operation_id DESC LIMIT 1', intakeId);
+    const launch = lastSaga ? this.parse(lastSaga.launch_spec_json) as JsonRecord | null : null;
+    if (!lastSaga || !launch || typeof launch.workspace !== 'string' || !launch.workspace)
+      return { started: false, detail: 'no prior launch to base the fix session on' };
+    const actor: Actor = { id: COMPLETION_ACTOR, kind: 'agent', resource_id: intake.project, scopes: ['session:start', 'intake:read', 'project:' + intake.project] };
+    const body: JsonRecord = {
+      key: `pr-fix:${intakeId}:${pr.repo.toLowerCase()}#${pr.number}`, workspace: launch.workspace,
+      ...(typeof launch.engine === 'string' ? { engine: launch.engine } : {}),
+      ...(typeof launch.model === 'string' ? { model: launch.model } : {}),
+      ...(typeof launch.effort === 'string' ? { effort: launch.effort } : {}),
+      purpose: 'implement', timeout_seconds: Number(launch.timeout_seconds) || 1800,
+      override_reason: 'hub_pr_steward_fix', prompt: prFixPrompt(intakeId, pr, pull, reason),
+    };
+    let response: Response;
+    try {
+      response = await this.startIntake(new Request('https://project.internal/api/intakes/' + encodeURIComponent(intakeId) + '/start', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-hub2-actor': JSON.stringify(actor) }, body: JSON.stringify(body),
+      }), intakeId);
+    } catch {
+      return { started: false, detail: 'fix_start_uncertain' };
+    }
+    if (response.status === 409) return { started: false, detail: 'intake_already_assigned' };
+    if (!response.ok || response.status > 202) {
+      let detail = `fix_start_http_${response.status}`;
+      try {
+        const err = await response.json() as JsonRecord;
+        if (typeof err.error === 'string') detail = err.error;
+      } catch { /* keep the status detail */ }
+      return { started: false, detail };
+    }
+    let sessionId: string | undefined;
+    try {
+      const result = await response.json() as JsonRecord;
+      const session = result.session as JsonRecord | undefined;
+      if (session && typeof session.id === 'string') sessionId = session.id;
+    } catch { /* started without a parsed session id */ }
+    return { started: true, ...(sessionId ? { session_id: sessionId } : {}) };
+  }
+
+  /** Best-effort per-PR steward throttle marks (the fix-once bound is event-based). */
+  private prStewardMarks(intakeId: string): Record<string, { at: number; result: string }> {
+    const row = this.db.one<{ v: string | null }>('SELECT final_evidence_json AS v FROM intakes WHERE id=?', intakeId);
+    const evidence = this.parse(row?.v ?? '{}') as JsonRecord | null;
+    const marks = evidence?.pr_steward;
+    return marks && typeof marks === 'object' && !Array.isArray(marks)
+      ? marks as Record<string, { at: number; result: string }> : {};
+  }
+
+  private writePrStewardMark(intakeId: string, key: string, result: string): void {
+    this.transaction(() => {
+      const row = this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?', intakeId);
+      if (!row) return;
+      const now = Date.now();
+      const evidence = (this.parse(row.final_evidence_json ?? '{}') as JsonRecord | null) ?? {};
+      const marks = { ...((evidence.pr_steward as JsonRecord | undefined) ?? {}), [key]: { at: now, result } };
+      this.db.run('UPDATE intakes SET final_evidence_json=?,updated_at=? WHERE id=?',
+        JSON.stringify({ ...evidence, pr_steward: marks }), Math.max(now, row.updated_at + 1), row.id);
+    });
+  }
+
   /** Next due sweep over merge-gate-blocked intakes whose throttle expired
    * (or that were never swept). Keeps the alarm firing while such intakes
    * exist, so the commit-landing trigger needs no CLI and no operator. */
@@ -3904,9 +4222,10 @@ if (url.pathname === '/api/intakes/funnel') {
       timeout_seconds:reason===DEADLINE_REASON?Math.min(MAX_START_TIMEOUT_SECONDS,timeout*2):timeout};
     if(typeof launch.repository_clone_url==='string'&&body.workspace===launch.workspace)body.repository_clone_url=launch.repository_clone_url;
     const criteria=this.parse(intake.acceptance_criteria_json);
-    const budget=continuationBudget({...launch,workspace:body.workspace,timeout_seconds:body.timeout_seconds,prompt:''} as JsonRecord,row.id,Array.isArray(criteria)?criteria.map(String):[]);
+    const budget=continuationBudget({...launch,workspace:body.workspace,timeout_seconds:body.timeout_seconds,prompt:''} as JsonRecord,row.id,Array.isArray(criteria)?criteria.map(String):[],this.prOrderedWork(intake));
     body.prompt=retryPrompt(row.id,attempt,MAX_AUTO_RETRIES,sagaSession,reason,basePrompt(String(launch.prompt??''))||intake.text,
-      this.continuationSnapshot(intake,Number(fixed.snapshot_seq)),budget);
+      this.continuationSnapshot(intake,Number(fixed.snapshot_seq)),budget,
+      recordedPrListText(this.unmergedRecordedPrs(intake.id)));
     const actor:Actor={id:RETRY_ACTOR,kind:'agent',resource_id:row.project,
       scopes:['session:start','intake:read','project:'+row.project,...(shell||launch.managed_credential_label!==undefined?['operator:admin']:[])]};
     let outcome:{state:'started'|'superseded'|'retry'|'refused';reason?:string;detail?:string;session_id?:string};
