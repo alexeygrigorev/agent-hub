@@ -203,5 +203,41 @@ class WorkerAuthTests(unittest.TestCase):
             pair.assert_not_called()
 
 
+class V2IntakeIdTests(unittest.TestCase):
+    SID = '11111111-1111-4111-8111-111111111111'
+
+    def _load(self, intake):
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / 'ws'
+            ctx = ws / '.local' / 'hub2-contexts'
+            ctx.mkdir(mode=0o700, parents=True)
+            f = ctx / (self.SID + '-7.json')
+            f.write_text(json.dumps({
+                'server': 'https://hub.example.test', 'token': 'x' * 40,
+                'expires_at': time.time() + 600,
+                'worker': {'session_id': self.SID, 'operation_id': 'op:0', 'epoch': 7,
+                           'intake_id': intake, 'project_id': 'o/p',
+                           'machine_id': 'm1', 'actor': 'session:' + self.SID}}))
+            os.chmod(f, 0o600)
+            env = {'APLEXER_TAG': 'task-hub2-' + self.SID, 'APLEXER_WORKSPACE': str(ws),
+                   'HUB2_CONFIG': str(f)}
+            with patch.dict(os.environ, env):
+                for k in ('HUB_CONFIG_FILE', 'HUB_WORKER_CONFIG_FILE', 'HUB_URL', 'HUB_BASE_URL'):
+                    os.environ.pop(k, None)
+                return auth._v2_context()
+
+    def test_native_and_scheduled_intake_ids_accepted(self):
+        for intake in ('33333333-3333-4333-8333-333333333333', 'scheduled:' + 'ab01' * 16):
+            self.assertEqual(self._load(intake)['_hub2_worker']['intake_id'], intake)
+
+    def test_invalid_intake_ids_rejected(self):
+        for bad in ('scheduled:' + 'a' * 63, 'scheduled:' + 'a' * 65, 'scheduled:' + 'A' * 64,
+                    'scheduled:' + 'g' * 64, 'xscheduled:' + 'a' * 64, 'scheduled:' + 'a' * 64 + '\n',
+                    'arbitrary', ''):
+            with self.assertRaises(auth.WorkerContextError, msg=bad):
+                self._load(bad)
+
+
 if __name__ == '__main__':
     unittest.main()

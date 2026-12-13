@@ -124,9 +124,12 @@ def _v2_context():
             or type(worker['epoch']) is not int or worker['epoch'] != int(name[1])
             or worker['epoch'] > 9007199254740991):
         raise WorkerContextError()
-    for key in ('session_id', 'intake_id'):
-        if not NATIVE_ID.fullmatch(str(worker[key])):
-            raise WorkerContextError()
+    if not NATIVE_ID.fullmatch(str(worker['session_id'])):
+        raise WorkerContextError()
+    # Scheduled runs carry the server's `scheduled:<sha256 hex>` intake id.
+    if not (NATIVE_ID.fullmatch(str(worker['intake_id']))
+            or SCHEDULED_INTAKE_ID.fullmatch(str(worker['intake_id']))):
+        raise WorkerContextError()
     # These are the actual host/server identity bounds, not fabricated UUIDs
     # for project names or operation ids (which may carry a durable suffix).
     for key, pattern in [('operation_id', r'[A-Za-z0-9_.:-]{1,120}'),
@@ -207,6 +210,7 @@ def config_path():
     return None
 
 
+SCHEDULED_INTAKE_ID = re.compile(r'scheduled:[0-9a-f]{64}\Z')
 NATIVE_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z')
 
 
