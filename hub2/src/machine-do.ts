@@ -1359,7 +1359,8 @@ export class MachineDO {
     });
     if (!recorded) return error('stale_admission_result',409);
     const runtimeDeadline=Number(recorded)+Number(launch.timeout_seconds)*1000;
-    if(!Number.isSafeInteger(runtimeDeadline)||runtimeDeadline<=Date.now()||runtimeDeadline>Date.now()+7_200_000)return error('runtime_deadline_unavailable',409);
+    // The longest start timeout (3 h implement default); provider credentials cover it.
+    if(!Number.isSafeInteger(runtimeDeadline)||runtimeDeadline<=Date.now()||runtimeDeadline>Date.now()+10_800_000)return error('runtime_deadline_unavailable',409);
     return json({...result,session_id:row.id,operation_id:row.operation_id,machine_id:machineId,
       account_id:row.account_id??null,runtime_deadline:runtimeDeadline});
   }

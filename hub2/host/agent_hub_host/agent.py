@@ -680,7 +680,7 @@ class Bridge:
         if model is not None and (not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9_./:-]{1,120}", model)):
             raise ValueError("invalid_model")
         timeout = launch.get("timeout_seconds", 1800)
-        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 60 <= timeout <= 7200:
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 60 <= timeout <= 10800:
             raise ValueError("invalid_task_timeout")
         with_goal=launch.get('with_goal',False)
         effort=launch.get('effort')

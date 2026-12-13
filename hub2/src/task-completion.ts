@@ -21,15 +21,15 @@ export const MAX_AUTO_CONTINUATIONS = 2;
 export const DEADLINE_REASON = 'native_deadline_exceeded';
 export const OOM_REASON = 'oom';
 /** A session killed at its hard runtime deadline was working, not failing: the
- * 2 h cap is bounded by the provider credential lifetime and cannot be raised, so
- * Hub renews it with two extra continuations beyond the ordinary budget. */
+ * 3 h cap matches the longest credential validity Hub requests, so Hub
+ * renews it with two extra continuations beyond the ordinary budget. */
 export const MAX_DEADLINE_CONTINUATIONS = MAX_AUTO_CONTINUATIONS + 2;
 export const continuationLimit = (reason: string): number => reason === DEADLINE_REASON ? MAX_DEADLINE_CONTINUATIONS : MAX_AUTO_CONTINUATIONS;
 /** Urgent/high-priority intakes (priority 0 urgent, 1 high; default 2) run
  * longer: two extra continuations beyond the already-deadline-aware budget, so
  * a deadline-killed urgent session gets up to 6 recoveries and any other
- * failure up to 4. The 2 h native cap stays (credential lifetime); urgency buys
- * more attempts with fresh deadlines, not a longer single attempt. */
+ * failure up to 4. The 3 h native cap stays (longest credential validity Hub
+ * requests); urgency buys more attempts with fresh deadlines, not a longer single attempt. */
 export const URGENT_PRIORITY_MAX = 1;
 export const MAX_URGENT_EXTRA_CONTINUATIONS = 2;
 /** Intake priority accepts the CLI names (`hub intake create/update --priority
@@ -47,7 +47,7 @@ export const isUrgentPriority = (priority: unknown): boolean =>
 export const urgentContinuationLimit = (reason: string, priority: unknown): number =>
   continuationLimit(reason) + (isUrgentPriority(priority) ? MAX_URGENT_EXTRA_CONTINUATIONS : 0);
 /** A silent session (exit without output/progress) must be detected early, not
- * after the full 2 h deadline. Hub treats this long with zero appends as no
+ * after the full deadline. Hub treats this long with zero appends as no
  * progress: recover immediately with a switched route. */
 export const SILENT_NO_PROGRESS_MS = 30 * 60_000;
 /** A running session stopped by the progress watchdog (no appends, no other
@@ -115,6 +115,14 @@ const SNAPSHOT_MAX = 3072;
 const SNAPSHOT_LINE = 600;
 /** The Machine rejects a launch whose JSON exceeds this many bytes. */
 export const LAUNCH_SPEC_LIMIT = 12_000;
+/** The start endpoint rejects an explicit timeout_seconds outside 60 s ..
+ * this bound. Fable hub review P1 (intake 10d768d9): the default deadline by
+ * purpose reaches 3 h (implement), so the start limit is 3 h; an explicit
+ * timeout_seconds still wins and is still validated against it. The host
+ * (agent.py), credential materialization (provider_home.py), Machine
+ * admission (machine-do.ts) and the credential endpoint's min_validity_ms
+ * bound (account-do.ts, start limit + 360 s dispatch margin) enforce the same bound. */
+export const MAX_START_TIMEOUT_SECONDS = 10800;
 const LAUNCH_MARGIN = 300;
 
 export type CompletionClaim = { summary: string; met: number };
@@ -187,11 +195,26 @@ export function stripCompletion<T>(value: T): T {
   return rest as T;
 }
 
+/** Human form of a session deadline for the completion contract. */
+export function formatTimeoutSeconds(seconds: number): string {
+  if (Number.isSafeInteger(seconds) && seconds > 0 && seconds % 3600 === 0) return `${seconds / 3600} h`;
+  if (Number.isSafeInteger(seconds) && seconds > 0 && seconds % 60 === 0) return `${seconds / 60} min`;
+  return `${seconds} seconds`;
+}
+
 /** The contract appended to a controlled session's prompt. `budget` is in
- * escaped-JSON bytes so the whole launch spec stays under the Machine limit. */
-export function completionContract(intakeId: string, sessionId: string, criteria: string[], budget: number, acRevision = 1): string {
-  const head = `Hub intake ${intakeId}, Hub session ${sessionId} (ac_revision ${acRevision}). Process exit is not task completion: Hub marks this task finished only from your completion record, and a session that exits without one is treated as unfinished.\n`
+ * escaped-JSON bytes so the whole launch spec stays under the Machine limit.
+ * `deadlineSeconds` states the session's hard deadline with the instruction
+ * to stop 5 minutes early with a state note (Fable hub review P1); when the
+ * budget admits no criteria the fallback keeps the original contract text and
+ * the caller drops it entirely if even that does not fit the launch frame. */
+export function completionContract(intakeId: string, sessionId: string, criteria: string[], budget: number, acRevision = 1, deadlineSeconds?: number): string {
+  const deadlineLine = typeof deadlineSeconds === 'number' && Number.isSafeInteger(deadlineSeconds) && deadlineSeconds > 0
+    ? `Session deadline: ${deadlineSeconds}s (${formatTimeoutSeconds(deadlineSeconds)}) from admission; the host kills the session at the deadline. Stop 5 minutes early and append a state note as described below.\n`
+    : '';
+  const headBase = `Hub intake ${intakeId}, Hub session ${sessionId} (ac_revision ${acRevision}). Process exit is not task completion: Hub marks this task finished only from your completion record, and a session that exits without one is treated as unfinished.\n`
     + `Required: read the full live intake (full task text, acceptance criteria, ac_revision, and notes) via \`hub intake show ${intakeId}\` at startup, and re-check \`hub intake show ${intakeId}\` for AC amendments before calling \`hub sessions finish\`.\n`;
+  const head = headBase + deadlineLine;
   const tail = `When every criterion is met with proof, before you exit send the explicit session-finished event:\n`
     + `  hub sessions finish ${sessionId} --intake-task-id ${intakeId} --key finished-${sessionId} --file <file>\n`
     + `with <file> containing {"kind":"session_finished","session_id":"${sessionId}","summary":"<what was delivered>","acceptance":[{"status":"met","proof":"<commit, PR, CI, deploy or live evidence>"}]} and exactly one acceptance entry per criterion, in order. This tells Hub to start independent acceptance verification as soon as the native session ends. For code work, push straight to origin/main with a fast-forward push (no PR) unless the intake explicitly requests a PR, with a 'Hub-Task: ${intakeId}' trailer in every commit message, and wait for green checks on the exact SHA. Exit path: push all commits, then record exit_git_state (pushed, pr_state, checks_state); Hub refuses a dirty finish. hub sessions finish records the merge evidence automatically (post-finish auto-close; run hub intake merge-check ${intakeId} --sha <full commit SHA> only to record it earlier, or --pr <PR URL> for PR-ordered work). Hub closes the intake automatically once verification and the merge gate pass; do not try to close it yourself.\n`
@@ -203,7 +226,10 @@ export function completionContract(intakeId: string, sessionId: string, criteria
   const header = `Acceptance criteria (${criteria.length}; full text: hub intake show ${intakeId}):\n`;
   const fixed = jsonBytes(CONTRACT_MARKER + head + header + tail);
   let room = budget - fixed;
-  if (room < 0) return CONTRACT_MARKER + head + tail;  // the caller still verifies the final launch size
+  // No criterion fits a deadline line either: keep the original contract text
+  // so quote-heavy prompts behave exactly as before (the caller still verifies
+  // the final launch size and omits the contract if even this does not fit).
+  if (room < 0) return CONTRACT_MARKER + headBase + tail;
   const lines: string[] = [];
   for (const [index, criterion] of criteria.entries()) {
     const prefix = `${index + 1}. `, left = criteria.length - index;
@@ -245,17 +271,21 @@ export function fitPromptToLaunchBudget(prompt: string, launchWithoutPrompt: unk
   return notice + clip(prompt, previewBudget, jsonBytes, `… [truncated; see \`hub intake show ${intakeId}\`]`);
 }
 
-/** Attach the contract to the prompt within the launch budget. */
+/** Attach the contract to the prompt within the launch budget. The deadline
+ * comes from the launch's timeout_seconds so the stated deadline is the
+ * enforced one (Fable hub review P1). */
 export function promptWithContract(prompt: string, launchWithoutPrompt: unknown, intakeId: string, sessionId: string, criteria: string[], acRevision = 1): string {
+  const rawTimeout = (launchWithoutPrompt as Record<string, unknown> | undefined)?.timeout_seconds;
+  const deadlineSeconds = typeof rawTimeout === 'number' && Number.isSafeInteger(rawTimeout) && rawTimeout > 0 ? rawTimeout : undefined;
   if (bytes(prompt) <= PROMPT_LIMIT) {
     const base = bytes(JSON.stringify({ ...(launchWithoutPrompt as object), prompt }));
     const budget = Math.min(6000, LAUNCH_SPEC_LIMIT - LAUNCH_MARGIN - base);
-    return prompt + completionContract(intakeId, sessionId, criteria, budget, acRevision);
+    return prompt + completionContract(intakeId, sessionId, criteria, budget, acRevision, deadlineSeconds);
   }
   const baseEmpty = bytes(JSON.stringify({ ...(launchWithoutPrompt as object), prompt: '' }));
   const totalBudget = Math.max(0, LAUNCH_SPEC_LIMIT - LAUNCH_MARGIN - baseEmpty);
   const contractBudget = Math.min(4500, Math.max(2400, Math.floor(totalBudget * 0.45)));
-  const contract = completionContract(intakeId, sessionId, criteria, contractBudget, acRevision);
+  const contract = completionContract(intakeId, sessionId, criteria, contractBudget, acRevision, deadlineSeconds);
   const remainingForPrompt = Math.max(256, totalBudget - jsonBytes(contract));
   const notice = `[Brief exceeds launch frame; full task text, acceptance criteria (ac_revision ${acRevision}), and notes are on live intake ${intakeId}. Required: run \`hub intake show ${intakeId}\` before starting work.]\n\n`;
   const previewBudget = Math.max(64, remainingForPrompt - jsonBytes(notice));
@@ -323,7 +353,9 @@ function snapshotText(intakeId: string, snapshot: ContinuationSnapshot, budget: 
  * contract within the Machine limit, as the original start did. */
 export function continuationBudget(launchWithoutPrompt: unknown, intakeId: string, criteria: string[]): number {
   const launch = bytes(JSON.stringify({ ...(launchWithoutPrompt as object), prompt: '' }));
-  const contract = jsonBytes(completionContract(intakeId, '00000000-0000-0000-0000-000000000000', criteria, 6000));
+  const rawTimeout = (launchWithoutPrompt as Record<string, unknown> | undefined)?.timeout_seconds;
+  const deadlineSeconds = typeof rawTimeout === 'number' && Number.isSafeInteger(rawTimeout) && rawTimeout > 0 ? rawTimeout : undefined;
+  const contract = jsonBytes(completionContract(intakeId, '00000000-0000-0000-0000-000000000000', criteria, 6000, 1, deadlineSeconds));
   // Slack covers fields the start recomputes (deadline digits, resolved effort).
   return Math.min(PROMPT_LIMIT, LAUNCH_SPEC_LIMIT - LAUNCH_MARGIN - launch - contract - 64);
 }
@@ -521,8 +553,8 @@ export function isFastStartRefusal(exitCode: unknown, startedAt: number, endedAt
 
 const REASON_TEXT: Record<string, string> = {
   exit_without_completion_claim: 'the session exited on its own without a completion record',
-  [DEADLINE_REASON]: 'the session was killed at its hard runtime deadline (launch timeout_seconds, at most 2 h from admission, enforced by SIGHUP)',
-  deadline_exceeded: 'the session was killed at its hard runtime deadline (launch timeout_seconds, at most 2 h from admission, enforced by SIGHUP)',
+  [DEADLINE_REASON]: 'the session was killed at its hard runtime deadline (launch timeout_seconds, at most 3 h from admission, enforced by SIGHUP)',
+  deadline_exceeded: 'the session was killed at its hard runtime deadline (launch timeout_seconds, at most 3 h from admission, enforced by SIGHUP)',
   [OOM_REASON]: 'the session workload hit its memory cap (kernel memcg OOM kill); run tests inside capped-test-run or a bounded sub-scope',
   launch_failed: 'the session failed to launch',
   engine_auth_check_unavailable: 'the engine failed its authentication check before starting; Hub repicks another engine',

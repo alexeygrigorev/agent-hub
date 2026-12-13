@@ -8,7 +8,8 @@ import {NodeSqlStorage,NodeDurableStorage} from '../node/sqlite-storage.ts';
 import {ProjectDO} from '../src/project-do';
 import {ControlDO} from '../src/control-do';
 import {MachineDO} from '../src/machine-do';
-import {CONTRACT_MARKER,CONTINUATION_MARKER,MAX_AUTO_CONTINUATIONS,MAX_CREDENTIAL_RELAUNCHES,engineAuthRejected,MAX_DEADLINE_CONTINUATIONS,MAX_VERIFICATION_ATTEMPTS,basePrompt,completionClaim,completionContract,continuationPrompt,taskBlocker,verificationPrompt} from '../src/task-completion';
+import {CONTRACT_MARKER,CONTINUATION_MARKER,LAUNCH_SPEC_LIMIT,MAX_AUTO_CONTINUATIONS,MAX_CREDENTIAL_RELAUNCHES,MAX_START_TIMEOUT_SECONDS,engineAuthRejected,MAX_DEADLINE_CONTINUATIONS,MAX_VERIFICATION_ATTEMPTS,basePrompt,completionClaim,completionContract,continuationPrompt,promptWithContract,taskBlocker,verificationPrompt} from '../src/task-completion';
+import {defaultTimeoutSeconds} from '../src/session-purpose';
 
 const admin={id:'human:completion-owner',kind:'operator',scopes:['operator:admin']};
 const candidates=[
@@ -79,8 +80,8 @@ function fixture(routes=candidates){
 type F=ReturnType<typeof fixture>;
 const json=async(r:Response)=>await r.json() as any;
 
-async function createIntake(f:F,key:string,codeTask=false){
-  const r=await f.call('/api/intakes?project=org/completion','POST',{key,title:'Ship the requested feature',text:'Implement the requested feature end to end.',acceptance_criteria:AC,code_task:codeTask});
+async function createIntake(f:F,key:string,codeTask=false,extra:object={}){
+  const r=await f.call('/api/intakes?project=org/completion','POST',{key,title:'Ship the requested feature',text:'Implement the requested feature end to end.',acceptance_criteria:AC,code_task:codeTask,...extra});
   assert.equal(r.status,201);return (await json(r)).intake.id as string;
 }
 const intakeRow=(f:F,id:string)=>f.db().one('SELECT * FROM intakes WHERE id=?',id);
@@ -472,7 +473,7 @@ test('continuations are bounded per requester start; deadline exits get more tim
     }
     const all=sagas(f,id);
     assert.equal(all.length,1+MAX_DEADLINE_CONTINUATIONS);
-    assert.deepEqual(all.map(s=>JSON.parse(s.launch_spec_json).timeout_seconds),[1800,3600,7200,7200,7200]);
+    assert.deepEqual(all.map(s=>JSON.parse(s.launch_spec_json).timeout_seconds),[1800,3600,7200,10800,10800]);
     assert.equal(intakeRow(f,id).status,'failed');
     assert.equal(completion(f,id).continuation,undefined);assert.equal(completion(f,id).depth,MAX_DEADLINE_CONTINUATIONS);
     assert.equal(f.mail.length,1);assert.match(f.mail[0].body,/Task NOT finished/);assert.match(f.mail[0].body,/continued it 4 times/);
@@ -2351,14 +2352,70 @@ test('read-only briefs are not code tasks, and an operator can reclassify and re
   }finally{f.close();}
 });
 
-test('implementation sessions default to a 2h deadline, review keeps 30 min',async()=>{
+test('Fable P1 (10d768d9): default deadline by purpose; explicit timeout still wins',async()=>{
   const f=fixture();
   try{
-    const id=await createIntake(f,'timeout-default');
-    const r=await f.call('/api/intakes/'+id+'/start','POST',{key:'dflt',workspace:'/srv/work/feature',prompt:'Implement the requested feature end to end.'});
-    assert.equal(r.status,201);
-    assert.equal(JSON.parse(sagas(f,id)[0].launch_spec_json).timeout_seconds,7200);
+    // Every startable purpose without an explicit timeout gets its default.
+    // (orchestrate needs purpose:orchestrate:v1 hosts, absent from this
+    // fixture; its default is covered by the unit test below.)
+    const cases:Array<{purpose?:string;expected:number}>=[
+      {expected:10800},{purpose:'implement',expected:10800},{purpose:'fix',expected:10800},
+      {purpose:'review',expected:3600},{purpose:'think',expected:600}];
+    let n=0;
+    for(const {purpose,expected} of cases){
+      const id=await createIntake(f,'p1-default-'+(n++));
+      const r=await f.call('/api/intakes/'+id+'/start','POST',{key:'start-'+id,workspace:'/srv/work/feature',
+        prompt:'Implement the requested feature end to end.',...(purpose?{purpose}:{})});
+      assert.equal(r.status,201,await r.clone().text());
+      assert.equal(JSON.parse(sagas(f,id)[0].launch_spec_json).timeout_seconds,expected,`purpose ${purpose??'implement (default)'}`);
+    }
+    // An explicit timeout_seconds is unchanged by the purpose default.
+    const explicit=await createIntake(f,'p1-explicit');
+    assert.equal((await f.call('/api/intakes/'+explicit+'/start','POST',{key:'p1-explicit',workspace:'/srv/work/feature',
+      prompt:'Implement the requested feature end to end.',purpose:'review',timeout_seconds:1800})).status,201);
+    assert.equal(JSON.parse(sagas(f,explicit)[0].launch_spec_json).timeout_seconds,1800);
+    // The start limit now admits the 3 h default; anything above still fails.
+    const atMax=await createIntake(f,'p1-at-max');
+    assert.equal((await f.call('/api/intakes/'+atMax+'/start','POST',{key:'p1-at-max',workspace:'/srv/work/feature',
+      prompt:'Implement the requested feature end to end.',timeout_seconds:MAX_START_TIMEOUT_SECONDS})).status,201);
+    const over=await createIntake(f,'p1-over');
+    assert.equal((await f.call('/api/intakes/'+over+'/start','POST',{key:'p1-over',workspace:'/srv/work/feature',
+      prompt:'Implement the requested feature end to end.',timeout_seconds:MAX_START_TIMEOUT_SECONDS+1})).status,400);
+    // Urgent/high-priority intakes default to the full budget whatever the purpose.
+    const urgent=await createIntake(f,'p1-urgent',false,{priority:'high'});
+    assert.equal((await f.call('/api/intakes/'+urgent+'/start','POST',{key:'p1-urgent',workspace:'/srv/work/feature',
+      prompt:'Implement the requested feature end to end.',purpose:'review'})).status,201);
+    assert.equal(JSON.parse(sagas(f,urgent)[0].launch_spec_json).timeout_seconds,MAX_START_TIMEOUT_SECONDS);
   }finally{f.close?.();}
+});
+
+test('Fable P1 (10d768d9): defaultTimeoutSeconds covers every purpose',()=>{
+  assert.deepEqual({implement:defaultTimeoutSeconds('implement'),fix:defaultTimeoutSeconds('fix'),
+    orchestrate:defaultTimeoutSeconds('orchestrate'),review:defaultTimeoutSeconds('review'),think:defaultTimeoutSeconds('think')},
+    {implement:10800,fix:10800,orchestrate:10800,review:3600,think:600});
+  assert.equal(MAX_START_TIMEOUT_SECONDS,10800);
+});
+
+test('Fable P1 (10d768d9): the completion contract states the deadline with a stop-early state-note instruction',()=>{
+  for(const [seconds,human] of [[10800,'3 h'],[3600,'1 h'],[600,'10 min']] as const){
+    const text=completionContract('i-1','s-1',AC,6000,1,seconds);
+    assert(text.includes(`Session deadline: ${seconds}s (${human}) from admission`),human);
+    for(const part of ['the host kills the session at the deadline','Stop 5 minutes early',
+      'append a state note as described below'])assert(text.includes(part),part);
+    // The state-note instruction points at the note command spelled out below.
+    assert(text.includes('hub intake append i-1 --note'));
+  }
+  assert(!completionContract('i-1','s-1',AC,6000).includes('Session deadline'),'deadline line needs a deadline');
+});
+
+test('Fable P1 (10d768d9): the stated-deadline prompt states the enforced timeout and fits the launch spec limit',()=>{
+  const launch={workspace:'/srv/work/feature',engine:'codex',model:'gpt-6.1-sol',interactive:false,with_goal:false,timeout_seconds:10800};
+  const full=promptWithContract('Implement the requested feature end to end. '+'x'.repeat(7000),launch,'i-1','s-1',AC);
+  assert(full.includes('Session deadline: 10800s (3 h) from admission'));
+  assert(full.includes(CONTRACT_MARKER));
+  assert(new TextEncoder().encode(JSON.stringify({...launch,prompt:full})).byteLength<=LAUNCH_SPEC_LIMIT);
+  // A short prompt gets the same deadline line.
+  assert(promptWithContract('Do the work.',launch,'i-1','s-1',AC).includes('Session deadline: 10800s (3 h) from admission'));
 });
 
 test('intake 62ccfa1e: an engine auth/preflight failure alerts and the continuation repicks another engine on that machine',async()=>{
@@ -2540,7 +2597,8 @@ test('a SIGHUP exit at the 2 h deadline is native_deadline_exceeded, not host_op
       await f.project.alarm();
       assert.equal(sagas(f,id).length,n+2);
       const launch=JSON.parse(sagas(f,id).at(-1).launch_spec_json);
-      assert.equal(launch.timeout_seconds,7200);assert.equal(launch.interactive,true);
+      // The killed 2 h session renews at twice the timeout, within the 3 h start limit (Fable P1 10d768d9).
+      assert.equal(launch.timeout_seconds,10800);assert.equal(launch.interactive,true);
       current=await run(f,id);
     }
     await hupFinish(f,current,{code:129,exited_at_ms:Date.now(),oom_killed:false,signal:null});

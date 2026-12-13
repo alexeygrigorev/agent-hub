@@ -389,10 +389,10 @@ test('CLI priority names make an intake urgent on create and update (hub intake 
     assert.equal(escalated.status, 403);
     const normal = await f.call('/api/intakes?project=org/urgent', 'POST', { key: 'prio-worker-normal', title: 'Urgent fix', text: 'Urgent fix text.', acceptance_criteria: AC, priority: 'normal' }, worker);
     assert.equal(normal.status, 201, await normal.clone().text());
-    // review purpose normally gets 1800 s; the high-priority intake gets the full 2 h.
+    // review purpose normally gets 1 h; the high-priority intake gets the full 3 h budget (Fable P1 10d768d9).
     const started = await f.call('/api/intakes/' + high + '/start', 'POST', { key: 'prio-start', workspace: '/srv/work/feature', prompt: 'Urgent fix prompt.', purpose: 'review' });
     assert.ok(started.status < 300, String(started.status));
-    assert.equal(JSON.parse(sagas(f, high).at(-1).launch_spec_json).timeout_seconds, 7200);
+    assert.equal(JSON.parse(sagas(f, high).at(-1).launch_spec_json).timeout_seconds, 10800);
     const before = await json(await f.call('/api/intakes/' + plain));
     const patched = await f.call('/api/intakes/' + plain, 'PATCH', { key: 'prio-urgent-name', expected_updated_at: before.task.control.version, priority: 'urgent' });
     assert.equal(patched.status, 200);

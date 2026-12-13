@@ -255,7 +255,8 @@ export class AccountDO {
     return json({generation:row.generation,provider:'claude',status:'current'});
    }
    if(!repairLease&&this.db.one('SELECT host_id FROM credential_rejections WHERE host_id=? AND generation=?',machine,row.generation))return error('credential_generation_rejected',409);
-   const minimum=Number(query.get('min_validity_ms')||0);if(!Number.isSafeInteger(minimum)||minimum<0||minimum>10800000)return error('invalid_access_validity',400);
+   // Upper bound covers the longest start timeout (3 h) plus the host's 360 s dispatch margin (providers.py requests (timeout+360)s).
+   const minimum=Number(query.get('min_validity_ms')||0);if(!Number.isSafeInteger(minimum)||minimum<0||minimum>11160000)return error('invalid_access_validity',400);
    let files=await this.unseal(row.sealed,account.provider,row.generation) as Record<string,string>;
    if(!repairLease&&account&&['codex','claude'].includes(account.provider)&&this.needsRefresh(account.provider,files,minimum)){
     await this.refresh(account.provider,files,row.generation);row=this.db.one<{generation:number;sealed:string}>('SELECT generation,sealed FROM credentials WHERE id=1')!;files=await this.unseal(row.sealed,account.provider,row.generation) as Record<string,string>;

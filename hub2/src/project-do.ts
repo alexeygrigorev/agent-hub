@@ -38,7 +38,7 @@ function startFailureCause(reason: string | undefined, detail: string | undefine
   return reason ? START_FAILURE_FALLBACK_CAUSE[reason] : undefined;
 }
 import {buildStartPickerEvidence, normalizeStartPickerEvidence} from './start-picker-evidence';
-import { isOrchestratorLaunch, sessionPurpose } from './session-purpose';
+import { isOrchestratorLaunch, sessionPurpose, defaultTimeoutSeconds } from './session-purpose';
 import {inheritedModelConstraints,normalizeModelConstraint,remoteAncestors,type InheritedModelConstraint,type Parent as ConstraintAncestor} from './intake-model-constraints';
 import { codeTask, commitCitesIntake, directMainAllowed, mergeEvidenceShapeError, mergeGateAll, mergeGaps, prOnlyOrdered, readOnlyBrief } from './merge-gate';
 import { githubClient, hubGitHubToken, observeLandedCommit, readSweepMarker, sweepDue,
@@ -51,7 +51,7 @@ import { nativeReturncode } from './native-exit';
 import { HOST_INVENTORY_LOST_MS } from './session-liveness';
 import { PROJECT_WORK_SCHEMA, ProjectWork, type ProjectWorkHooks } from './project-work';
 import {
-  BLOCKED_WAIT_MS, COMPLETION_ACTOR, ENGINE_PREFLIGHT_FAILURES, ENGINE_AUTH_REJECTED_REASON, MAX_CREDENTIAL_RELAUNCHES, CREDENTIAL_RELAUNCH_OVERRIDE, credentialRelaunchDelay, engineAuthRejected, isFastStartRefusal, RETRY_ACTOR, VERIFICATION_ACTOR, DEVELOPER_ALERT_RECIPIENT, HARD_BLOCKERS, DEADLINE_REASON, OOM_REASON, MAX_DEADLINE_CONTINUATIONS, continuationLimit, urgentContinuationLimit, isUrgentPriority, parseIntakePriority, DEFAULT_INTAKE_PRIORITY, shouldSwitchRoute, shouldEarlyRecover, SILENT_NO_PROGRESS_MS, NO_PROGRESS_REASON, WATCHDOG_RECHECK_MS, LAUNCH_EXPIRED_UNCONFIRMED_REASON, NATIVE_EXIT_124_REASON, MAX_AUTO_CONTINUATIONS, MAX_AUTO_RETRIES, MAX_CONTINUATION_TRIES, MAX_DELIVERY_TRIES, MAX_RETRY_START_TRIES, MAX_VERIFICATION_ATTEMPTS, MAX_VERIFICATION_START_TRIES,
+  BLOCKED_WAIT_MS, COMPLETION_ACTOR, ENGINE_PREFLIGHT_FAILURES, ENGINE_AUTH_REJECTED_REASON, MAX_CREDENTIAL_RELAUNCHES, CREDENTIAL_RELAUNCH_OVERRIDE, credentialRelaunchDelay, engineAuthRejected, isFastStartRefusal, RETRY_ACTOR, VERIFICATION_ACTOR, DEVELOPER_ALERT_RECIPIENT, HARD_BLOCKERS, DEADLINE_REASON, OOM_REASON, MAX_START_TIMEOUT_SECONDS, MAX_DEADLINE_CONTINUATIONS, continuationLimit, urgentContinuationLimit, isUrgentPriority, parseIntakePriority, DEFAULT_INTAKE_PRIORITY, shouldSwitchRoute, shouldEarlyRecover, SILENT_NO_PROGRESS_MS, NO_PROGRESS_REASON, WATCHDOG_RECHECK_MS, LAUNCH_EXPIRED_UNCONFIRMED_REASON, NATIVE_EXIT_124_REASON, MAX_AUTO_CONTINUATIONS, MAX_AUTO_RETRIES, MAX_CONTINUATION_TRIES, MAX_DELIVERY_TRIES, MAX_RETRY_START_TRIES, MAX_VERIFICATION_ATTEMPTS, MAX_VERIFICATION_START_TRIES,
   LAUNCH_SPEC_LIMIT, basePrompt, completionClaim, continuationBudget, continuationPrompt, deliveryBody, exitCause, fitPromptToLaunchBudget, promptWithContract, retryDelay, retryPrompt, stripCompletion, taskBlocker, unwrapEvidence, verificationPrompt, verificationVerdict, verdictProblem, verifierNoVerdictCause,
   type CompletionClaim, type CompletionRecord, type ContinuationSnapshot, type TaskBlocker, type VerificationAction, type VerificationVerdict,
 } from './task-completion';
@@ -1734,13 +1734,14 @@ if (url.pathname === '/api/intakes/funnel') {
     if(body.verification_summary!==undefined&&(actor?.id!==VERIFICATION_ACTOR||typeof body.verification_summary!=='string'||body.verification_summary.length>1200))
       return error('invalid_verification_summary',400);
     const interactive = body.interactive === undefined ? false : body.interactive;
-    // Implementation/fix sessions do real multi-step work (PR, CI, deploy) and
-    // must not be killed at 30 minutes; review/think keep the short default.
-    // Urgent/high-priority intakes (priority 0/1) always default to the full
-    // 2 h budget: a working urgent session must survive past the old 30-min
-    // limit instead of timing out mid-fix (intake 62f78b5d class).
+    // Fable hub review P1 (intake 10d768d9): default deadline by purpose —
+    // implement/fix/orchestrate 3 h, review 1 h, think (probe) 10 min. An
+    // explicit timeout_seconds still wins and is still validated against the
+    // start limit. Urgent/high-priority intakes always default to the full
+    // budget: a working urgent session must survive past a short default
+    // instead of timing out mid-fix.
     const timeoutSeconds = body.timeout_seconds === undefined
-      ? (purpose === 'implement' || purpose === 'fix' || purpose === 'orchestrate' || isUrgentPriority(intake.priority) ? 7200 : 1800) : body.timeout_seconds;
+      ? (isUrgentPriority(intake.priority) ? MAX_START_TIMEOUT_SECONDS : defaultTimeoutSeconds(purpose)) : body.timeout_seconds;
     const absoluteWorkspace = typeof workspace === 'string' && (workspace.startsWith('/') || workspace.startsWith('\\\\') || /^[A-Za-z]:[\\/]/.test(workspace));
     const workspaceLabel = typeof workspace === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(workspace);
     if (typeof workspace !== 'string' || workspace.length > 1024
@@ -1759,7 +1760,7 @@ if (url.pathname === '/api/intakes/funnel') {
     if (reasonInput !== undefined && (typeof reasonInput !== 'string' || reasonInput.length > 500)) return error('invalid_override_reason', 400);
     if (typeof prompt !== 'string' || prompt.trim().length < 1 || new TextEncoder().encode(prompt).byteLength > 32_768) return error('invalid_prompt', 400);
     if (typeof interactive !== 'boolean') return error('invalid_interactive', 400);
-    if (!Number.isInteger(timeoutSeconds) || Number(timeoutSeconds) < 60 || Number(timeoutSeconds) > 7200) return error('invalid_timeout', 400);
+    if (!Number.isInteger(timeoutSeconds) || Number(timeoutSeconds) < 60 || Number(timeoutSeconds) > MAX_START_TIMEOUT_SECONDS) return error('invalid_timeout', 400);
     const continuationOf = actor?.id === COMPLETION_ACTOR && typeof body.continuation_of === 'string' ? body.continuation_of : undefined;
     const withGoal = body.with_goal === undefined ? false : body.with_goal;
     if (typeof withGoal !== 'boolean') return error('invalid_with_goal', 400);
@@ -3444,10 +3445,10 @@ if (url.pathname === '/api/intakes/funnel') {
         ...(launch.managed_credential_label!==undefined?{managed_credential_label:launch.managed_credential_label}:{}),
         ...(Array.isArray(route?.required_capabilities)?{required_capabilities:route!.required_capabilities}:{}),
         // A session killed at its deadline gets a fresh full deadline on the
-        // successor (new admission), within the start limit; urgent keeps 7200.
+        // successor (new admission), within the start limit.
         // Work is preserved: workspace reuses the parent checkout of the
         // retained intake worktree and the snapshot carries the pushed branch.
-        timeout_seconds:record.reason===DEADLINE_REASON?Math.min(7200,timeout*2):timeout};
+        timeout_seconds:record.reason===DEADLINE_REASON?Math.min(MAX_START_TIMEOUT_SECONDS,timeout*2):timeout};
       if(typeof launch.repository_clone_url==='string'&&body.workspace===launch.workspace)body.repository_clone_url=launch.repository_clone_url;
       // Budget the whole continuation launch (same fields the start builds) in
       // escaped-JSON bytes so the complete contract still fits the Machine limit.
@@ -3900,7 +3901,7 @@ if (url.pathname === '/api/intakes/funnel') {
       // A session killed at its deadline gets a fresh full deadline on the
       // successor (new admission), within the start limit; worktree/branch is
       // reused via checkoutWorkspace + preserved_work snapshot.
-      timeout_seconds:reason===DEADLINE_REASON?Math.min(7200,timeout*2):timeout};
+      timeout_seconds:reason===DEADLINE_REASON?Math.min(MAX_START_TIMEOUT_SECONDS,timeout*2):timeout};
     if(typeof launch.repository_clone_url==='string'&&body.workspace===launch.workspace)body.repository_clone_url=launch.repository_clone_url;
     const criteria=this.parse(intake.acceptance_criteria_json);
     const budget=continuationBudget({...launch,workspace:body.workspace,timeout_seconds:body.timeout_seconds,prompt:''} as JsonRecord,row.id,Array.isArray(criteria)?criteria.map(String):[]);
