@@ -1092,8 +1092,12 @@ try:
             print(s.get('state'));sys.exit(11)
         require(s.get('state')=='running' and managed_target(r).get('binding') is not None)
         if action=='resume' and not r['brief_sent']:
-            deliver_brief(r)
-        if action=='inspect':require(r.get('brief_sent') is True)
+            try:deliver_brief(r)
+            except AckUnconfirmed:
+                # Session is already running and bound; an unconfirmed brief ack
+                # (e.g. a prior terminal failed send on the same key) must not
+                # trip managed_outcome_unconfirmed on watchdog check.
+                print('brief_ack_unconfirmed; session running and bound',file=sys.stderr)
         print(managed_target(r)['binding']['native'])
         if action=='resume' and 'rebound' in r and time.time()-managed_target(r)['at']<REBOUND_INBOX_GRACE:sys.exit(12)
     elif action in ('send','queue-send'):

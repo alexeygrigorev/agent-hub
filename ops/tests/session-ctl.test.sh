@@ -140,6 +140,7 @@ if args[:2]==['sessions','send']:
   print('Command wait timed out; re-check status with the same key, do not blind-retry',file=sys.stderr);sys.exit(1)
  if os.environ.get('FAKE_ACK')=='hub2':print(json.dumps({'command_wait':{'state':'acked','ack':{'delivery':'native_acknowledged'}}}));sys.exit(0)
  if os.environ.get('FAKE_ACK')=='held':print(json.dumps({'command_wait':{'state':'acked','ack':{'delivery':'composer_held'}}}));sys.exit(0)
+ if os.environ.get('FAKE_ACK')=='failed':print(json.dumps({'command_wait':{'state':'failed','ack':{'error':'native_input_queued'}}}));sys.exit(0)
  print(json.dumps({'command_wait':{'state':'acked','ack':{'outcome':'delivered'}}}));sys.exit(0)
 if args[:2]==['sessions','capture']:
  if os.environ.get('FAKE_ACK')=='hub2':print(json.dumps({'command_wait':{'state':'acked','ack':{'output':(root/'screen.txt').read_text(),'capture':(root/'screen.txt').read_text()}}}));sys.exit(0)
@@ -536,8 +537,20 @@ class ManagedOps(unittest.TestCase):
    with self.subTest(extra=extra):self.ctl('check',success=False,extra=extra)
   self.assertEqual(self.count('start'),1);self.assertEqual(self.count('stop'),0)
   record=self.record();record['brief_sent']=False;(self.state()/'managed/current.json').write_text(json.dumps(record))
-  self.ctl('check',success=False,extra={'FAKE_SEND_FAIL':'1'})
+  out=self.ctl('check',extra={'FAKE_SEND_FAIL':'1'})
+  self.assertIn('OK session=',out);self.assertNotIn('managed_outcome_unconfirmed',out)
   self.assertEqual(self.count('start'),1);self.assertEqual(self.count('stop'),0);self.assertFalse(self.record()['brief_sent']);self.assert_no_native_mutations()
+ def test_watchdog_resume_running_session_with_unconfirmed_brief_ack_is_ok(self):
+  self.ctl()
+  record=self.record();record['brief_sent']=False;(self.state()/'managed/current.json').write_text(json.dumps(record))
+  for mode in ('failed','held'):
+   with self.subTest(mode=mode):
+    (self.state()/'restart_failures').write_text('3\n')
+    out=self.ctl('check',extra={'FAKE_ACK':mode})
+    self.assertIn('OK session=',out);self.assertNotIn('managed_outcome_unconfirmed',out)
+    self.assertEqual((self.state()/'restart_failures').read_text().strip(),'0')
+    self.assertFalse(self.record()['brief_sent'])
+  self.assertEqual(self.count('start'),1);self.assertEqual(self.count('stop'),0);self.assert_no_native_mutations()
  def test_missing_tmpdir_uses_owned_repo_run_parent_and_cleans_only_new_tree(self):
   repo=self.home/'synthetic-repo';repo.mkdir(mode=0o700)
   with owned_fixture_parent(repo,None) as parent:
