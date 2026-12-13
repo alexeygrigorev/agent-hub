@@ -45,6 +45,9 @@ _request_deadline = contextvars.ContextVar('session_request_deadline', default=N
 # is fetch/PTY bytes, never processing proof; waiting never treats it as done.
 TERMINAL_COMMAND = ('acked', 'refused', 'uncertain', 'failed')
 TERMINAL_SESSION = ('running', 'stopped', 'lost', 'failed', 'refused', 'uncertain', 'cancelled')
+# A cursor walk restarts at most this many times when natives change under it
+# (HTTP 409 native_inventory_changed); a repeated cursor still fails fast.
+LIST_PAGINATION_RESTARTS = 3
 
 SAFE_ERROR = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 HOST_START_DETAIL_LIMIT = 240
@@ -1233,59 +1236,70 @@ def _execute(args):
             raise ValueError('Session list limit must be at least 1')
         # The API intentionally caps each indexed page at 100. Walk its cursor
         # until exhausted so the default list (including --json) cannot hide
-        # older live sessions behind that page boundary.
+        # older live sessions behind that page boundary. A concurrent native
+        # change aborts one walk with 409 native_inventory_changed; restart
+        # the walk a bounded number of times instead of failing the listing.
         from urllib.parse import quote
-        seen: list = []
-        known: set = set()
-        cursor = None
-        cursors: set = set()
-        first_page = None
-        native_inventories = {}
-        inventory_generations = {}
         # 3.2: live=1 is the default view; --all (or an explicitly terminal
         # --state) walks history. A --limit caps rows, it does not request
         # history.
         live_only = (not getattr(args, 'all', False)
                      and wanted not in ('stopped', 'failed', 'cancelled', 'refused', 'done',
                                         'expired', 'completed-awaiting-review'))
-        while True:
-            page_size = min(100, total_limit - len(seen)) if total_limit is not None else 100
-            path = '/api/sessions?%slimit=%d' % ('live=1&' if live_only else '', page_size)
-            if cursor:
-                path += '&cursor=' + quote(cursor, safe='')
-            page = request('GET', threshold_path(args, path))
-            if first_page is None:
-                first_page = page
-            entries, cursor = _session_page(page)
-            observations = page.get('native_inventories', []) if isinstance(page, dict) else []
-            if isinstance(page, dict) and isinstance(page.get('native_inventory'), dict):
-                observations = [*observations, page['native_inventory']]
-            for observation in observations:
-                if isinstance(observation, dict):
-                    machine = observation.get('machine_id')
-                    generation = (observation.get('snapshot_id'), observation.get('fresh'), observation.get('complete'), observation.get('error'))
-                    if machine in inventory_generations and inventory_generations[machine] != generation:
-                        raise ValueError('Native inventory changed during pagination; restart the listing')
-                    inventory_generations[machine] = generation
-                    identity = (machine, observation.get('snapshot_id'))
-                    native_inventories[identity] = observation
-            if len(entries) > page_size:
-                raise ValueError('Session list page exceeds the requested limit')
-            for entry in entries:
-                if entry.get('id') in known:
-                    continue
-                known.add(entry.get('id'))
-                if not wanted or match_session_state(entry, wanted):
-                    seen.append(entry)
-                    if total_limit is not None and len(seen) >= total_limit:
+        result = None
+        for _walk_attempt in range(LIST_PAGINATION_RESTARTS + 1):
+            seen: list = []
+            known: set = set()
+            cursor = None
+            cursors: set = set()
+            first_page = None
+            native_inventories = {}
+            inventory_generations = {}
+            try:
+                while True:
+                    page_size = min(100, total_limit - len(seen)) if total_limit is not None else 100
+                    path = '/api/sessions?%slimit=%d' % ('live=1&' if live_only else '', page_size)
+                    if cursor:
+                        path += '&cursor=' + quote(cursor, safe='')
+                    page = request('GET', threshold_path(args, path))
+                    if first_page is None:
+                        first_page = page
+                    entries, cursor = _session_page(page)
+                    observations = page.get('native_inventories', []) if isinstance(page, dict) else []
+                    if isinstance(page, dict) and isinstance(page.get('native_inventory'), dict):
+                        observations = [*observations, page['native_inventory']]
+                    for observation in observations:
+                        if isinstance(observation, dict):
+                            machine = observation.get('machine_id')
+                            generation = (observation.get('snapshot_id'), observation.get('fresh'), observation.get('complete'), observation.get('error'))
+                            if machine in inventory_generations and inventory_generations[machine] != generation:
+                                raise ValueError('Native inventory changed during pagination; restart the listing')
+                            inventory_generations[machine] = generation
+                            identity = (machine, observation.get('snapshot_id'))
+                            native_inventories[identity] = observation
+                    if len(entries) > page_size:
+                        raise ValueError('Session list page exceeds the requested limit')
+                    for entry in entries:
+                        if entry.get('id') in known:
+                            continue
+                        known.add(entry.get('id'))
+                        if not wanted or match_session_state(entry, wanted):
+                            seen.append(entry)
+                            if total_limit is not None and len(seen) >= total_limit:
+                                break
+                    if cursor in cursors:
+                        raise ValueError('Session list pagination repeated a cursor; retry the listing')
+                    if (total_limit is not None and len(seen) >= total_limit) or not cursor:
                         break
-            if cursor in cursors:
-                raise ValueError('Session list pagination repeated a cursor; retry the listing')
-            if (total_limit is not None and len(seen) >= total_limit) or not cursor:
-                break
-            cursors.add(cursor)
-        result = dict(first_page or {})
-        result['sessions'] = seen
+                    cursors.add(cursor)
+            except ValueError as exc:
+                if str(exc) != 'Native inventory changed during pagination; restart the listing' or _walk_attempt >= LIST_PAGINATION_RESTARTS:
+                    raise
+                continue
+            result = dict(first_page or {})
+            result['sessions'] = seen
+            break
+        assert result is not None
         if native_inventories:
             result['native_inventories'] = list(native_inventories.values())
         result['next_cursor'] = cursor

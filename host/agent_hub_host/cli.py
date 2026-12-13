@@ -1097,8 +1097,11 @@ def main():
             except status_cmd.StatusTimeout:
                 print('Status request timed out after %gs (Hub /api/status is slow; set HUB_STATUS_TIMEOUT to wait longer). No native input was submitted.' % status_cmd.status_timeout(), file=sys.stderr)
                 sys.exit(1)
-            except Exception:
-                print('Status operation failed; check authentication, scope and filters. No native input was submitted.', file=sys.stderr)
+            except Exception as exc:
+                detail = str(exc).strip()
+                # Status failures carry only bounded server codes, never
+                # credentials or payloads, so the reason is safe to print.
+                print('Status operation failed%s; check authentication, scope and filters. No native input was submitted.' % (': ' + detail if detail else ''), file=sys.stderr)
                 sys.exit(1)
     elif args.cmd == "run":
         cmd_run(args)

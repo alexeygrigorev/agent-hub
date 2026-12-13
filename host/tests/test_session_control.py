@@ -431,7 +431,7 @@ class TestSessionControlCli(unittest.TestCase):
             result = session_control.execute(args)
         self.assertEqual(result['native_inventories'], [pending])
 
-    def test_inventory_generation_changes_refuse_a_false_complete_listing(self):
+    def test_inventory_generation_change_restarts_walk_instead_of_failing(self):
         args = self.parse('list', '--json')
         first = {'machine_id': 'h1', 'snapshot_id': 'snap1', 'complete': True, 'fresh': True}
         for changed in ({**first, 'snapshot_id': 'snap2'}, {**first, 'fresh': False},
@@ -439,9 +439,14 @@ class TestSessionControlCli(unittest.TestCase):
             with self.subTest(changed=changed), patch.object(session_control, 'request', side_effect=[
                 {'sessions': [{'id': 'native:h1:2'}], 'next_cursor': 'next', 'native_inventories': [first]},
                 {'sessions': [{'id': 'native:h1:3'}], 'next_cursor': None, 'native_inventories': [changed]},
-            ]):
-                with self.assertRaisesRegex(ValueError, 'Native inventory changed during pagination'):
-                    session_control.execute(args)
+                {'sessions': [{'id': 'native:h1:2'}], 'next_cursor': 'next', 'native_inventories': [first]},
+                {'sessions': [{'id': 'native:h1:3'}], 'next_cursor': None, 'native_inventories': [first]},
+            ]) as transport:
+                result = session_control.execute(args)
+            # The partial walk is discarded, never presented; the restarted
+            # walk supplies the complete listing.
+            self.assertEqual([s['id'] for s in result['sessions']], ['native:h1:2', 'native:h1:3'])
+            self.assertEqual(transport.call_count, 4)
 
     def test_state_filter_walks_pages_until_all_matches_are_found(self):
         args = self.parse('list', '--state', 'running')

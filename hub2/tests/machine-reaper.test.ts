@@ -205,6 +205,21 @@ test('session attention preserves stored deadline and native exit reasons',async
  }
 });
 
+test('session attention preserves launch-failure, outbox and SIGHUP exit reasons',async()=>{
+ const f=fixture(),session='finish-attention-extra',native='11111111-2222-4333-8444-555555555555';
+ await startClaimed(f,session,native);
+ const actor={'x-hub2-actor':JSON.stringify({id:'operator',kind:'operator',scopes:['operator:admin']})};
+ for (const [stored,expected] of [['launch_failed','launch_failed'],['outbox_retries_exhausted','outbox_retries_exhausted'],
+   ['native_exit_129','native_exit_129'],['opaque_secret','host_operation_failed']] as Array<[string,string]>) {
+  f.database.prepare('INSERT OR REPLACE INTO attention(session_id,reason,observed_at) VALUES(?,?,?)').run(session,stored,Date.now());
+  f.clearCache();
+  const detail=await (await f.call('/api/sessions/'+session,'GET',undefined,actor)).json() as any;
+  const events=await (await f.call('/api/sessions/'+session+'/events','GET',undefined,actor)).json() as any;
+  assert.equal(detail.session.attention.reason,expected,stored);
+  assert.equal(events.events.find((event:any)=>event.kind==='attention')?.reason,expected,stored+' events');
+ }
+});
+
 test('repo label ACK binds canonical cwd for public view and qualified exit without changing request',async()=>{
  const f=fixture(),session='repo-label-lifecycle',epoch=await startOffered(f,session),frames:any[]=[];
  const socket={readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:'repo-label'}),send:(value:string)=>frames.push(JSON.parse(value))};

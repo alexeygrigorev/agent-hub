@@ -697,5 +697,20 @@ class TestStatusCli(unittest.TestCase):
         self.assertIn('tag=hubtag workspace=/hub/ws', rendered)
 
 
+    def test_forbidden_status_names_scope_instead_of_generic_error(self):
+        """Intake 3e0dc527: a worker credential gets HTTP 403 from the
+        admin-only /api/status; the CLI must say so instead of a generic
+        auth/scope line that hides the cause."""
+        forbidden = HTTPError('https://hub.test/api/status', 403,
+                              'forbidden', {}, io.BytesIO(b'{"error":"forbidden"}'))
+        with patch.object(status.config, 'load_config', return_value={'base_url': 'https://hub.test'}), \
+             patch.object(status.api, 'check_url'), patch.object(status.auth, 'get_access_token', return_value='t'), \
+             patch.object(status.api, 'safe_http_json', side_effect=forbidden):
+            code, _, error = self.run_cli('status')
+        self.assertEqual(code, 1)
+        self.assertIn('HTTP 403', error)
+        self.assertIn('operator or admin', error)
+
+
 if __name__ == '__main__':
     unittest.main()

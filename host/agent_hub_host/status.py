@@ -102,10 +102,14 @@ def _call_status(args, method, body):
 
 def _status_errors(call):
     # Translate errors for the CLI only after the GET retry policy sees them.
+    # HTTP failures carry only bounded server codes, never credentials or
+    # payloads, so the code is safe to print.
     try:
         return call()
-    except urllib.error.HTTPError:
-        raise ValueError('Status HTTP request failed') from None
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            raise ValueError('Status HTTP request failed (HTTP 403 forbidden): /api/status requires an operator or admin credential; this credential cannot read it') from None
+        raise ValueError('Status HTTP request failed (HTTP %s)' % exc.code) from None
     except Exception as exc:
         if _is_timeout(exc):
             raise StatusTimeout() from None
