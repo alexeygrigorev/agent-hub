@@ -53,6 +53,7 @@ export type PickInput = {
   /** Hub recovery can lift its inherited host pin and use a portable workspace. */
   host_fallback?: { workspace: string; repository_clone_url?: string };
   tier?: string; interactive: boolean; with_goal?: boolean; required_capabilities?: string[]; exclude_policy_ids?: string[];
+  exclude_machine_ids?: string[];
   /** Launch workspace: a label or an absolute path on the target host. */
   workspace?: string;
   /** Registry origin a repo-clone:v1 host may clone when no host has the qualified checkout. */
@@ -168,6 +169,11 @@ export function eligibleCandidates(policy: RoutingPolicy, input: PickInput): Can
   const required = requiredCapabilitiesFor(input);
   if (required.length > 32 || required.some(value => typeof value !== 'string' || !value || value.length > 80))
     throw new HttpError('invalid_required_capabilities', 400);
+  if (input.exclude_machine_ids !== undefined && (!Array.isArray(input.exclude_machine_ids)
+      || input.exclude_machine_ids.length > 32
+      || input.exclude_machine_ids.some(value => typeof value !== 'string' || !value || value.length > 180
+        || /[\u0000-\u001f\u007f]/.test(value))))
+    throw new HttpError('invalid_excluded_machines', 400);
 
   if (!Array.isArray(policy.candidates) || !policy.candidates.length || policy.candidates.length > 32)
     throw new HttpError('model_policy_unconfigured', 503);
@@ -297,13 +303,15 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     });
   const local = (candidate: Candidate, id: string): boolean => !managedCentral && !localMissing(candidate,id) && machines.get(id)?.engines?.includes(candidate.engine) === true
     && machines.get(id)?.capabilities?.includes(`credentials:local:${input.interactive ? 'interactive' : 'headless'}:${candidate.engine}:${candidate.account_id}`) === true;
+  const excludedMachines = new Set(input.exclude_machine_ids || []);
   const hostsFor = (candidate: Candidate): string[] => {
     const advertised = [...ids].filter(id => machines.get(id)?.engines?.includes(candidate.engine));
     const approved = advertised.filter(id => accounts.get(candidate.account_id)?.hosts?.includes(id));
     // Central credential delivery approval does not constrain host-owned logins.
     if (input.machine_id) return advertised.filter(id => id === input.machine_id);
-    if (!approved.length) return advertised;
-    return managedCentral ? approved : advertised.filter(id => approved.includes(id) || local(candidate,id));
+    const eligible = (list: string[]): string[] => list.filter(id => !excludedMachines.has(id));
+    if (!approved.length) return eligible(advertised);
+    return eligible(managedCentral ? approved : advertised.filter(id => approved.includes(id) || local(candidate,id)));
   };
   dropped.push(...reserveDropped);
   const scored = live.flatMap(candidate => {
