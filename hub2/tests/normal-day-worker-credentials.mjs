@@ -55,11 +55,8 @@ export async function prepareWorkerProof(c){
  expect(await api(wakePath,'POST',{key:'worker-host',at:futureAt,prompt:'x'},hostToken),404,'machine credential cannot wake');expect(await api(wakesPath,'GET',undefined,hostToken),404,'machine credential cannot read wakes');
  expect(await api(wakePath,'POST',{key:'worker-forged',at:futureAt,prompt:'x'},hostToken,{'x-hub2-actor':JSON.stringify({id:'session:'+session.id,kind:'agent',scopes:['intake:append','worker_project:'+project]})}),404,'caller cannot forge worker actor');
  const unknownWake=await api('/api/sessions/'+crypto.randomUUID()+'/wake','POST',{key:'worker-unknown',at:futureAt,prompt:'x'},grant.token);assert([403,404].includes(unknownWake.status),'unknown session stays private');
- // The wake stays pending for the whole lane: a truthful due miss on this
- // headless fixture session hands its intake to the idle-with-open-AC recovery
- // path by design, which would requeue a completed intake mid-lane. The
- // due-time headless refusal itself is covered by session-wakes.test.ts
- // ('headless due wake is a truthful missed handoff...') on the same engine.
+ // Keep this wake pending for the whole lane so recovery cannot requeue the
+ // main fixture intake. Exercise the headless miss on an isolated job below.
  const ownHistory=expect(await api(wakesPath,'GET',undefined,grant.token),200,'worker reads own wake history');assert.equal(ownHistory.wakes[0].wake_state,'pending');assert(!('prompt' in ownHistory.wakes[0]),'history stays private');
  async function afterFinish(){
   expect(await api(own,'GET',undefined,grant.token),401,'qualified completion revokes child');
@@ -91,12 +88,17 @@ export async function prepareWorkerProof(c){
   const expiring=await newJob('worker-expiry',2);expect(await api('/api/intakes/'+expiring.task.id,'GET',undefined,expiring.g.token),200,'worker cached credential before expiry');expect(await fixture('control','global','clock',{offset:65000}),200,'advance actual authorization clock');try{expect(await api('/api/intakes/'+expiring.task.id,'GET',undefined,expiring.g.token),401,'worker expiry checked despite cached SQL row');}finally{expect(await fixture('control','global','clock',{offset:0}),200,'restore isolated fixture clock');}await finish(expiring);
   const raced=await newJob('worker-revoke-race',3,true);await finish(raced);
   const dueJob=await newJob('worker-due-headless',4);
-  const dueAt=new Date(Date.now()+1500).toISOString(),dueWakePath='/api/sessions/'+dueJob.s.id+'/wake',dueWakesPath='/api/sessions/'+dueJob.s.id+'/wakes';
-  const dueCreated=expect(await api(dueWakePath,'POST',{key:'worker-due-self-wake',at:dueAt,prompt:'Isolated public worker headless due wake'},dueJob.g.token),201,'isolated worker schedules due wake');
+  // Start inside the wake grace period so crossing its deadline takes less
+  // time than the isolated worker credential's admission lease.
+  const graceRemaining=30_000;
+  const dueAt=new Date(Date.now()+graceRemaining-600_000).toISOString(),dueWakePath='/api/sessions/'+dueJob.s.id+'/wake',dueWakesPath='/api/sessions/'+dueJob.s.id+'/wakes';
+  const dueCreated=expect(await api(dueWakePath,'POST',{key:'worker-due-self-wake',at:dueAt,prompt:'Isolated public worker headless due wake'},dueJob.g.token),201,'isolated worker schedules wake within grace');
   assert.equal(dueCreated.wake_state,'pending');assert(!('prompt' in dueCreated),'isolated wake create stays private');
-  expect(await fixture('control','global','clock',{offset:1600}),200,'advance fixture clock past isolated worker wake due');
-  try{expect(await fixture('machine',target,'alarm',{}),200,'run isolated worker wake due sweep on headless fixture session');}
-  finally{expect(await fixture('control','global','clock',{offset:0}),200,'restore fixture clock after isolated wake sweep');}
+ const graceHistory=expect(await api(dueWakesPath,'GET',undefined,dueJob.g.token),200,'isolated worker reads wake during grace');
+ assert.equal(graceHistory.wakes[0].wake_state,'pending');assert.equal(graceHistory.wakes[0].missed_at,null);
+  expect(await fixture('control','global','clock',{offset:graceRemaining}),200,'advance fixture clock past isolated wake grace');
+ try{expect(await fixture('machine',target,'alarm',{}),200,'run isolated wake grace expiry sweep');}
+ finally{expect(await fixture('control','global','clock',{offset:0}),200,'restore fixture clock after isolated wake expiry');}
   const dueHistory=expect(await api(dueWakesPath,'GET',undefined,dueJob.g.token),200,'isolated worker reads own due wake outcome');
   assert.equal(dueHistory.wakes[0].wake_state,'missed');assert.equal(dueHistory.wakes[0].reason,'headless_send_refused');assert(dueHistory.wakes.every(w=>!('prompt' in w)),'isolated due history stays private');
   const workerWakeHeadlessTruthful=dueHistory.wakes[0]?.wake_state==='missed'&&dueHistory.wakes[0]?.reason==='headless_send_refused'&&dueHistory.wakes.every(w=>!('prompt' in w));
@@ -113,5 +115,5 @@ export async function prepareWorkerProof(c){
   return credentialsProof;
  }
  expect(await fixture('control','global','fault',{paths:['/_worker/revoke']}),200,'lose successful revocation response');
- return{afterFinish};
+ return{afterFinish,futureWake:workerWake};
 }
