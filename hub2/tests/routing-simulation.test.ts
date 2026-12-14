@@ -139,14 +139,14 @@ test('1000 simulated draws use one passive observation set and the committed ord
  assert.ok(result.pool.every(row=>Math.abs(row.share-1/7)<1e-12));
  for(const kind of ['accounts','machines']){
   const rows=f.calls.filter(call=>call.kind===kind);
-  // Five accounts: the four legacy routes plus the committed zai-central route.
-  assert.equal(rows.length,kind==='accounts'?5:1);
+  // Six accounts: the four legacy routes plus the committed zai-central and copilot routes.
+  assert.equal(rows.length,kind==='accounts'?6:1);
   assert.ok(rows.every(call=>call.path==='/_internal/routing-snapshot'&&call.method==='GET'));
  }
  assert.equal(result.advisories.filter(row=>row.reason==='local_login_unverified').length,result.pool.length);
  assert.equal(result.advisories.filter(row=>row.reason==='capability_not_advertised').length,result.pool.length);
- // The committed GLM 5.4 zcodex route stays out of the h1 pool (no zcodex engine).
- assert.deepEqual(result.excluded.map(row=>[row.policy_id,row.reason]),[['glm-flash-zcodex','engine_not_advertised']]);
+ // The committed GLM 5.4 zcodex and copilot routes stay out of the h1 pool (no zcodex/copilot engine).
+ assert.deepEqual(result.excluded.map(row=>[row.policy_id,row.reason]),[['glm-flash-zcodex','engine_not_advertised'],['copilot-sonnet-medium','engine_not_advertised']]);
  assert.ok(result.advisories.every(row=>['local_login_unverified','capability_not_advertised'].includes(row.reason)));
 });
 
@@ -218,8 +218,8 @@ test('an explicitly pinned engine fails closed when only another host advertises
 test('unhealthy observations retained by soft fallback are advisories, never claimed exclusions',async()=>{
  const f=fixture();f.machines.get('h1').capabilities=[];
  const {diagnostics}=buildRoutingPool(await loadRoutingSnapshot(f.env,{interactive:false},true),{interactive:false});
- // No host advertises zcodex. Credential advisories only cover the remaining routes.
- assert.deepEqual(diagnostics.excluded.map(row=>[row.policy_id,row.reason]),[['glm-flash-zcodex','engine_not_advertised']]);
+ // No host advertises zcodex/copilot. Credential advisories only cover the remaining routes.
+ assert.deepEqual(diagnostics.excluded.map(row=>[row.policy_id,row.reason]),[['glm-flash-zcodex','engine_not_advertised'],['copilot-sonnet-medium','engine_not_advertised']]);
  assert.equal(diagnostics.advisories.filter(row=>row.reason==='credential_missing').length,diagnostics.pool.length);
  assert.equal(diagnostics.advisories.filter(row=>row.reason==='capability_not_advertised').length,diagnostics.pool.length);
  assert.ok(diagnostics.advisories.every(row=>['credential_missing','capability_not_advertised'].includes(row.reason)));
@@ -248,7 +248,7 @@ test('legacy monitor retains all-bad credential diagnostics while passive simula
  assert.equal(old.excluded.filter((row:any)=>row.reason==='credential_missing').length,old.pool.length);
  assert.ok(!old.excluded.some((row:any)=>row.policy_id==='glm-flash-zcodex'));
  const passive=await (await f.get('?n=1')).json() as any;
- assert.deepEqual(passive.excluded.map((row:any)=>[row.policy_id,row.reason]),[['glm-flash-zcodex','engine_not_advertised']]);
+ assert.deepEqual(passive.excluded.map((row:any)=>[row.policy_id,row.reason]),[['glm-flash-zcodex','engine_not_advertised'],['copilot-sonnet-medium','engine_not_advertised']]);
  assert.equal(passive.advisories.filter((row:any)=>row.reason==='credential_missing').length,passive.pool.length);
  assert.equal(passive.advisories.filter((row:any)=>row.reason==='capability_not_advertised').length,passive.pool.length);
  assert.ok(passive.advisories.every((row:any)=>['credential_missing','capability_not_advertised'].includes(row.reason)));
@@ -319,7 +319,7 @@ test('8146b538: an exhausted route is a typed HTTP refusal that keeps the exclud
   excluded:[{policy_id:'claude-opus-medium',account_id:'claude',reason:'quota_exhausted'}]})});
  // The dry-run pick refuses the same way when every automatic route is confirmed exhausted.
  f.state.actor.scopes=['operator:admin'];
- f.state.policies=f.state.policies.filter((row:any)=>row.account_id!=='codex');
+ f.state.policies=f.state.policies.filter((row:any)=>row.account_id!=='codex'&&row.account_id!=='copilot');
  for(const row of f.accountRows.values())row.quota.remaining=0;
  const refused=await worker.fetch(new Request('https://hub.test/api/model-picker/pick',{method:'POST',
   headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:'{}'}),f.env);
