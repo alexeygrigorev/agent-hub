@@ -3393,7 +3393,9 @@ if (url.pathname === '/api/intakes/funnel') {
       return;
     }
     const excluded=new Set(action.excluded_policy_ids);
-    for(const saga of [origin,previous]){
+    // A new operator round may retry a repaired verifier from an older
+    // round. Always exclude the implementation and every pick in this round.
+    for(const saga of action.round&&attempt===1?[origin]:[origin,previous]){
       const route=(this.parse(saga.routing_json) as JsonRecord|null)??{},picker=route.picker as JsonRecord|undefined;
       if(typeof picker?.policy_id==='string')excluded.add(picker.policy_id);
     }
@@ -3427,20 +3429,18 @@ if (url.pathname === '/api/intakes/funnel') {
           attempt,excluded_policy_ids:[...excluded]},Date.now()));
       return;
     }
-    // Intake f4575aca: while no independent route is available the verifier
-    // waits for quota instead of burning its bounded start tries cycling dead
-    // engines (intake c4c61e75 kept retrying antigravity variants). The wait
-    // re-polls every BLOCKED_WAIT_MS; last_reason names the block so the
-    // intake shows why no verifier is running. Tries do not advance and no
-    // developer alert fires: there is nothing to fix, only quota to await.
-    const quotaBlocked=outcome.state==='retry'&&verifierWaitsOnQuota(outcome.reason);
-    const tries=quotaBlocked?action.tries:action.tries+1,exhausted=!quotaBlocked&&(outcome.state==='refused'||tries>=MAX_VERIFICATION_START_TRIES);
+    // The picker already tries advertised alternatives and compatible hosts.
+    // Wait when none remain, preserving both the retry budget and diagnostics.
+    const placementBlocked=outcome.reason==='engine_not_advertised';
+    const routeBlocked=outcome.state==='retry'&&(placementBlocked||verifierWaitsOnQuota(outcome.reason));
+    const waitEvent=placementBlocked?'task_verification_waiting_on_placement':'task_verification_waiting_on_quota';
+    const tries=routeBlocked?action.tries:action.tries+1,exhausted=!routeBlocked&&(outcome.state==='refused'||tries>=MAX_VERIFICATION_START_TRIES);
     const cause=startFailureCause(outcome.reason??'verification_start_failed',outcome.detail);
-    const waitStarted=quotaBlocked&&action.last_reason!==outcome.reason;
+    const waitStarted=routeBlocked&&action.last_reason!==outcome.reason;
     this.saveCompletion(intake,next=>{
       const verification=next.verification;if(!verification)return;
       verification.tries=tries;verification.last_reason=outcome.reason??'verification_start_failed';verification.last_detail=cause??null;
-      if(quotaBlocked){
+      if(routeBlocked){
         verification.next_action_at=Date.now()+BLOCKED_WAIT_MS;
         return;
       }
@@ -3449,8 +3449,8 @@ if (url.pathname === '/api/intakes/funnel') {
         next.delivery={state:'pending',key:'terminal:'+record.session_id,tries:0,next_action_at:Date.now()};
         this.raiseDeveloperAlert(intake.id,record.session_id,'verification_start_failed',verification.last_reason,record.depth,Date.now(),cause?{cause}:undefined);
       }else verification.next_action_at=Date.now()+retryDelay(tries);
-    },exhausted||waitStarted?{key:key+(quotaBlocked?':waiting':':refused'),
-      kind:quotaBlocked?'task_verification_waiting_on_quota':'task_verification_start_refused',
+    },exhausted||waitStarted?{key:key+(routeBlocked?':waiting':':refused'),
+      kind:routeBlocked?waitEvent:'task_verification_start_refused',
       body:{session_id:record.session_id,attempt,reason:outcome.reason??null,...(cause?{detail:cause}:{}),tries}}:undefined);
   }
 
