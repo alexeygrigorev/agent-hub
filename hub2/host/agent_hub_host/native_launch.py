@@ -60,16 +60,22 @@ def native_submission(command):
 
 TOMBSTONE_ENVELOPE_BYTES = 1048576
 TOMBSTONE_METADATA_BYTES = 65536
-# The only approved OpenCode subscription model; GLM never leaves the zai route.
+# The only approved OpenCode subscription model; subscription GLM never leaves
+# the zai route. The self-hosted PGX route (provider pgx, model below) is the
+# only other approved OpenCode model: no subscription, tailnet-only endpoint.
 OPENCODE_MODEL = "opencode-go/muse-spark-1.3-contributor"
+PGX_MODEL = "pgx/glm-5.3-flash"
+PGX_ENDPOINT_BASE_URL = "http://100.94.38.85:8000/v1"
+PGX_ENDPOINT_MODELS_URL = "http://100.94.38.85:8000/v1/models"
 PROVIDER_CAPABILITIES = {"shell": {"headless", "interactive"}, "zai": {"headless", "interactive", "goal", "effort"},
                          "codex": {"headless", "interactive", "goal", "effort"},
                          "go": {"headless", "interactive"},
+                         "pgx": {"headless", "interactive"},
                          "claude": {"headless", "interactive", "goal", "effort"},
                          "antigravity": {"headless", "interactive", "effort"},
                          "copilot": {"headless", "interactive", "effort"}}
-PROVIDER_BINARIES = {"zai": "zcodex", "codex": "codex", "go": "opencode", "claude": "claude", "antigravity": "agy", "copilot": "copilot"}
-FIRST_ACTION_PROVIDERS = {"zai", "go", "claude", "codex", "antigravity", "copilot"}
+PROVIDER_BINARIES = {"zai": "zcodex", "codex": "codex", "go": "opencode", "pgx": "opencode", "claude": "claude", "antigravity": "agy", "copilot": "copilot"}
+FIRST_ACTION_PROVIDERS = {"zai", "go", "pgx", "claude", "codex", "antigravity", "copilot"}
 # Central account delivery supports these providers in providers.provision().
 # No local profile or account association: the picked account is validated there.
 # The zcodex engine (native GLM route, t3897u) shares the zai provider wiring.
@@ -85,6 +91,10 @@ LOCAL_ROUTES = {
     # An explicitly configured profile route keeps the profile path.
     "codex": {"provider": "codex", "engine": "codex"},
     "go": {"provider": "go", "profile": "hub-shared-go"},
+    # Self-hosted PGX GLM-5.3-Flash (intake 82840a54): the host's own opencode
+    # binary with the tailnet-only pgx provider from the host opencode.json.
+    # No subscription, no credential: the endpoint answers or the engine holds.
+    "pgx": {"provider": "pgx", "profile": "hub-pgx-flash"},
     "zai": {"provider": "zai", "profile": "hub-zai-central"},
     "zcodex": {"provider": "zai", "profile": "hub-zai-central"},
     "claude": {"provider": "claude", "engine": "claude"},
@@ -302,6 +312,27 @@ def aplexer_sibling_binary(provider, aplexer):
     return None
 
 
+def probe_pgx_endpoint_health(models_url=PGX_ENDPOINT_MODELS_URL, timeout=10):
+    """True when the self-hosted PGX endpoint lists the flash model.
+
+    No auth, tailnet-only URL (Hetzner has no MagicDNS, hence the IP). A
+    models-list proves the vLLM server answers; the up command separately
+    verifies a real completion before registering the route. Returns
+    (ok, reason) like the other engine probes.
+    """
+    try:
+        import urllib.request
+        request = urllib.request.Request(models_url, headers={'Accept': 'application/json'})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read(65536).decode('utf-8', errors='replace'))
+        models = payload.get('data') if isinstance(payload, dict) else None
+        if isinstance(models, list) and any(isinstance(row, dict) and row.get('id') == 'glm-5.3-flash' for row in models):
+            return True, None
+        return False, 'model_unavailable'
+    except Exception:
+        return False, 'endpoint_unreachable'
+
+
 def resolve_engine_binary(provider, environ=None):
     """Resolve an engine binary by PATH, managed install, or known nvm path."""
     binary = PROVIDER_BINARIES.get(provider, "")
@@ -487,12 +518,16 @@ def objective_hash(value):
 
 def adapter_argv(provider, goal, model):
     """Engine argv per approved Hub2 route; the exact admitted model is mandatory."""
-    if model and 'glm' in str(model).lower() and provider != 'zai':
+    if model and 'glm' in str(model).lower() and provider not in ('zai', 'pgx'):
         raise ValueError('glm_model_route_refused')
     if provider == 'go':
         if model is not None and str(model) != OPENCODE_MODEL:
             raise ValueError('unsupported_opencode_model')
         model = OPENCODE_MODEL
+    if provider == 'pgx':
+        if model is not None and str(model) != PGX_MODEL:
+            raise ValueError('unsupported_pgx_model')
+        model = PGX_MODEL
     binary = PROVIDER_BINARIES.get(provider)
     if not binary:
         raise ValueError('provider_route_unsupported')
@@ -504,6 +539,8 @@ def adapter_argv(provider, goal, model):
     if provider == 'antigravity':
         return [binary, '--model', str(model), '--dangerously-skip-permissions', '-p', goal]
     if provider == 'go':
+        return [binary, 'run', '--standalone', '--auto', '--format', 'json', '--model', str(model), goal]
+    if provider == 'pgx':
         return [binary, 'run', '--standalone', '--auto', '--format', 'json', '--model', str(model), goal]
     if provider == 'copilot':
         return [binary, '-p', goal, '--allow-all-tools', '--model', str(model)]
@@ -569,7 +606,7 @@ def headless_effort_argv(provider, argv, effort):
 def interactive_argv(provider, argv, prompt, *, model, effort=None, with_goal=False):
     if not isinstance(model, str) or not model.strip():
         raise ValueError('interactive_explicit_model_required')
-    if provider not in {'codex', 'zai', 'claude', 'go', 'antigravity', 'copilot'}:
+    if provider not in {'codex', 'zai', 'claude', 'go', 'pgx', 'antigravity', 'copilot'}:
         raise ValueError('interactive_provider_unsupported')
     if with_goal and provider not in {'codex', 'zai', 'claude'}:
         raise ValueError('native_goal_provider_unsupported')
@@ -2133,10 +2170,12 @@ class NativeLauncher:
             return ([os.environ.get('COMSPEC', 'cmd.exe'), '/d', '/s', '/c', prompt] if os.name == 'nt'
                     else ['/bin/sh', '-c', prompt])
         model = specification["model"]
-        if model and 'glm' in model.lower() and provider != 'zai':
+        if model and 'glm' in model.lower() and provider not in ('zai', 'pgx'):
             raise ValueError('glm_model_route_refused')
         if provider == 'go' and model != OPENCODE_MODEL:
             raise ValueError('unsupported_opencode_model')
+        if provider == 'pgx' and model != PGX_MODEL:
+            raise ValueError('unsupported_pgx_model')
         if (provider == 'claude' and not specification.get('managed_credential_label')
                 and not specification.get('provider_home')):
             from .local_auth_readiness import EXPIRED, probe_local_claude_auth_status
@@ -2163,6 +2202,8 @@ class NativeLauncher:
         if provider == 'claude' and not specification.get('interactive') and not specification.get('managed_credential_label'):
             args += CLAUDE_MANAGED_HEADLESS_FLAGS
         if provider == 'go':
+            args += ['--format', 'json']
+        if provider == 'pgx':
             args += ['--format', 'json']
         if specification.get('managed_credential_label'):
             if self.journal is None:

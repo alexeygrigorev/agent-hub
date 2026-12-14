@@ -23,6 +23,7 @@ from .repository_identity import QUALIFIED_WORKSPACE, REPOSITORY_IDENTITY_CAPABI
 from .repository_clone import REPOSITORY_CLONE_CAPABILITY, clone_repository
 from .native_launch import (NativeLauncher, LOCAL_ROUTES, UUID_RE, canonical,
                             detect_antigravity_first_run_block, native_returncode,
+                            probe_pgx_endpoint_health,
                             same_workspace, spawn_environment)
 from .local_auth_readiness import EXPIRED, MISSING, _default_claude_auth_state, local_claude_missing_contexts, probe_local_claude_auth_status
 from .git_salvage import salvage_branch
@@ -389,6 +390,7 @@ HOST_FAILURE_DETAILS = {'access_lifetime_insufficient': 'Provider credential pre
  'repository_clone_url_invalid': 'Repository clone source is invalid.',
  'task_output_unavailable': 'Task output is unavailable.',
  'unsupported_opencode_model': 'Launch preparation was refused.',
+ 'unsupported_pgx_model': 'Launch preparation was refused.',
  'unverified_receipt': 'Launch preparation was refused.',
  'workspace_identity_unavailable': 'Workspace identity is unavailable.',
  'workspace_label_ambiguous': 'Workspace label is ambiguous.',
@@ -2772,6 +2774,8 @@ class Bridge:
         if engine == 'go':
             from . import opencode_accounts
             return opencode_accounts.probe_go_engine_health(getattr(self.launcher, 'config', None))
+        if engine == 'pgx':
+            return probe_pgx_endpoint_health()
         if engine == 'claude':
             status = probe_local_claude_auth_status(spawn_environment(False))
             return (status != EXPIRED, None if status != EXPIRED else 'engine_auth_expired')

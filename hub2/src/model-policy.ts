@@ -78,6 +78,9 @@ export function modelPolicyCandidateViolation(candidate: ModelPolicyRoute): stri
     || (account === 'go-orin' && engine !== 'go' && engine !== 'opencode')
     || (/\bgo-orin\b/i.test(id) && account !== 'go-orin'))
     return 'go_orin_picker_route_forbidden';
+  if ((engine === 'pgx' && (account !== 'pgx' || model !== 'pgx/glm-5.3-flash'))
+    || (account === 'pgx' && engine !== 'pgx'))
+    return 'pgx_picker_route_forbidden';
   if (/haiku/i.test(`${id} ${model}`)) return 'haiku_picker_route_forbidden';
   if (engine === 'claude' && !(
     CLAUDE_PICKER_MODELS.has(model) && candidate.effort === 'medium'
@@ -163,7 +166,7 @@ const NON_LUNA_MODEL_NAMES = new Set([
   "opencode-go/kimi-k2.7-code","opencode-go/kimi-k3","opencode-go/longcat-2.0","opencode-go/mimo-v2.5",
   "opencode-go/mimo-v2.5-pro","opencode-go/mimo-v2.6-flash","opencode-go/mimo-v2.6-pro","opencode-go/minimax-m3",
   "opencode-go/minimax-m3.1-flash","opencode-go/muse-spark-1.2-contributor","opencode-go/muse-spark-1.3-contributor","opencode-go/qwen3.7-plus",
-  "opencode-go/qwen3.8-flash","opencode-go/qwen3.8-max","opencode-go/step-5-preview","qwen3-7-plus",
+  "opencode-go/qwen3.8-flash","opencode-go/qwen3.8-max","opencode-go/step-5-preview","pgx-glm53-flash","pgx/glm-5.3-flash","qwen3-7-plus",
   "qwen3-8-flash","qwen3-8-max","sol","sonnet",
   "step-5-preview",
 ]);

@@ -153,12 +153,12 @@ function receipt(value: unknown): PickerReceipt {
 // Unknown/custom historical IDs and reasons remain explicit unknowns, not raw text.
 const DIAGNOSTIC_POLICIES = new Set(['codex-luna-max','codex-sol-medium','claude-sonnet-medium',
   'claude-fable-5-2','go-muse','go-orin-muse','claude-opus-medium','claude-opus-high','antigravity-hydrogen-medium',
-  'antigravity-argon-medium','zai-glm-5-3-flash','antigravity-carbon-medium']);
+  'antigravity-argon-medium','zai-glm-5-3-flash','antigravity-carbon-medium','pgx-glm53-flash']);
 const DIAGNOSTIC_REASONS = new Set(['codex_reserve','assistant_reserve','quota_below_minimum','quota_exhausted','goal_not_advertised','orchestrate_not_advertised',
   'engine_not_advertised','capability_not_advertised','browser_bridge_unavailable','central_host_not_approved',
   'central_credentials_unavailable','local_credentials_missing','credential_missing','credential_unknown',
   'credential_expired','credential_refresh_failed','credential_unavailable','credential_ready','deep_prefers_strong_model','deep_prefers_high_effort',
-  'engine_unhealthy','engine_auth_expired','interactive_launch_unproven']);
+  'engine_unhealthy','engine_auth_expired','interactive_launch_unproven','priority_route_available']);
 const MAX_DRAW_JSON = 65536;
 function storedObject(raw: unknown): Record<string, any> | null {
   if(typeof raw!=='string')return null;

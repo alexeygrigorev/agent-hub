@@ -158,6 +158,15 @@
       "weight": 1,
       "capabilities": [],
       "enabled": true
+    },
+    {
+      "id": "pgx-glm53-flash",
+      "engine": "pgx",
+      "model": "pgx/glm-5.3-flash",
+      "account_id": "pgx",
+      "weight": 100,
+      "capabilities": [],
+      "enabled": true
     }
   ]
 }

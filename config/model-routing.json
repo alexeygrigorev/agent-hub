@@ -52,6 +52,14 @@
       "aplexer_profile": null,
       "credential": {"mode": "host-home", "path": "~/.local/share/opencode"},
       "quota_probe": ["quse", "go", "--json"]
+    },
+    {
+      "account": "pgx",
+      "harness": "opencode",
+      "provider": "pgx",
+      "aplexer_profile": null,
+      "credential": {"mode": "none"},
+      "quota_probe": null
     }
   ],
   "aliases": {
@@ -89,6 +97,7 @@
     ],
     "daily": [
       "luna",
+      "pgx-glm53-flash",
       "muse",
       "glm-flash",
       "glm-flash-zcodex",
@@ -456,6 +465,14 @@
       "engine": "opencode",
       "profile": null,
       "effort": null
+    },
+    {
+      "id": "pgx-glm53-flash",
+      "model": "pgx/glm-5.3-flash",
+      "provider": "pgx",
+      "engine": "pgx",
+      "profile": null,
+      "effort": null
     }
   ],
   "rules": {
@@ -481,7 +498,7 @@
       "claude": 0.85,
       "grok": 0.2
     },
-    "auto_start_models": ["sonnet", "antigravity-carbon-medium", "glm-flash-zcodex", "muse", "luna"],
+    "auto_start_models": ["pgx-glm53-flash", "sonnet", "antigravity-carbon-medium", "glm-flash-zcodex", "muse", "luna"],
     "low_headroom_percent": 30,
     "fallback_models": ["luna"],
     "fallback_factor": 0.6,
@@ -534,6 +551,11 @@
         "tool_use": true,
         "context_tokens": 128000,
         "speed": "fast"
+      },
+      "pgx": {
+        "tool_use": true,
+        "context_tokens": 32768,
+        "speed": "fast"
       }
     },
     "project_preferences": {},
@@ -564,7 +586,7 @@
         "soft": 0
       }
     },
-    "unmetered_providers": ["gemini", "go"],
+    "unmetered_providers": ["gemini", "go", "pgx"],
     "unmetered_headroom_percent": 50,
     "allow_paid": false,
     "difficulty_tiers": {

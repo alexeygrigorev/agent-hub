@@ -262,11 +262,22 @@ test('Astra policy writes require review-only capability for both id and model a
 });
 
 
-test('The committed Z.ai route is the GLM 5.4 zcodex candidate and Go stays on Muse', () => {
+test('The committed Z.ai route is the GLM 5.4 zcodex candidate, Go stays on Muse, and PGX is the self-hosted GLM route', () => {
   assert.deepEqual(policy.candidates.filter(candidate => /glm/i.test(candidate.model)),
-    [{id: 'glm-flash-zcodex', engine: 'zcodex', model: 'glm-5.4', effort: 'medium', account_id: 'zai-central', weight: 1, capabilities: [], enabled: true}]);
+    [{id: 'glm-flash-zcodex', engine: 'zcodex', model: 'glm-5.4', effort: 'medium', account_id: 'zai-central', weight: 1, capabilities: [], enabled: true},
+     {id: 'pgx-glm53-flash', engine: 'pgx', model: 'pgx/glm-5.3-flash', account_id: 'pgx', weight: 100, capabilities: [], enabled: true}]);
   assert.deepEqual(policy.candidates.filter(candidate => candidate.engine === 'go').map(candidate => candidate.model),
     ['opencode-go/muse-spark-1.3-contributor']);
+  const pgx = policy.candidates.find(candidate => candidate.id === 'pgx-glm53-flash')!;
+  assert.equal(modelPolicyCandidateViolation(pgx), null, 'the committed PGX route stays eligible');
+  assert.equal(isModelPolicyCandidateAllowed(pgx), true);
+  // The PGX engine/account/model triple is exact: no neighboring shape routes.
+  assert.equal(modelPolicyCandidateViolation({...pgx, engine: 'go'}), 'pgx_picker_route_forbidden');
+  assert.equal(modelPolicyCandidateViolation({...pgx, engine: 'opencode'}), 'pgx_picker_route_forbidden');
+  assert.equal(modelPolicyCandidateViolation({...pgx, account_id: 'shared-go'}), 'pgx_picker_route_forbidden');
+  assert.equal(modelPolicyCandidateViolation({...pgx, model: 'glm-5.3-flash'}), 'pgx_picker_route_forbidden');
+  assert.equal(modelPolicyCandidateViolation({id: 'pgx-other', engine: 'pgx', model: 'pgx/other', account_id: 'pgx', weight: 1, capabilities: [], enabled: true}), 'pgx_picker_route_forbidden');
+  assert.equal(modelPolicyCandidateViolation({id: 'pgx-impostor', engine: 'codex', model: 'pgx/glm-5.3-flash', account_id: 'pgx', weight: 1, capabilities: [], enabled: true}), 'pgx_picker_route_forbidden');
 });
 
 test('Copilot provides an enabled review fallback on the latest sonnet generation (intake t4448u)', () => {

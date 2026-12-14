@@ -22,6 +22,7 @@ SHARED_ROUTE_PAIRS = (
     ('claude-fable-5-2', 'claude-fable-5-2'),
     ('go-muse', 'muse'),
     ('glm-flash-zcodex', 'glm-flash-zcodex'),
+    ('pgx-glm53-flash', 'pgx-glm53-flash'),
     ('antigravity-hydrogen-medium', 'antigravity-hydrogen-medium'),
     ('antigravity-carbon-medium', 'antigravity-carbon-medium'),
     ('antigravity-neon-low', 'antigravity-neon-low'),
