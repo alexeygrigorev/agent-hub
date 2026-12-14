@@ -55,6 +55,9 @@ def _observe(bridge, state):
     """
     log = logging.getLogger(__name__)
     try:
+        # Snapshot eligible bindings before starting the census. A concurrent
+        # launch that becomes running during the query cannot use this absence.
+        running = _running_reservations(bridge.journal.db)
         try:
             inventory = bridge.launcher.inventory()
         except _CENSUS_ERRORS:
@@ -64,6 +67,16 @@ def _observe(bridge, state):
             return
         with _OBSERVER_LOCK:
             state['inventory'] = inventory
+        for row in running:
+            try:
+                evidence = inventory.absence_evidence(row['workspace'], row['tag'], native_id=row['native_id'])
+            except _CENSUS_ERRORS:
+                break
+            if evidence and (row['runtime_deadline'] is None or row['runtime_deadline'] > inventory.observed_at_ms):
+                with bridge._inflight_lock:
+                    if row['session_id'] not in bridge._inflight:
+                        with bridge.journal.db as db:
+                            release_absent_binding(db, row, inventory)
         # Settle immediately: freshness is short and the next control sweep may be late.
         _sweep(bridge, None, inventory)
         settle_legacy = getattr(bridge, 'settle_legacy_census', None)
@@ -105,6 +118,43 @@ def request_census(bridge, refresh=False):
 def reap_expired_launches(bridge, now=None):
     """Settle overdue launches without waiting on native I/O; census rows settle from a background observation."""
     _sweep(bridge, now, None)
+    if _running_reservations(bridge.journal.db):
+        request_census(bridge)
+
+
+def _running_reservations(db):
+    return db.execute(
+        "SELECT l.* FROM launches l JOIN resource_reservations r "
+        "ON l.operation_id=r.operation_id AND l.session_id=r.session_id AND l.epoch=r.epoch "
+        "AND l.digest=r.digest AND (r.native_id IS NULL OR r.native_id=l.native_id) "
+        "WHERE l.state='running' AND l.native_id IS NOT NULL "
+        "AND (l.runtime_deadline IS NULL OR l.runtime_deadline>?) LIMIT 1000",
+        (int(time.time() * 1000),),
+    ).fetchall()
+
+
+def release_absent_binding(db, row, inventory):
+    """Apply a qualified census to the same binding without recording an exit."""
+    if not inventory.fresh():
+        return False
+    # Acquire the journal write lock before rechecking the observation age.
+    cursor = db.execute(
+        "UPDATE launches SET state='native_absent' WHERE operation_id=? AND session_id=? "
+        "AND epoch=? AND digest=? AND workspace=? AND tag=? AND native_id=? AND state=?",
+        (row['operation_id'], row['session_id'], row['epoch'], row['digest'],
+         row['workspace'], row['tag'], row['native_id'], row['state']),
+    )
+    if cursor.rowcount != 1:
+        return False
+    if not inventory.fresh():
+        db.rollback()
+        return False
+    db.execute(
+        "DELETE FROM resource_reservations WHERE operation_id=? AND session_id=? AND epoch=? "
+        "AND digest=? AND (native_id IS NULL OR native_id=?)",
+        (row['operation_id'], row['session_id'], row['epoch'], row['digest'], row['native_id']),
+    )
+    return True
 
 
 def _sweep(bridge, now, inventory):

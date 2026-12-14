@@ -1,7 +1,10 @@
 """The exit caused by an in-flight STOP never overtakes the STOP ACK in the outbox."""
+import subprocess
+import time
 import unittest
 
 import test_host
+from agent_hub_host.native_inventory import collect_native_inventory
 
 
 class StopExitOrderingTests(unittest.TestCase):
@@ -49,3 +52,19 @@ class StopExitOrderingTests(unittest.TestCase):
             bridge.command({'id': 'stop-2', 'session_id': 'session-1', 'epoch': 1, 'kind': 'stop'})
         self.assertFalse(bridge._stop_in_flight('session-1'))
         bridge.reconcile()  # nothing exited, nothing blocked
+
+    def test_stop_of_absent_native_releases_ram_without_fabricating_exit(self):
+        bridge = self.fixture.bridge
+        row = self.db.execute('SELECT * FROM launches').fetchone()
+        bridge.resolve_launch_native = lambda row, **_: (row['native_id'], None)
+        bridge.launcher.inventory = lambda: collect_native_inventory(
+            lambda: subprocess.CompletedProcess(['a'], 0, '[]', ''))
+        result = bridge.command({'id': 'stop-absent', 'session_id': row['session_id'],
+                                 'epoch': row['epoch'], 'kind': 'stop',
+                                 'deadline_ms': int(time.time()*1000)+60000})
+        self.assertTrue(result['stopped'])
+        self.assertEqual(result['evidence'], 'native_absent')
+        self.assertEqual(result['native_id'], row['native_id'])
+        self.assertEqual(self.db.execute('SELECT state FROM launches').fetchone()[0], 'native_absent')
+        self.assertIsNone(self.db.execute('SELECT 1 FROM resource_reservations').fetchone())
+        self.assertFalse(self.outbox('/finish'))

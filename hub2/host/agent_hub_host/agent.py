@@ -1448,19 +1448,19 @@ class Bridge:
         # Nothing in this state authorizes a new stop or another launch.
         cursor = getattr(self, '_late_exit_cursor', 0)
         late = self.journal.db.execute(
-            "SELECT rowid AS late_cursor, * FROM launches WHERE state='expired_unconfirmed' "
+            "SELECT rowid AS late_cursor, * FROM launches WHERE state IN ('expired_unconfirmed','native_absent') "
             "AND native_id IS NOT NULL AND rowid>? ORDER BY rowid LIMIT 1", (cursor,)
         ).fetchone()
         if late is None and cursor:
             late = self.journal.db.execute(
-                "SELECT rowid AS late_cursor, * FROM launches WHERE state='expired_unconfirmed' "
+                "SELECT rowid AS late_cursor, * FROM launches WHERE state IN ('expired_unconfirmed','native_absent') "
                 "AND native_id IS NOT NULL ORDER BY rowid LIMIT 1"
             ).fetchone()
         self._late_exit_cursor = late['late_cursor'] if late is not None else 0
         if late is not None:
             rows.append(late)
         for row in rows:
-            observe_only = row['state'] == 'expired_unconfirmed'
+            observe_only = row['state'] in {'expired_unconfirmed', 'native_absent'}
             if row['session_id'] in getattr(self, '_inflight', set()):
                 continue
             if row['state'] in {'launching','aborting'} and row['native_dispatch_started'] == 0 and not row['native_id']:
@@ -1931,15 +1931,17 @@ class Bridge:
             reason = str(exc) if isinstance(exc,RuntimeError) and re.fullmatch('[a-z_]{1,80}',str(exc)) else 'task_output_unavailable'
             return {**metadata,'error':reason,'reason':reason}
 
-    def command(self, command):
+    def command(self, command, *, pre_dispatch_only=False):
         """Run one server command; a STOP marks its session in flight until its ACK is journaled."""
-        session = command.get('session_id') if command.get('kind') == 'stop' else None
+        session = command.get('session_id') if command.get('kind') in {'stop', 'cancel'} else None
         if not isinstance(session, str):
             return self._run_command(command)
         with self._stop_inflight_lock:
             counts = self.__dict__.setdefault('_stop_inflight', {})
             counts[session] = counts.get(session, 0) + 1
         try:
+            if pre_dispatch_only:
+                return self._run_command(command, pre_dispatch_only=True)
             return self._run_command(command)
         finally:
             with self._stop_inflight_lock:
@@ -1953,7 +1955,7 @@ class Bridge:
         with self._stop_inflight_lock:
             return self.__dict__.get('_stop_inflight', {}).get(session_id, 0) > 0
 
-    def _run_command(self, command):
+    def _run_command(self, command, *, pre_dispatch_only=False):
         if command.get("target_kind") == "native":
             return self.native_command(command)
         identity = command.get("id")
@@ -2000,38 +2002,48 @@ class Bridge:
             if (command.get('kind')=='send' and 'wake' not in command
                     and result=={'error':'command_outcome_uncertain','reason':'command_outcome_uncertain'}):
                 return result  # Existing host.error transport, never a normal ACK.
-            self.journal.emit(f"command:{identity}", f"/api/sessions/{command['session_id']}/commands/{identity}/ack"+("?safety=operator_stop" if command.get("kind")=="stop" else ""),
+            self.journal.emit(f"command:{identity}", f"/api/sessions/{command['session_id']}/commands/{identity}/ack"+("?safety=operator_stop" if command.get("kind") in {"stop","cancel"} else ""),
                               {"epoch": command["epoch"], "result": result})
             return result
         kind = command.get("kind")
-        if kind not in {"capture", "send", "stop"}:
+        if kind not in {"capture", "send", "stop", "cancel"}:
             raise ValueError("command_not_allowed")
         row = db.execute("SELECT * FROM launches WHERE session_id=?", (command.get("session_id"),)).fetchone()
         if not row:
-            if kind == "stop" and command.get("pre_native") is True:
+            if kind in {"stop", "cancel"} and command.get("pre_native") is True:
                 return self.stop_pre_native_command(command, identity, digest)
             raise ValueError("command_fence_conflict")
         if row["epoch"] != command.get("epoch"):
             raise ValueError("command_fence_conflict")
-        pre_dispatch = row['state'] in {'pending_admission','stopped_before_dispatch'} or (
-            row['state'] in {'launching','aborting'} and row['native_dispatch_started']==0)
-        if kind == 'stop' and not row['native_id'] and pre_dispatch:
+        pre_dispatch = (row['state'] == 'stopped_before_dispatch'
+                        or row['state'] == 'pending_admission' and row['native_dispatch_started'] != 1
+                        or row['state'] in {'launching','aborting'} and row['native_dispatch_started'] == 0)
+        if kind in {'stop', 'cancel'} and not row['native_id'] and pre_dispatch:
             with db:
                 changed = db.execute(
                     "UPDATE launches SET state='stopped_before_dispatch' "
                     "WHERE operation_id=? AND session_id=? AND epoch=? AND native_id IS NULL "
-                    "AND (state IN ('pending_admission','stopped_before_dispatch') "
+                    "AND (state='stopped_before_dispatch' "
+                    "OR (state='pending_admission' AND native_dispatch_started IS NOT 1) "
                     "OR (state IN ('launching','aborting') AND native_dispatch_started=0))",
                     (row['operation_id'], row['session_id'], row['epoch']))
                 if changed.rowcount != 1:
-                    raise ValueError('command_fence_conflict')
-                # Qualified no-dispatch STOP: release this exact reservation in
-                # the same terminal transaction.
-                resource_admission.release_reservation(db, row['operation_id'], row['session_id'], row['epoch'])
-                result = {'stopped': True, 'evidence': 'dispatch_fenced'}
+                    if kind == 'stop' and pre_dispatch_only:
+                        return None  # Dispatch won. Follow ordinary command ordering.
+                else:
+                    resource_admission.release_reservation(db, row['operation_id'], row['session_id'], row['epoch'])
+                    result = {'stopped': True, 'evidence': 'dispatch_fenced'}
+                    self.begin_command(identity, digest)
+                    self.finish_command(identity, command, result)
+                    return result
+        if kind == 'cancel':
+            result = {'stopped': False, 'error': 'session_not_cancellable', 'reason': 'session_not_cancellable'}
+            with db:
                 self.begin_command(identity, digest)
                 self.finish_command(identity, command, result)
             return result
+        if pre_dispatch_only:
+            return None
         if kind == 'capture':
             if not row['native_id']:
                 try:
@@ -2128,6 +2140,23 @@ class Bridge:
             return result
         if not native_id:
             raise ValueError("command_fence_conflict")
+        if (kind == 'stop' and _status is None and row['native_id'] == native_id
+                and row['state'] in {'running', 'native_absent', 'expired_unconfirmed'}):
+            try:
+                inventory = self.launcher.inventory()
+                absence = inventory.absence_evidence(row['workspace'], row['tag'], native_id=native_id)
+                if bounded_stop:
+                    remaining_stop()
+            except (RuntimeError, ValueError, OSError, AttributeError, subprocess.SubprocessError):
+                absence = None
+            if absence:
+                with db:
+                    if launch_reaper.release_absent_binding(db, row, inventory):
+                        result = {'stopped': True, 'evidence': 'native_absent', 'native_id': native_id,
+                                  'absence': absence}
+                        self.begin_command(identity, digest)
+                        self.finish_command(identity, command, result)
+                        return result
         if kind == "send" and row["interactive"] != 1:
             raise ValueError("headless_send_refused")
         # A qualified exit from the initial status already satisfies STOP.
@@ -2138,6 +2167,7 @@ class Bridge:
                 and native_returncode(_status.get("exit")) is not None):
             result = {"stopped": True, "evidence": "native_exit", "native_id": native_id}
             with db:
+                resource_admission.release_reservation(db, row['operation_id'], row['session_id'], row['epoch'])
                 self.begin_command(identity, digest)
                 self.finish_command(identity, command, result)
             return result
@@ -2217,6 +2247,8 @@ class Bridge:
                     # Unreadable/empty screen: submission is unproven, so never report delivery.
                     result = {'error': 'command_outcome_uncertain', 'reason': 'command_outcome_uncertain'}
         with db:
+            if kind == 'stop' and result.get('evidence') == 'native_exit':
+                resource_admission.release_reservation(db, row['operation_id'], row['session_id'], row['epoch'])
             self.finish_command(identity, command, result)
         return result
 
@@ -2388,7 +2420,7 @@ class Bridge:
                 and result=={'error':'command_outcome_uncertain','reason':'command_outcome_uncertain'}):
             return  # Old servers must never project this as delivered/acked.
         self.journal.enqueue(f"command:{identity}", f"/api/sessions/{command['session_id']}/commands/{identity}/ack"
-                             + ("?safety=operator_stop" if command.get("kind") == "stop" else ""),
+                             + ("?safety=operator_stop" if command.get("kind") in {"stop","cancel"} else ""),
                              {"epoch": command["epoch"], "result": result})
 
     def begin_command(self, identity, digest):
@@ -3051,7 +3083,7 @@ class Bridge:
                 active=self.journal.db.execute("SELECT 1 FROM launches WHERE state IN ('running','aborting','deadline_stopping','launching') LIMIT 1").fetchone()
                 try:
                     event=json.loads(socket.recv(timeout=min(5 if active else 60,max(0.01,self.budget_paused_until/1000-time.time()))))
-                    if event.get('type')=='session.command' and event.get('command',{}).get('kind')=='stop':
+                    if event.get('type')=='session.command' and event.get('command',{}).get('kind') in {'stop','cancel'}:
                         self.command(event['command'])
                 except TimeoutError:
                     pass
@@ -3079,6 +3111,7 @@ class Bridge:
         self._launch_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='hub2-launch')
         self._command_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='hub2-command')
         self._worker_slots = threading.BoundedSemaphore(32)
+        stop_slots = threading.BoundedSemaphore(4)
         stop = threading.Event()
         def beats():
             try:
@@ -3172,8 +3205,15 @@ class Bridge:
                             lock_key = ('capture:' + command_id) if (is_readonly_capture and command_id) else session
                             with self._inflight_lock:
                                 lock = self._session_locks.setdefault(lock_key, threading.RLock())
-                            with lock:
-                                needs_resync = self.dispatch(event, _socket, _acknowledge) is False
+                            if command_obj and command_obj.get('kind') == 'cancel':
+                                self.dispatch(event, _socket, _acknowledge)
+                            elif (command_obj and command_obj.get('kind') == 'stop'
+                                  and command_obj.get('pre_native') is True
+                                  and self.command(command_obj, pre_dispatch_only=True) is not None):
+                                pass  # The journal fenced dispatch without waiting for the launch.
+                            else:
+                                with lock:
+                                    needs_resync = self.dispatch(event, _socket, _acknowledge) is False
                             if needs_resync:
                                 return
                             self._flush_tolerant()
@@ -3325,6 +3365,11 @@ class Bridge:
                                     self._session_locks.setdefault(session, threading.RLock())
                                 logging.getLogger(__name__).info('Host command received kind=%s command_id=%s session=%s',
                                     event['command'].get('kind'), command_id, session)
+                                if (event['command'].get('kind') in {'stop', 'cancel'}
+                                        and event['command'].get('pre_native') is True
+                                        and stop_slots.acquire(blocking=False)):
+                                    commands.submit(execute, event, session, _slots=stop_slots)
+                                    continue
                                 if pending or not slots.acquire(blocking=False):
                                     pending.append({'kind': 'command', 'event': event, 'session': session, 'command_id': command_id, 'pool': commands})
                                     continue

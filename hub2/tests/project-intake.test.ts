@@ -605,6 +605,23 @@ test('terminal stop releases an intake for retry and no-native launch timeout is
  const history=await body(await f.call('/api/intakes/'+timeoutIntake.id+'/history'));
  assert(history.events.some((event:any)=>event.kind==='session_launch_failed'&&event.body.reason==='launch_timeout_no_native'));
 });
+test('a queued scratch intake can be archived after its dispatch fence is recorded',async()=>{
+ const f=fixture(),own=await intake(f,'cancelled-scratch');
+ const path='/api/intakes/'+own.id;
+ const start={key:'scratch-start',workspace:'/scratch/cancelled',engine:'shell',machine_id:'h1',override_reason:'Synthetic cancellation test'};
+ assert.equal((await f.call(path+'/start','POST',start)).status,201);
+ const saga=f.sql.prepare('SELECT * FROM dispatch_sagas WHERE intake_id=?').get(own.id) as any;
+ f.sql.prepare("UPDATE dispatch_sagas SET state='claimed' WHERE operation_id=?").run(saga.operation_id);
+ const archive={key:'archive-scratch',status:'archived',archive_reason:'cancelled',note:'Cancelled before dispatch'};
+ const blocked=await f.call(path,'PATCH',archive);
+ assert.equal(blocked.status,409);
+ assert.equal((await body(blocked)).error,'intake_active');
+ assert.equal((await f.call('/_internal/stopped','POST',{operation_id:saga.operation_id,attempt_operation_id:saga.attempt_operation_id,
+  session_id:saga.session_id,machine_id:saga.machine_id,epoch:saga.epoch,reason:'stop_confirmed',
+  native_id:null,no_dispatch:true,observed_at:Date.now()})).status,200);
+ assert.equal((await f.call(path,'PATCH',archive)).status,200);
+ assert.equal(f.sql.prepare('SELECT status FROM intakes WHERE id=?').get(own.id)!.status,'archived');
+});
 test('pre-claim host launch refusal fails clearly and is not silently re-offered',async()=>{
  const f=fixture(),own=await intake(f,'host-launch-refused'),start={key:'host-refused-first',workspace:'relay',engine:'shell',machine_id:'h1',override_reason:'Synthetic semantic test'};
  assert.equal((await f.call('/api/intakes/'+own.id+'/start','POST',start)).status,201);

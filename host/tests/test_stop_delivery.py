@@ -23,6 +23,15 @@ class StopTombstoneTests(unittest.TestCase):
                 validate_retired_tombstone(str(tombstone), target)
 
 class StopReceiptTests(unittest.TestCase):
+    def test_confirmed_registry_absence_satisfies_stop_without_an_exit_receipt(self):
+        from agent_hub_host.session_stop import wait_for_confirmed_stop
+        from unittest.mock import Mock
+        ack = {'state': 'acked', 'ack': {'outcome': 'delivered', 'confirmed_exit': False,
+                                        'confirmed_absent': True, 'evidence': 'native_absent'}}
+        stopped = wait_for_confirmed_stop('s', 'c', 10, 1, wait_command=Mock(return_value=ack),
+            request=Mock(return_value={'session': {'state': 'stopped'}}))
+        self.assertEqual(stopped['state'], 'stopped')
+
     def test_old_stopped_row_never_masks_failed_stop_delivery(self):
         from agent_hub_host.session_stop import wait_for_confirmed_stop
         from unittest.mock import Mock

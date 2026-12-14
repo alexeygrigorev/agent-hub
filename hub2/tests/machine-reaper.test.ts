@@ -996,6 +996,51 @@ test('pre-native stop accepts only qualified evidence and keeps an unconfirmed s
  }
 });
 
+test('cancel fences a claimed launch and refuses to stop a dispatch that already won',async()=>{
+ const actor={'x-hub2-actor':JSON.stringify({id:'admin',kind:'operator',scopes:['operator:admin']})};
+ for(const dispatchWon of [false,true]){
+  const f=fixture(),session='cancel-claimed',epoch=await startClaimed(f,session,null),frames:any[]=[];
+  f.sockets.push({readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:'socket'}),send:(v:string)=>frames.push(JSON.parse(v))});
+  const path='/api/sessions/'+session+'/cancel',request={key:'cancel-claimed'};
+  const queued=await f.call(path,'POST',request,actor);
+  assert.equal(queued.status,202);
+  const {command_id:id}=await queued.json() as any;
+  assert.equal(frames.at(-1)?.command?.kind,'cancel');
+  assert.equal(frames.at(-1)?.command?.pre_native,true);
+  const result=dispatchWon ? {stopped:true,evidence:'native_exit',native_id:'native-raced'}
+   : {stopped:true,evidence:'dispatch_fenced'};
+  assert.equal((await f.call('/api/sessions/'+session+'/commands/'+id+'/ack','POST',{epoch,result})).status,200);
+  const replay=await f.call(path,'POST',request,actor);
+  assert.equal(replay.status,dispatchWon?409:200);
+  const reply=await replay.json() as any;
+  assert.equal(reply.cancellation?.effect,dispatchWon?undefined:'no_native_start');
+  assert.equal((f.database.prepare('SELECT state FROM sessions WHERE id=?').get(session) as any).state,dispatchWon?'claimed':'stopped');
+  assert.equal(f.events.some(e=>e.path==='/_internal/stopped'&&e.body.no_dispatch===true),!dispatchWon);
+ }
+});
+
+test('managed stop accepts exact census absence without recording a native exit',async()=>{
+ const actor={'x-hub2-actor':JSON.stringify({id:'admin',kind:'operator',scopes:['operator:admin']})};
+ const f=fixture(),session='absent-stop',native='11111111-2222-4333-8444-555555555555';
+ const epoch=await startClaimed(f,session,native),base='/api/sessions/'+session;
+ for(const complete of [false,true]){
+  const queued=await f.call(base+'/stop','POST',{key:'absent-'+complete},actor);
+  assert.equal(queued.status,201);
+  const {command_id:id}=await queued.json() as any,now=Date.now();
+  const result={stopped:true,evidence:'native_absent',native_id:native,absence:{
+   source:'aplexer_all_registry_census',complete,match_count:0,workspace:'/tmp',tag:'task-hub2-'+session,
+   started_at_ms:now,observed_at_ms:now,row_count:0,sha256:'a'.repeat(64),
+  }};
+  assert.equal((await f.call(base+'/commands/'+id+'/ack','POST',{epoch,result})).status,200);
+  const {commands:[receipt]}=await (await f.call(base+'/commands?command_id='+id,'GET',undefined,actor)).json() as any;
+  assert.equal(receipt.state,complete?'acked':'failed');
+  assert.equal(receipt.ack.confirmed_exit,false);
+  assert.equal(receipt.ack.confirmed_absent,complete?true:undefined);
+ }
+ assert.deepEqual({...f.database.prepare('SELECT phase,containment_empty FROM native_sessions WHERE session_id=?').get(session)},
+  {phase:'missing',containment_empty:0});
+});
+
 test('a legacy pre-native acknowledgment stays unconfirmed after the native ID binds',async()=>{
  const f=fixture(),session='legacy-stop-late-bind',epoch=await startClaimed(f,session,null);
  f.database.prepare('INSERT INTO launch_admissions VALUES(?,?,?,?)').run('op-'+session,session,epoch,Date.now());

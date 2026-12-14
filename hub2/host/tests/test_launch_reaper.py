@@ -258,6 +258,31 @@ class LaunchReaperTests(unittest.TestCase):
     def reservations(self):
         return {row[0] for row in self.journal.db.execute('SELECT operation_id FROM resource_reservations')}
 
+    def test_running_reservation_released_before_deadline_for_exact_census_absence(self):
+        native_id = '11111111-1111-4111-8111-111111111111'
+        self.row('running', deadline=int(time.time()*1000)+3600_000, native=native_id, dispatch=1)
+        self.reserve(native=native_id)
+        self.reserve('unrelated', 'other-session')
+        # A failed census or an exact UUID at a different workspace is not absence.
+        native = {'id': native_id, 'tag': 'other-tag', 'workspace': '/renamed', 'schema_version': 1}
+        self.bridge.launcher = SimpleNamespace(inventory=lambda: collect_native_inventory(
+            lambda: subprocess.CompletedProcess(['a'], 0, json.dumps([native]), '')))
+        reap_expired_launches(self.bridge)
+        self.wait_census()
+        self.assertEqual(self.state(), 'running')
+        self.assertEqual(self.reservations(), {'operation', 'unrelated'})
+
+        # Refresh the observation as the next sweep would after the cache ages.
+        from agent_hub_host.launch_reaper import request_census
+        native.clear()
+        self.bridge.launcher.inventory = lambda: collect_native_inventory(
+            lambda: subprocess.CompletedProcess(['a'], 0, '[]', ''))
+        request_census(self.bridge, refresh=True)
+        self.wait_census()
+        self.assertEqual(self.state(), 'native_absent')
+        self.assertEqual(self.reservations(), {'unrelated'})
+        self.assertIsNone(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
+
     def test_no_dispatch_expiry_releases_only_the_exact_reservation(self):
         self.row('pending_admission')
         self.reserve()  # defensively present; the qualified no-dispatch expiry releases it
