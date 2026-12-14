@@ -3442,7 +3442,7 @@ if (url.pathname === '/api/intakes/funnel') {
     }
     // The picker already tries advertised alternatives and compatible hosts.
     // Wait when none remain, preserving both the retry budget and diagnostics.
-    const placementBlocked=outcome.reason==='engine_not_advertised';
+    const placementBlocked=outcome.reason==='engine_not_advertised'||outcome.reason==='no_connected_host';
     const routeBlocked=outcome.state==='retry'&&(placementBlocked||verifierWaitsOnQuota(outcome.reason));
     const waitEvent=placementBlocked?'task_verification_waiting_on_placement':'task_verification_waiting_on_quota';
     const tries=routeBlocked?action.tries:action.tries+1,exhausted=!routeBlocked&&(outcome.state==='refused'||tries>=MAX_VERIFICATION_START_TRIES);

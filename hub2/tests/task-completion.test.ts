@@ -28,6 +28,7 @@ function fixture(routes=candidates, projectName='org/completion'){
   const reservations:any[]=[],mail:any[]=[],attentionResolves:any[]=[];
   let hostOs='linux';
   const advertised=new Map<string,string[]>();
+  const disconnected=new Set<string>();
   let capDenials=0,mailFailures=0;
   const exhaustedAccounts=new Set<string>();
   let preflightHandler:((workspace:string)=>{checked:boolean;ok?:boolean;reason?:string;detail?:string})|null=null;
@@ -45,7 +46,7 @@ function fixture(routes=candidates, projectName='org/completion'){
     }),
     MACHINES:namespace(async(id,r)=>{
       const path=new URL(r.url).pathname;
-      if(path==='/_internal/routing')return Response.json({machine_id:id,os:hostOs,connected:true,engines:advertised.get(id)??['antigravity','codex','claude','go','shell'],capabilities:['headless','interactive','session-memory:v1'],
+      if(path==='/_internal/routing')return Response.json({machine_id:id,os:hostOs,connected:!disconnected.has(id),engines:advertised.get(id)??['antigravity','codex','claude','go','shell'],capabilities:['headless','interactive','session-memory:v1'],
         unhealthy_engines:unhealthyEngines.map(engine=>({engine,reason:'native_exit_127',until:Date.now()+1800000}))});
       const body=await r.json() as any;
       if(path==='/_internal/workspace-preflight'){
@@ -72,7 +73,7 @@ function fixture(routes=candidates, projectName='org/completion'){
   const call=(path:string,method='GET',body?:unknown,actor:object=admin,headers:Record<string,string>={})=>project.fetch(new Request('https://project.test'+path,{method,
     headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor),...headers},...(body===undefined?{}:{body:JSON.stringify(body)})}));
   const db=()=>(project as any).db;
-  return {call,projectName,reservations,mail,attentionResolves,advertised,setHostOs(os:string){hostOs=os;},db,get project(){return project;},
+  return {call,projectName,reservations,mail,attentionResolves,advertised,disconnected,setHostOs(os:string){hostOs=os;},db,get project(){return project;},
     denyCapacity(n:number){capDenials=n;},failMail(n:number){mailFailures=n;},
     exhaustQuota(account:string){exhaustedAccounts.add(account);},
     setPreflight(fn:((workspace:string)=>{checked:boolean;ok?:boolean;reason?:string;detail?:string})|null){preflightHandler=fn;},
@@ -3090,6 +3091,41 @@ test('32f4c5eb: verifier retry relocates to an advertised engine or waits until 
       }
     }finally{f.close();}
   }
+});
+
+test('094e8ca9: disconnected verifier host waits without spending tries and resumes on reconnect',async()=>{
+  const routes=[candidates[0],candidates[3]];
+  const f=fixture(routes);
+  try{
+    const id=await createIntake(f,'disconnected-verifier');
+    assert.equal((await start(f,id,'first')).status,201);
+    const first=await run(f,id);
+    await claim(f,id,first.session_id);
+    await finish(f,first,0);
+    await f.project.alarm();
+    const verifier=await run(f,id);
+    await finish(f,verifier,1);
+    routes.push(candidates[1]);
+    f.disconnected.add('h1');
+    for(let i=0;i<4;i++){
+      await f.project.alarm();
+      const action=completion(f,id).verification;
+      assert.equal(action.last_reason,'no_connected_host');
+      assert.equal(action.tries,0);
+      assert.equal(action.attempts,1);
+      assert.equal(action.state,'pending');
+      assert.ok(action.next_action_at>Date.now());
+      f.db().run("UPDATE intakes SET final_evidence_json=json_set(final_evidence_json,'$.completion.verification.next_action_at',0) WHERE id=?",id);
+    }
+    assert.equal(sagas(f,id).length,2);
+    assert.ok(events(f,id).some(e=>e.kind==='task_verification_waiting_on_placement'&&e.body.reason==='no_connected_host'));
+    f.disconnected.delete('h1');
+    await f.project.alarm();
+    const retry=activeSaga(f,id);
+    assert.equal(retry.machine_id,'h1');
+    assert.equal(JSON.parse(retry.routing_json).picker.policy_id,'terra-route');
+    assert.equal(sagas(f,id).length,3);
+  }finally{f.close();}
 });
 
 test('094e8ca9: policy exclusions wait across retries and resume when an independent route appears',async()=>{

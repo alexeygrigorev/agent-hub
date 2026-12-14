@@ -48,7 +48,7 @@ export async function loadRoutingSnapshot(env: Hub2Env, input: PickInput, passiv
   const accounts = new Map<string, AccountView>();
   await Promise.all(accountIds.map(async id => {
     try { accounts.set(id, await read(env.ACCOUNTS, id, passive ? '/_internal/routing-snapshot' : '/_internal/routing') as AccountView); }
-    catch { accounts.set(id, {}); }
+    catch { accounts.set(id, {read_failed: true}); }
   }));
   for (const account of accounts.values()) for (const host of account.hosts || []) ids.add(host);
   if (!ids.size) throw new HttpError('no_connected_host', 503, JSON.stringify({machines:[]}));

@@ -8,7 +8,7 @@ import { allowsAstra, sessionPurpose, type SessionPurpose } from './session-purp
 import {modelConstraintsAllow,normalizeModelConstraint,type ModelConstraint} from './intake-model-constraints';
 
 export type Candidate = { id: string; engine: string; model: string; effort?: string; account_id: string; weight: number; capabilities: string[]; enabled: boolean };
-export type AccountView = { quota_refusal?: {reset_at: number | null}; credential_status?: string; account?: { min_remaining?: number; enabled?: boolean | number } | null; quota?: { remaining?: number; captured_at?: number; valid_until?: number } | null; fresh?: boolean; hosts?: string[]; credential_usable?: boolean };
+export type AccountView = { read_failed?: boolean; quota_refusal?: {reset_at: number | null}; credential_status?: string; account?: { min_remaining?: number; enabled?: boolean | number } | null; quota?: { remaining?: number; captured_at?: number; valid_until?: number } | null; fresh?: boolean; hosts?: string[]; credential_usable?: boolean };
 export type UnhealthyEngineEntry = { engine: string; mode?: 'interactive' | 'headless'; reason: string; detail?: string; session_id?: string; failed_at?: number; gated?: boolean; until?: number };
 export type MachineView = { machine_id?: string; engines?: string[]; capabilities?: string[]; connected?: boolean; last_seen?: number; os?: string;
   unhealthy_engines?: UnhealthyEngineEntry[] };
@@ -281,10 +281,16 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
       ?? ENGINE_EXHAUSTED_FLOOR[candidate.account_id.toLowerCase()] ?? 0;
     return Math.max(configured, engineFloor);
   };
+  // A failed read can hide a durable refusal, unlike a readable account
+  // with no fresh quota poll. Guard every route sharing that Gemini account.
+  const geminiAccounts = new Set(policy.candidates
+    .filter(row => row.engine === 'antigravity' || row.engine === 'gemini')
+    .map(row => row.account_id));
   const reserveReason = (candidate: Candidate): string | null => {
+    const account = accounts.get(candidate.account_id);
+    if (account?.read_failed && geminiAccounts.has(candidate.account_id)) return 'account_read_failed';
     if (candidate.engine === 'codex') return (headroom(candidate) ?? -1) > CODEX_RESERVE ? null : 'codex_reserve';
     if (candidate.account_id === 'go-orin') return (headroom(candidate) ?? -1) > goOrinReserve ? null : 'assistant_reserve';
-    const account = accounts.get(candidate.account_id);
     const refusal = account?.quota_refusal;
     if (refusal && (refusal.reset_at === null || refusal.reset_at > quotaNow)) return QUOTA_EXHAUSTED;
     // Older machines only published an engine gate. While rolling out, a

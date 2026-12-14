@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildRoutingPool, QUOTA_EXHAUSTED } from '../src/model-picker.ts';
+import { buildRoutingPool, loadRoutingSnapshot, pickModelRouteDetailed, QUOTA_EXHAUSTED } from '../src/model-picker.ts';
 
 // Intake f4575aca: Antigravity's weekly quota ran out while the pool still
 // routed verifiers to it at quota_remaining 0.4. A fresh observation at or
@@ -115,4 +115,36 @@ test('h1 quota refusal excludes h2 sharing the account despite a 50% poll', () =
   assert.deepEqual(poolIds(buildRoutingPool(held, review)), [other.id]);
   held.observed_at = account.quota.reset_at;
   assert.deepEqual(poolIds(buildRoutingPool(held, review)), [carbon.id, other.id]);
+});
+
+test('094e8ca9: account 503 cannot bypass the Gemini hold on h2 or suppress another account', async () => {
+  const routes = [carbon];
+  let unavailable = false, reset = Date.now() + 86400000;
+  const namespace = (read: (id: string, url: string) => Response) => ({
+    idFromName: (id: string) => id, get: (id: string) => ({ fetch: async (url: string) => read(id, url) }),
+  });
+  const env = {
+    CONTROL: namespace((_, url) => Response.json(url.endsWith('/_routing-policy')
+      ? {version: 1, candidates: routes} : {items: [{id: 'h1'}, {id: 'h2'}]})),
+    MACHINES: namespace(id => Response.json({machine_id: id, connected: true, engines: ['antigravity','claude']})),
+    ACCOUNTS: namespace(id => id === 'gemini' && unavailable ? new Response(null, {status: 503}) : Response.json({
+      hosts: ['h1','h2'], fresh: true, quota: {remaining: 50, captured_at: Date.now(), valid_until: Date.now()+900000},
+      ...(id === 'gemini' ? {quota_refusal: {reset_at: reset}} : {}),
+    })),
+  } as any;
+  const input = {interactive: false, machine_id: 'h2', purpose: 'review' as const};
+  const pick = () => pickModelRouteDetailed(env, input);
+  await assert.rejects(pick, {code: 'model_quota_exhausted'});
+  unavailable = true;
+  await assert.rejects(pick, {code: 'model_policy_unavailable'});
+  routes.push(claude);
+  const fallback = await pick();
+  assert.equal(fallback.route.policy_id, claude.id);
+  assert.deepEqual(fallback.diagnostics.excluded, [{policy_id: carbon.id, account_id: 'gemini', reason: 'account_read_failed'}]);
+  assert.deepEqual(poolIds(buildRoutingPool(await loadRoutingSnapshot(env,input,true),input)), [claude.id]);
+  routes.pop();
+  unavailable = false;
+  await assert.rejects(pick, {code: 'model_quota_exhausted'});
+  reset = Date.now() - 1;
+  assert.equal((await pick()).route.policy_id, carbon.id);
 });
