@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -121,7 +122,9 @@ class JoinedWindowsDelivery(unittest.TestCase):
                 try:
                     result = helper.deliver(str(outer.archive), request, argv[-1] == 'check')
                     self.returncode = 0
-                except (managed.Refused, ValueError, OSError):
+                except managed.Refused as error:
+                    result, self.returncode = {'status': 'refused', 'reason': str(error)}, 3
+                except (ValueError, OSError):
                     result, self.returncode = {'status': 'refused', 'reason': 'delivery_failed'}, 3
                 if argv[-1] == 'materialize' and outer.after_materialize:
                     outer.after_materialize()
@@ -260,3 +263,88 @@ class JoinedWindowsDelivery(unittest.TestCase):
              patch.object(provisioning.os, 'lseek'):
             provisioning._windows_wait_lock(123, timeout=0.1)
         self.assertEqual(calls, [(123, 2, 1)])
+
+    def use_install_layout(self):
+        """Archive at <root>/releases/<sha>/capsule-<id>/hub.pyz; returns <root>."""
+        install = self.root / 'agent-hub2'
+        self.archive = install / 'releases' / ('a' * 40) / ('capsule-' + 'b' * 32) / 'hub.pyz'
+        self.archive.parent.mkdir(parents=True)
+        with zipfile.ZipFile(self.archive, 'w'):
+            pass
+        self.lease.archive = str(self.archive)
+        return install
+
+    def pin_profile_to(self, other):
+        current = self.archive
+        other.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(other, 'w'):
+            pass
+        try:
+            self.archive = other
+            self.write_profile()
+        finally:
+            self.archive = current
+        return self.profile.read_bytes()
+
+    def test_operator_cli_or_earlier_capsule_pin_is_repinned_then_delivered_and_acked(self):
+        install = self.use_install_layout()
+        for old in (install / 'cli' / 'hub.pyz',
+                    install / 'releases' / ('c' * 40) / ('capsule-' + 'd' * 32) / 'hub.pyz'):
+            with self.subTest(old=old.parent.name):
+                self.acks.clear()
+                self.lease.closed = False
+                self.state['delivered'] = None
+                provisioning.write_json(self.dest / credentials.STATE_FILE,
+                    {'generation': 1, 'digests': {PATH: credentials._digest(OLD.encode())}})
+                provisioning.write_json(self.dest / 'bundle.json', self.bundle)
+                (self.dest / 'home' / PATH).write_text(OLD)
+                stale = self.pin_profile_to(old)
+                request = {'label': 'hub-claude', 'generation': 2, 'revision': REV, 'files': {PATH: NEW}}
+                # The read-only probe reports a stale pin as not held and writes nothing.
+                probe = helper.deliver(str(self.archive), request, True)
+                self.assertEqual(probe['status'], 'pending')
+                self.assertEqual(self.profile.read_bytes(), stale)
+                result = self.run_delivery()
+                self.assertEqual(result[0], (2, REV))
+                self.assertEqual(len(self.acks), 1)
+                self.assertEqual((self.dest / 'home' / PATH).read_text(), NEW)
+                profiles = tomllib.loads(self.profile.read_text())['profiles']
+                self.assertEqual(profiles['hub-hub-claude']['command'], helper._command(self.archive))
+                self.assertEqual(profiles['operator-agy'], {'engine': 'antigravity', 'command': ['synthetic']})
+
+    def test_foreign_or_other_install_pin_is_never_repinned(self):
+        install = self.use_install_layout()
+        for old in (self.root / 'elsewhere' / 'cli' / 'hub.pyz',
+                    install / 'releases' / 'not-a-release' / ('capsule-' + 'd' * 32) / 'hub.pyz',
+                    install / 'cli' / 'other.pyz'):
+            with self.subTest(old=str(old)):
+                self.lease.closed = False
+                stale = self.pin_profile_to(old)
+                with self.assertRaises(delivery.Refused) as caught: self.run_delivery()
+                self.assertEqual(str(caught.exception), 'consumer_profile_unverified')
+                self.assertEqual(self.profile.read_bytes(), stale)
+                self.assertEqual(self.acks, [])
+                self.assertEqual((self.dest / 'home' / PATH).read_text(), OLD)
+
+    def test_changed_interpreter_is_never_repinned(self):
+        install = self.use_install_layout()
+        self.pin_profile_to(install / 'cli' / 'hub.pyz')
+        text = self.profile.read_text().replace(json.dumps(provisioning.sys.executable)[1:-1], 'C:/foreign/python.exe')
+        self.profile.write_text(text)
+        with self.assertRaises(delivery.Refused): self.run_delivery()
+        self.assertEqual(self.profile.read_text(), text)
+        self.assertEqual(self.acks, [])
+
+    def test_helper_refusal_reason_reaches_the_host_diagnostic(self):
+        class Child:
+            returncode = 3
+            def poll(self): return 3
+            def communicate(self, *args, **kwargs):
+                return b'{"reason": "profile_unverified", "status": "refused"}\n', b''
+        self.bridge.delivery_popen = lambda *a, **k: Child()
+        with self.assertRaises(delivery.Refused) as caught: self.run_delivery()
+        self.assertEqual(str(caught.exception), 'consumer_profile_unverified')
+        self.lease.closed = False
+        Child.communicate = lambda self, *a, **k: (b'{"reason": "Not A Code", "status": "refused"}', b'')
+        with self.assertRaises(delivery.Refused) as caught: self.run_delivery()
+        self.assertEqual(str(caught.exception), 'consumer_output_invalid')

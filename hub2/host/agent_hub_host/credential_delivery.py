@@ -301,8 +301,17 @@ def _consume_windows(bridge, state, epoch, lease, generation, revision, files, a
             raise failure
         _fence(state, epoch)
         lease.check()
-        if child.returncode or not isinstance(out, bytes) or len(out) > HELPER_OUTPUT_BYTES:
+        if not isinstance(out, bytes) or len(out) > HELPER_OUTPUT_BYTES:
             raise Refused('consumer_output_invalid')
+        if child.returncode:
+            # The helper's closed refusal code only, as on POSIX (_consume).
+            try:
+                refused = json.loads(out)
+            except (ValueError, UnicodeError):
+                refused = None
+            reason = refused.get('reason') if isinstance(refused, dict) and refused.get('status') == 'refused' else None
+            raise Refused('consumer_' + reason if child.returncode == 3 and isinstance(reason, str)
+                          and _CODE.fullmatch(reason) and len(reason) <= 55 else 'consumer_output_invalid')
         try:
             result = json.loads(out)
         except (ValueError, UnicodeError):
