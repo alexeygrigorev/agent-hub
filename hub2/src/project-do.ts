@@ -59,7 +59,7 @@ import { HOST_INVENTORY_LOST_MS } from './session-liveness';
 import { PROJECT_WORK_SCHEMA, ProjectWork, type ProjectWorkHooks } from './project-work';
 import {
   BLOCKED_WAIT_MS, COMPLETION_ACTOR, ENGINE_PREFLIGHT_FAILURES, ENGINE_AUTH_REJECTED_REASON, MAX_CREDENTIAL_RELAUNCHES, CREDENTIAL_RELAUNCH_OVERRIDE, credentialRelaunchDelay, engineAuthRejected, isFastStartRefusal, RETRY_ACTOR, VERIFICATION_ACTOR, DEVELOPER_ALERT_RECIPIENT, HARD_BLOCKERS, DEADLINE_REASON, OOM_REASON, MAX_START_TIMEOUT_SECONDS, MAX_DEADLINE_CONTINUATIONS, STANDING_ROLE_GRACE_MS, isStandingRoleLaunch, continuationLimit, urgentContinuationLimit, isUrgentPriority, parseIntakePriority, DEFAULT_INTAKE_PRIORITY, shouldSwitchRoute, shouldEarlyRecover, SILENT_NO_PROGRESS_MS, NO_PROGRESS_REASON, WATCHDOG_RECHECK_MS, LAUNCH_EXPIRED_UNCONFIRMED_REASON, NATIVE_EXIT_124_REASON, MAX_AUTO_CONTINUATIONS, MAX_AUTO_RETRIES, MAX_CONTINUATION_TRIES, MAX_DELIVERY_TRIES, MAX_RETRY_START_TRIES, MAX_VERIFICATION_ATTEMPTS, MAX_VERIFICATION_START_TRIES,
-  LAUNCH_SPEC_LIMIT, basePrompt, completionClaim, continuationBudget, continuationPrompt, deliveryBody, exitCause, fitPromptToLaunchBudget, promptWithContract, retryDelay, retryPrompt, stripCompletion, taskBlocker, unwrapEvidence, verificationPrompt, verificationVerdict, verdictProblem, verifierNoVerdictCause,
+  LAUNCH_SPEC_LIMIT, basePrompt, completionClaim, continuationBudget, continuationPrompt, deliveryBody, exitCause, fitPromptToLaunchBudget, promptWithContract, retryDelay, retryPrompt, stripCompletion, taskBlocker, unwrapEvidence, verificationPrompt, verificationVerdict, verdictProblem, verifierNoVerdictCause, verifierWaitsOnQuota,
   type CompletionClaim, type CompletionRecord, type ContinuationSnapshot, type TaskBlocker, type VerificationAction, type VerificationVerdict,
 } from './task-completion';
 import type { Actor, Hub2Env, JsonRecord } from './types';
@@ -3427,17 +3427,31 @@ if (url.pathname === '/api/intakes/funnel') {
           attempt,excluded_policy_ids:[...excluded]},Date.now()));
       return;
     }
-    const tries=action.tries+1,exhausted=outcome.state==='refused'||tries>=MAX_VERIFICATION_START_TRIES;
+    // Intake f4575aca: while no independent route is available the verifier
+    // waits for quota instead of burning its bounded start tries cycling dead
+    // engines (intake c4c61e75 kept retrying antigravity variants). The wait
+    // re-polls every BLOCKED_WAIT_MS; last_reason names the block so the
+    // intake shows why no verifier is running. Tries do not advance and no
+    // developer alert fires: there is nothing to fix, only quota to await.
+    const quotaBlocked=outcome.state==='retry'&&verifierWaitsOnQuota(outcome.reason);
+    const tries=quotaBlocked?action.tries:action.tries+1,exhausted=!quotaBlocked&&(outcome.state==='refused'||tries>=MAX_VERIFICATION_START_TRIES);
     const cause=startFailureCause(outcome.reason??'verification_start_failed',outcome.detail);
+    const waitStarted=quotaBlocked&&action.last_reason!==outcome.reason;
     this.saveCompletion(intake,next=>{
       const verification=next.verification;if(!verification)return;
       verification.tries=tries;verification.last_reason=outcome.reason??'verification_start_failed';verification.last_detail=cause??null;
+      if(quotaBlocked){
+        verification.next_action_at=Date.now()+BLOCKED_WAIT_MS;
+        return;
+      }
       if(exhausted){
         verification.state='escalated';verification.next_action_at=null;
         next.delivery={state:'pending',key:'terminal:'+record.session_id,tries:0,next_action_at:Date.now()};
         this.raiseDeveloperAlert(intake.id,record.session_id,'verification_start_failed',verification.last_reason,record.depth,Date.now(),cause?{cause}:undefined);
       }else verification.next_action_at=Date.now()+retryDelay(tries);
-    },exhausted?{key:key+':refused',kind:'task_verification_start_refused',body:{session_id:record.session_id,attempt,reason:outcome.reason??null,...(cause?{detail:cause}:{}),tries}}:undefined);
+    },exhausted||waitStarted?{key:key+(quotaBlocked?':waiting':':refused'),
+      kind:quotaBlocked?'task_verification_waiting_on_quota':'task_verification_start_refused',
+      body:{session_id:record.session_id,attempt,reason:outcome.reason??null,...(cause?{detail:cause}:{}),tries}}:undefined);
   }
 
   /** Loud, durable alert to the Hub developer (never the requester's channels)

@@ -1,0 +1,95 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { buildRoutingPool, QUOTA_EXHAUSTED } from '../src/model-picker.ts';
+
+// Intake f4575aca: Antigravity's weekly quota ran out while the pool still
+// routed verifiers to it at quota_remaining 0.4. A fresh observation at or
+// below 2% is exhaustion for antigravity/gemini, and an engine that just
+// reported "Individual quota reached" (host gates it as quota_exhausted on
+// that machine) stays out of the pool while the gate is active.
+const carbon = { id: 'antigravity-carbon-medium', engine: 'antigravity', model: 'gemini-4-carbon-medium', effort: 'medium', account_id: 'gemini', weight: 1, capabilities: [], enabled: true };
+const claude = { id: 'claude-sonnet-medium', engine: 'claude', model: 'sonnet', effort: 'medium', account_id: 'claude', weight: 1, capabilities: [], enabled: true };
+
+function snapshot(candidates: any[], quotas: Record<string, number>, unhealthy: unknown[] = []) {
+  const now = Date.now();
+  const accounts = new Map(Object.entries(quotas).map(([id, remaining]) => [id, {
+    account: { enabled: true }, credential_usable: true, hosts: ['h1'], fresh: true,
+    quota: { remaining, captured_at: now, valid_until: now + 900000 },
+  }]));
+  return {
+    policy: { version: 1, candidates },
+    observed_at: now,
+    accounts,
+    machines: new Map([['h1', {
+      connected: true, engines: ['antigravity', 'claude'],
+      capabilities: ['headless', 'interactive', 'effort'], unhealthy_engines: unhealthy as any,
+    }]]),
+  } as any;
+}
+const poolIds = (result: ReturnType<typeof buildRoutingPool>) => result.diagnostics.pool.map(row => row.policy_id).sort();
+
+test('antigravity at quota_remaining 0.4 is exhausted, not headroom', () => {
+  const only = snapshot([carbon], { gemini: 0.4 });
+  assert.throws(() => buildRoutingPool(only, { interactive: false }), (error: any) => {
+    assert.equal(error?.code, 'model_quota_exhausted');
+    const detail = JSON.parse(error.detail);
+    assert.equal(detail.reason, QUOTA_EXHAUSTED);
+    assert.deepEqual(detail.excluded, [{ policy_id: 'antigravity-carbon-medium', account_id: 'gemini', reason: QUOTA_EXHAUSTED }]);
+    return true;
+  });
+});
+
+test('antigravity at 0.4 drops out of a mixed pool with a named exclusion', () => {
+  const mixed = snapshot([carbon, claude], { gemini: 0.4, claude: 80 });
+  const result = buildRoutingPool(mixed, { interactive: false });
+  assert.deepEqual(poolIds(result), ['claude-sonnet-medium']);
+  assert.ok(result.diagnostics.excluded.some(row =>
+    row.policy_id === 'antigravity-carbon-medium' && row.account_id === 'gemini' && row.reason === QUOTA_EXHAUSTED));
+});
+
+test('the 2% floor is exact: 2.0 is exhausted, healthy quota still routes', () => {
+  assert.throws(() => buildRoutingPool(snapshot([carbon], { gemini: 2.0 }), { interactive: false }),
+    (error: any) => error?.code === 'model_quota_exhausted');
+  assert.deepEqual(poolIds(buildRoutingPool(snapshot([carbon], { gemini: 2.01 }), { interactive: false })),
+    ['antigravity-carbon-medium']);
+  assert.deepEqual(poolIds(buildRoutingPool(snapshot([carbon], { gemini: 50 }), { interactive: false })),
+    ['antigravity-carbon-medium']);
+});
+
+test('account.min_remaining still raises the floor above 2%', () => {
+  const now = Date.now();
+  const held = snapshot([carbon], { gemini: 50 });
+  held.accounts.get('gemini').account.min_remaining = 60;
+  assert.throws(() => buildRoutingPool(held, { interactive: false }),
+    (error: any) => error?.code === 'model_quota_exhausted');
+});
+
+test('a verifier with no independent model left waits on model_quota_exhausted instead of taking antigravity', () => {
+  // Implementer ran go-muse; the verifier excludes it, claude/codex are
+  // exhausted, antigravity reads 0.4: the pick must refuse, not place a
+  // verifier that reports "Individual quota reached" again (intake c4c61e75).
+  const go = { id: 'go-muse', engine: 'go', model: 'muse', effort: 'medium', account_id: 'shared-go', weight: 1, capabilities: [], enabled: true };
+  const held = snapshot([go, carbon, claude], { 'shared-go': 90, gemini: 0.4, claude: 0 });
+  held.machines.get('h1').engines.push('go');
+  assert.throws(() => buildRoutingPool(held, { interactive: false, exclude_policy_ids: ['go-muse'] }), (error: any) => {
+    assert.equal(error?.code, 'model_quota_exhausted');
+    const detail = JSON.parse(error.detail);
+    assert.ok(detail.excluded.some((row: any) => row.policy_id === 'antigravity-carbon-medium' && row.reason === QUOTA_EXHAUSTED));
+    return true;
+  });
+});
+
+test('an "Individual quota reached" machine gate excludes antigravity until it lifts', () => {
+  const gate = { engine: 'antigravity', reason: QUOTA_EXHAUSTED, session_id: 's', failed_at: Date.now(), gated: true };
+  const held = snapshot([carbon, claude], { gemini: 50, claude: 80 }, [gate]);
+  const result = buildRoutingPool(held, { interactive: false });
+  assert.deepEqual(poolIds(result), ['claude-sonnet-medium']);
+  assert.ok(result.diagnostics.excluded.some(row =>
+    row.policy_id === 'antigravity-carbon-medium' && row.reason === QUOTA_EXHAUSTED));
+  const only = snapshot([carbon], { gemini: 50 }, [gate]);
+  assert.throws(() => buildRoutingPool(only, { interactive: false }),
+    (error: any) => error?.code === 'model_quota_exhausted');
+  const lapsed = snapshot([carbon], { gemini: 50 },
+    [{ engine: 'antigravity', reason: QUOTA_EXHAUSTED, session_id: 's', failed_at: Date.now() - 60000, until: Date.now() - 1000 }]);
+  assert.deepEqual(poolIds(buildRoutingPool(lapsed, { interactive: false })), ['antigravity-carbon-medium']);
+});

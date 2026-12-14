@@ -33,6 +33,16 @@ class EnginePreflightOutputTest(unittest.TestCase):
         ):
             self.assertEqual(agent.engine_preflight_failure(line), 'engine_auth_expired', line)
 
+    def test_antigravity_individual_quota_maps_to_quota_exhausted(self):
+        # Intake f4575aca: Antigravity reports per-model exhaustion as
+        # "Individual quota reached"; Hub must gate the engine, not retry it.
+        for line in (
+            'Error: Individual quota reached. Please try again later.\n',
+            'individual quota reached for gemini-4-carbon-medium\n',
+        ):
+            self.assertEqual(agent.engine_preflight_failure(line), 'quota_exhausted', line)
+        self.assertIn('quota_exhausted', agent.HOST_FAILURE_DETAILS)
+
     def test_other_output_is_not_a_preflight_failure(self):
         for output in ('', None, 'Traceback: AuthCheckUnavailable\n', '{"event": "fleet_device_auth"}\n',
                        'agent said {"event": "opencode_auth_expired"}\n', '{"event": broken\n',

@@ -32,6 +32,11 @@ const CODEX_RESERVE = 15;
 // fail closed at or below this floor (or a higher configured account.min_remaining).
 export const GO_ORIN_ASSISTANT_RESERVE = 25;
 const MIN_HEADROOM = 5;      // % quota left below which a pool has no headroom
+// Intake f4575aca: Antigravity's weekly quota reads coarse — 0.4% left is
+// already unusable (the next start reports "Individual quota reached"). A
+// fresh observation at or below this floor is exhaustion, not headroom. The
+// operator's account.min_remaining still raises the floor, never lowers it.
+const ENGINE_EXHAUSTED_FLOOR: Record<string, number> = { antigravity: 2, gemini: 2 };
 // A fresh, valid observation at or below the account floor (account.min_remaining,
 // default 0). It is the quota projection's `exhausted` state and the managed
 // admission's `quota_exhausted`. Stale, unknown or invalidated observations never qualify.
@@ -268,7 +273,11 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   );
   const exhaustedFloor = (candidate: Candidate): number => {
     const minimum = accounts.get(candidate.account_id)?.account?.min_remaining;
-    return typeof minimum === 'number' && Number.isFinite(minimum) ? minimum : 0;
+    const configured = typeof minimum === 'number' && Number.isFinite(minimum) ? minimum : 0;
+    // Intake f4575aca: antigravity/gemini is exhausted below 2%, not 0%.
+    const engineFloor = ENGINE_EXHAUSTED_FLOOR[candidate.engine.toLowerCase()]
+      ?? ENGINE_EXHAUSTED_FLOOR[candidate.account_id.toLowerCase()] ?? 0;
+    return Math.max(configured, engineFloor);
   };
   const reserveReason = (candidate: Candidate): string | null => {
     if (candidate.engine === 'codex') return (headroom(candidate) ?? -1) > CODEX_RESERVE ? null : 'codex_reserve';
@@ -389,8 +398,35 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   }
   // An engine that failed its auth/preflight check on a machine is unhealthy
   // there (intake 62ccfa1e): prefer another route. Recovery requires a healthy route.
+  // Active while gated, or until a time-boxed backoff lapses.
   const isUnhealthyEntryActive = (entry: UnhealthyEngineEntry | undefined): boolean =>
     !!entry && (entry.gated === true || (Number.isFinite(Number(entry.until)) && Number(entry.until) > snapshot.observed_at));
+  // Intake f4575aca: an engine that just reported "Individual quota reached"
+  // (the host maps it to quota_exhausted and gates it on that machine) stays
+  // out of the pool while the gate is active — even when the last quota poll
+  // read higher (stale). This runs before the generic unhealthy preference so
+  // the refusal carries the typed exhaustion code (verifiers wait on it) and
+  // an all-gated pool refuses instead of placing work that fails again. The
+  // account floor above is the durable guard until the weekly reset; this
+  // gate bridges the poll gap. A passing health check or a completed session
+  // there lifts it (clearEngineUnhealthy).
+  const quotaGatedOn = (id: string, engine: string) => (machines.get(id)?.unhealthy_engines || [])
+    .some(entry => entry?.engine === engine && entry?.reason === QUOTA_EXHAUSTED && isUnhealthyEntryActive(entry)
+      && (entry.mode === undefined || entry.mode === mode));
+  const quotaKept = pool.map(row => ({...row, hosts: row.hosts.filter(id => !quotaGatedOn(id, row.candidate.engine))}));
+  const quotaLost = (index: number) => pool[index].hosts.length > 0 && quotaKept[index].hosts.length === 0;
+  if (quotaKept.some(row => row.hosts.length > 0)) {
+    for (const [index, row] of pool.entries()) if (quotaLost(index))
+      dropped.push({policy_id:row.candidate.id,account_id:row.candidate.account_id,reason:QUOTA_EXHAUSTED});
+    pool = quotaKept.filter((_row, index) => !quotaLost(index));
+  } else if (pool.some(row => row.hosts.length > 0)) {
+    // Every surviving route is quota-gated on its engine: refuse with the
+    // typed exhaustion code instead of placing work that fails again.
+    const gated: PickDiagnostics['excluded'] = [...dropped];
+    for (const row of pool) if (row.hosts.length > 0)
+      gated.push({policy_id:row.candidate.id,account_id:row.candidate.account_id,reason:QUOTA_EXHAUSTED});
+    throw new HttpError('model_quota_exhausted', 503, JSON.stringify({ reason: QUOTA_EXHAUSTED, excluded: gated }));
+  }
   const unhealthyOn = (id: string, engine: string) => (machines.get(id)?.unhealthy_engines || [])
     .some(entry => entry?.engine === engine && (entry.mode === undefined || entry.mode === mode) && isUnhealthyEntryActive(entry)
       && !(managedCentral && entry?.reason === 'engine_auth_expired'));

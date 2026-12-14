@@ -479,6 +479,14 @@ _CLAUDE_QUOTA_FAILURE_PATTERNS = (
     'quota exceeded',
     'credit balance is too low',
 )
+# Intake f4575aca: Antigravity reports its per-model exhaustion as
+# "Individual quota reached", which matches none of the Claude-focused
+# patterns above. Map it to quota_exhausted too, so Hub gates the engine on
+# that machine instead of retrying it.
+_ANTIGRAVITY_QUOTA_FAILURE_PATTERNS = (
+    'individual quota',
+    'individual_quota',
+)
 
 
 # Intake f488c75c AC3: an engine whose bootstrap refused to start (e.g. the go
@@ -521,7 +529,8 @@ def engine_preflight_failure(output):
     for line in reversed((output or '').splitlines()[-64:]):
         line = line.strip()
         lower = line.lower()
-        if any(pattern in lower for pattern in _CLAUDE_QUOTA_FAILURE_PATTERNS):
+        if any(pattern in lower for pattern in _CLAUDE_QUOTA_FAILURE_PATTERNS) \
+                or any(pattern in lower for pattern in _ANTIGRAVITY_QUOTA_FAILURE_PATTERNS):
             return 'quota_exhausted'
         if any(pattern in lower for pattern in _CLAUDE_AUTH_FAILURE_PATTERNS):
             return 'engine_auth_expired'

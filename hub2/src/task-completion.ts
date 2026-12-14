@@ -126,6 +126,12 @@ export const MAX_RETRY_START_TRIES = 3;
 export const MAX_VERIFICATION_ATTEMPTS = 2;
 /** A verifier route that is temporarily unavailable is retried only a few times. */
 export const MAX_VERIFICATION_START_TRIES = 3;
+/** Verifier start refusals that mean "no independent route right now", not a
+ * broken request: while they persist the verifier waits for quota instead of
+ * burning its bounded start tries cycling dead engines (intake f4575aca). */
+export function verifierWaitsOnQuota(reason: string | undefined): boolean {
+  return reason === 'model_quota_exhausted' || reason === 'independent_verification_route_unavailable';
+}
 const PROMPT_LIMIT = 8192;
 /** Escaped-JSON bytes the same-intake snapshot may take in a continuation
  * prompt; the original task keeps the rest whenever it fits. */
@@ -547,12 +553,17 @@ export function taskBlocker(evidence: unknown, sessionId: string): TaskBlocker |
 }
 
 /** Host-typed engine auth/preflight refusals: the engine never started work,
- * so Hub marks it unhealthy on that machine and repicks (intake 62ccfa1e). */
+ * so Hub marks it unhealthy on that machine and repicks (intake 62ccfa1e).
+ * quota_exhausted joins them (intake f4575aca): an engine that reports
+ * "Individual quota reached" never did work either, and the routing pool
+ * bridges the quota-poll gap with the machine gate until a later observation
+ * (or a passing health check / completed session) lifts it. */
 export const ENGINE_PREFLIGHT_FAILURES: ReadonlySet<string> = new Set([
   'engine_auth_check_unavailable',
   'engine_auth_expired',
   'engine_binary_unavailable',
   'codex_launch_wrapper_unavailable',
+  'quota_exhausted',
 ]);
 /** The engine started but its API refused the managed credential: Claude
  * stream-json `"error":"authentication_failed"` / `"api_error_status":401`.
