@@ -6,6 +6,7 @@ and reset times only; nothing from quse's private details is forwarded.
 import datetime as dt
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -84,6 +85,25 @@ def read_go_account_quse(cfg, runner=subprocess.run):
     return parsed
 
 
+def _managed_claude_quse(runner):
+    """Probe only the installed, digest-verified hub-claude generation."""
+    from . import managed_claude_repin, provisioning
+    try:
+        revision, _, _ = managed_claude_repin.local_receipt()
+        home = provisioning.root() / ('hub-claude-' + revision) / 'home'
+        env = dict(os.environ, HOME=str(home), CLAUDE_CONFIG_DIR=str(home / '.claude'))
+        env.pop('CLAUDE_SECURESTORAGE_CONFIG_DIR', None)
+        done = runner(['quse', '--json', 'claude'], capture_output=True, text=True,
+                      timeout=15, env=env)
+        if done.returncode == 0:
+            data = json.loads(done.stdout)
+            if isinstance(data, dict) and isinstance(data.get('claude'), dict):
+                return data['claude']
+    except (managed_claude_repin.Refused, OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
 def read_quse(opencode_accounts=None, runner=subprocess.run):
     try:
         done = runner(['quse', '--json'], capture_output=True, text=True, timeout=QUSE_TIMEOUT)
@@ -97,6 +117,11 @@ def read_quse(opencode_accounts=None, runner=subprocess.run):
         raise ValueError('quse returned invalid JSON') from None
     if not isinstance(data, dict):
         raise ValueError('quse returned an unexpected shape')
+    claude = data.get('claude')
+    if isinstance(claude, dict) and claude.get('status') == 'error' and claude.get('error') == 'no-credentials':
+        managed = _managed_claude_quse(runner)
+        if managed is not None and evidence(managed, int(time.time() * 1000)) is not None:
+            data['claude'] = managed
     per_account = _configured_go_accounts() if opencode_accounts is None else opencode_accounts
     for account, key in GO_QUSE_KEYS.items():
         if account in per_account:

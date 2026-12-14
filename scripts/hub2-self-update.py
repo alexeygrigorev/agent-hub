@@ -699,6 +699,21 @@ def managed_claude_configured():
     return MANAGED_PROFILE.encode() in raw
 
 
+def valid_previous_pin(state):
+    previous = state['previous_release']
+    command = state['previous_command']
+    if previous is not None:
+        return (isinstance(previous, str) and re.fullmatch(r'[0-9a-f]{40}', previous)
+                and Path(command[0]).parent.parent.name == previous)
+    # The standalone updater must also recognize the exact legacy zipapp
+    # command during crash recovery, without importing the mutable zipapp.
+    archive = repr(str(Path.home() / '.local/bin/hub'))
+    code = (f'import sys; sys.path.insert(0, {archive}); sys.path.insert(0, {archive}); '
+            f'import os; os.environ["AGENT_HUB_MANAGED_DIR"] = {state["managed_root"]!r}; '
+            'from agent_hub_host.provisioning import execute; execute()')
+    return command == ['/usr/bin/python3', '-c', code, 'hub-claude']
+
+
 def read_repin_journal(journal):
     if journal.is_symlink() or not journal.is_file():
         raise ValueError('invalid managed Claude re-pin journal')
@@ -708,8 +723,7 @@ def read_repin_journal(journal):
     keys = {'schema', 'release', 'previous_release', 'profile_path', 'managed_root', 'previous_command',
             'command', 'generation', 'revision', 'verified'}
     if (not isinstance(state, dict) or set(state) != keys or state['schema'] != 1
-            or any(not isinstance(state[k], str) or not re.fullmatch(r'[0-9a-f]{40}', state[k])
-                   for k in ('release', 'previous_release'))
+            or not isinstance(state['release'], str) or not re.fullmatch(r'[0-9a-f]{40}', state['release'])
             or any(not isinstance(state[k], str) or not Path(state[k]).is_absolute() for k in ('profile_path', 'managed_root'))
             or any(not isinstance(state[k], list) or not state[k] or not all(isinstance(v, str) for v in state[k])
                    for k in ('previous_command', 'command'))
@@ -717,7 +731,7 @@ def read_repin_journal(journal):
             or not isinstance(state['revision'], str) or not re.fullmatch(r'[a-f0-9-]{36}', state['revision'])
             or type(state['verified']) is not bool
             or Path(state['command'][0]).parent.parent.name != state['release']
-            or Path(state['previous_command'][0]).parent.parent.name != state['previous_release']):
+            or not valid_previous_pin(state)):
         raise ValueError('invalid managed Claude re-pin journal')
     return state
 

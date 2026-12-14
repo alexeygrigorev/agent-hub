@@ -73,7 +73,13 @@ def _release_command(archive):
 
 
 def _previous_release(command, expected, release):
-    """Recognize only this generator's output for another managed release."""
+    """Return a release ID, or None for the operator zipapp's exact old argv."""
+    archive = repr(str(Path.home() / '.local/bin/hub'))
+    code = (f'import sys; sys.path.insert(0, {archive}); sys.path.insert(0, {archive}); '
+            f'import os; os.environ["AGENT_HUB_MANAGED_DIR"] = {str(provisioning.root())!r}; '
+            'from agent_hub_host.provisioning import execute; execute()')
+    if command == ['/usr/bin/python3', '-c', code, LABEL]:
+        return None
     python = Path(command[0])
     old = python.parent.parent
     if (python.name != 'python' or python.parent.name != 'bin' or old.parent != release.parent
@@ -83,10 +89,10 @@ def _previous_release(command, expected, release):
         raise Refused('profile_foreign')
     if command != [part.replace(str(release), str(old)) for part in expected]:
         raise Refused('profile_foreign')
-    return old
+    return old.name
 
 
-def _local_receipt():
+def local_receipt():
     """The installed target row, receipt and same-generation credential state."""
     try:
         _, rows = provisioning.scoped_state_snapshot(provisioning.root() / 'state.json')
@@ -254,7 +260,7 @@ def _repin(archive, base, journal):
         table = _profile_table(text)
         if table is None:
             return {'status': 'absent'}
-        revision, receipt, generation = _local_receipt()
+        revision, receipt, generation = local_receipt()
         if table['command'] == expected:
             try:
                 provisioning.managed_exec_readiness(archive)
@@ -267,7 +273,7 @@ def _repin(archive, base, journal):
         _fenced_generation(request, generation, revision)
         _acknowledge(request, generation, revision)
         _write_journal(journal, {
-            'schema': JOURNAL_SCHEMA, 'release': release.name, 'previous_release': old.name,
+            'schema': JOURNAL_SCHEMA, 'release': release.name, 'previous_release': old,
             'profile_path': str(Path(path).absolute()), 'managed_root': str(provisioning.root()),
             'previous_command': table['command'], 'command': expected,
             'generation': generation, 'revision': revision, 'verified': False})
@@ -280,11 +286,11 @@ def _repin(archive, base, journal):
         except (OSError, ValueError):
             raise Refused('readiness_unverified') from None
         # After publication: re-observe, then acknowledge the same generation.
-        _local_receipt()
+        local_receipt()
         _fenced_generation(request, generation, revision)
         _acknowledge(request, generation, revision)
     return {'status': 'repinned', 'generation': generation, 'revision': revision,
-            'previous_release': old.name, 'release': release.name}
+            'previous_release': old, 'release': release.name}
 
 
 def main(argv):
