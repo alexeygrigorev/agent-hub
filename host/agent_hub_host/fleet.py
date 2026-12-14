@@ -1322,9 +1322,8 @@ def load_settings(path=None):
         if plan is not None and (not isinstance(plan, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._+-]{0,63}", plan)):
             raise ValueError("Invalid plan label")
         for key in ("quota_argv", "admission_argv"):
-            # A no-probe account (intake 82840a54, PGX) renders an empty
-            # quota_argv; the probe runner skips falsy commands. Admission
-            # commands must stay non-empty when present.
+            # A catalog subscription without a quota probe renders an empty
+            # argv. Admission commands must stay non-empty when present.
             if key in sub and (not isinstance(sub[key], list) or (key != "quota_argv" and not sub[key])
                                or any(not isinstance(x, str) or not x or "\0" in x for x in sub[key])):
                 raise ValueError("Local probes require an argv list")
