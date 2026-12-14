@@ -7,7 +7,7 @@ import {buildIntakeStats} from './intake-stats';
 import {buildProjectFunnel, FUNNEL_WINDOWS, startToMergeSamples, type FunnelWindow} from './outcome-funnel';
 import {boundWorkspace,checkoutWorkspace,mergeWorkspaceBinding,unwrapHubWorktreePath,type WorkspaceBinding} from './workspace-binding';
 import { MeteredDb, initializeSchema } from './db';
-import { hostSupportsEngineMode } from './routing-pool';
+import { hostSupportsEngineMode, DESKTOP_BROWSER_CAPABILITIES, isDesktopBrowserIntake } from './routing-pool';
 import { continuationRouteEnabled } from './continuation-policy';
 import { SqlReceiptMeter, SQL_PROBE_HEADER, wrapSqlNamespaces } from './sql-receipt';
 import { sha256Hex } from './crypto';
@@ -1890,7 +1890,14 @@ if (url.pathname === '/api/intakes/funnel') {
     const capabilities = body.required_capabilities === undefined ? [] : body.required_capabilities;
     if (!Array.isArray(capabilities) || capabilities.length > 32
       || capabilities.some(value => typeof value !== 'string' || value.length < 1 || value.length > 80)) return error('invalid_required_capabilities', 400);
+    // Freelance marketplace applies need the desktop Chrome main profile /
+    // Agent Browser Bridge. Pin them to capable hosts even when the caller
+    // did not pass --needs: inject the desktop-browser capabilities from the
+    // intake title/text so placement cannot fall back to Hetzner.
+    const freelanceBrowserCaps = isDesktopBrowserIntake(intake.title, intake.text, capabilities)
+      ? [...DESKTOP_BROWSER_CAPABILITIES] : [];
     const requestedCapabilities = [...new Set([...(capabilities as string[]),
+      ...freelanceBrowserCaps,
       ...(managedLabel!==undefined?['managed:hub-claude:opus:medium:v1']:[])])].sort();
     const requiredCapabilities = memoryMb === undefined || requestedCapabilities.includes(SESSION_MEMORY_CAPABILITY)
       ? requestedCapabilities : [...requestedCapabilities, SESSION_MEMORY_CAPABILITY].sort();

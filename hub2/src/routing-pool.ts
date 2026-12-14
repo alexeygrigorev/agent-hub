@@ -65,6 +65,20 @@ const REPOSITORY_CLONE_CAPABILITY = 'repo-clone:v1';
 // workspace fix advertise purpose:orchestrate:v1. Orchestrate runs in place
 // (no intake worktree); old hosts refuse it as invalid_session_purpose.
 export const ORCHESTRATE_PURPOSE_CAPABILITY = 'purpose:orchestrate:v1';
+// Freelance marketplace applies need the desktop Chrome main profile and the
+// Agent Browser Bridge. Both are desktop-only advertisements: hetzner-aplexer
+// has neither, DESKTOP-FP4OP26 has both. Such intakes are pinned to capable
+// hosts and wait blocked instead of falling back (intake c89c47a4).
+export const DESKTOP_BROWSER_CAPABILITIES = ['browser:orin-chrome', 'tool:agent-browser'] as const;
+export function requiresDesktopBrowser(required: string[] | undefined): boolean {
+  return !!required && (required.includes('browser:orin-chrome') || required.includes('tool:agent-browser'));
+}
+export function isDesktopBrowserIntake(title: unknown, text?: unknown, requiredCaps?: unknown): boolean {
+  if (typeof title === 'string' && title.startsWith('Freelance apply:')) return true;
+  if (Array.isArray(requiredCaps) && requiredCaps.some((c) => c === 'browser:orin-chrome' || c === 'tool:agent-browser')) return true;
+  if (typeof text === 'string' && (/Agent Browser Bridge/i.test(text) || /Chrome main profile/i.test(text))) return true;
+  return false;
+}
 const QUALIFIED_REPOSITORY_WORKSPACE = /^repo-[0-9a-f]{59}$/i;
 function isQualifiedRepositoryWorkspace(value: string | undefined): boolean {
   return !!value && QUALIFIED_REPOSITORY_WORKSPACE.test(value);
@@ -466,10 +480,36 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
           : capabilities.includes(capability) || capabilities.includes(`${capability}:${engine}`));
   });
   const compatible = new Map(pool.map(row => [row.candidate.id, compatibleHosts(row)]));
-  pool = narrow(pool, row => compatible.get(row.candidate.id)!.length > 0, () => 'capability_not_advertised');
+  // Desktop-browser work (freelance applies) never falls back: when the
+  // request needs the desktop Chrome profile / Agent Browser Bridge, only
+  // hosts advertising those capabilities may serve it. Otherwise the start
+  // refuses with browser_bridge_unavailable and the intake waits blocked.
+  if (requiresDesktopBrowser(required)) {
+    const capable = pool.map(row => ({ ...row, hosts: compatible.get(row.candidate.id)! })).filter(row => row.hosts.length > 0);
+    if (!capable.length) {
+      for (const row of pool) {
+        if (!compatible.get(row.candidate.id)!.length) {
+          dropped.push({ policy_id: row.candidate.id, account_id: row.candidate.account_id, reason: 'browser_bridge_unavailable' });
+        }
+      }
+      throw new HttpError('browser_bridge_unavailable', 503, JSON.stringify({
+        required: [...DESKTOP_BROWSER_CAPABILITIES],
+        machines: [...machines.keys()],
+        detail: 'freelance apply needs the desktop Chrome main profile / Agent Browser Bridge (browser:orin-chrome, tool:agent-browser); no connected host advertises them',
+      }));
+    }
+    for (const row of pool) {
+      if (!compatible.get(row.candidate.id)!.length) {
+        dropped.push({ policy_id: row.candidate.id, account_id: row.candidate.account_id, reason: 'browser_bridge_unavailable' });
+      }
+    }
+    pool = capable;
+  } else {
+    pool = narrow(pool, row => compatible.get(row.candidate.id)!.length > 0, () => 'capability_not_advertised');
+    if (pool.some(row => compatible.get(row.candidate.id)!.length > 0))
+      pool = pool.map(row => ({...row, hosts: compatible.get(row.candidate.id)!}));
+  }
   const hadCompatibleBeforeWorkspace = pool.some(row => (compatible.get(row.candidate.id) || []).length > 0);
-  if (pool.some(row => compatible.get(row.candidate.id)!.length > 0))
-    pool = pool.map(row => ({...row, hosts: compatible.get(row.candidate.id)!}));
   // Ordinary workspace advertisements are optional placement hints. A
   // missing label must not restore an engine excluded by another hard check.
   const label = input.workspace && input.workspace.toLowerCase() !== 'scratch'

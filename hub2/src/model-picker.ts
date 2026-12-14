@@ -114,7 +114,7 @@ export function pickerExclusionsNeedAlert(excluded: PickDiagnostics['excluded'])
 const HOST_REPICK_ERRORS = new Set([
   'no_connected_host', 'engine_not_advertised', 'engine_unhealthy', 'engine_auth_expired', 'model_policy_unavailable',
   'repository_workspace_unavailable', 'repository_checkout_missing', 'workspace_host_os_mismatch', 'goal_capability_unavailable', 'orchestrate_capability_unavailable',
-  'interactive_launch_unproven',
+  'interactive_launch_unproven', 'browser_bridge_unavailable',
 ]);
 
 export async function pickModelRouteDetailed(env: Hub2Env, input: PickInput, random = Math.random): Promise<ModelPick> {
