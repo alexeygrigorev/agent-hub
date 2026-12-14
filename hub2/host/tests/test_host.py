@@ -1759,7 +1759,7 @@ class HostTests(unittest.TestCase):
         result = self.bridge.command({"id": "stop-orphan-live", "session_id": "session-orphan",
                                       "epoch": 7, "kind": "stop"})
         self.assertEqual(result["error"], "stop_unconfirmed")
-        self.bridge.reconcile()
+        self.reconcile_with_census()
         row = self.journal.db.execute("SELECT state,native_id FROM launches WHERE session_id='session-orphan'").fetchone()
         self.assertEqual(tuple(row), ("aborting", None))
         self.assertEqual(self.native.process["phase"], "running")

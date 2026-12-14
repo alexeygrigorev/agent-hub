@@ -4,6 +4,7 @@ import time
 import unittest
 
 import test_host
+from agent_hub_host.launch_reaper import observation_thread
 from agent_hub_host.native_inventory import collect_native_inventory
 
 
@@ -65,6 +66,21 @@ class StopExitOrderingTests(unittest.TestCase):
         self.assertTrue(result['stopped'])
         self.assertEqual(result['evidence'], 'native_absent')
         self.assertEqual(result['native_id'], row['native_id'])
+        self.assertEqual(self.db.execute('SELECT state FROM launches').fetchone()[0], 'native_absent')
+        self.assertIsNone(self.db.execute('SELECT 1 FROM resource_reservations').fetchone())
+        self.assertFalse(self.outbox('/finish'))
+
+    def test_reconcile_releases_running_reservation_before_deadline_for_missing_native(self):
+        bridge = self.fixture.bridge
+        self.fixture.native.process = None
+        bridge.launcher.inventory = lambda: collect_native_inventory(
+            lambda: subprocess.CompletedProcess(['a'], 0, '[]', ''))
+        self.assertIsNotNone(self.db.execute('SELECT 1 FROM resource_reservations').fetchone())
+        bridge.reconcile()
+        worker = observation_thread(bridge)
+        if worker is not None:
+            worker.join(10)
+            self.assertFalse(worker.is_alive())
         self.assertEqual(self.db.execute('SELECT state FROM launches').fetchone()[0], 'native_absent')
         self.assertIsNone(self.db.execute('SELECT 1 FROM resource_reservations').fetchone())
         self.assertFalse(self.outbox('/finish'))

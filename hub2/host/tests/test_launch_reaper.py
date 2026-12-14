@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from agent_hub_host.agent import Journal
-from agent_hub_host.launch_reaper import initialize, remember, reap_expired_launches, observation_thread
+from agent_hub_host.launch_reaper import initialize, remember, reap_expired_launches, observation_thread, request_census
 from agent_hub_host.native_inventory import collect_native_inventory
 
 
@@ -263,21 +263,20 @@ class LaunchReaperTests(unittest.TestCase):
         self.row('running', deadline=int(time.time()*1000)+3600_000, native=native_id, dispatch=1)
         self.reserve(native=native_id)
         self.reserve('unrelated', 'other-session')
-        # A failed census or an exact UUID at a different workspace is not absence.
+        # An exact UUID at a different workspace is still present.
         native = {'id': native_id, 'tag': 'other-tag', 'workspace': '/renamed', 'schema_version': 1}
+        running = self.journal.db.execute('SELECT * FROM launches').fetchall()
         self.bridge.launcher = SimpleNamespace(inventory=lambda: collect_native_inventory(
             lambda: subprocess.CompletedProcess(['a'], 0, json.dumps([native]), '')))
-        reap_expired_launches(self.bridge)
+        request_census(self.bridge, running=running)
         self.wait_census()
         self.assertEqual(self.state(), 'running')
         self.assertEqual(self.reservations(), {'operation', 'unrelated'})
 
         # Refresh the observation as the next sweep would after the cache ages.
-        from agent_hub_host.launch_reaper import request_census
-        native.clear()
         self.bridge.launcher.inventory = lambda: collect_native_inventory(
             lambda: subprocess.CompletedProcess(['a'], 0, '[]', ''))
-        request_census(self.bridge, refresh=True)
+        request_census(self.bridge, refresh=True, running=running)
         self.wait_census()
         self.assertEqual(self.state(), 'native_absent')
         self.assertEqual(self.reservations(), {'unrelated'})

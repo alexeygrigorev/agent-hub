@@ -47,7 +47,7 @@ def observation_thread(bridge):
     return _observer(bridge)['thread']
 
 
-def _observe(bridge, state):
+def _observe(bridge, state, running):
     """Collect one registry census off the control loop, then settle with it.
 
     Runs on a daemon thread with no bridge lock held. The subprocess has its own
@@ -55,9 +55,6 @@ def _observe(bridge, state):
     """
     log = logging.getLogger(__name__)
     try:
-        # Snapshot eligible bindings before starting the census. A concurrent
-        # launch that becomes running during the query cannot use this absence.
-        running = _running_reservations(bridge.journal.db)
         try:
             inventory = bridge.launcher.inventory()
         except _CENSUS_ERRORS:
@@ -71,7 +68,7 @@ def _observe(bridge, state):
             try:
                 evidence = inventory.absence_evidence(row['workspace'], row['tag'], native_id=row['native_id'])
             except _CENSUS_ERRORS:
-                break
+                continue
             if evidence and (row['runtime_deadline'] is None or row['runtime_deadline'] > inventory.observed_at_ms):
                 with bridge._inflight_lock:
                     if row['session_id'] not in bridge._inflight:
@@ -94,7 +91,7 @@ def _observe(bridge, state):
                 state['thread'] = None
 
 
-def request_census(bridge, refresh=False):
+def request_census(bridge, refresh=False, *, running=()):
     """Return a fresh cached census, or start one single-inflight observation and return None. Never blocks."""
     state = _observer(bridge)
     with _OBSERVER_LOCK:
@@ -105,12 +102,14 @@ def request_census(bridge, refresh=False):
         except _CENSUS_ERRORS:
             pass
         state['inventory'] = None
-        running = state['thread']
-        if (running is not None and running.is_alive()) or time.monotonic() < state['retry_at']:
+        observer = state['thread']
+        if (observer is not None and observer.is_alive()) or time.monotonic() < state['retry_at']:
             return None
         if not callable(getattr(getattr(bridge, 'launcher', None), 'inventory', None)):
             return None
-        thread = state['thread'] = threading.Thread(target=_observe, args=(bridge, state), name='hub2-launch-reaper-census', daemon=True)
+        # Only the bindings supplied before issuing the native query can use
+        # this observation for pre-deadline reclamation.
+        thread = state['thread'] = threading.Thread(target=_observe, args=(bridge, state, running), name='hub2-launch-reaper-census', daemon=True)
         thread.start()
     return None
 
@@ -118,19 +117,6 @@ def request_census(bridge, refresh=False):
 def reap_expired_launches(bridge, now=None):
     """Settle overdue launches without waiting on native I/O; census rows settle from a background observation."""
     _sweep(bridge, now, None)
-    if _running_reservations(bridge.journal.db):
-        request_census(bridge)
-
-
-def _running_reservations(db):
-    return db.execute(
-        "SELECT l.* FROM launches l JOIN resource_reservations r "
-        "ON l.operation_id=r.operation_id AND l.session_id=r.session_id AND l.epoch=r.epoch "
-        "AND l.digest=r.digest AND (r.native_id IS NULL OR r.native_id=l.native_id) "
-        "WHERE l.state='running' AND l.native_id IS NOT NULL "
-        "AND (l.runtime_deadline IS NULL OR l.runtime_deadline>?) LIMIT 1000",
-        (int(time.time() * 1000),),
-    ).fetchall()
 
 
 def release_absent_binding(db, row, inventory):
@@ -140,9 +126,10 @@ def release_absent_binding(db, row, inventory):
     # Acquire the journal write lock before rechecking the observation age.
     cursor = db.execute(
         "UPDATE launches SET state='native_absent' WHERE operation_id=? AND session_id=? "
-        "AND epoch=? AND digest=? AND workspace=? AND tag=? AND native_id=? AND state=?",
+        "AND epoch=? AND digest=? AND workspace=? AND tag=? AND native_id=? "
+        "AND (state=? OR (state='native_absent' AND ?='running'))",
         (row['operation_id'], row['session_id'], row['epoch'], row['digest'],
-         row['workspace'], row['tag'], row['native_id'], row['state']),
+         row['workspace'], row['tag'], row['native_id'], row['state'], row['state']),
     )
     if cursor.rowcount != 1:
         return False

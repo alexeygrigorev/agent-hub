@@ -1019,6 +1019,25 @@ test('cancel fences a claimed launch and refuses to stop a dispatch that already
  }
 });
 
+test('cancelling an offer raced by its claim requires a host dispatch fence',async()=>{
+ const f=fixture(),session='cancel-raced-claim',epoch=await startOffered(f,session);
+ const actor={'x-hub2-actor':JSON.stringify({id:'admin',kind:'operator',scopes:['operator:admin']})};
+ // The first admission lookup sees the offer. Persist a claim before the
+ // stop transaction re-reads the session to decide whether it can stop locally.
+ f.onSql((query)=>{
+  if(!query.includes('SELECT * FROM session_commands WHERE session_id=? AND request_key=?'))return;
+  f.onSql(undefined);
+  f.database.prepare("UPDATE sessions SET state='claimed' WHERE id=?").run(session);
+  f.database.prepare('INSERT INTO launch_admissions VALUES(?,?,?,?)').run('op-'+session,session,epoch,Date.now());
+  f.clearCache();
+ });
+ const path='/api/sessions/'+session+'/cancel',request={key:'cancel-raced-claim'};
+ assert.equal((await f.call(path,'POST',request,actor)).status,409);
+ assert.equal(f.database.prepare('SELECT state FROM sessions WHERE id=?').get(session)!.state,'claimed');
+ assert.equal((await f.call(path,'POST',request,actor)).status,202);
+ assert.equal(f.events.some(e=>e.path==='/_internal/stopped'),false);
+});
+
 test('managed stop accepts exact census absence without recording a native exit',async()=>{
  const actor={'x-hub2-actor':JSON.stringify({id:'admin',kind:'operator',scopes:['operator:admin']})};
  const f=fixture(),session='absent-stop',native='11111111-2222-4333-8444-555555555555';

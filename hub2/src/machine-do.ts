@@ -2032,7 +2032,7 @@ export class MachineDO {
     const digest = await sha256Hex(JSON.stringify({ kind: 'stop', text: null, epoch: session.epoch }));
     const id = crypto.randomUUID();
     if (this.unclaimedWithoutNative(session)) {
-      const applied = await this.recordStopped(session, reason, now, { id, request_key: key, request_digest: digest });
+      const applied = await this.recordStopped(session, reason, now, { id, request_key: key, request_digest: digest }, true);
       return applied ? 'stopped' : 'skipped';
     }
     if (!this.canDispatchStop(session)) return 'skipped';
@@ -2167,7 +2167,7 @@ export class MachineDO {
     if (immediateStop) {
       const applied = await this.recordStopped(session, 'stop_confirmed', now, prior ? undefined : {
         id, request_key: key, request_digest: digest,
-      });
+      }, true);
       if (!applied) {
         const raced = this.db.one<CommandRow>('SELECT * FROM session_commands WHERE session_id=? AND request_key=?', sessionId, key);
         if (raced?.request_digest === digest) return json({ command: this.commandView(raced), replayed: true });
@@ -2919,7 +2919,8 @@ export class MachineDO {
   }
 
   private async recordStopped(session:SessionRow,reason:string,observedAt:number,
-    stopCommand?:{id:string;request_key:string;request_digest:string}|{id:string;result_json:string;native_id?:string}):Promise<boolean>{
+    stopCommand?:{id:string;request_key:string;request_digest:string}|{id:string;result_json:string;native_id?:string},
+    requireUnclaimed=false):Promise<boolean>{
     const nativeId = session.native_id ?? (stopCommand && 'result_json' in stopCommand ? stopCommand.native_id ?? null : null);
     const now=Date.now(),payload={operation_id:session.dispatch_id,attempt_operation_id:session.operation_id,session_id:session.id,
       intake_id:session.intake_id,machine_id:session.machine_id,epoch:session.epoch,native_id:nativeId,
@@ -2928,6 +2929,7 @@ export class MachineDO {
       const current=this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=?',session.id);
       const unclaimed=current&&this.unclaimedWithoutNative(current);
       if(!current||current.epoch!==session.epoch||current.operation_id!==session.operation_id||current.native_id!==session.native_id
+        ||(requireUnclaimed&&!unclaimed)
         ||(!this.canDispatchStop(current)&&!unclaimed))return false;
       const failedPrelaunch=current.state==='failed'&&current.native_id===null;
       if(failedPrelaunch&&(!stopCommand||!('result_json' in stopCommand)

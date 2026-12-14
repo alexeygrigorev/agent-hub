@@ -1440,6 +1440,7 @@ class Bridge:
 
     def reconcile(self):
         launch_reaper.reap_expired_launches(self)
+        missing_bindings = []
         rows = self.journal.db.execute("SELECT * FROM launches WHERE state IN ('running','aborting','deadline_stopping','launching') LIMIT 1001").fetchall()
         if len(rows) > 1000:
             raise RuntimeError("active_native_bound_exceeded")
@@ -1536,6 +1537,8 @@ class Bridge:
             if not native:
                 if not workspace_available:
                     self._warn_unavailable_workspace(row)
+                if row['state'] == 'running' and row['native_id']:
+                    missing_bindings.append(row)
                 continue  # Missing process is uncertain, never a successful finish.
             if interrupted_bound:
                 # Do not rewrite an interrupted bound row until identity qualifies.
@@ -1650,6 +1653,8 @@ class Bridge:
                 self.journal.db.execute("INSERT OR REPLACE INTO outbox VALUES(?,?,?)",
                                        (f'finish:{row["operation_id"]}', f'/api/sessions/{row["session_id"]}/finish', canonical(payload)))
             getattr(self, '_runtime_failure_reasons', {}).pop((row['operation_id'], row['epoch']), None)
+        if missing_bindings:
+            launch_reaper.request_census(self, running=missing_bindings)
 
     def _oom_exit_with_limit(self, row, native, exit_info):
         limits = native.get('limits')
@@ -2167,7 +2172,6 @@ class Bridge:
                 and native_returncode(_status.get("exit")) is not None):
             result = {"stopped": True, "evidence": "native_exit", "native_id": native_id}
             with db:
-                resource_admission.release_reservation(db, row['operation_id'], row['session_id'], row['epoch'])
                 self.begin_command(identity, digest)
                 self.finish_command(identity, command, result)
             return result
@@ -2247,8 +2251,6 @@ class Bridge:
                     # Unreadable/empty screen: submission is unproven, so never report delivery.
                     result = {'error': 'command_outcome_uncertain', 'reason': 'command_outcome_uncertain'}
         with db:
-            if kind == 'stop' and result.get('evidence') == 'native_exit':
-                resource_admission.release_reservation(db, row['operation_id'], row['session_id'], row['epoch'])
             self.finish_command(identity, command, result)
         return result
 
@@ -3111,7 +3113,6 @@ class Bridge:
         self._launch_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='hub2-launch')
         self._command_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='hub2-command')
         self._worker_slots = threading.BoundedSemaphore(32)
-        stop_slots = threading.BoundedSemaphore(4)
         stop = threading.Event()
         def beats():
             try:
@@ -3143,6 +3144,7 @@ class Bridge:
 
     def _serve(self, machine_id, labels):
         self.machine_id=machine_id
+        stop_slots = threading.BoundedSemaphore(4)
         if not hasattr(self, '_inflight'):
             self._inflight, self._inflight_lock = set(), threading.Lock()
         if not hasattr(self, '_inflight_commands'):
