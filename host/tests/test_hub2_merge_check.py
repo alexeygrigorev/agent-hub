@@ -590,6 +590,25 @@ class DiscoveryTests(unittest.TestCase):
 
 
 class CrossRepoOverrideTests(unittest.TestCase):
+    def test_explicit_sha_reads_commit_checks_and_main_in_the_override_repository(self):
+        parser = argparse.ArgumentParser()
+        intake.add_commands(parser.add_subparsers(dest='cmd', required=True))
+        args = parser.parse_args(['intake', 'merge-check', 'i-1', '--repo', REPEATED_REPO,
+                                  '--sha', REPEATED_SHA, '--dry-run'])
+        # The fixture serves only the content repository. A request to the
+        # intake project for any part of the proof fails the observation.
+        runner = replay_gh(repeated_workflows_fixture())
+        collect = hme.collect_direct
+        with patch.object(intake, 'request', return_value={'intake': {'id': 'i-1', 'project': REPO}}), \
+                patch.object(hme, 'collect_direct', side_effect=lambda repo, sha: collect(repo, sha, runner=runner, now=NOW)):
+            evidence = intake.execute(args)['evidence']
+        self.assertEqual(evidence['repository'], REPEATED_REPO)
+        self.assertEqual(evidence['checks_head_sha'], REPEATED_SHA)
+        self.assertEqual(evidence['checks_state'], 'success')
+        self.assertEqual(evidence['main_head_sha'], REPEATED_SHA)
+        self.assertTrue(evidence['merge_commit_in_main'])
+        self.assertNotIn('observation_error', evidence)
+
     def test_repo_override_names_a_cross_repo_push(self):
         def fake(method, path, payload=None, **kw):
             if '/history' in path:
