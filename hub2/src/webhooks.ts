@@ -12,6 +12,7 @@ const WEBHOOK_SCHEMA_VERSION = 10;
 
 type Launch = { project: string; workspace: string; machine: string };
 type Delivery = { id: string; source_id: string; body: string; status: string; attempts: number; intake_id: string | null; session_id: string | null; launch_json: string; created_at: string };
+const WORKSHOP_PREPARATION = 'aisl-workshop-preparation';
 export const HUB2_WEBHOOK_SCHEMA = [
   ...WEBHOOK_SCHEMA.split(';').filter(s => s.trim()),
   'ALTER TABLE session_deliveries ADD COLUMN intake_id TEXT',
@@ -53,6 +54,8 @@ export class Hub2Webhooks extends WebhookService {
     const actor = actorFrom(request);
     if (!actor || !hasScope(actor, 'operator:admin')) return error('forbidden', 403);
     if (path === '/api/webhooks' && request.method === 'POST') return this.createJob(request, actor);
+    const replay = path.match(/^\/api\/webhooks\/([0-9a-f-]{36})\/deliveries\/([0-9a-f-]{36})\/replay$/);
+    if (replay && request.method === 'POST') return this.replayJob(replay[1], replay[2], actor);
     const response = await this.handle(request, { caller: { kind: 'human', isAdmin: true, actor: actor.id }, scopes: ['admin'] });
     await this.wake();
     return response;
@@ -74,11 +77,33 @@ export class Hub2Webhooks extends WebhookService {
     return { id: 'webhook:' + route, kind: 'agent', scopes: ['session:start', 'intake:write', 'intake:read', 'project:' + project, 'worker_project:' + project] };
   }
 
+  private async replayJob(routeId: string, deliveryId: string, actor: Actor): Promise<Response> {
+    const result = this.db2.transaction(this.ctx2, () => {
+      const row = this.db2.one<Pick<Delivery, 'status' | 'session_id' | 'intake_id' | 'attempts'> & { enabled: number }>(
+        `SELECT d.status,d.session_id,d.intake_id,d.attempts,r.enabled FROM session_deliveries d
+        JOIN webhook_jobs j ON j.route_id=d.source_id JOIN webhook_routes r ON r.id=d.source_id
+        WHERE d.id=? AND d.source_id=? AND r.name=?`, deliveryId, routeId, WORKSHOP_PREPARATION);
+      if (!row) return error('not_found', 404);
+      if (!row.enabled) return error('route_disabled', 409);
+      if (row.status !== 'failed' || row.session_id || row.intake_id)
+        return json({ delivery_id: deliveryId, status: row.status, session_id: row.session_id, requeued: false });
+      const now = new Date().toISOString();
+      this.db2.run("UPDATE session_deliveries SET status='pending',attempts=0,last_error=NULL,next_attempt_at=?,updated_at=? WHERE id=?",
+        now, now, deliveryId);
+      this.db2.run('INSERT INTO webhook_audit(actor,action,resource,target,detail,at) VALUES(?,?,?,?,?,?)',
+        actor.id, 'webhook.replay', 'webhook', WORKSHOP_PREPARATION,
+        JSON.stringify({ delivery_id: deliveryId, previous_attempts: row.attempts }), now);
+      return json({ delivery_id: deliveryId, status: 'pending', session_id: null, requeued: true }, 202);
+    });
+    await this.wake();
+    return result;
+  }
+
   override async pump(): Promise<number | undefined> {
     if (this.pumpingJobs || this.db2.schemaVersion < WEBHOOK_SCHEMA_VERSION) return;
     this.pumpingJobs = true;
     try {
-      const rows = this.db2.all<Delivery>(`SELECT d.*,j.launch_json FROM session_deliveries d JOIN webhook_jobs j ON j.route_id=d.source_id
+      const rows = this.db2.all<Delivery & { route_name: string }>(`SELECT d.*,j.launch_json,r.name AS route_name FROM session_deliveries d JOIN webhook_jobs j ON j.route_id=d.source_id
         JOIN webhook_routes r ON r.id=d.source_id AND r.enabled=1
         WHERE d.status='pending' AND d.next_attempt_at<=? ORDER BY d.next_attempt_at,d.id LIMIT 8`, new Date().toISOString());
       for (const row of rows) await this.dispatch(row);
@@ -86,7 +111,7 @@ export class Hub2Webhooks extends WebhookService {
     return this.wake();
   }
 
-  private async dispatch(row: Delivery): Promise<void> {
+  private async dispatch(row: Delivery & { route_name: string }): Promise<void> {
     const launch = JSON.parse(row.launch_json) as Launch;
     const key = 'webhook-' + row.id;
     // Payload is rendered data inside an operator-authored template; it cannot
@@ -94,6 +119,7 @@ export class Hub2Webhooks extends WebhookService {
     const request = new Request('https://hub.internal/api/sessions', { method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
       body: JSON.stringify({ ...launch, brief: draftBrief(row), purpose: 'implement', engine: 'claude', model: 'opus', effort: 'high',
+        ...(row.route_name === WORKSHOP_PREPARATION ? { workshop_preparation_fallback: true } : {}),
         engine_override_reason: 'workshop-followup-materials requires Opus for workshop drafts', with_goal: false, name: 'Webhook draft ' + row.id }) });
     try {
       const response = await this.starter(request, this.env2, this.jobActor(launch.project, row.source_id), true);

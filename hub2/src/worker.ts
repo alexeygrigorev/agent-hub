@@ -984,6 +984,7 @@ export async function startSession(request: Request, env: Hub2Env, actor: Actor,
     ...(text('effort') ? { effort: text('effort') } : {}),
     ...(text('tier') ? { tier: text('tier') } : {}),
     ...(text('engine_override_reason') ? { override_reason: text('engine_override_reason') } : {}),
+    ...(draftOnly && body.workshop_preparation_fallback === true ? { workshop_preparation_fallback: true } : {}),
     ...(intakeWorktree && canonical !== SCRATCH_PROJECT ? { intake_worktree: intakeWorktree } : {}),
     // An explicit --cwd is the exact directory to run in: the host must not nest a worktree under it.
     ...(cwd !== undefined && !isScratch ? { exact_cwd: true } : {}),

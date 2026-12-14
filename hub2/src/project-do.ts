@@ -1881,6 +1881,11 @@ if (url.pathname === '/api/intakes/funnel') {
     const withGoal = body.with_goal === undefined ? false : body.with_goal;
     if (typeof withGoal !== 'boolean') return error('invalid_with_goal', 400);
     const managedLabel=body.managed_credential_label;
+    const workshopFallback = body.workshop_preparation_fallback === true;
+    if (workshopFallback && (actor?.kind !== 'agent' || !/^webhook:[0-9a-f-]{36}$/.test(actor.id)
+      || purpose !== 'implement' || interactive || withGoal || engineInput !== 'claude' || modelInput !== 'opus'
+      || effortInput !== 'high' || typeof machineInput !== 'string' || managedLabel !== undefined))
+      return error('workshop_preparation_fallback_forbidden', 403);
     if(managedLabel!==undefined){
       if(!hasScope(actor,'operator:admin'))return error('forbidden',403);
       if(managedLabel!=='hub-claude'||engineInput!=='claude'||modelInput!=='opus'||effortInput!=='medium'
@@ -1915,6 +1920,8 @@ if (url.pathname === '/api/intakes/funnel') {
       ...(excludedMachineIds?{exclude_machine_ids:excludedMachineIds}:{}),
       ...(managedLabel!==undefined?{managed_credential_label:managedLabel}:{}),
     };
+    // Workshop fallback changes only placement. The original start digest must
+    // still recover a saga committed by the webhook before the fallback shipped.
     const digest = await sha256Hex(JSON.stringify({
       intake_id: intakeId, criteria, workspace, prompt, interactive,with_goal:withGoal, timeout_seconds: Number(timeoutSeconds), route: requestedRoute,
       ...(body.memory_mb !== undefined ? { memory_mb: body.memory_mb } : {}),
@@ -2066,10 +2073,14 @@ if (url.pathname === '/api/intakes/funnel') {
           interactive, purpose, with_goal: withGoal, required_capabilities: requiredCapabilities, workspace,
           ...(typeof cloneUrl === 'string' ? { repository_clone_url: cloneUrl } : {}),
           ...(managedLabel!==undefined?{managed_credential_label:'hub-claude' as const}:{}),
+          ...(workshopFallback ? { workshop_preparation_fallback: true } : {}),
           ...(recoveryLaunch ? { require_healthy_engine: true } : {}),
           ...(hostFallback ? { host_fallback: hostFallback } : {}),
       };
-      const drawIdentity={project_id:intake.project,operation_id:operationId,attempt:0 as const};
+      // Old starts can have a committed Opus-only draw even if their saga never
+      // persisted. Use a new draw identity for the fallback-aware input.
+      const drawIdentity={project_id:intake.project,
+        operation_id:workshopFallback ? operationId + ':workshop-preparation' : operationId,attempt:0 as const};
       try{
         const picked=await pickCommittedModelRoute(this.env,pickInput,drawIdentity);
         if (picked.used_host_fallback && hostFallback) {
