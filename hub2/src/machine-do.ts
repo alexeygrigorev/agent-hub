@@ -146,6 +146,7 @@ const HOST_FAILURE_DETAILS:Readonly<Record<string,string>> = {
   "native_goal_registration_unverified": "Launch preparation was refused.",
   "native_retirement_unverified": "Launch preparation was refused.",
   "unsupported_opencode_model": "Launch preparation was refused.",
+  "unsupported_pgx_model": "Launch preparation was refused.",
   "headless_effort_unsupported": "Launch preparation was refused.",
   "native_target_identity_mismatch": "Launch preparation was refused.",
   "native_census_stale": "Launch preparation was refused.",
