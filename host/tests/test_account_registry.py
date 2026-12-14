@@ -71,6 +71,29 @@ class CatalogTest(unittest.TestCase):
 
 
 class RenderTest(unittest.TestCase):
+    def test_committed_catalog_sync_skips_daemon_only_pgx_and_reloads(self):
+        import tempfile
+        from agent_hub_host import fleet
+
+        accounts = account_registry.policy_accounts()
+        self.assertIn("pgx", {row["account"] for row in accounts})
+        entries, _ = account_registry.diff_subscriptions(settings_with([]), accounts)
+        self.assertEqual({row["account"] for row in accounts} - {"pgx"},
+                         {sub["account_label"] for sub in entries})
+        self.assertEqual((entries, []), account_registry.diff_subscriptions(settings_with(entries), accounts))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "subscriptions.json"
+            path.write_text(json.dumps(settings_with(entries)))
+            path.chmod(0o600)
+            self.assertEqual(entries, fleet.load_settings(path)["subscriptions"])
+            entries[0]["quota_argv"] = []
+            path.write_text(json.dumps(settings_with(entries)))
+            self.assertEqual([], fleet.load_settings(path)["subscriptions"][0]["quota_argv"])
+            entries[0]["admission_argv"] = []
+            path.write_text(json.dumps(settings_with(entries)))
+            with self.assertRaisesRegex(ValueError, "argv"):
+                fleet.load_settings(path)
+
     def test_merge_sets_owned_fields_and_preserves_host_local(self):
         accounts = sample_accounts()
         settings = settings_with([{

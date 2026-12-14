@@ -437,6 +437,14 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
       entry?.engine === engine && entry?.reason === 'engine_auth_expired' && isUnhealthyEntryActive(entry))
     || (engine === 'claude' && (machines.get(id)?.capabilities || []).includes('auth:expired:l:claude'))
   );
+  // An unreachable self-hosted endpoint cannot serve even a last-resort
+  // request. Remove it before deciding whether other failures are advisory.
+  pool = pool.filter(({candidate, hosts}) => {
+    if (candidate.engine !== 'pgx' || hosts.some(id => !unhealthyOn(id, candidate.engine))) return true;
+    dropped.push({policy_id:candidate.id, account_id:candidate.account_id, reason:'engine_unhealthy'});
+    return false;
+  });
+  if (!pool.length) throw new HttpError('engine_unhealthy', 503, JSON.stringify({excluded: dropped}));
   const healthy = pool.map(row => ({...row, hosts: row.hosts.filter(id => !unhealthyOn(id, row.candidate.engine) && !authExpiredOn(id, row.candidate.engine))}));
   const lost = (index: number) => pool[index].hosts.length > 0 && healthy[index].hosts.length === 0;
   if (healthy.some(row => row.hosts.length > 0)) {
@@ -600,7 +608,7 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     && row.candidate.account_id === 'pgx' && row.candidate.weight >= 100);
   if (priority.length > 0 && priority.length < pool.length) {
     for (const row of pool) {
-      if (row.candidate.weight < 100)
+      if (!priority.includes(row))
         dropped.push({ policy_id: row.candidate.id, account_id: row.candidate.account_id, reason: 'priority_route_available' });
     }
     pool = priority;

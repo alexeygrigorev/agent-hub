@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_hub_host import native_launch as nl
+from agent_hub_host import agent, native_launch as nl
 
 
 class PgxAdapterArgvTest(unittest.TestCase):
@@ -79,6 +79,32 @@ class PgxInteractiveTest(unittest.TestCase):
 
 
 class PgxProbeTest(unittest.TestCase):
+    def test_heartbeat_probes_without_a_hold_withdraws_on_failure_and_recovers(self):
+        client = mock.Mock()
+        client.heartbeat.return_value = {'ok': True}
+        bridge = agent.Bridge(client, None, [], ['pgx'], executable='python3')
+        bridge.launcher.capabilities = lambda: {'pgx': {'headless'}}
+        self.assertIn('pgx', bridge.preflight_held_engines())
+
+        def advertised():
+            bridge.heartbeat([], include_native_sessions=False)
+            return 'pgx' in client.heartbeat.call_args.args[1]
+
+        with mock.patch.object(agent.threading, 'Thread') as thread, \
+                mock.patch.object(agent.time, 'monotonic', return_value=0) as clock, \
+                mock.patch.object(agent, 'probe_pgx_endpoint_health',
+                                  side_effect=[(True, None), (False, 'endpoint_unreachable'),
+                                               OSError('down'), (True, None)]) as probe:
+            thread.side_effect = lambda *, target, **kw: mock.Mock(start=target)
+            self.assertTrue(advertised())
+            self.assertFalse(bridge.preflight_held_engines())
+            self.assertTrue(advertised())
+            self.assertEqual(probe.call_count, 1)
+            for expected in [False, False, True]:
+                clock.return_value += agent.PGX_PROBE_INTERVAL_S
+                self.assertEqual(advertised(), expected)
+            self.assertEqual(probe.call_count, 4)
+
     def _response(self, payload):
         stream = io.BytesIO(json.dumps(payload).encode())
         response = mock.MagicMock()
