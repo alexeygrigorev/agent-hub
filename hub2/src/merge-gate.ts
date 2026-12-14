@@ -307,6 +307,27 @@ export function mergeGateAll(required: boolean, newestFirst: unknown[], expected
     const repo = String(e.repository).toLowerCase();
     if (!latest.has(repo)) latest.set(repo, e);
   }
+  // The verifier can try a cited SHA against the intake project before
+  // --repo identifies the actual repository. Retire only that failed lookup,
+  // never a known commit, an unrelated SHA, or a more recent failure.
+  const project = expectedRepository?.toLowerCase();
+  const lookup = project && latest.get(project);
+  if (lookup && directAllowed && isDirectMain(lookup) && typeof lookup.head_sha === 'string'
+      && SHA.test(lookup.head_sha) && lookup.merge_commit_sha === '' && lookup.checks_head_sha === ''
+      && lookup.checks_state === 'unknown' && lookup.checks_total === 0 && lookup.merge_commit_in_main === false
+      && lookup.observation_error === `commit ${lookup.head_sha} of ${lookup.repository} could not be read`) {
+    const sha = lookup.head_sha.toLowerCase();
+    const knownHere = records.some(e => String(e.repository).toLowerCase() === project
+      && String(e.merge_commit_sha).toLowerCase() === sha);
+    if (!knownHere) for (const [repo, evidence] of latest) {
+      if (repo === project) break; // newest first
+      if (isDirectMain(evidence) && String(evidence.head_sha).toLowerCase() === sha
+          && mergeGate(true, evidence).ok && cited(String(evidence.head_sha))) {
+        latest.delete(project);
+        break;
+      }
+    }
+  }
   const results = [...latest.values()].map(e => {
     const r = mergeGate(true, e, undefined, directAllowed);
     const foreign = expectedRepository && String(e.repository).toLowerCase() !== expectedRepository.toLowerCase();

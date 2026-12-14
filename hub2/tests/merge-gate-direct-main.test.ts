@@ -81,6 +81,27 @@ test('foreign repository direct commit must be cited', () => {
   assert.equal(mergeGateAll(true, [direct({ repository: 'org/site' })], 'org/app', () => true, true).ok, true);
 });
 
+test('da174cbb: a cited, verified cross-repo SHA corrects an earlier failed lookup in the intake project', () => {
+  const site = 'DataTalksClub/website', content = 'DataTalksClub/content';
+  const wrong = direct({repository: site, merge_commit_sha: '', checks_head_sha: '', checks_state: 'unknown',
+    checks_total: 0, checks_successful: 0, merge_commit_in_main: false, merged_at: null,
+    observation_error: `commit ${SHA} of ${site} could not be read`});
+  const right = direct({repository: content});
+  const gate = (records: unknown[]) => mergeGateAll(true, records, site, value => value === SHA);
+  const corrected = gate([right, wrong]);
+  assert.equal(corrected.ok, true, corrected.problems.join('|'));
+  assert.equal(corrected.evidence?.repository, content);
+  assert.equal(gate([wrong, right]).ok, false, 'a newer failure still blocks');
+  assert.equal(gate([right, {...wrong, head_sha: MAIN}]).ok, false, 'another SHA is independent');
+  assert.equal(mergeGateAll(true, [right, wrong], site, () => false).ok, false);
+  assert.equal(mergeGateAll(true, [right, wrong], site, () => true, false).ok, false);
+  assert.equal(gate([{...right, merge_commit_in_main: false}, wrong]).ok, false);
+  const red = direct({repository: site, checks_state: 'failure', checks_failed: 1, checks_successful: 1});
+  assert.equal(gate([right, red]).ok, false, 'real red checks in another repository still block');
+  assert.equal(gate([right, wrong, red]).ok, false, 'a transient read failure must not hide a known commit');
+  assert.equal(gate([right, wrong, {...red, repository: 'org/third'}]).ok, false);
+});
+
 test('PR evidence is unchanged and a missing PR still blocks', () => {
   const noPr = { kind: 'merge_gate', repository: 'org/app', checked_at: '2026-12-01T00:00:00Z', observation_error: 'no pull request' };
   assert.equal(mergeGateAll(true, [noPr], 'org/app', () => true, true).ok, false);
