@@ -342,7 +342,7 @@ class LaunchReaperTests(unittest.TestCase):
         self.bridge.launcher=SimpleNamespace(inventory=lambda:SimpleNamespace(fresh=lambda:True,absence_evidence=lambda *_, **kw:evidence))
         with patch('agent_hub_host.native_containment.missing', return_value='linux_cgroup_absent'):
             self.settle()
-        self.assertEqual(self.state(),'expired_unconfirmed')
+        self.assertEqual(self.state(),'native_absent')
         self.assertEqual(self.reservations(), {'operation-held'})
         self.assertTrue(self.receipt()['launch_expired'])
 
@@ -366,7 +366,7 @@ class LaunchReaperTests(unittest.TestCase):
             self.wait_census()
         self.assertEqual(calls, [99, 101])
         self.assertEqual(self.reservations(), set())
-        self.assertEqual(self.state(), 'expired_unconfirmed')
+        self.assertEqual(self.state(), 'native_absent')
         self.assertIsNone(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
         self.bridge.reconcile()
         self.wait_census()

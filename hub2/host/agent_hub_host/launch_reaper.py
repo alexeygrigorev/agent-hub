@@ -129,11 +129,17 @@ def reap_expired_launches(bridge, now=None):
 
 def missing_containment(db, row):
     """Only a guard-owned attempt is known to have launched with native caps."""
-    if row['native_id'] and (row['state'] == 'native_absent' or db.execute(
-        'SELECT 1 FROM resource_reservations WHERE operation_id=? AND session_id=? AND epoch=? '
-        'AND digest=? AND (native_id IS NULL OR native_id=?)',
-        (row['operation_id'], row['session_id'], row['epoch'], row['digest'], row['native_id']),
-    ).fetchone()):
+    # Re-read the exact binding. STOP may have snapshotted a running row just
+    # before the reaper made guard custody durable in its native_absent state.
+    if row['native_id'] and db.execute(
+        'SELECT 1 FROM launches l LEFT JOIN resource_reservations r '
+        'ON r.operation_id=l.operation_id AND r.session_id=l.session_id AND r.epoch=l.epoch '
+        'AND r.digest=l.digest AND (r.native_id IS NULL OR r.native_id=l.native_id) '
+        'WHERE l.operation_id=? AND l.session_id=? AND l.epoch=? AND l.digest=? AND l.native_id=? '
+        "AND l.workspace=? AND l.tag=? AND (l.state='native_absent' OR r.operation_id IS NOT NULL)",
+        (row['operation_id'], row['session_id'], row['epoch'], row['digest'], row['native_id'],
+         row['workspace'], row['tag']),
+    ).fetchone():
         return native_containment.missing(row['native_id'])
     return None
 
@@ -146,7 +152,7 @@ def release_absent_binding(db, row, inventory, containment):
     cursor = db.execute(
         "UPDATE launches SET state='native_absent' WHERE operation_id=? AND session_id=? "
         "AND epoch=? AND digest=? AND workspace=? AND tag=? AND native_id=? "
-        "AND (state=? OR (state='native_absent' AND ?='running'))",
+        "AND (state=? OR state='native_absent' OR (state='expired_unconfirmed' AND ?='running'))",
         (row['operation_id'], row['session_id'], row['epoch'], row['digest'],
          row['workspace'], row['tag'], row['native_id'], row['state'], row['state']),
     )
@@ -225,7 +231,11 @@ def _sweep(bridge, now, inventory):
                 payload = {'operation_id': row['operation_id'], 'epoch': row['epoch'], 'native_id': row['native_id'],
                            'launch_expired': True, 'native_outcome': 'unconfirmed',
                            'runtime_deadline': row['runtime_deadline'], 'evidence': evidence}
-                state, key = 'expired_unconfirmed', f"launch-expired:{row['operation_id']}:{row['epoch']}"
+                # The expiry report records no native exit. Persist exact
+                # guard custody separately from that wire outcome so later
+                # STOP can re-prove census and containment after RAM is freed.
+                state = 'native_absent' if containment else 'expired_unconfirmed'
+                key = f"launch-expired:{row['operation_id']}:{row['epoch']}"
             elif row['state'] in _CENSUS_STATES:
                 continue
             else:
@@ -246,7 +256,7 @@ def _sweep(bridge, now, inventory):
                     if needs_census and not inventory.fresh():
                         db.rollback()
                         continue
-                    if state == 'stopped_before_dispatch' or state == 'expired_unconfirmed' and containment:
+                    if state in {'stopped_before_dispatch', 'native_absent'}:
                         resource_admission.release_reservation(db, row['operation_id'], row['session_id'], row['epoch'])
                     # The expiry was already reported for historical rows.
                     # Keep the original outcome and allow later verified exits.
