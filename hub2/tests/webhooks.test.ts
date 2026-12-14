@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { renderTemplate } from '../../src/webhooks';
-import { NodeSqlStorage } from '../node/sqlite-storage';
+import { NodeDurableStorage, NodeSqlStorage } from '../node/sqlite-storage';
+import { ControlDO } from '../src/control-do';
 import { MeteredDb } from '../src/db';
+import { ProjectDO } from '../src/project-do';
 import { Hub2Webhooks, HUB2_WEBHOOK_SCHEMA } from '../src/webhooks';
 import type { Hub2Env } from '../src/types';
-import { eligibleCandidates, type PickInput } from '../src/routing-pool';
+import { eligibleCandidates, type Candidate, type PickInput } from '../src/routing-pool';
+import { startSession } from '../src/worker';
 
 function fixture() {
   const db = new MeteredDb(new NodeSqlStorage(':memory:') as unknown as import('@cloudflare/workers-types').SqlStorage);
@@ -48,6 +51,203 @@ const create = async (f: ReturnType<typeof fixture>, extra = {}) => {
   assert.equal(response?.status, 201);
   return await response!.json() as { id: string; secret: string };
 };
+
+function workshopFixture() {
+  const controlSql = new NodeSqlStorage(':memory:');
+  const projectSql = new NodeSqlStorage(':memory:');
+  const state = (sql: NodeSqlStorage) => ({
+    storage: new NodeDurableStorage(sql), blockConcurrencyWhile: (fn: () => Promise<unknown>) => fn(),
+  }) as unknown as DurableObjectState;
+  const actor = { id: 'human:test', kind: 'operator', scopes: ['operator:admin'] };
+  const makeCandidate = (engine: string, model: string, effort?: string): Candidate =>
+    ({ id: engine, engine, model, effort, account_id: engine, enabled: true, weight: 1, capabilities: [] });
+  const candidates = [makeCandidate('claude', 'opus', 'high'), makeCandidate('codex', 'gpt-6.2-sol', 'medium'),
+    makeCandidate('go', 'opencode-go/muse-spark-1.3-contributor'), makeCandidate('copilot', 'copilot-sonnet-medium')];
+  const host = { os: 'linux', connected: true, machine_id: launch.machine, engines: candidates.map(c => c.engine),
+    capabilities: ['headless', 'effort'], unhealthy_engines: [] as { engine: string; reason: string; gated: boolean }[] };
+  const quota = { claude: 80, codex: 80, go: 80 };
+  const reservations: { session_id: string; intake_id: string; machine_id: string; launch: { engine: string; model: string } }[] = [];
+  const namespace = (handle: (id: string, request: Request) => Promise<Response>) => ({
+    idFromName: (id: string) => id, get: (id: string) => ({
+      fetch: (input: string | Request, init?: RequestInit) => handle(id, new Request(input, init)),
+    }),
+  });
+  let project: ProjectDO, control: ControlDO;
+  const env = {
+    CONTROL: namespace(async (_, request) => {
+      const path = new URL(request.url).pathname;
+      if (path === '/_internal/picker/draw') return control.fetch(request);
+      if (path === '/_routing-policy') return Response.json({ version: 1, candidates });
+      if (path === '/api/directory') return Response.json({ items: [{ id: launch.machine }] });
+      if (path.startsWith('/api/repos/')) return Response.json({ repo: { canonical_name: launch.project, status: 'active' } });
+      return Response.json({ registered: true, accepted: true });
+    }),
+    PROJECTS: namespace(async (_, request) => project.fetch(request)),
+    MACHINES: namespace(async (_, request) => {
+      const path = new URL(request.url).pathname;
+      if (path === '/_internal/routing') return Response.json(host);
+      if (path === '/_internal/reserve') {
+        reservations.push(await request.json() as typeof reservations[number]);
+        return Response.json({ state: 'staged', epoch: 1 });
+      }
+      return Response.json({ state: 'offered' });
+    }),
+    ACCOUNTS: namespace(async id => Response.json({
+      credential_usable: true, fresh: true, hosts: [launch.machine],
+      quota: { remaining: quota[id as keyof typeof quota] ?? 80, captured_at: Date.now(), valid_until: Date.now() + 60000 },
+    })),
+    HUB2_CREDENTIAL_KEY: 'a'.repeat(64),
+  } as unknown as Hub2Env;
+  project = new ProjectDO(state(projectSql), env);
+  control = new ControlDO(state(controlSql), env);
+
+  const webhookSql = new NodeSqlStorage(':memory:');
+  const db = new MeteredDb(webhookSql as unknown as import('@cloudflare/workers-types').SqlStorage);
+  for (const statement of HUB2_WEBHOOK_SCHEMA) db.run(statement);
+  db.schemaVersion = 10;
+  const webhookState = state(webhookSql);
+  const behavior = { loseStartResponse: false, legacyStart: false };
+  const make = () => new Hub2Webhooks(webhookState, db, env, async (request, env, actor, draft) => {
+    if (behavior.legacyStart) {
+      const body = await request.json() as Record<string, unknown>;
+      delete body.workshop_preparation_fallback;
+      request = new Request(request.url, { method: 'POST', headers: request.headers, body: JSON.stringify(body) });
+    }
+    const response = await startSession(request, env, actor, draft);
+    if (behavior.loseStartResponse && response.ok) throw new Error('test transport dropped the start receipt');
+    return response;
+  });
+  let service = make();
+  const call = (path: string, method = 'GET', body?: unknown, headers = {}) => service.route(new Request('https://hub.test' + path, {
+    method, headers: { 'Content-Type': 'application/json', 'x-hub2-actor': JSON.stringify(actor), ...headers },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  }));
+  const delivery = () => db.one<{ id: string; delivery_key: string; status: string; last_error: string | null;
+    attempts: number; session_id: string | null; intake_id: string | null }>('SELECT * FROM session_deliveries')!;
+  const pump = async () => {
+    db.run("UPDATE session_deliveries SET next_attempt_at='2000-01-01T00:00:00.000Z'");
+    await service.pump();
+  };
+  return { call, host, quota, reservations, delivery, pump, projectSql, behavior,
+    restart() { service = make(); project = new ProjectDO(state(projectSql), env); },
+    close() { webhookSql.close(); projectSql.close(); controlSql.close(); } };
+}
+
+async function postWorkshop(f: ReturnType<typeof workshopFixture>) {
+  const response = await f.call('/api/webhooks', 'POST', {
+    name: 'aisl-workshop-preparation', launch, template: 'Prepare local drafts from {{payload.source_url}}',
+  });
+  assert.equal(response?.status, 201);
+  const route = await response!.json() as { id: string; secret: string };
+  const post = () => f.call('/webhooks/' + route.id, 'POST', { source_url: 'https://example.test/workshop' },
+    { 'X-Webhook-Token': route.secret, 'X-Delivery-Id': 'workshop-fixture' });
+  assert.equal((await post())?.status, 202);
+  const receiptPath = '/webhooks/' + route.id + '/deliveries/' + f.delivery().id;
+  return { post, receipt: () => f.call(receiptPath, 'GET', undefined, { 'X-Webhook-Token': route.secret }),
+    replay: (headers = {}) => f.call('/api' + receiptPath + '/replay', 'POST', undefined, headers) };
+}
+
+test('workshop webhook dispatches through the real picker when Claude is gated, exhausted or unadvertised', async t => {
+  const cases = [
+    { name: 'healthy Opus', engine: 'claude', model: 'opus', configure: () => {} },
+    { name: 'Claude quota gate', engine: 'codex', model: 'gpt-6.2-sol', configure: (f: ReturnType<typeof workshopFixture>) => {
+      f.host.unhealthy_engines = [{ engine: 'claude', reason: 'quota_exhausted', gated: true }];
+    } },
+    { name: 'Claude account exhausted', engine: 'codex', model: 'gpt-6.2-sol', configure: (f: ReturnType<typeof workshopFixture>) => {
+      f.quota.claude = 0;
+    } },
+    { name: 'Claude unhealthy and Codex at reserve', engine: 'go', model: 'opencode-go/muse-spark-1.3-contributor',
+      configure: (f: ReturnType<typeof workshopFixture>) => {
+        f.host.unhealthy_engines = [{ engine: 'claude', reason: 'engine_auth_check_unavailable', gated: true }];
+        f.quota.codex = 15;
+      } },
+    { name: 'Claude and Codex unadvertised', engine: 'go', model: 'opencode-go/muse-spark-1.3-contributor',
+      configure: (f: ReturnType<typeof workshopFixture>) => { f.host.engines = ['go', 'copilot']; } },
+  ];
+  for (const entry of cases) await t.test(entry.name, async () => {
+    const f = workshopFixture();
+    try {
+      entry.configure(f);
+      await postWorkshop(f);
+      assert.equal(f.delivery().status, 'queued', f.delivery().last_error ?? undefined);
+      assert.equal(f.delivery().last_error, null);
+      assert.equal(f.reservations.length, 1);
+      assert.equal(f.reservations[0].machine_id, launch.machine);
+      assert.equal(f.reservations[0].launch.engine, entry.engine);
+      assert.equal(f.reservations[0].launch.model, entry.model);
+    } finally { f.close(); }
+  });
+});
+
+test('operator replay requeues a gave-up workshop delivery under the original delivery key and intake', async () => {
+  const f = workshopFixture();
+  try {
+    f.behavior.legacyStart = true;
+    f.quota.claude = 0;
+    const workshop = await postWorkshop(f);
+    for (let attempt = 1; attempt < 5; attempt++) await f.pump();
+    const failed = f.delivery();
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.attempts, 5);
+    assert.equal(failed.last_error, 'model_quota_exhausted');
+    assert.equal(f.reservations.length, 0);
+    assert.equal((await workshop.replay({ 'x-hub2-actor': JSON.stringify({ id: 'agent:test', kind: 'agent', scopes: [] }) }))?.status, 403);
+    assert.equal(f.delivery().status, 'failed');
+    f.behavior.legacyStart = false;
+    f.restart();
+    const replays = await Promise.all([workshop.replay(), workshop.replay()]);
+    assert.deepEqual(replays.map(response => response?.status).sort(), [200, 202]);
+    await f.pump();
+    const queued = f.delivery();
+    assert.equal(queued.status, 'queued', queued.last_error ?? undefined);
+    assert.equal(queued.id, failed.id);
+    assert.equal(queued.delivery_key, failed.delivery_key);
+    assert.equal(queued.last_error, null);
+    assert.equal(f.reservations[0]?.launch.model, 'gpt-6.2-sol');
+    assert.equal(f.projectSql.exec('SELECT COUNT(*) AS n FROM intakes').toArray()[0].n, 1);
+    assert.equal((await (await workshop.post())!.json() as { delivery_id: string }).delivery_id, queued.id);
+    assert.equal(f.reservations.length, 1);
+  } finally { f.close(); }
+});
+
+test('workshop replay recovers a legacy start with a lost receipt and reuses running and finished preparation', async () => {
+  const f = workshopFixture();
+  try {
+    f.behavior.legacyStart = true;
+    f.behavior.loseStartResponse = true;
+    const workshop = await postWorkshop(f);
+    for (let attempt = 1; attempt < 5; attempt++) await f.pump();
+    assert.equal(f.delivery().status, 'failed');
+    assert.equal(f.delivery().last_error, 'dispatch_unavailable');
+    assert.equal(f.delivery().session_id, null);
+    assert.equal(f.reservations.length, 1);
+    const { intake_id, session_id } = f.reservations[0];
+    f.projectSql.exec("UPDATE intakes SET status='running' WHERE id=?", intake_id);
+    f.projectSql.exec(`INSERT INTO intake_events(task_id,seq,event_key,actor_id,kind,body_json,at)
+      SELECT ?,MAX(seq)+1,'workshop-fixture-start','hub2-host','native_session_started',?,?
+      FROM intake_events WHERE task_id=?`, intake_id, JSON.stringify({ session_id }), Date.now(), intake_id);
+    f.behavior.legacyStart = false;
+    f.behavior.loseStartResponse = false;
+    f.quota.claude = 0;
+    f.restart();
+    assert.equal((await workshop.replay())?.status, 202);
+    await f.pump();
+    assert.equal(f.delivery().status, 'queued');
+    assert.equal(f.delivery().intake_id, intake_id);
+    assert.equal(f.delivery().session_id, session_id);
+    assert.equal((await (await workshop.receipt())!.json() as { status: string }).status, 'running');
+    assert.equal((await workshop.replay())?.status, 200);
+    f.projectSql.exec("UPDATE intakes SET status='accepted' WHERE id=?", intake_id);
+    f.restart();
+    assert.equal((await (await workshop.receipt())!.json() as { status: string }).status, 'finished');
+    const repeated = await (await workshop.replay())!.json() as { requeued: boolean; session_id: string };
+    assert.equal(repeated.requeued, false);
+    assert.equal(repeated.session_id, session_id);
+    await f.pump();
+    assert.equal(f.reservations.length, 1);
+    assert.equal(f.projectSql.exec('SELECT COUNT(*) AS n FROM dispatch_sagas').toArray()[0].n, 1);
+  } finally { f.close(); }
+});
 
 test('restored legacy authentication, durable queue and renderer launch one fixed draft job across retry/restart', async () => {
   const f = fixture(), route = await create(f);
