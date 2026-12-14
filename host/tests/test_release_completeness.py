@@ -100,7 +100,14 @@ class ReleaseCompletenessTests(unittest.TestCase):
         venv_anchor = 'Path(sys.executable).resolve().parent.parent.parent / "bin"'
         native = (HOST_PKG / "native_sessions.py").read_text(encoding="utf-8")
         self.assertEqual(native.count(venv_anchor), 1)
-        self.assertEqual(anchor_uses, direct + len(approved) + 1)
+        # These two walks validate the location of a Windows CLI capsule
+        # and derive the installation root. Neither loads a release asset.
+        delivery = (HOST_PKG / "windows_managed_claude_deliver.py").read_text(encoding="utf-8")
+        capsule_anchors = ["path.parent.parent.parent == root / 'releases'",
+                           "root = archive.parent.parent.parent.parent"]
+        for expression in capsule_anchors:
+            self.assertEqual(delivery.count(expression), 1)
+        self.assertEqual(anchor_uses, direct + len(approved) + 1 + len(capsule_anchors))
         self.assertTrue({"scripts/build-host-release.py", "scripts/verify-host-release.py",
                          "scripts/switch-host-release.py"}.issubset(manifest["files"]))
         for name in found:
