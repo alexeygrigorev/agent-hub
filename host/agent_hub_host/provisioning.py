@@ -2382,6 +2382,74 @@ def _go_engine_current(bundle, dest):
         return True
 
 
+def install_zai_engine(bundle, dest):
+    """Install only the verified native binary and ZCode runtime."""
+    bin_name = 'engine/bin/zcodex.cmd' if _is_windows() else 'engine/bin/zcodex'
+    wrapper = dest / bin_name
+    with private_fs.parent(wrapper, create=True):
+        pass
+    native = locate_native_zcodex(bundle)
+    if native and Path(native).is_file():
+        if os.name == 'nt':
+            script = f'@echo off\r\n"{native}" %*\r\n'
+        else:
+            script = '#!/bin/sh\nexec "' + str(native) + '" "$@"\n'
+        private_fs.atomic_write(wrapper, script.encode(), 4096)
+        if hasattr(os, 'chmod'):
+            try:
+                os.chmod(wrapper, 0o700)
+            except OSError:
+                pass
+    else:
+        system = sys.platform
+        cpu = platform.machine().lower()
+        if system != 'linux' and not _is_windows():
+            raise ValueError('Native zcodex platform unsupported')
+        if _is_windows() and cpu not in ('x86_64', 'amd64', 'aarch64', 'arm64'):
+            raise ValueError('Native zcodex platform unsupported')
+        if system == 'linux' and cpu not in ('x86_64', 'amd64', 'aarch64', 'arm64'):
+            raise ValueError('Native zcodex platform unsupported')
+        version = bundle['version']
+        tag = f'zcode-3.14.5-codex-{version}' if not version.startswith('zcode-') else version
+        tmp_download = dest / 'engine/tmp-zcodex'
+        try:
+            if _is_windows():
+                # No npm/shell fallback: the checksummed release exe lands
+                # beside the wrapper (intake 608a2f9a, mirrors agy.exe).
+                # The codex-zcode release publishes only zcodex-windows-amd64.exe; Windows on ARM (Tabo)
+                # runs it under x64 emulation, so every Windows CPU takes the amd64 asset.
+                arch = 'amd64'
+                asset = f'zcodex-windows-{arch}.exe'
+                verified = _fetch_checksummed_zcodex_asset(tag, asset, root() / 'zcodex-cache', tmp_download)
+                binary = dest / 'engine' / 'bin' / 'zcodex.exe'
+                shutil.copyfile(verified, binary)
+                script = f'@echo off\r\n"{binary}" %*\r\n'
+                private_fs.atomic_write(wrapper, script.encode(), 4096)
+                os.chmod(wrapper, 0o700)
+            else:
+                arch = 'amd64' if cpu in ('x86_64', 'amd64') else 'arm64'
+                asset = f'zcodex-linux-{arch}.tar.zst'
+                verified = _fetch_checksummed_zcodex_asset(tag, asset, root() / 'zcodex-cache', tmp_download)
+                subprocess.run(['tar', '--zstd', '-xf', str(verified), '-C', str(tmp_download)],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=True)
+                extracted = tmp_download / f'zcodex-linux-{arch}'
+                if not extracted.is_file():
+                    extracted = tmp_download / 'zcodex'
+                if not extracted.is_file():
+                    raise ValueError('Release asset does not contain zcodex binary')
+                shutil.move(str(extracted), str(wrapper))
+                os.chmod(wrapper, 0o700)
+        except (subprocess.SubprocessError, OSError, ValueError):
+            raise ValueError('Managed engine installation failed') from None
+        finally:
+            if tmp_download.is_dir():
+                shutil.rmtree(tmp_download, ignore_errors=True)
+    runtime = ensure_zcode_runtime(dest)
+    if not runtime:
+        raise ValueError('ZCode runtime missing (/opt/ZCode/resources/glm/zcode.cjs)')
+    return runtime
+
+
 def install(bundle, request=None, *, credential_generation=None):
     from . import credentials
     validate(bundle)
@@ -2431,69 +2499,7 @@ def install(bundle, request=None, *, credential_generation=None):
         npm_config_cache=str(root() / 'npm-cache'),
     )
     if bundle['provider'] == 'zai':
-        bin_name = 'engine/bin/zcodex.cmd' if _is_windows() else 'engine/bin/zcodex'
-        wrapper = dest / bin_name
-        with private_fs.parent(wrapper, create=True):
-            pass
-        native = locate_native_zcodex(bundle)
-        if native and Path(native).is_file():
-            if os.name == 'nt':
-                script = f'@echo off\r\n"{native}" %*\r\n'
-            else:
-                script = '#!/bin/sh\nexec "' + str(native) + '" "$@"\n'
-            private_fs.atomic_write(wrapper, script.encode(), 4096)
-            if hasattr(os, 'chmod'):
-                try:
-                    os.chmod(wrapper, 0o700)
-                except OSError:
-                    pass
-        else:
-            system = sys.platform
-            cpu = platform.machine().lower()
-            if system != 'linux' and not _is_windows():
-                raise ValueError('Native zcodex platform unsupported')
-            if _is_windows() and cpu not in ('x86_64', 'amd64', 'aarch64', 'arm64'):
-                raise ValueError('Native zcodex platform unsupported')
-            if system == 'linux' and cpu not in ('x86_64', 'amd64', 'aarch64', 'arm64'):
-                raise ValueError('Native zcodex platform unsupported')
-            version = bundle['version']
-            tag = f'zcode-3.14.5-codex-{version}' if not version.startswith('zcode-') else version
-            tmp_download = dest / 'engine/tmp-zcodex'
-            try:
-                if _is_windows():
-                    # No npm/shell fallback: the checksummed release exe lands
-                    # beside the wrapper (intake 608a2f9a, mirrors agy.exe).
-                    # The codex-zcode release publishes only zcodex-windows-amd64.exe; Windows on ARM (Tabo)
-                    # runs it under x64 emulation, so every Windows CPU takes the amd64 asset.
-                    arch = 'amd64'
-                    asset = f'zcodex-windows-{arch}.exe'
-                    verified = _fetch_checksummed_zcodex_asset(tag, asset, root() / 'zcodex-cache', tmp_download)
-                    binary = dest / 'engine' / 'bin' / 'zcodex.exe'
-                    shutil.copyfile(verified, binary)
-                    script = f'@echo off\r\n"{binary}" %*\r\n'
-                    private_fs.atomic_write(wrapper, script.encode(), 4096)
-                    os.chmod(wrapper, 0o700)
-                else:
-                    arch = 'amd64' if cpu in ('x86_64', 'amd64') else 'arm64'
-                    asset = f'zcodex-linux-{arch}.tar.zst'
-                    verified = _fetch_checksummed_zcodex_asset(tag, asset, root() / 'zcodex-cache', tmp_download)
-                    subprocess.run(['tar', '--zstd', '-xf', str(verified), '-C', str(tmp_download)],
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=True)
-                    extracted = tmp_download / f'zcodex-linux-{arch}'
-                    if not extracted.is_file():
-                        extracted = tmp_download / 'zcodex'
-                    if not extracted.is_file():
-                        raise ValueError('Release asset does not contain zcodex binary')
-                    shutil.move(str(extracted), str(wrapper))
-                    os.chmod(wrapper, 0o700)
-            except (subprocess.SubprocessError, OSError, ValueError):
-                raise ValueError('Managed engine installation failed') from None
-            finally:
-                if tmp_download.is_dir():
-                    shutil.rmtree(tmp_download, ignore_errors=True)
-        runtime = ensure_zcode_runtime(dest)
-        if not runtime:
-            raise ValueError('ZCode runtime missing (/opt/ZCode/resources/glm/zcode.cjs)')
+        install_zai_engine(bundle, dest)
     elif bundle['provider'] == 'antigravity':
         install_antigravity(bundle, dest)
     else:

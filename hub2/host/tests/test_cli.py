@@ -246,7 +246,7 @@ class CliTests(unittest.TestCase):
         with patch("agent_hub_host.cli.Journal") as journal, \
              patch("agent_hub_host.agent.Bridge.strict_wake_supported", return_value=True), \
              patch("agent_hub_host.auth.refresh") as refresh, \
-             patch("agent_hub_host.native_launch.shutil.which", return_value=None):
+             patch("agent_hub_host.native_launch.NativeLauncher.engine_binary", return_value=None):
             code, result = self.invoke("heartbeat", "--label", "fleet-cycle", "--aplexer", os.sys.executable)
 
         self.assertEqual(code, 0)

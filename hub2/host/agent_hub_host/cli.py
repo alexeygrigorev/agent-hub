@@ -166,6 +166,7 @@ def main(argv=None):
             print(json.dumps({"ok": True}))
         elif args.command == "serve":
             from .windows_host import configure_logging, credential_mode, default_log_file, host_release
+            from . import engine_reconcile
             log_file = configure_logging(args.log_file or default_log_file())
             version, protocol = host_release()
             logging.getLogger("agent_hub_host").info(
@@ -179,15 +180,24 @@ def main(argv=None):
                     observer = configured(config['alert_observer'])
                 except Exception:
                     pass  # Optional evidence never prevents ordinary serve.
+            engines = config["engines"]
+            launcher_config = dict(config.get("launcher") or {})
+            archive = engine_reconcile.companion_archive()
+            if version and archive and archive.is_file() and "routes" not in launcher_config:
+                engines = set(engines) | {'pgx'}
+                if launcher_config.get("private_provider_homes"):
+                    from .native_launch import CENTRAL_ROUTES
+                    launcher_config["routes"] = {**CENTRAL_ROUTES, "pgx": {"provider": "pgx"}}
             bridge = Bridge(client, Journal(args.config.parent / "v2-journal.sqlite"),
-                            config["roots"], config["engines"], args.aplexer,
-                            launcher_config=config.get("launcher"),machine_id=config['machine_id'],
+                            config["roots"], engines, args.aplexer,
+                            launcher_config=launcher_config,machine_id=config['machine_id'],
                             capabilities=config.get("capabilities"), workspaces=config.get("workspaces"),
                             alert_observer=observer)
             if args.once:
                 bridge.heartbeat(args.label)
                 bridge.drain()
             else:
+                engine_reconcile.start(bridge.launcher, version)
                 bridge.serve(config["machine_id"], args.label)
         else:
             print(json.dumps(execute(client, args, config)))

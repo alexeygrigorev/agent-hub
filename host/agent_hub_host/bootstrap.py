@@ -176,6 +176,85 @@ def ensure_engines(install_root):
     return missing
 
 
+def reconcile_host_engines(directory, requested):
+    """Provision native Hub2 engines without touching provider login files."""
+    from . import private_fs, provisioning
+
+    root = Path(directory)
+    packages = {key: ENGINE_PACKAGES[key] for key in ('claude', 'codex', 'opencode')}
+    packages['copilot'] = '@github/copilot@1.0.126'
+    if not requested or any(engine not in (*packages, 'agy', 'zcodex') for engine in requested):
+        raise ValueError('Unknown Hub host engine')
+    with private_fs.exclusive_lock(root / 'reconcile.lock'):
+        (root / 'tmp').mkdir(exist_ok=True, mode=0o700)
+        installs = root / 'installations'
+        installs.mkdir(exist_ok=True, mode=0o700)
+        receipt = root / 'ready.json'
+        try:
+            ready = provisioning.read_json(receipt, {})
+        except json.JSONDecodeError:
+            ready = {}
+        if not isinstance(ready, dict):
+            ready = {}
+        node = npm = None
+        windows = sys.platform == 'win32'
+        suffix = '.exe' if windows else ''
+        system = {'linux': 'linux', 'darwin': 'darwin', 'win32': 'win32'}[sys.platform]
+        cpu = architecture()
+        for engine in dict.fromkeys(requested):
+            ready.pop(engine, None)
+            prefix = Path(tempfile.mkdtemp(prefix=engine + '-', dir=installs))
+            try:
+                env = dict(os.environ)
+                if engine == 'agy':
+                    (prefix / 'bin').mkdir()
+                    (prefix / 'tmp').mkdir()
+                    binary = ensure_antigravity(prefix)
+                elif engine == 'zcodex':
+                    bundle = {'provider': 'zai', 'version': '0.155.1'}
+                    runtime = provisioning.install_zai_engine(bundle, prefix)
+                    binary = provisioning.executable_path(bundle, prefix)
+                    native = prefix / 'engine' / 'bin' / 'zcodex.exe'
+                    if windows and native.is_file():
+                        binary = native
+                    if runtime.resolve().is_relative_to(root.resolve()):
+                        env['ZCODE_CJS'] = str(runtime)
+                        ready['zcode_runtime'] = str(runtime)
+                else:
+                    if node is None:
+                        node, npm = ensure_node(root)
+                    env['PATH'] = str(node.parent) + os.pathsep + env.get('PATH', '')
+                    package = packages[engine]
+                    provider = 'go' if engine == 'opencode' else engine
+                    run([node, npm, 'install', '--prefix', prefix / 'engine', '--ignore-scripts',
+                         '--registry=https://registry.npmjs.org', '--no-audit', '--no-fund', '--save-exact', '--', package],
+                        env=env, capture=True, timeout=300)
+                    modules = prefix / 'engine' / 'node_modules'
+                    if engine in ('claude', 'opencode'):
+                        binary = provisioning.executable_path(
+                            {'provider': provider, 'version': package.rsplit('@', 1)[1]}, prefix)
+                    elif engine == 'codex':
+                        platform_package = modules / '@openai' / f'codex-{system}-{cpu}'
+                        paths = list(platform_package.glob(f'vendor/*/bin/codex{suffix}'))
+                        if len(paths) != 1:
+                            raise ValueError('Pinned native Codex executable missing')
+                        binary = paths[0]
+                    else:
+                        platform_package = modules / '@github' / f'copilot-{system}-{cpu}'
+                        binary = platform_package / ('copilot' + suffix)
+                    ready['node'] = str(node)
+                if not binary.resolve(strict=True).is_relative_to(root.resolve()):
+                    raise ValueError('Native engine executable is outside the managed directory')
+                run([binary, '--version'], env=env, capture=True, timeout=30)
+                with binary.open('rb') as stream:
+                    ready[engine] = {'path': str(binary), 'sha256': hashlib.file_digest(stream, 'sha256').hexdigest()}
+            except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+                print(f'Unavailable host engine: {engine} ({type(error).__name__})', file=sys.stderr, flush=True)
+                shutil.rmtree(prefix, ignore_errors=True)
+            # Keep completed engines visible even if a later download is interrupted.
+            provisioning.write_json(receipt, ready)
+
+
 def windows_release(archive, base):
     """Reuse completed releases read-only; partial repairs always get a new tree.
 

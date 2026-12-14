@@ -878,6 +878,7 @@ class HostTests(unittest.TestCase):
 
     def test_central_host_launches_pgx_without_provisioning_a_provider_home(self):
         self.bridge.engines.add('pgx')
+        self.bridge.launcher.config['routes']['pgx'] = {'provider': 'pgx'}
         self.bridge.launcher.capabilities = lambda: {'pgx': {'headless', 'interactive'}}
 
         with patch('agent_hub_host.providers.provision') as provision:

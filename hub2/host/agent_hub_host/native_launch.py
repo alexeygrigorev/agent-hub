@@ -23,6 +23,7 @@ from .client import private_file
 from . import provider_home
 from . import claude_goal
 from . import github_auth
+from . import engine_reconcile
 from . import resource_admission
 from .provider_home import clean_provider_environment, native_environment, session_binding
 
@@ -1390,7 +1391,6 @@ class NativeLauncher:
             self.config["routes"] = ({**configuration["routes"]} if "routes" in configuration else
                                      {engine: dict(route) for engine, route in CENTRAL_ROUTES.items()})
         self.config.setdefault("routes", {})["shell"] = {"provider": "shell"}
-        self.config["routes"].setdefault("pgx", {"provider": "pgx"})
         self.runner, self.journal = runner, journal
         self.native_binary = self.config.get("aplexer") or aplexer
         self.state_dir = self.config.get("aplexer_state_dir")
@@ -1637,8 +1637,11 @@ class NativeLauncher:
         return {'output': clean.encode('utf8')[:4096].decode('utf8', errors='ignore')}
 
     def engine_binary(self, provider):
-        """PATH/managed resolution first, then the binary shipped beside aplexer."""
-        return resolve_engine_binary(provider) or aplexer_sibling_binary(provider, self.native_binary)
+        """Use a native launch path from this host, including reconciled engines."""
+        managed = engine_reconcile.published_engines().get(PROVIDER_BINARIES.get(provider))
+        if provider in ('go', 'pgx') and managed:
+            return managed
+        return resolve_engine_binary(provider) or aplexer_sibling_binary(provider, self.native_binary) or managed
 
     def capabilities(self):
         shell_modes = {"headless", "interactive"} if resolve_interactive_shell_command() else {"headless"}
@@ -2134,6 +2137,11 @@ class NativeLauncher:
             # Fixed per-attempt metadata diagnostics only. Trusted child values
             # and a managed profile's existing explicit env retain precedence.
             child_env.setdefault("RUST_LOG", "error,opentelemetry_sdk=off,opentelemetry_otlp=off,codex_tool_lifecycle=info")
+            managed = engine_reconcile.published_engines()
+            if child[0] == managed.get('zcodex') and 'zcode_runtime' in managed:
+                child_env['ZCODE_CJS'] = managed['zcode_runtime']
+                if 'node' in managed:
+                    child_env['PATH'] = str(Path(managed['node']).parent) + os.pathsep + os.environ.get('PATH', '')
         if specification.get("child_config_file"):
             child_env["HUB2_CONFIG"] = specification["child_config_file"]
         claude_config_dir = child_env.get('CLAUDE_CONFIG_DIR')
