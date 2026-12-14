@@ -40,6 +40,18 @@ class NativeStartCreationRefused(RuntimeError):
     """The OS refused to create the native start command."""
 
 
+# These are pipe allocation, fork/CreateProcess, or exec refusals. An
+# unknown error in the Popen constructor may have happened after creation.
+_CREATION_ERRNOS = {
+    'E2BIG', 'EACCES', 'EAGAIN', 'EMFILE', 'ENFILE', 'ENAMETOOLONG', 'ENOENT',
+    'ENOEXEC', 'ENOMEM', 'ENOTDIR', 'EPERM', 'ETXTBSY',
+}
+_WINDOWS_CREATION_ERRORS = {
+    4, 8, 14, 1450, 1455,  # Open-file, memory, or commitment limits.
+    193, 206, 267,        # Invalid executable, name too long, or invalid directory.
+}
+
+
 def _run_native_start_process(argv, *, env, cwd):
     # Keep process-creation errors distinct from anything raised after a child
     # exists. Only the former can prove that aplexer never received the start.
@@ -48,7 +60,8 @@ def _run_native_start_process(argv, *, env, cwd):
                                    text=True, encoding='utf-8', errors='replace', env=env, cwd=cwd)
     except OSError as error:
         if (isinstance(error, (FileNotFoundError, PermissionError, NotADirectoryError))
-                or error.errno == errno.ENOEXEC or getattr(error, 'winerror', None) == 193):
+                or errno.errorcode.get(error.errno) in _CREATION_ERRNOS
+                or getattr(error, 'winerror', None) in _WINDOWS_CREATION_ERRORS):
             raise NativeStartCreationRefused('native_start_refused reason=start_command_unavailable') from None
         raise
     with process:

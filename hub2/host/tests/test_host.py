@@ -1,3 +1,4 @@
+import errno
 import json
 import math
 import hashlib
@@ -2439,6 +2440,32 @@ class HostTests(unittest.TestCase):
         self.assertEqual(tuple(row), ('stopped_before_dispatch', 1, None))
         self.assertEqual(self.reservations(), [])
         self.assertTrue(json.loads(self.journal.db.execute('SELECT payload FROM outbox').fetchone()[0])['no_dispatch'])
+
+    def test_confirmed_pipe_fork_and_exec_refusals_return_admission_ram(self):
+        self.exact_headroom(4096)
+        self.quiet_census()
+        for error_number in (errno.EMFILE, errno.EAGAIN, errno.ENOMEM, errno.E2BIG):
+            with self.subTest(error_number=error_number):
+                offer = self.offer()
+                offer['session_id'] = 'session-' + str(error_number)
+                offer['operation_id'] = 'operation-' + str(error_number)
+                failure = OSError(error_number, os.strerror(error_number))
+
+                def start(argv, **kwargs):
+                    target, method = (os, 'pipe') if error_number == errno.EMFILE and os.name == 'posix' else (subprocess, 'Popen')
+                    with patch.object(target, method, side_effect=failure):
+                        return native_launch._run_native_start_process(argv, **kwargs)
+
+                with patch.object(self.bridge.launcher, '_invoke_native_start', side_effect=start):
+                    self.assertIsNone(self.bridge.offer(offer))
+                row = self.journal.db.execute(
+                    'SELECT state,native_dispatch_started,native_id FROM launches WHERE operation_id=?',
+                    (offer['operation_id'],)).fetchone()
+                self.assertEqual(tuple(row), ('stopped_before_dispatch', 1, None))
+                self.assertEqual(self.reservations(), [])
+                receipt = self.journal.db.execute('SELECT payload FROM outbox WHERE key=?',
+                                                  ('no-dispatch:' + offer['operation_id'] + ':1',)).fetchone()
+                self.assertTrue(json.loads(receipt[0])['no_dispatch'])
 
     def test_os_error_after_child_creation_does_not_prove_no_dispatch(self):
         self.exact_headroom(4096)
