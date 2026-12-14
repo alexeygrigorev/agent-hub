@@ -2179,7 +2179,7 @@ class HostTests(unittest.TestCase):
         # queue-full code.
         self.exact_headroom(-1)  # one byte below the floor+allowance headroom
         self.quiet_census()
-        with patch('agent_hub_host.agent.ADMISSION_QUEUE_HORIZON_SECONDS', 0):
+        with patch.object(Bridge, 'admission_queue_horizon_seconds', 0):
             self.assertIsNone(self.bridge.offer(self.offer()))
         self.assertFalse(any(args[1] == 'start' for args, _ in self.native.calls))
         row = self.journal.db.execute('SELECT state,native_dispatch_started FROM launches').fetchone()
