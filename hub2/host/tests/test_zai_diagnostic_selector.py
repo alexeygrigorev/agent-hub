@@ -462,6 +462,7 @@ class ActualLaunchDeadlineTests(unittest.TestCase):
                          # provisions worker identity up front; this deadline
                          # harness pins it provisioned.
                          github_auth=types.SimpleNamespace(worker_env=lambda **kw:{}),
+                         engine_reconcile=types.SimpleNamespace(published_engines=dict),
                          spawn_environment=lambda central:dict(self.f.env),
                          UUID_RE=re.compile(r'^[0-9a-f-]{36}$'),
                          same_workspace=lambda left,right:left==right,
