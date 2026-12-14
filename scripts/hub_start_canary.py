@@ -863,15 +863,16 @@ CODEX_QUOTA_RESERVE_PERCENT = 15.0
 # bucket is an unknown REQUIRED window, not an unsupported provider) and ZAI carry 5h+7d with a
 # null monthly; Go has a real monthly window; Codex requires weekly. Provider support follows
 # the Hub's actual native routes (hub2 native_launch.py: claude, codex, go/opencode, zai via
-# zcodex, antigravity via agy; model-policy.ts: engine zai only on account zai-central, Gemini
+# zcodex, antigravity via agy, copilot via copilot; model-policy.ts: engine zai only on account zai-central, Gemini
 # engine antigravity on account gemini), NOT the presence of agent-quota-launcher
 # provider_admission.py REQUIRED_WINDOWS, which only supplies Claude/Codex/Go data semantics.
 # Aliases: quse key `gemini` (canonical) with probe aliases `agy`/`antigravity`; `codex-orin` is
 # the second Codex ACCOUNT reported under its own wire key and keeps the Codex requirements
-# and strict >15 reserve. Not eligible: copilot (no native route), Grok (quota-only label in
+# and strict >15 reserve. Not eligible: Grok (quota-only label in
 # worker.ts; no native engine in PROVIDER_CAPABILITIES/LOCAL_ROUTES/CENTRAL_ROUTES, so a
 # Grok-only reading must not qualify a native start; data schema 7d+monthly/optional 5h and the
 # entitlement/5% controls are intentionally not wired until a Hub route exists) and unknown names.
+# Copilot carries a monthly window only (5h/7d are plan windows the provider does not have).
 # This is data validation only: the launcher's executor lifecycle and its independent Codex
 # execution prohibition are not imported; the protected Codex wrapper stays authoritative.
 _FIVE_H_7D = (("5h", "five_hour"), ("7d", "weekly", "seven_day"))
@@ -886,6 +887,7 @@ QUOTA_ROUTE_POLICY = {
     "gemini": _GEMINI_POLICY,
     "agy": _GEMINI_POLICY,
     "antigravity": _GEMINI_POLICY,
+    "copilot": {"required": (("monthly",),), "optional": frozenset(("5h", "7d"))},
 }
 CODEX_RESERVE_ROUTES = frozenset(("codex", "codex-orin"))
 ADMISSION_JSON_MAX_BYTES = 16 * 1024 * 1024

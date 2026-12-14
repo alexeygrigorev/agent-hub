@@ -1537,6 +1537,8 @@ def test_go_engine_is_the_2x_cli_that_can_import_the_central_device_login(tmp_pa
     # Hub-central muse login could never be installed on a host; the managed go
     # engine is the pinned @opencode/cli 2.x whatever version the bundle carries.
     assert p.PACKAGES['go'][0] == '@opencode/cli' and p.GO_CLI_VERSION == '2.0.32'
+    from agent_hub_host import bootstrap_pins
+    assert bootstrap_pins.ENGINE_PACKAGES['opencode'] == '@opencode/cli@2.0.32'
     bundle, executable = _fake_windows_go_install()
     bundle['version'] = '1.19.3'
     dest = p.root() / ('go-account-' + bundle['revision'])

@@ -71,7 +71,7 @@ ENGINE_PACKAGES = {'claude': '@anthropic-ai/claude-code@2.1.322',
  'codex': '@openai/codex@0.166.0',
  'gemini': '@google/gemini-cli@0.66.0',
  'grok': '@xai-official/grok@1.0.70',
- 'opencode': 'opencode-ai@1.19.5'}
+ 'opencode': '@opencode/cli@2.0.32'}
 
 PYTHON_WHEELS = {'click': {'requires_dist': ['colorama; platform_system == "Windows"'],
            'wheels': {'click-8.2.0-py3-none-any.whl': {'sha256': '6b303f0b2aa85f1cb4e5303078fadcbcd4e476f114fab9b5007005711839325c',

@@ -2887,7 +2887,7 @@ class Bridge:
             # Execution-source hints only, never login/account health proof.
             # Custom routes cannot inherit a canonical account association.
             accounts = {'codex': 'codex', 'claude': 'claude', 'go': 'shared-go',
-                        'zai': 'zai-central', 'antigravity': 'gemini'}
+                        'zai': 'zai-central', 'antigravity': 'gemini', 'copilot': 'copilot'}
             go_accounts_configured = set()
             if 'go' in engines and configuration.get('routes', {}).get('go') == LOCAL_ROUTES['go']:
                 try:

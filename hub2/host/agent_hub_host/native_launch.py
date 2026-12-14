@@ -66,9 +66,10 @@ PROVIDER_CAPABILITIES = {"shell": {"headless", "interactive"}, "zai": {"headless
                          "codex": {"headless", "interactive", "goal", "effort"},
                          "go": {"headless", "interactive"},
                          "claude": {"headless", "interactive", "goal", "effort"},
-                         "antigravity": {"headless", "interactive", "effort"}}
-PROVIDER_BINARIES = {"zai": "zcodex", "codex": "codex", "go": "opencode", "claude": "claude", "antigravity": "agy"}
-FIRST_ACTION_PROVIDERS = {"zai", "go", "claude", "codex", "antigravity"}
+                         "antigravity": {"headless", "interactive", "effort"},
+                         "copilot": {"headless", "interactive", "effort"}}
+PROVIDER_BINARIES = {"zai": "zcodex", "codex": "codex", "go": "opencode", "claude": "claude", "antigravity": "agy", "copilot": "copilot"}
+FIRST_ACTION_PROVIDERS = {"zai", "go", "claude", "codex", "antigravity", "copilot"}
 # Central account delivery supports these providers in providers.provision().
 # No local profile or account association: the picked account is validated there.
 # The zcodex engine (native GLM route, t3897u) shares the zai provider wiring.
@@ -94,12 +95,14 @@ LOCAL_ROUTES = {
     # in aplexer's startup containment with no native (intake cfd5d97a).
     # An explicitly configured profile route keeps the profile path.
     "antigravity": {"provider": "antigravity", "engine": "antigravity"},
+    "copilot": {"provider": "copilot", "engine": "copilot"},
 }
 # Keep the direct adapter and maintained local ZAI profile on the same harness.
 ZAI_HARNESS_FLAGS = ('--disable', 'shell_snapshot')
 HEADLESS_OUTPUT_FLAGS = {
     'claude': ('--output-format', 'stream-json', '--verbose'),
     'antigravity': ('--output-format', 'stream-json'),
+    'copilot': ('-s',),
 }
 # Hub headless Claude has no approval surface. The user-only source deliberately
 # excludes project/local Claude settings that can reject the managed bypass;
@@ -308,11 +311,11 @@ def resolve_engine_binary(provider, environ=None):
     found = shutil.which(binary) if environ is None else shutil.which(binary, path=env.get('PATH'))
     if found:
         return found
-    if provider != 'go':
+    if provider not in ('go', 'copilot'):
         return None
     managed_root = Path(env.get('AGENT_HUB_MANAGED_DIR') or (Path.home() / '.config' / 'agent-hub' / 'managed-engines'))
     exe_name = binary + ('.exe' if os.name == 'nt' else '')
-    if managed_root.is_dir():
+    if provider == 'go' and managed_root.is_dir():
         for match in sorted(managed_root.glob('shared-go-*/engine/node_modules/@opencode/cli-*/bin/' + exe_name), reverse=True):
             if _is_executable_file(match):
                 return str(match)
@@ -502,12 +505,18 @@ def adapter_argv(provider, goal, model):
         return [binary, '--model', str(model), '--dangerously-skip-permissions', '-p', goal]
     if provider == 'go':
         return [binary, 'run', '--standalone', '--auto', '--format', 'json', '--model', str(model), goal]
+    if provider == 'copilot':
+        return [binary, '-p', goal, '--allow-all-tools', '--model', str(model)]
     return [binary, '--dangerously-skip-permissions', '--model', str(model), '-p', goal]
 
 
 def _headless_insert_flags(provider, argv, flags):
     # Agy consumes the argument immediately after -p as its prompt. Options
     # belong before that pair. Profile callers use a single prompt placeholder.
+    # Copilot takes `-p <prompt>` early and `--model <model>` late; appending
+    # headless flags at the end keeps both pairs intact.
+    if provider == 'copilot':
+        return [*argv, *flags]
     index = -2 if provider == 'antigravity' and len(argv) >= 2 and argv[-2] == '-p' else -1
     return [*argv[:index], *flags, *argv[index:]]
 
@@ -549,6 +558,9 @@ def headless_effort_argv(provider, argv, effort):
         flags = ['--effort', 'xhigh' if effort == 'max' else effort]
     elif provider == 'claude' and effort in {'low', 'medium', 'high', 'max'}:
         flags = ['--effort', effort]
+    elif provider == 'copilot' and effort in {'low', 'medium', 'high', 'max', 'none', 'minimal', 'xhigh'}:
+        value = 'max' if effort == 'max' else effort
+        flags = ['--reasoning-effort', value]
     else:
         raise ValueError('headless_effort_unsupported')
     return _headless_insert_flags(provider, argv, flags)
@@ -557,10 +569,27 @@ def headless_effort_argv(provider, argv, effort):
 def interactive_argv(provider, argv, prompt, *, model, effort=None, with_goal=False):
     if not isinstance(model, str) or not model.strip():
         raise ValueError('interactive_explicit_model_required')
-    if provider not in {'codex', 'zai', 'claude', 'go', 'antigravity'}:
+    if provider not in {'codex', 'zai', 'claude', 'go', 'antigravity', 'copilot'}:
         raise ValueError('interactive_provider_unsupported')
     if with_goal and provider not in {'codex', 'zai', 'claude'}:
         raise ValueError('native_goal_provider_unsupported')
+    if provider == 'copilot':
+        # Copilot headless argv ends with `--model <model>`, prompt sits after `-p`.
+        if not argv or '-p' not in argv or prompt not in argv:
+            raise ValueError('interactive_adapter_shape_unverified')
+        result = [a for a in argv if a != prompt]
+        if '-p' in result:
+            result.remove('-p')
+        if effort is not None:
+            if effort not in {'low', 'medium', 'high', 'max', 'none', 'minimal', 'xhigh'}:
+                raise ValueError('interactive_effort_unsupported')
+            result += ['--reasoning-effort', 'max' if effort == 'max' else effort]
+        if not with_goal:
+            result += ['-i', prompt]
+        observed = [result[i + 1] for i, arg in enumerate(result[:-1]) if arg in {'--model', '-m'}]
+        if not observed or any(not same_native_model(value, model) for value in observed):
+            raise ValueError('interactive_model_unverified')
+        return result
     if not argv or argv[-1] != prompt:
         raise ValueError('interactive_adapter_shape_unverified')
     result = list(argv[:-1])

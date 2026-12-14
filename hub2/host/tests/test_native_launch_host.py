@@ -78,6 +78,29 @@ class AdapterArgvTest(unittest.TestCase):
         self.assertFalse(nl.same_native_model('fable', 'sonnet'))
         self.assertFalse(nl.same_native_model('claude-fable-5-2', 'sonnet'))
 
+    def test_copilot_route_uses_allow_all_and_model(self):
+        # Intake t4448u AC3: copilot is a native review fallback when other
+        # engines are exhausted (latest sonnet generation, medium effort).
+        argv = nl.adapter_argv('copilot', 'goal-text', 'claude-sonnet-5.5')
+        self.assertEqual(argv[0], 'copilot')
+        self.assertIn('-p', argv)
+        self.assertEqual(argv[argv.index('-p') + 1], 'goal-text')
+        self.assertIn('--allow-all-tools', argv)
+        self.assertIn('--model', argv)
+        self.assertEqual(argv[argv.index('--model') + 1], 'claude-sonnet-5.5')
+
+    def test_copilot_headless_effort_and_interactive(self):
+        headless = nl.adapter_argv('copilot', 'goal-text', 'claude-sonnet-5.5')
+        argv = nl.headless_effort_argv('copilot', headless, 'medium')
+        self.assertIn('--reasoning-effort', argv)
+        self.assertEqual(argv[argv.index('--reasoning-effort') + 1], 'medium')
+        with_output = nl._headless_insert_flags('copilot', argv, nl.HEADLESS_OUTPUT_FLAGS['copilot'])
+        self.assertIn('-s', with_output)
+        interactive = nl.interactive_argv('copilot', headless, 'goal-text', model='claude-sonnet-5.5', effort='medium')
+        self.assertIn('-i', interactive)
+        self.assertEqual(interactive[interactive.index('-i') + 1], 'goal-text')
+        self.assertIn('--reasoning-effort', interactive)
+
 
 class EffortAndInteractiveTest(unittest.TestCase):
     def test_go_interactive_matches_native_mini_flag_contract(self):

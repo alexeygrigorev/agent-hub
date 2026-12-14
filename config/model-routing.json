@@ -84,7 +84,8 @@
       "muse",
       "glm-flash",
       "glm-flash-zcodex",
-      "sonnet"
+      "sonnet",
+      "copilot-sonnet-medium"
     ],
     "daily": [
       "luna",
@@ -253,6 +254,14 @@
       "model": "glm-5.4",
       "provider": "zai",
       "engine": "zcodex",
+      "profile": null,
+      "effort": "medium"
+    },
+    {
+      "id": "copilot-sonnet-medium",
+      "model": "claude-sonnet-5.5",
+      "provider": "copilot",
+      "engine": "copilot",
       "profile": null,
       "effort": "medium"
     },
