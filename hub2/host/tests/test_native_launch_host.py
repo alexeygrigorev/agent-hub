@@ -1971,6 +1971,12 @@ class CodexQuotaWrapperLaunchTests(unittest.TestCase):
 
     def test_codex_partial_withdrawal_recovers_after_cache_expiry_without_mutating_other_routes(self):
         adapter = nl.NativeLauncher({'routes': {'codex': {'provider': 'codex', 'profile': 'hub-shared-codex'}, 'zai': {'provider': 'zai'}}})
+        # The pgx default route joins every local launcher; its headless
+        # advertisement needs the hub-pgx-flash profile the up command creates
+        # on real hosts. Bless it here so this test counts only the codex
+        # withdrawal/recovery alerts it owns.
+        real_profile_readiness = adapter.local_profile_readiness
+        adapter.local_profile_readiness = lambda route: True if route.get('profile') == 'hub-pgx-flash' else real_profile_readiness(route)
         with mock.patch.object(nl.shutil, 'which', return_value='/synthetic/binary'), \
                 mock.patch.object(nl.time, 'monotonic', return_value=1) as clock, \
                 mock.patch.object(adapter, 'codex_exec_readiness', return_value=None) as proof, \

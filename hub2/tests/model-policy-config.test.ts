@@ -276,6 +276,10 @@ test('The committed Z.ai route is the GLM 5.4 zcodex candidate, Go stays on Muse
   assert.equal(modelPolicyCandidateViolation({...pgx, engine: 'opencode'}), 'pgx_picker_route_forbidden');
   assert.equal(modelPolicyCandidateViolation({...pgx, account_id: 'shared-go'}), 'pgx_picker_route_forbidden');
   assert.equal(modelPolicyCandidateViolation({...pgx, model: 'glm-5.3-flash'}), 'pgx_picker_route_forbidden');
+  // The policy id is bound to the triple: no alias may ride the pgx account,
+  // and the pgx id may not label another route.
+  assert.equal(modelPolicyCandidateViolation({...pgx, id: 'pgx-other'}), 'pgx_picker_route_forbidden');
+  assert.equal(modelPolicyCandidateViolation({id: 'pgx-glm53-flash', engine: 'go', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'shared-go', weight: 1, capabilities: [], enabled: true}), 'pgx_picker_route_forbidden');
   assert.equal(modelPolicyCandidateViolation({id: 'pgx-other', engine: 'pgx', model: 'pgx/other', account_id: 'pgx', weight: 1, capabilities: [], enabled: true}), 'pgx_picker_route_forbidden');
   assert.equal(modelPolicyCandidateViolation({id: 'pgx-impostor', engine: 'codex', model: 'pgx/glm-5.3-flash', account_id: 'pgx', weight: 1, capabilities: [], enabled: true}), 'pgx_picker_route_forbidden');
 });
