@@ -8,7 +8,7 @@ import { allowsAstra, sessionPurpose, type SessionPurpose } from './session-purp
 import {modelConstraintsAllow,normalizeModelConstraint,type ModelConstraint} from './intake-model-constraints';
 
 export type Candidate = { id: string; engine: string; model: string; effort?: string; account_id: string; weight: number; capabilities: string[]; enabled: boolean };
-export type AccountView = { credential_status?: string; account?: { min_remaining?: number; enabled?: boolean | number } | null; quota?: { remaining?: number; captured_at?: number; valid_until?: number } | null; fresh?: boolean; hosts?: string[]; credential_usable?: boolean };
+export type AccountView = { quota_refusal?: {reset_at: number | null}; credential_status?: string; account?: { min_remaining?: number; enabled?: boolean | number } | null; quota?: { remaining?: number; captured_at?: number; valid_until?: number } | null; fresh?: boolean; hosts?: string[]; credential_usable?: boolean };
 export type UnhealthyEngineEntry = { engine: string; mode?: 'interactive' | 'headless'; reason: string; detail?: string; session_id?: string; failed_at?: number; gated?: boolean; until?: number };
 export type MachineView = { machine_id?: string; engines?: string[]; capabilities?: string[]; connected?: boolean; last_seen?: number; os?: string;
   unhealthy_engines?: UnhealthyEngineEntry[] };
@@ -282,6 +282,15 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   const reserveReason = (candidate: Candidate): string | null => {
     if (candidate.engine === 'codex') return (headroom(candidate) ?? -1) > CODEX_RESERVE ? null : 'codex_reserve';
     if (candidate.account_id === 'go-orin') return (headroom(candidate) ?? -1) > goOrinReserve ? null : 'assistant_reserve';
+    const account = accounts.get(candidate.account_id);
+    const refusal = account?.quota_refusal;
+    if (refusal && (refusal.reset_at === null || refusal.reset_at > quotaNow)) return QUOTA_EXHAUSTED;
+    // Older machines only published an engine gate. While rolling out, a
+    // refusal on an approved host also excludes its peers on the same account.
+    if ((candidate.engine === 'antigravity' || candidate.engine === 'gemini')
+      && account?.hosts?.some(id => machines.get(id)?.unhealthy_engines?.some(entry =>
+        entry.engine === candidate.engine && entry.reason === QUOTA_EXHAUSTED
+        && (entry.gated || (entry.until ?? 0) > quotaNow)))) return QUOTA_EXHAUSTED;
     const left = headroom(candidate);
     // reset_at is the earliest window reset, not the binding window's: only the
     // observation's own freshness ends a confirmed zero.
@@ -401,15 +410,7 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   // Active while gated, or until a time-boxed backoff lapses.
   const isUnhealthyEntryActive = (entry: UnhealthyEngineEntry | undefined): boolean =>
     !!entry && (entry.gated === true || (Number.isFinite(Number(entry.until)) && Number(entry.until) > snapshot.observed_at));
-  // Intake f4575aca: an engine that just reported "Individual quota reached"
-  // (the host maps it to quota_exhausted and gates it on that machine) stays
-  // out of the pool while the gate is active — even when the last quota poll
-  // read higher (stale). This runs before the generic unhealthy preference so
-  // the refusal carries the typed exhaustion code (verifiers wait on it) and
-  // an all-gated pool refuses instead of placing work that fails again. The
-  // account floor above is the durable guard until the weekly reset; this
-  // gate bridges the poll gap. A passing health check or a completed session
-  // there lifts it (clearEngineUnhealthy).
+  // Legacy and unscoped refusals still gate the reporting host.
   const quotaGatedOn = (id: string, engine: string) => (machines.get(id)?.unhealthy_engines || [])
     .some(entry => entry?.engine === engine && entry?.reason === QUOTA_EXHAUSTED && isUnhealthyEntryActive(entry)
       && (entry.mode === undefined || entry.mode === mode));

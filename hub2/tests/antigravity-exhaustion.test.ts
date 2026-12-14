@@ -93,3 +93,26 @@ test('an "Individual quota reached" machine gate excludes antigravity until it l
     [{ engine: 'antigravity', reason: QUOTA_EXHAUSTED, session_id: 's', failed_at: Date.now() - 60000, until: Date.now() - 1000 }]);
   assert.deepEqual(poolIds(buildRoutingPool(lapsed, { interactive: false })), ['antigravity-carbon-medium']);
 });
+
+test('h1 quota refusal excludes h2 sharing the account despite a 50% poll', () => {
+  const gate = { engine: 'antigravity', reason: QUOTA_EXHAUSTED, gated: true, failed_at: Date.now(), session_id: 's' };
+  const held = snapshot([carbon], {gemini: 50}, [gate]);
+  const account = held.accounts.get('gemini');
+  account.hosts.push('h2');
+  account.quota.reset_at = held.observed_at + 86400000;
+  held.machines.set('h2', {...held.machines.get('h1'), unhealthy_engines: []});
+  const review = {interactive: false, purpose: 'review'} as const;
+  const exhausted = (error: any) => error.code === 'model_quota_exhausted';
+  assert.throws(() => buildRoutingPool(held, review), exhausted);
+  // A health pass on h1 and successful completion on h2 leave no machine gates.
+  held.machines.get('h1').unhealthy_engines = [];
+  account.quota_refusal = {reset_at: account.quota.reset_at};
+  held.observed_at += 3600000;
+  assert.throws(() => buildRoutingPool(held, {...review, machine_id: 'h2'}), exhausted);
+  const other = {...carbon, id: 'other-hydrogen', model: 'gemini-4-hydrogen-medium', account_id: 'other'};
+  held.policy.candidates.push(other);
+  held.accounts.set('other', {...account, quota_refusal: undefined});
+  assert.deepEqual(poolIds(buildRoutingPool(held, review)), [other.id]);
+  held.observed_at = account.quota.reset_at;
+  assert.deepEqual(poolIds(buildRoutingPool(held, review)), [carbon.id, other.id]);
+});

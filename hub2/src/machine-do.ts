@@ -215,6 +215,10 @@ function projectedAttentionReason(value:unknown):string {
     || value==='outbox_retries_exhausted' || /^native_exit_-?[0-9]{1,10}$/.test(value))) return value;
   return closedHostReason(value);
 }
+function accountQuotaFailure(reason:unknown,engine:unknown,accountId:string|null):boolean {
+  return reason==='quota_exhausted' && (engine==='antigravity'||engine==='gemini') && !!accountId;
+}
+
 function closedLaunchReason(value:unknown):string {
   return typeof value==='string' && Object.hasOwn(HOST_FAILURE_DETAILS,value) ? value : 'native_dispatch_not_started';
 }
@@ -1667,7 +1671,8 @@ export class MachineDO {
     const failureDetail = typeof body.detail === 'string' && body.detail.trim() ? body.detail.trim().slice(0, 300)
       : (isJsonRecord(evidence) && typeof evidence.failure_detail === 'string' && evidence.failure_detail.trim()
         ? evidence.failure_detail.trim().slice(0, 300) : undefined);
-    if(!oom&&typedFailure&&ENGINE_PREFLIGHT_FAILURES.has(typedFailure)&&typeof launch.engine==='string')
+    if(!oom&&typedFailure&&ENGINE_PREFLIGHT_FAILURES.has(typedFailure)&&typeof launch.engine==='string'
+      &&!accountQuotaFailure(typedFailure,launch.engine,row.account_id))
       await this.markEngineUnhealthy(launch.engine,typedFailure,row.id,now,failureDetail);
     else if(!oom&&typedFailure==='host_gh_auth_unavailable'&&typeof launch.engine==='string'&&launch.engine!=='shell')
       // Intake 7051a7c4: a host release whose GitHub gate refuses every managed
@@ -1826,6 +1831,17 @@ export class MachineDO {
     // Every finish outbox row was created only after verified public finish evidence.
     if (row.kind === 'finish') payload.native_exit_confirmed = true;
     try {
+      // Persist a verified provider refusal before Project can repick. Retry
+      // with the same timestamp and the account bound to this exact attempt.
+      if((row.kind==='finish'||row.kind==='reaped')&&payload.failure_reason==='quota_exhausted'){
+        const session=this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=? AND operation_id=? AND epoch=?',
+          payload.session_id,row.operation_id,payload.epoch);
+        if(session?.account_id&&accountQuotaFailure(payload.failure_reason,(this.parse(session.launch_json) as JsonRecord).engine,session.account_id)){
+          const recorded=await env.ACCOUNTS.get(env.ACCOUNTS.idFromName(session.account_id)).fetch('https://account.internal/_internal/quota-exhausted',{
+            method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({failed_at:row.created_at})});
+          if(!recorded.ok)throw new Error('account_quota_report_pending');
+        }
+      }
       if(row.kind==='expiry'){
         const session=this.db.one<SessionRow>("SELECT * FROM sessions WHERE id=? AND operation_id=? AND epoch=? AND state='offered' AND offer_expires_at<=?",
           payload.session_id,payload.operation_id,payload.epoch,Date.now());
@@ -2651,7 +2667,8 @@ export class MachineDO {
     // An untyped host launch failure is not a workspace/request refusal: do not
     // keep re-picking that engine on this machine while it keeps failing.
     const refused=this.parse(session.launch_json) as JsonRecord|null;
-    if((failureReason==='host_operation_failed'||ENGINE_PREFLIGHT_FAILURES.has(failureReason))&&typeof refused?.engine==='string'&&refused.engine!=='shell')
+    if((failureReason==='host_operation_failed'||ENGINE_PREFLIGHT_FAILURES.has(failureReason))&&typeof refused?.engine==='string'&&refused.engine!=='shell'
+      &&!accountQuotaFailure(failureReason,refused.engine,session.account_id))
       await this.markEngineUnhealthy(refused.engine,failureReason,session.id,now,detail);
     else if(failureReason==='host_gh_auth_unavailable'&&typeof refused?.engine==='string'&&refused.engine!=='shell')
       // Intake 7051a7c4: a host release whose GitHub gate refuses every managed

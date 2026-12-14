@@ -130,7 +130,8 @@ export const MAX_VERIFICATION_START_TRIES = 3;
  * broken request: while they persist the verifier waits for quota instead of
  * burning its bounded start tries cycling dead engines (intake f4575aca). */
 export function verifierWaitsOnQuota(reason: string | undefined): boolean {
-  return reason === 'model_quota_exhausted' || reason === 'independent_verification_route_unavailable';
+  return reason === 'model_quota_exhausted' || reason === 'model_policy_unavailable'
+    || reason === 'independent_verification_route_unavailable';
 }
 const PROMPT_LIMIT = 8192;
 /** Escaped-JSON bytes the same-intake snapshot may take in a continuation
