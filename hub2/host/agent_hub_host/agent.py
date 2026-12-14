@@ -1108,6 +1108,7 @@ class Bridge:
             launch['epoch']=epoch
             launch['attempt_label'] = self.attempt_label(session, operation, epoch)
             launch['before_native_dispatch'] = lambda: self.mark_native_dispatch(operation, session, epoch, launch)
+            launch['native_dispatch_not_invoked'] = self.settle_pre_runner_refusal
             launch['native_identity_observed'] = lambda native_id: self.bind_dispatched_native(operation, session, epoch, native_id)
             with db:
                 changed = db.execute(
@@ -1344,13 +1345,21 @@ class Bridge:
             return {"ok": True}
         return {"ok": True}
 
-    def settle_undispatched_launch(self, row, error=None):
+    def settle_pre_runner_refusal(self, permit, error):
+        # NativeLauncher calls this only from the pre-runner verification
+        # block. Keep the durable admission marker and settle the no-spawn
+        # outcome in the same journal transaction that releases its allowance.
+        self.settle_undispatched_launch({
+            'operation_id': permit.operation_id, 'session_id': permit.session_id, 'epoch': permit.epoch,
+        }, error, marker=1)
+
+    def settle_undispatched_launch(self, row, error=None, *, marker=0):
         operation, session, epoch = row['operation_id'], row['session_id'], row['epoch']
         with self.journal.db as db:
             changed = db.execute(
                 "UPDATE launches SET state='stopped_before_dispatch' WHERE operation_id=? AND session_id=? AND epoch=? "
-                "AND state IN ('launching','aborting') AND native_dispatch_started=0 AND native_id IS NULL",
-                (operation, session, epoch))
+                "AND state IN ('launching','aborting') AND native_dispatch_started=? AND native_id IS NULL",
+                (operation, session, epoch, marker))
             if changed.rowcount != 1:
                 return
             # Evidence-qualified no-dispatch settlement: release this exact
@@ -1459,19 +1468,21 @@ class Bridge:
         rows = self.journal.db.execute("SELECT * FROM launches WHERE state IN ('running','aborting','deadline_stopping','launching') LIMIT 1001").fetchall()
         if len(rows) > 1000:
             raise RuntimeError("active_native_bound_exceeded")
-        # These are historical unresolved attempts, not active capacity. Give
-        # one exact binding per pass a bounded, rotating chance at late proof.
-        # Nothing in this state authorizes a new stop or another launch.
+        # Give one historical unresolved attempt per pass a rotating chance
+        # at late identity or exit proof. Unbound attempts without a guard
+        # reservation still use their original legacy reconciliation path.
         cursor = getattr(self, '_late_exit_cursor', 0)
-        late = self.journal.db.execute(
-            "SELECT rowid AS late_cursor, * FROM launches WHERE state IN ('expired_unconfirmed','native_absent') "
-            "AND native_id IS NOT NULL AND rowid>? ORDER BY rowid LIMIT 1", (cursor,)
-        ).fetchone()
+        late_query = (
+            "SELECT l.rowid AS late_cursor, l.* FROM launches l "
+            "WHERE l.state IN ('expired_unconfirmed','native_absent') AND l.rowid>? "
+            "AND (l.native_id IS NOT NULL OR (l.state='expired_unconfirmed' AND l.native_dispatch_started=1 "
+            "AND EXISTS(SELECT 1 FROM resource_reservations r WHERE r.operation_id=l.operation_id "
+            "AND r.session_id=l.session_id AND r.epoch=l.epoch AND r.digest=l.digest AND r.native_id IS NULL))) "
+            "ORDER BY l.rowid LIMIT 1"
+        )
+        late = self.journal.db.execute(late_query, (cursor,)).fetchone()
         if late is None and cursor:
-            late = self.journal.db.execute(
-                "SELECT rowid AS late_cursor, * FROM launches WHERE state IN ('expired_unconfirmed','native_absent') "
-                "AND native_id IS NOT NULL ORDER BY rowid LIMIT 1"
-            ).fetchone()
+            late = self.journal.db.execute(late_query, (0,)).fetchone()
         self._late_exit_cursor = late['late_cursor'] if late is not None else 0
         if late is not None:
             rows.append(late)
@@ -1504,16 +1515,34 @@ class Bridge:
             if not workspace_available and not row["native_id"]:
                 self._warn_unavailable_workspace(row)
                 continue
-            if row['state'] in {'aborting','deadline_stopping'} and not row['native_id']:
+            if row['state'] in {'aborting','deadline_stopping','expired_unconfirmed'} and not row['native_id']:
                 if row['native_dispatch_started'] != 1:
                     continue
                 attempt = self.attempt_label(row['session_id'], row['operation_id'], row['epoch'])
-                try:identity=self.launcher.aborted_identity('hub2-'+row['session_id'],row['workspace'],attempt)
-                except RuntimeError:identity=None
+                try:
+                    options = {'timeout': 2} if observe_only else {}
+                    identity = self.launcher.aborted_identity('hub2-'+row['session_id'],row['workspace'],attempt, **options)
+                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+                    identity = None
                 if not identity:continue
+                state = 'aborting' if observe_only else row['state']
                 with self.journal.db:
-                    self.journal.db.execute('UPDATE launches SET native_id=? WHERE operation_id=?',(identity,row['operation_id']))
+                    changed = self.journal.db.execute(
+                        'UPDATE launches SET native_id=?,state=? WHERE operation_id=? AND session_id=? AND epoch=? '
+                        'AND digest=? AND workspace=? AND tag=? AND state=? AND native_dispatch_started=1 AND native_id IS NULL '
+                        'AND NOT EXISTS(SELECT 1 FROM launches WHERE native_id=?)',
+                        (identity, state, row['operation_id'], row['session_id'], row['epoch'], row['digest'],
+                         row['workspace'], row['tag'], row['state'], identity),
+                    )
+                    if changed.rowcount != 1:
+                        continue
+                    self.journal.db.execute(
+                        'UPDATE resource_reservations SET native_id=? WHERE operation_id=? AND session_id=? '
+                        'AND epoch=? AND digest=? AND native_id IS NULL',
+                        (identity, row['operation_id'], row['session_id'], row['epoch'], row['digest']),
+                    )
                 row=self.journal.db.execute('SELECT * FROM launches WHERE operation_id=?',(row['operation_id'],)).fetchone()
+                observe_only = False
             try:
                 if workspace_available:
                     native = (self.lookup(row["native_id"], row, timeout=3) if observe_only

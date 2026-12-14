@@ -325,8 +325,8 @@ def verify_permit(permit, journal=None):
     after the final launch-row and STOP-fence reads: the one original
     deadline is never renewed, so a permit that expires while those SQL
     reads run still refuses the spawn. The durable marker is never re-checked
-    towards 0 and the reservation is never refunded here: refusal after
-    commit keeps launch custody uncertain, never re-dispatched."""
+    towards 0. A launcher that can prove the runner was never called may
+    settle the reservation through the journal's no-dispatch path."""
     if permit is None:
         return
     if permit.expired():
@@ -906,9 +906,9 @@ def admit_dispatch(bridge, operation, session, epoch, caps, census=None, sample=
     included), the physical sample taken last, and the commit. The returned
     permit carries that same original deadline for the launcher's read-only
     check immediately before the runner; the budget is never renewed.
-    Refusals before the commit leave the marker untouched so the caller
-    settles them through the existing no-dispatch path; a refusal after the
-    commit keeps marker 1 and the reservation held (uncertain custody)."""
+    Refusals before the commit leave the marker untouched. After commit,
+    marker 1 remains an admission record even if the launcher later proves
+    no runner was called and releases the reservation."""
     deadline = time.monotonic() + ADMISSION_WINDOW_SECONDS
     db = bridge.journal.db
     if db.in_transaction:

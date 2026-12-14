@@ -2137,6 +2137,12 @@ class NativeLauncher:
             if diagnostic is not None:
                 diagnostic.check()
             resource_admission.verify_permit(permit, journal=self.journal)
+        except Exception as error:
+            refused = specification.get('native_dispatch_not_invoked')
+            if permit is not None and refused is not None:
+                refused(permit, error)
+            raise
+        try:
             result = self.runner(argv, text=True, encoding='utf-8', errors='replace', capture_output=True,
                                  timeout=35, check=False,
                                  env=env, cwd=specification["workspace"])
@@ -2626,9 +2632,9 @@ class NativeLauncher:
             raise RuntimeError("native_launch_recovery_unverified")
         return native_id
 
-    def aborted_identity(self, task_id, workspace, attempt):
+    def aborted_identity(self, task_id, workspace, attempt, *, timeout=30):
         for selector in (f"{workspace}:task-{task_id}", "task-" + task_id):
-            row = self.status(selector, workspace=workspace)
+            row = self.status(selector, workspace=workspace, timeout=timeout)
             labels = row.get('labels') if row else None
             if row and same_workspace(row.get("workspace"), workspace) and row.get("tag") == "task-" + task_id \
                     and isinstance(row.get("id"), str) and UUID_RE.fullmatch(row["id"]) \

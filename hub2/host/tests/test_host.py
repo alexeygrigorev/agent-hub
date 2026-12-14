@@ -504,6 +504,31 @@ class HostTests(unittest.TestCase):
         self.assertEqual(self.client.calls[-1][2],body)
         self.assertFalse(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
 
+    def test_expired_unbound_dispatch_recovers_only_the_exact_attempt_and_releases_after_exit(self):
+        recovery = self.bridge.launcher.aborted_identity
+        identity = self.failed_native()
+        self.bridge.launcher.aborted_identity = recovery
+        with self.journal.db as db:
+            db.execute("UPDATE launches SET state='expired_unconfirmed',runtime_deadline=?",
+                       (int(time.time()*1000)-1000,))
+        row = self.journal.db.execute('SELECT * FROM launches').fetchone()
+        self.native.process['labels'] = {'hub.attempt': 'foreign'}
+        self.bridge.reconcile()
+        self.assertEqual(self.native.process['phase'], 'running')
+        self.assertIsNone(self.journal.db.execute('SELECT native_id FROM launches').fetchone()[0])
+        self.assertEqual(len(self.reservations()), 1)
+
+        self.native.process['labels']['hub.attempt'] = self.bridge.attempt_label(
+            row['session_id'], row['operation_id'], row['epoch'])
+        self.bridge.reconcile()
+        self.assertEqual(self.native.process['phase'], 'exited')
+        self.assertEqual(tuple(self.journal.db.execute('SELECT state,native_id FROM launches').fetchone()),
+                         ('exited', identity))
+        self.assertEqual(self.reservations(), [])
+        receipt = json.loads(self.journal.db.execute('SELECT payload FROM outbox').fetchone()[0])
+        self.assertTrue(receipt['launch_failed'])
+        self.assertTrue(receipt['native_exit_confirmed'])
+
     def test_reconcile_bounds_exiting_descendants_then_requires_empty_retirement(self):
         self.bridge.offer(self.offer())
         self.native.process.update(phase='exiting', containment_empty=False)
@@ -2294,11 +2319,11 @@ class HostTests(unittest.TestCase):
         self.assertEqual(receipt['failure_reason'], 'host_operation_failed')
         self.assertEqual(self.reservations(), [])
 
-    def test_expired_dispatch_permit_refuses_spawn_and_keeps_uncertain_custody(self):
+    def test_expired_dispatch_permit_refuses_spawn_and_releases_proven_no_dispatch(self):
         self.exact_headroom(4096)
         # The committed permit's original deadline is already past when the
         # launcher re-checks it: no fresh window starts after the census or
-        # the sample, and the read-only refusal keeps marker-1 custody held.
+        # the sample. The launcher reports its positively bounded pre-run refusal.
         import time as _time
         real_permit = resource_admission.DispatchPermit
 
@@ -2307,12 +2332,13 @@ class HostTests(unittest.TestCase):
                                permit_deadline=_time.monotonic() - 1)
 
         with patch.object(resource_admission, 'DispatchPermit', expired_permit):
-            with self.assertRaisesRegex(RuntimeError, 'native_start_uncertain'):
-                self.bridge.offer(self.offer())
+            self.assertIsNone(self.bridge.offer(self.offer()))
         self.assertFalse(any(args[1] == 'start' for args, _ in self.native.calls))
         row = self.journal.db.execute('SELECT state,native_dispatch_started,native_id FROM launches').fetchone()
-        self.assertEqual(tuple(row), ('aborting', 1, None))
-        self.assertEqual(len(self.reservations()), 1)  # uncertain custody: held, never refunded
+        self.assertEqual(tuple(row), ('stopped_before_dispatch', 1, None))
+        self.assertEqual(self.reservations(), [])
+        receipt = json.loads(self.journal.db.execute('SELECT payload FROM outbox').fetchone()[0])
+        self.assertTrue(receipt['no_dispatch'])
 
     def permit_expiry_crossing_control(self, fire_sql):
         # Actual NativeLauncher path under a synthetic resource_admission
@@ -2320,8 +2346,8 @@ class HostTests(unittest.TestCase):
         # entry expiry check passes, and the armed journal proxy consumes the
         # remaining budget during verify_permit's final state/STOP SQL reads
         # (never during the in-transaction admission reads). The runner must
-        # not be called; committed marker-1 custody and the reservation stay
-        # held and a replay never blindly re-executes or refunds.
+        # not be called. The committed marker remains in the journal and the
+        # proven pre-run refusal releases RAM without allowing replay to spawn.
         clock = {'value': 100.0}
         fake_time = SimpleNamespace(monotonic=lambda: clock['value'], time=time.time, sleep=time.sleep)
         real_journal = self.bridge.launcher.journal
@@ -2356,25 +2382,45 @@ class HostTests(unittest.TestCase):
         offer = self.offer()
         with patch.object(resource_admission, 'time', fake_time), \
                 patch.object(self.bridge.launcher, 'launch', side_effect=armed_launch):
-            with self.assertRaisesRegex(RuntimeError, 'native_start_uncertain'):
-                self.bridge.offer(offer)
+            self.assertIsNone(self.bridge.offer(offer))
         self.assertFalse(any(args[1] == 'start' for args, _ in self.native.calls))  # runner never called
         row = self.journal.db.execute('SELECT state,native_dispatch_started,native_id FROM launches').fetchone()
-        self.assertEqual(tuple(row), ('aborting', 1, None))  # uncertain custody: marker 1 held
-        self.assertEqual(len(self.reservations()), 1)  # reservation retained, never refunded
-        # Replay: no blind re-execute, no allowance refund - the committed
-        # fence refuses the same offer again with no second spawn.
+        self.assertEqual(tuple(row), ('stopped_before_dispatch', 1, None))
+        self.assertEqual(self.reservations(), [])
+        # The same offer cannot re-execute even after RAM was returned.
         with patch.object(resource_admission, 'time', fake_time):
-            with self.assertRaises(RuntimeError):
-                self.bridge.offer(offer)
+            self.assertIsNone(self.bridge.offer(offer))
         self.assertFalse(any(args[1] == 'start' for args, _ in self.native.calls))
-        self.assertEqual(len(self.reservations()), 1)
+        self.assertEqual(self.reservations(), [])
+        self.assertTrue(json.loads(self.journal.db.execute('SELECT payload FROM outbox').fetchone()[0])['no_dispatch'])
 
     def test_permit_expiring_after_state_sql_read_refuses_runner(self):
         self.permit_expiry_crossing_control('SELECT state FROM launches')
 
     def test_permit_expiring_after_stop_fence_sql_read_refuses_runner(self):
         self.permit_expiry_crossing_control('SELECT 1 FROM stop_fences')
+
+    def test_native_runner_timeout_holds_unbound_custody_after_expiry(self):
+        self.exact_headroom(4096)
+        self.quiet_census()
+        runner = self.bridge.launcher.runner
+
+        def timeout_start(argv, **kwargs):
+            if argv[1] == 'start':
+                raise subprocess.TimeoutExpired(argv[:2], kwargs['timeout'])
+            return runner(argv, **kwargs)
+
+        with patch.object(self.bridge.launcher, 'runner', side_effect=timeout_start):
+            with self.assertRaisesRegex(RuntimeError, 'native_start_uncertain'):
+                self.bridge.offer(self.offer())
+        with self.journal.db as db:
+            db.execute('UPDATE launches SET runtime_deadline=?', (int(time.time()*1000)-1000,))
+        self.reconcile_with_census()
+        self.assertEqual(tuple(self.journal.db.execute('SELECT state,native_dispatch_started,native_id FROM launches').fetchone()),
+                         ('expired_unconfirmed', 1, None))
+        self.assertEqual(len(self.reservations()), 1)
+        self.assertFalse(any(json.loads(item['payload']).get('no_dispatch')
+                             for item in self.journal.db.execute('SELECT payload FROM outbox')))
 
     def test_stop_fenced_midlaunch_admission_refuses_pre_commit(self):
         self.quiet_census()
