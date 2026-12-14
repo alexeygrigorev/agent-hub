@@ -545,25 +545,28 @@ def antigravity_effort_supported(model):
     return True
 
 
-def headless_effort_argv(provider, argv, effort):
+def _headless_effort_flags(provider, model, effort):
     if provider in {'codex', 'zai'}:
         value = 'xhigh' if effort == 'max' else effort
         if value not in {'low', 'medium', 'high', 'xhigh'}:
             raise ValueError('headless_effort_unsupported')
         flags = ['-c', 'model_reasoning_effort=' + json.dumps(value)]
     elif provider == 'antigravity' and effort in {'low', 'medium', 'high', 'max'}:
-        model = next((argv[i + 1] for i, v in enumerate(argv[:-1]) if v == '--model'), '')
         if not antigravity_effort_supported(model):
-            return list(argv)  # agy rejects --effort for these models; their policy effort is nominal
+            return []  # agy rejects --effort for these models; their policy effort is nominal
         flags = ['--effort', 'xhigh' if effort == 'max' else effort]
     elif provider == 'claude' and effort in {'low', 'medium', 'high', 'max'}:
         flags = ['--effort', effort]
     elif provider == 'copilot' and effort in {'low', 'medium', 'high', 'max', 'none', 'minimal', 'xhigh'}:
-        value = 'max' if effort == 'max' else effort
-        flags = ['--reasoning-effort', value]
+        flags = ['--reasoning-effort', effort]
     else:
         raise ValueError('headless_effort_unsupported')
-    return _headless_insert_flags(provider, argv, flags)
+    return flags
+
+
+def headless_effort_argv(provider, argv, effort):
+    model = next((argv[i + 1] for i, v in enumerate(argv[:-1]) if v == '--model'), '')
+    return _headless_insert_flags(provider, argv, _headless_effort_flags(provider, model, effort))
 
 
 def interactive_argv(provider, argv, prompt, *, model, effort=None, with_goal=False):
@@ -2157,6 +2160,11 @@ class NativeLauncher:
         output_args = ['--output-dir', str(Path(specification['workspace']).resolve().joinpath(*output['parts']))] if output else []
         selector = ['--profile', profile] if profile else ['--engine', route.get('engine', provider)]
         args = ['--model', model]
+        if provider == 'copilot':
+            # task run prefixes -p and the skip-permissions flag. copilot-aplexer
+            # consumes that pair before moving the final prompt behind its own -p.
+            # Supply the tool permission in the surviving engine arguments.
+            args.insert(0, '--allow-all-tools')
         if provider == 'zai':
             args += ZAI_HARNESS_FLAGS
         args += HEADLESS_OUTPUT_FLAGS.get(provider, ())
@@ -2183,7 +2191,7 @@ class NativeLauncher:
             args.append('--hub-managed-claude-context=' + str(context_path))
         effort = specification.get('effort')
         if effort is not None:
-            args += headless_effort_argv(provider, ['--model', model, 'prompt'], effort)[2:-1]
+            args += _headless_effort_flags(provider, model, effort)
         return [self.native_binary, 'task', 'run', *selector, '--cwd', specification['workspace'],
                 '--prompt-file', str(path), '--timeout-secs', str(specification['timeout_seconds']),
                 '--no-notify', *output_args, *['--engine-arg=' + arg for arg in args]]

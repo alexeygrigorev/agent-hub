@@ -89,13 +89,38 @@ class AdapterArgvTest(unittest.TestCase):
         self.assertIn('--model', argv)
         self.assertEqual(argv[argv.index('--model') + 1], 'claude-sonnet-5.5')
 
+    def test_copilot_task_through_aplexer_wrapper(self):
+        prompt = 'Verify "two words" and return a verdict.\nKeep this line.'
+        for effort in ('medium', None):
+            with self.subTest(effort=effort), tempfile.TemporaryDirectory() as workspace:
+                spec = dict(workspace=workspace, model='claude-sonnet-5.5', effort=effort, timeout_seconds=60)
+                cmd = nl.NativeLauncher({}).profile_command('verify', spec, {'provider': 'copilot'}, prompt)
+                goal = Path(cmd[cmd.index('--prompt-file') + 1]).read_text(encoding='utf-8')
+                args = [v.split('=', 1)[1] for v in cmd if v.startswith('--engine-arg=')]
+                # aplexer task run puts task_argv and skip_permissions_argv first.
+                wrapper = ['-p', '--allow-all-tools', *args, goal]
+                # copilot-aplexer removes -p AND its successor, then prepends
+                # -p and the last positional argument to the remaining flags.
+                flags = iter(wrapper[:-1])
+                remaining = []
+                for flag in flags:
+                    if flag == '-p':
+                        next(flags, None)
+                    else:
+                        remaining.append(flag)
+                expected = ['copilot', '-p', prompt, '--allow-all-tools', '--model', 'claude-sonnet-5.5', '-s']
+                if effort:
+                    expected += ['--reasoning-effort', 'medium']
+                self.assertEqual(['copilot', '-p', wrapper[-1], *remaining], expected)
+
     def test_copilot_headless_effort_and_interactive(self):
         headless = nl.adapter_argv('copilot', 'goal-text', 'claude-sonnet-5.5')
         argv = nl.headless_effort_argv('copilot', headless, 'medium')
         self.assertIn('--reasoning-effort', argv)
         self.assertEqual(argv[argv.index('--reasoning-effort') + 1], 'medium')
         with_output = nl._headless_insert_flags('copilot', argv, nl.HEADLESS_OUTPUT_FLAGS['copilot'])
-        self.assertIn('-s', with_output)
+        self.assertEqual(with_output, ['copilot', '-p', 'goal-text', '--allow-all-tools', '--model',
+                                       'claude-sonnet-5.5', '--reasoning-effort', 'medium', '-s'])
         interactive = nl.interactive_argv('copilot', headless, 'goal-text', model='claude-sonnet-5.5', effort='medium')
         self.assertIn('-i', interactive)
         self.assertEqual(interactive[interactive.index('-i') + 1], 'goal-text')
