@@ -1935,6 +1935,22 @@ def test_managed_exec_readiness_requires_exact_semantic_profile(tmp_path, monkey
     with pytest.raises(ValueError,match='unavailable'): p.managed_exec_readiness(archive)
 
 
+def test_exec_readiness_accepts_an_archive_path_with_backslashes(tmp_path, monkeypatch):
+    # Windows paths: the generated -c source holds repr(path), which doubles
+    # every backslash, so a raw substring check could never pass (intake 5a539b73).
+    import zipfile
+    release=tmp_path/'releases\\capsule';release.mkdir()
+    archive=release/'hub.pyz'
+    with zipfile.ZipFile(archive,'w') as z: z.writestr('synthetic','owned fixture')
+    monkeypatch.setattr(p.sys,'argv',[str(archive)])
+    command=p.module_command('execute','hub-claude')
+    assert str(archive) not in command[command.index('-c')+1]
+    path=p.profile_path();path.parent.mkdir(parents=True,mode=0o700)
+    path.write_text('[profiles."hub-hub-claude"]\nengine = "claude"\ncommand = '+json.dumps(command)+'\n')
+    path.chmod(0o600)
+    assert p.managed_exec_readiness(archive)['label']=='hub-claude'
+
+
 def test_managed_opus_exception_is_context_only_and_medium(monkeypatch):
     other = dict(bundle(), label='other-claude', provider='claude', args=[])
     with pytest.raises(ValueError): p.managed_claude_route_args(other, [], ['--model', 'opus'])

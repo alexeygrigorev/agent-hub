@@ -3490,7 +3490,8 @@ def managed_exec_readiness(archive):
         sys.argv[0] = previous
     if (not isinstance(profile, dict) or set(profile) != {'engine', 'command'}
             or profile['engine'] != 'claude' or profile['command'] != expected
-            or str(archive) not in expected[expected.index('-c')+1]):
+            # The -c source embeds repr(path): Windows backslashes are doubled.
+            or repr(str(archive)) not in expected[expected.index('-c')+1]):
         raise ValueError('managed_exec_unavailable')
     return {'protocol': MANAGED_CLAUDE_PROTOCOL, 'label': 'hub-claude', 'profile': 'hub-hub-claude'}
 
@@ -3517,7 +3518,7 @@ def codex_exec_readiness(archive):
         sys.argv[0] = previous
     if (not isinstance(profile, dict) or set(profile) != {'engine', 'command'}
             or profile['engine'] != 'codex' or profile['command'] != expected
-            or str(archive) not in expected[expected.index('-c') + 1]):
+            or repr(str(archive)) not in expected[expected.index('-c') + 1]):
         raise ValueError(CODEX_WRAPPER_UNAVAILABLE)
     return {'protocol': CODEX_WRAPPER_PROTOCOL, 'label': 'shared-codex', 'profile': 'hub-shared-codex',
             'wrapper': str(wrapper)}
