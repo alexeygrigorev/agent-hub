@@ -45,7 +45,7 @@ export class AccountDO {
  private readonly db:MeteredDb;
  private readonly sqlReceipts:SqlReceiptMeter;
  private readonly env:AccountEnv;
- constructor(private readonly ctx:DurableObjectState,env:AccountEnv={}){this.db=new MeteredDb(ctx.storage.sql);this.sqlReceipts=new SqlReceiptMeter(this.db);this.env=wrapSqlNamespaces(env,this.sqlReceipts) as AccountEnv;initializeSchema(ctx,this.db,2,SCHEMA,[DROP_SESSION_CAPACITY],()=>this.initializeRenewal(),2);}
+ constructor(private readonly ctx:DurableObjectState,env:AccountEnv={}){this.db=new MeteredDb(ctx.storage.sql);this.sqlReceipts=new SqlReceiptMeter(this.db);this.env=wrapSqlNamespaces(env,this.sqlReceipts) as AccountEnv;initializeSchema(ctx,this.db,2,SCHEMA,[DROP_SESSION_CAPACITY],()=>this.initializeAccountTables(),2);}
  async fetch(request:Request):Promise<Response>{
   return this.sqlReceipts.measure(()=>this.handleFetch(request),request.headers.get(SQL_PROBE_HEADER));
  }
@@ -67,6 +67,7 @@ export class AccountDO {
    if(p==='/api/account/alerts'&&method==='GET')return this.alerts(request,a);
    if(p==='/api/account/maintain'&&method==='POST')return await this.maintain(a);
    if(p==='/api/account/renewal'&&method==='GET')return this.renewalView(a);
+   if(p==='/_internal/quota-exhausted'&&method==='POST')return await this.reportExhaustion(request);
    if(p==='/_internal/routing-snapshot'&&method==='GET')return this.routingView(await this.routingCredentialStatus(true));
    if(p==='/_internal/routing'&&method==='GET'){
     const credential=await this.routingCredentialStatus();
@@ -148,6 +149,18 @@ export class AccountDO {
  private recordCredentialAlert(kind:string,generation:number):void{
   this.db.run('INSERT OR IGNORE INTO alerts(id,kind,observed_at) VALUES(?,?,?)',`credential:${generation}:${kind}`,kind,Date.now());
  }
+ // The machine outbox can replay a refusal. Bind it to the reset known
+ // for that window once, independently of health checks and quota freshness.
+ private async reportExhaustion(request:Request):Promise<Response>{
+  const {failed_at}=await bodyObject(request,1024);
+  if(!Number.isSafeInteger(failed_at)||Number(failed_at)<=0||Number(failed_at)>Date.now()+5000)return error('invalid_failure_time',400);
+  const reset=this.db.one<Quota>('SELECT * FROM quota WHERE id=1')?.reset_at;
+  this.db.run(`INSERT INTO quota_refusal(id,failed_at,reset_at) VALUES(1,?,?)
+   ON CONFLICT(id) DO UPDATE SET failed_at=excluded.failed_at,
+    reset_at=CASE WHEN quota_refusal.reset_at>excluded.failed_at THEN quota_refusal.reset_at ELSE excluded.reset_at END
+   WHERE excluded.failed_at>quota_refusal.failed_at`,failed_at,reset&&reset>Number(failed_at)?reset:null);
+  return json({recorded:true});
+ }
  private routingView(credential:RoutingCredentialStatus):Response{
   const account=this.db.one<Account>('SELECT * FROM account WHERE id=1'),quota=this.db.one<Quota>('SELECT * FROM quota WHERE id=1');
   const generationRow=this.db.one<{generation:number}>('SELECT generation FROM credentials WHERE id=1');
@@ -156,7 +169,8 @@ export class AccountDO {
   const rejected=approved.length?this.db.all<{host_id:string}>('SELECT host_id FROM credential_rejections WHERE generation=? AND host_id IN ('+approved.map(()=>'?').join(',')+')',generationRow?.generation??-1,...approved.map(v=>v.id)):[];
   const hosts=approved.filter(v=>!rejected.some(r=>r.host_id===v.id));
   if(hosts.length>50)return error('host_observation_limit',503);
-  return json({account:account||null,quota:quota||null,fresh:!!quota&&quota.valid_until>Date.now(),hosts:hosts.map(v=>v.id),credential_generation:generationRow?.generation??null,...credential});
+  const refusal=this.db.one<{reset_at:number|null}>('SELECT reset_at FROM quota_refusal WHERE id=1');
+  return json({...(refusal?{quota_refusal:refusal}:{}),account:account||null,quota:quota||null,fresh:!!quota&&quota.valid_until>Date.now(),hosts:hosts.map(v=>v.id),credential_generation:generationRow?.generation??null,...credential});
  }
  private async configure(r:Request,a:Actor|undefined):Promise<Response>{
   if(!hasScope(a,'operator:admin'))return error('forbidden',403);
@@ -174,6 +188,8 @@ export class AccountDO {
   const prior=this.db.one<Quota>('SELECT remaining,captured_at,valid_until,reset_at,source FROM quota WHERE id=1');
   if(prior&&Number(b.captured_at)<prior.captured_at)return error('stale_quota_evidence',409);
   this.db.run(`INSERT INTO quota(id,remaining,captured_at,valid_until,reset_at,source) VALUES(1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET remaining=excluded.remaining,captured_at=excluded.captured_at,valid_until=excluded.valid_until,reset_at=excluded.reset_at,source=excluded.source`,b.remaining,b.captured_at,b.valid_until,b.reset_at??null,b.source);
+  // If the refusal arrived before reset evidence, bind the first subsequent reset.
+  if(b.reset_at!=null)this.db.run('UPDATE quota_refusal SET reset_at=? WHERE id=1 AND reset_at IS NULL AND failed_at<?',b.reset_at,b.reset_at);
   this.db.run('UPDATE probes SET token=? WHERE id=1',crypto.randomUUID());return json({recorded:true});
  }
  private canReadQuota(a:Actor|undefined):boolean{return hasScope(a,'quota:read')||hasScope(a,'operator:admin')||!!(a?.kind==='machine'&&a.resource_id&&this.db.one('SELECT id FROM approved_hosts WHERE id=?',a.resource_id));}
@@ -565,7 +581,8 @@ export class AccountDO {
  private renewalRow():Renewal|undefined{
   return this.db.one<Renewal>('SELECT generation,access_expires_at,next_at,attempts,status,reason,updated_at FROM credential_renewal WHERE id=1');
  }
- private async initializeRenewal():Promise<void>{
+ private async initializeAccountTables():Promise<void>{
+  this.db.run('CREATE TABLE IF NOT EXISTS quota_refusal(id INTEGER PRIMARY KEY CHECK(id=1),failed_at INTEGER NOT NULL,reset_at INTEGER)');
   this.db.run(RENEWAL_TABLE);
   // Existing and imported credentials arm on first construction (any fetch or
   // a restored alarm), never by exporting or re-importing material.

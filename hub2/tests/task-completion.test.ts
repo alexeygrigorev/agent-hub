@@ -3027,14 +3027,43 @@ test('a review-purpose intake skips the merge gate after a verifier pass; a code
   }finally{f.close();}
 });
 
-test('f4575aca: only quota-blocked verifier starts wait instead of burning start tries',()=>{
-  // model_quota_exhausted and independent_verification_route_unavailable mean
-  // "no independent route right now": the verifier waits for quota (re-polled
-  // every BLOCKED_WAIT_MS) and keeps its bounded start tries. Every other
-  // refusal keeps the existing retry-then-escalate path.
+test('094e8ca9: policy exclusions wait across retries and resume when an independent route appears',async()=>{
+  const routes=[candidates[0],candidates[3]];
+  const f=fixture(routes);
+  try{
+    const id=await createIntake(f,'policy-wait');
+    assert.equal((await start(f,id,'first')).status,201);
+    const first=await run(f,id);
+    await claim(f,id,first.session_id);
+    await finish(f,first,0);
+    await f.project.alarm();
+    const verifier=await run(f,id);
+    await finish(f,verifier,1);
+    f.reopen();
+    for(let i=0;i<4;i++){
+      await f.project.alarm();
+      const action=completion(f,id).verification;
+      assert.equal(action.last_reason,'model_policy_unavailable');
+      assert.equal(action.state,'pending');
+      assert.equal(action.tries,0);
+      assert.equal(action.attempts,1);
+      assert.ok(action.next_action_at>Date.now());
+      f.db().run("UPDATE intakes SET final_evidence_json=json_set(final_evidence_json,'$.completion.verification.next_action_at',0) WHERE id=?",id);
+    }
+    assert.equal(sagas(f,id).length,2);
+    assert.ok(events(f,id).some(e=>e.kind==='task_verification_waiting_on_quota'&&e.body.reason==='model_policy_unavailable'));
+    routes.push(candidates[1]);
+    await f.project.alarm();
+    assert.equal(sagas(f,id).length,3);
+    assert.equal(JSON.parse(activeSaga(f,id).routing_json).picker.policy_id,'terra-route');
+  }finally{f.close();}
+});
+
+test('verifiers wait without spending start tries while independent routes are unavailable',()=>{
+  assert.equal(verifierWaitsOnQuota('model_policy_unavailable'),true);
   assert.equal(verifierWaitsOnQuota('model_quota_exhausted'),true);
   assert.equal(verifierWaitsOnQuota('independent_verification_route_unavailable'),true);
-  for(const reason of [undefined,'model_policy_unavailable','engine_unhealthy','engine_auth_expired','no_connected_host','verification_start_uncertain']){
+  for(const reason of [undefined,'engine_unhealthy','engine_auth_expired','no_connected_host','verification_start_uncertain']){
     assert.equal(verifierWaitsOnQuota(reason),false,reason??'undefined');
   }
 });

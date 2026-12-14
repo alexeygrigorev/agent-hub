@@ -5,13 +5,15 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
+import { AccountDO } from '../src/account-do.ts';
+import { NodeSqlStorage, NodeDurableStorage } from '../node/sqlite-storage.ts';
 import { MachineDO } from '../src/machine-do.ts';
 import { HOST_INVENTORY_LOST_MS, HOST_LAUNCH_QUEUE_MAX_MS, LIVE_SNAPSHOT_TTL_MS, CLAIMED_WITHOUT_NATIVE_GRACE_MS, isLiveActiveSession } from '../src/session-liveness.ts';
 
 const machineActor={id:'machine:h1',kind:'machine',resource_id:'h1',generation:'1',scopes:['machine:heartbeat','session:report']};
 const header={'Content-Type':'application/json','x-hub2-actor':JSON.stringify(machineActor)};
 
-function fixture(revokeFailures=0,projectFailures=0){
+function fixture(revokeFailures=0,projectFailures=0,accounts?:unknown){
  const database=new DatabaseSync(':memory:'),events:Array<{path:string;body:any}>=[],sockets:any[]=[];
  const revocations:any[]=[],kv=new Map<string,unknown>();let kvHook:((key:string)=>void)|undefined,kvDeleteHook:(()=>void)|undefined;
  let sqlHook:((query:string,args:unknown[])=>void)|undefined;
@@ -25,6 +27,7 @@ function fixture(revokeFailures=0,projectFailures=0){
  }},async get(key:string){return structuredClone(kv.get(key));},async put(key:string,value:unknown){kv.set(key,structuredClone(value));kvHook?.(key);},async delete(key:string){kvDeleteHook?.();return kv.delete(key);},async getAlarm(){return alarm;},async setAlarm(value:number){alarm=value;},async deleteAlarm(){alarm=null;},transactionSync<T>(fn:()=>T):T{database.exec('BEGIN');try{const result=fn();database.exec('COMMIT');return result;}catch(error){database.exec('ROLLBACK');throw error;}}},
   blockConcurrencyWhile(fn:()=>unknown){return Promise.resolve(fn());},getWebSockets(){return sockets;}};
  const env:any={
+  ACCOUNTS:accounts,
   CONTROL:{idFromName:(id:string)=>id,get:()=>({fetch:async(input:string|Request,init?:RequestInit)=>{
    const request=input instanceof Request?input:new Request(input,init);
    if(new URL(request.url).pathname==='/_worker/revoke'){
@@ -2524,6 +2527,45 @@ test('engine_binary_unavailable launch failure marks engine unhealthy and preser
   assert.equal(forwarded?.body?.failure_reason,'engine_binary_unavailable');
   assert.ok(errors.some(line=>line.includes('ENGINE_UNHEALTHY')&&line.includes('engine_binary_unavailable')),errors.join('\n'));
  }finally{console.error=original;}
+});
+
+test('094e8ca9: machine refusal persists on the bound Gemini account through health recovery and fresh polls',async()=>{
+ const sql=new NodeSqlStorage(':memory:');
+ try{
+  const open=()=>new AccountDO({storage:new NodeDurableStorage(sql),blockConcurrencyWhile:(fn:any)=>fn()} as any);
+  let account=open();
+  const accounts={idFromName:(id:string)=>id,get:(id:string)=>{
+    assert.equal(id,'gemini');
+    return {fetch:(r:Request)=>account.fetch(r)};
+  }};
+  const f=fixture(0,0,accounts),session='quota-h1',epoch=await startOffered(f,session);
+  f.database.prepare("UPDATE sessions SET account_id='gemini',launch_json=json_set(launch_json,'$.engine','antigravity') WHERE id=?").run(session);
+  const admin={'Content-Type':'application/json','x-hub2-actor':JSON.stringify({id:'test',kind:'operator',scopes:['operator:admin']})};
+  const poll=async(reset_at:number)=>{
+    const now=Date.now();
+    const response=await account.fetch(new Request('https://account.test/api/account/quota',{method:'PUT',headers:admin,
+      body:JSON.stringify({remaining:50,reset_at,captured_at:now,valid_until:now+300000,source:'test'})}));
+    assert.equal(response.status,200);
+  };
+  const reset=Date.now()+86400000;
+  await poll(reset);
+  const socket={readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:'c-quota'}),send:()=>{}};
+  f.sockets.push(socket);
+  const binding={version:1,requested_workspace:'relay',resolved_workspace:'/owned/enrolled/relay'};
+  await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'offer_ack',session_id:session,epoch,workspace_binding:binding}));
+  const finish={operation_id:'op-'+session,epoch,native_id:null,launch_failed:true,no_dispatch:true,failure_reason:'quota_exhausted'};
+  assert.equal((await f.call('/api/sessions/'+session+'/finish','POST',finish)).status,200);
+  assert.ok(f.events.some(e=>e.path==='/_internal/reaped'&&e.body.failure_reason==='quota_exhausted'));
+  await f.call('/api/heartbeat','POST',{labels:[],engines:['antigravity'],capabilities:['headless'],
+    engine_health_checks:{antigravity:{ok:true,checked_at:Date.now()}}});
+  account=open();
+  await poll(reset+86400000);
+  for(const path of ['routing','routing-snapshot']){
+    const view=await (await account.fetch(new Request('https://account.test/_internal/'+path))).json() as any;
+    assert.equal(view.quota.remaining,50);
+    assert.deepEqual(view.quota_refusal,{reset_at:reset});
+  }
+ }finally{sql.close();}
 });
 
 test('intake f488c75c AC3: per-machine health gate persists until a real check passes after failed_at',async()=>{
