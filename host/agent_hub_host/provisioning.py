@@ -4183,6 +4183,11 @@ def engine_error_message(exc, engines_cmd=None):
         reason = getattr(exc, 'error_reason', None) or getattr(exc, 'hub_reason', None)
         pstatus = getattr(exc, 'provider_status', None)
         pstatus = pstatus if pstatus is not None else '-'
+        if engines_cmd == 'import-native' and status == 409 and code == 'native_credential_not_newer':
+            return ('HTTP 409 native_credential_not_newer. Hub already has an equally fresh or newer login. '
+                    'Keep it and check delivery on the affected Linux host with `hub engines default-claude status`. '
+                    'To replace the central login, sign in with `claude auth login` on the source host '
+                    'and retry import-native only with a newer login.')
         if code == 'login_expired' or (engines_cmd == 'login' and code == 'not_found'):
             return 'login expired (%s, HTTP %d) -- %s' % (code, status, rerun)
         if code == 'login_code_rejected':
