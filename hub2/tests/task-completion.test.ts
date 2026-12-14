@@ -8,7 +8,7 @@ import {NodeSqlStorage,NodeDurableStorage} from '../node/sqlite-storage.ts';
 import {ProjectDO} from '../src/project-do';
 import {ControlDO} from '../src/control-do';
 import {MachineDO} from '../src/machine-do';
-import {CONTRACT_MARKER,CONTINUATION_MARKER,LAUNCH_SPEC_LIMIT,MAX_AUTO_CONTINUATIONS,MAX_CREDENTIAL_RELAUNCHES,MAX_START_TIMEOUT_SECONDS,engineAuthRejected,MAX_DEADLINE_CONTINUATIONS,MAX_VERIFICATION_ATTEMPTS,basePrompt,completionClaim,completionContract,continuationPrompt,promptWithContract,taskBlocker,verificationPrompt} from '../src/task-completion';
+import {CONTRACT_MARKER,CONTINUATION_MARKER,LAUNCH_SPEC_LIMIT,MAX_AUTO_CONTINUATIONS,MAX_CREDENTIAL_RELAUNCHES,MAX_START_TIMEOUT_SECONDS,engineAuthRejected,MAX_DEADLINE_CONTINUATIONS,MAX_VERIFICATION_ATTEMPTS,basePrompt,completionClaim,completionContract,continuationPrompt,promptWithContract,taskBlocker,verificationPrompt,verifierWaitsOnQuota} from '../src/task-completion';
 import {defaultTimeoutSeconds} from '../src/session-purpose';
 
 const admin={id:'human:completion-owner',kind:'operator',scopes:['operator:admin']};
@@ -3025,4 +3025,16 @@ test('a review-purpose intake skips the merge gate after a verifier pass; a code
     assert.equal(intakeRow(f,code).status,'failed');
     assert.equal(events(f,code).find(e=>e.kind==='task_acceptance_verification_failed').body.reason,'verifier_verdict_pass_merge_gate_blocked');
   }finally{f.close();}
+});
+
+test('f4575aca: only quota-blocked verifier starts wait instead of burning start tries',()=>{
+  // model_quota_exhausted and independent_verification_route_unavailable mean
+  // "no independent route right now": the verifier waits for quota (re-polled
+  // every BLOCKED_WAIT_MS) and keeps its bounded start tries. Every other
+  // refusal keeps the existing retry-then-escalate path.
+  assert.equal(verifierWaitsOnQuota('model_quota_exhausted'),true);
+  assert.equal(verifierWaitsOnQuota('independent_verification_route_unavailable'),true);
+  for(const reason of [undefined,'model_policy_unavailable','engine_unhealthy','engine_auth_expired','no_connected_host','verification_start_uncertain']){
+    assert.equal(verifierWaitsOnQuota(reason),false,reason??'undefined');
+  }
 });
