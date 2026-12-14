@@ -66,4 +66,28 @@ test('live-disabled PGX (tear-down) leaves ordinary traffic on unrelated routes'
   const result = buildRoutingPool(snapshot(['pgx', 'go', 'claude'], {pgxEnabled: false}), {interactive: false});
   assert.ok(!result.diagnostics.pool.some(row => row.policy_id === 'pgx-glm53-flash'));
   assert.deepEqual(new Set(result.diagnostics.pool.map(row => row.policy_id)), new Set(['go-muse', 'claude-sonnet-medium', 'claude-opus-medium']));
+  assert.ok(!result.diagnostics.excluded.some(row => row.reason === 'priority_route_available'));
+});
+
+test('a non-PGX high-weight model never triggers priority (forbidden-by-constraint stays forbidden)', () => {
+  // project-intake semantics: weight alone (even 1e6) keeps share behavior;
+  // priority is the pgx engine/account identity, so a forbidden high-weight
+  // model is never restored by it.
+  const heavy = {id: 'opus-heavy', engine: 'claude', model: 'opus', effort: 'medium', account_id: 'claude', weight: 1000000, capabilities: [], enabled: true};
+  const now = Date.now();
+  const snap: RoutingSnapshot = {
+    policy: {version: 30, candidates: [heavy, sonnet]},
+    observed_at: now,
+    accounts: new Map(Object.entries({
+      claude: {account: {enabled: true}, credential_usable: true, hosts: ['h1'],
+        quota: {remaining: 80, captured_at: now, valid_until: now + 900000}, fresh: true},
+    })) as any,
+    machines: new Map([['h1', {
+      connected: true, engines: ['claude'], os: 'linux',
+      capabilities: ['headless', 'interactive', 'effort:claude'],
+    }]]) as any,
+  };
+  const result = buildRoutingPool(snap, {interactive: false});
+  assert.deepEqual(new Set(result.diagnostics.pool.map(row => row.policy_id)), new Set(['opus-heavy', 'claude-sonnet-medium']));
+  assert.ok(!result.diagnostics.excluded.some(row => row.reason === 'priority_route_available'));
 });

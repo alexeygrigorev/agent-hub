@@ -588,11 +588,15 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   // preference never restores an excluded route and never refuses when no strong route survives.
   if (deep) pool = narrow(pool, row => isStrongModel(row.candidate), () => 'deep_prefers_strong_model');
   if (deep && !input.effort) pool = narrow(pool, row => isElevatedEffort(row.candidate), () => 'deep_prefers_high_effort');
-  // A healthy priority route (weight >= 100, e.g. self-hosted PGX) takes 100%
-  // of eligible ordinary traffic while available instead of losing share to
-  // MIN_SHARE. Deep tiers, explicit overrides, desktop-browser pins, and
-  // exclusions already narrowed the pool above so unrelated paths are preserved.
-  const priority = pool.filter(row => row.candidate.weight >= 100);
+  // The self-hosted PGX route (intake 82840a54) takes 100% of eligible
+  // ordinary traffic while available instead of losing share to MIN_SHARE.
+  // Scoped to the pgx engine/account identity, never to a bare weight: other
+  // high-weight routes keep their share semantics (a forbidden high-weight
+  // model must never be restored by priority). Deep tiers, explicit
+  // overrides, desktop-browser pins, and exclusions already narrowed the pool
+  // above so unrelated paths are preserved.
+  const priority = pool.filter(row => row.candidate.engine === 'pgx'
+    && row.candidate.account_id === 'pgx' && row.candidate.weight >= 100);
   if (priority.length > 0 && priority.length < pool.length) {
     for (const row of pool) {
       if (row.candidate.weight < 100)
