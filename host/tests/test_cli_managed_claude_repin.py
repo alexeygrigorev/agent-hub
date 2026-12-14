@@ -1172,3 +1172,36 @@ def test_recovery_never_commits_a_missing_candidate(world):
     recover_world(world)
     assert world.profile.read_text() == original and world.pinned() == world.command_for(old)
     assert not (world.root / updater.REPIN_JOURNAL).exists()
+
+
+@pytest.mark.parametrize('case', ['upgrade', 'failed_ack', 'other_archive', 'other_root', 'extra_code'])
+def test_operator_zipapp_migration_is_exact_and_reversible(world, case):
+    old = upgrade_world(world)
+    archive = world.home / '.local/bin/hub'
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(archive_bytes('operator cli'))
+    with patch.object(sys, 'executable', '/usr/bin/python3'), patch.object(sys, 'argv', [str(archive)]), \
+         patch.object(p, '__file__', str(archive / 'agent_hub_host/provisioning.py')):
+        command = p.module_command('execute', 'hub-claude')
+    if case == 'other_archive':
+        command[2] = command[2].replace(str(archive), str(archive) + '-other')
+    elif case == 'other_root':
+        command[2] = command[2].replace(str(world.managed), str(world.tmp / 'foreign'))
+    elif case == 'extra_code':
+        command[2] += '; pass'
+    original = world.profile.read_text().replace(json.dumps(world.command_for(old)), json.dumps(command))
+    world.profile.write_text(original)
+    if case == 'upgrade':
+        world.install()
+        assert world.pinned() == world.command_for(world.releases / NEW)
+        assert world.helper_outputs[0]['previous_release'] is None
+        assert len(world.hub_calls) == 4
+        assert world.bytes() == world.snapshot
+    else:
+        if case == 'failed_ack':
+            world.acks = [{'status': 'recorded'}, {'status': 'held'}]
+        with pytest.raises(RuntimeError, match='re-pin not verified'):
+            world.install()
+        assert_rolled_back(world, old, original)
+        assert len(world.hub_calls) == (4 if case == 'failed_ack' else 0)
+    assert world.profile.stat().st_mode & 0o777 == 0o600

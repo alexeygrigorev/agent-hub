@@ -232,5 +232,51 @@ class QuotaPublishTests(unittest.TestCase):
         self.assertNotIn('PRIVATE', str(out))
 
 
+def test_managed_claude_fallback_is_scoped_and_preserves_exhaustion(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    from agent_hub_host import managed_claude_repin as repin
+
+    revision = '12345678-1234-1234-1234-123456789012'
+    monkeypatch.setenv('AGENT_HUB_MANAGED_DIR', str(tmp_path))
+    monkeypatch.setenv('CLAUDE_SECURESTORAGE_CONFIG_DIR', 'other')
+    monkeypatch.setattr(repin, 'local_receipt', lambda: (revision, {}, 110))
+    home = tmp_path / ('hub-claude-' + revision) / 'home'
+    native = {'claude': {'status': 'error', 'error': 'no-credentials'}, 'codex': {'status': 'ok'}}
+    measured = {'status': 'ok', 'details': {'limit_reached': True}, 'windows': {'7d': {'percent_remaining': 3}}}
+
+    def runner(argv, **kwargs):
+        if argv == ['quse', '--json']:
+            assert 'env' not in kwargs
+            return subprocess.CompletedProcess(argv, 0, json.dumps(native))
+        assert argv == ['quse', '--json', 'claude']
+        assert kwargs['env']['HOME'] == str(home)
+        assert kwargs['env']['CLAUDE_CONFIG_DIR'] == str(home / '.claude')
+        assert 'CLAUDE_SECURESTORAGE_CONFIG_DIR' not in kwargs['env']
+        return subprocess.CompletedProcess(argv, 0, json.dumps({'claude': measured, 'codex': {}}))
+
+    result = qp.read_quse({}, runner)
+    assert result == dict(native, claude=measured)
+    assert qp.evidence(result['claude'], 1000)['remaining'] == 0
+    for failure in ('{}', 'invalid', '{"claude":{"status":"stale"}}'):
+        def failed(argv, **kwargs):
+            if 'env' not in kwargs:
+                return runner(argv, **kwargs)
+            return subprocess.CompletedProcess(argv, 0, failure)
+        assert qp.read_quse({}, failed) == native
+
+
+def test_claude_fallback_never_masks_native_evidence_or_uses_an_unverified_home(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    monkeypatch.setenv('AGENT_HUB_MANAGED_DIR', str(tmp_path))
+    for entry in ({'status': 'ok'}, {'status': 'error', 'error': 'rate-limited'},
+                  {'status': 'error', 'error': 'no-credentials'}):
+        def runner(argv, **kwargs):
+            assert argv == ['quse', '--json']
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'claude': entry}))
+        assert qp.read_quse({}, runner) == {'claude': entry}
+
+
 if __name__ == '__main__':
     unittest.main()

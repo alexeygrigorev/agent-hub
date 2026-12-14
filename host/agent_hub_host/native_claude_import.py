@@ -64,9 +64,19 @@ def command(args):
         published=resume
     else:
         files = collect()
-        saved = bus._do_request('POST', '/api/engines/import-native', {
-            'provider': 'claude', 'label': args.label, 'expected_generation': generation, 'files': files,
-        })
+        try:
+            saved = bus._do_request('POST', '/api/engines/import-native', {
+                'provider': 'claude', 'label': args.label, 'expected_generation': generation, 'files': files,
+            })
+        except bus.HttpRequestError as exc:
+            if exc.http_status != 409 or exc.error_code != 'native_credential_not_newer':
+                raise
+            raise ValueError(
+                'HTTP 409 native_credential_not_newer. Hub already has an equally fresh or newer login. '
+                'Keep the central login and check delivery on the affected host with '
+                '`hub engines default-claude status`. To replace the central login, '
+                'sign in again with `claude auth login` and retry import-native with a newer login.'
+            ) from None
         published = saved.get('credential_generation')
         if type(published) is not int or published != generation + 1:
             raise ValueError('Import receipt did not confirm the next generation; no sync attempted')

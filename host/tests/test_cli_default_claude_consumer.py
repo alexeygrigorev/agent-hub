@@ -1096,3 +1096,31 @@ def test_enroll_recover_malformed_bootstraps_corrupt_and_missing_store_from_cent
     world.put(oauth(99))
     with pytest.raises(dcc.Refused, match='local_differs_from_central'):
         dcc.enroll(lambda: view(7), confirm_same_account=True, recover_malformed=True)
+
+
+def test_empty_native_login_requires_explicit_recovery_and_preserves_mcp(world):
+    world.put({'accessToken': '', 'refreshToken': '', 'expiresAt': 0})
+    before = world.raw()
+    with pytest.raises(dcc.Refused, match='store_malformed'):
+        world.enroll()
+    assert world.raw() == before
+    result = world.enroll(recover_malformed=True)
+    assert result['mode'] == 'observe' and result['committed_generation'] == 7
+    assert world.doc() == dict(MCP, claudeAiOauth=oauth(7))
+    assert world.cred.stat().st_mode & 0o777 == 0o600
+    no_secret(result, world.state())
+
+
+def test_recovery_refuses_surviving_refresh_token_and_older_generation(world):
+    world.put(dict(oauth(7), accessToken='', refreshToken='syn-refresh-other'))
+    before = world.raw()
+    with pytest.raises(dcc.Refused, match='local_differs_from_central'):
+        world.enroll(recover_malformed=True)
+    assert world.raw() == before
+    world.put(oauth(8))
+    world.enroll(8)
+    world.put({'accessToken': '', 'refreshToken': '', 'expiresAt': 0})
+    before = world.raw()
+    with pytest.raises(dcc.Refused, match='generation_refused'):
+        world.enroll(7, recover_malformed=True)
+    assert world.raw() == before
