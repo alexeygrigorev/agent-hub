@@ -177,6 +177,9 @@ class NativeImportTest(unittest.TestCase):
                 if fail_verify and len(calls) > 1:
                     raise OSError('synthetic-private-provider-output')
                 return before if len(calls) == 1 else after
+            if fail_upload == 'not_newer':
+                body = io.BytesIO(b'{"error":"native_credential_not_newer","details":"synthetic-private"}')
+                raise urllib.error.HTTPError(req.full_url, 409, 'Conflict', {}, body)
             if fail_upload:
                 raise ValueError('generation_conflict')
             self.assertEqual(payload['expected_generation'], 4)
@@ -226,6 +229,18 @@ class NativeImportTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'saved at generation 5'):
                     self.run_command(**flags)
                 self.assertFalse(any(method=='POST' and path in ('/api/engines/hub-claude','/api/engines/sync-report') for method,path,payload in self.calls))
+
+    def test_not_newer_explains_delivery_without_retry_or_sync(self):
+        with self.assertRaises(n.bus.HttpRequestError) as exc:
+            self.run_command(fail_upload='not_newer')
+        message = p.engine_error_message(exc.exception, 'import-native')
+        self.assertIn('409 native_credential_not_newer', message)
+        self.assertIn('hub engines default-claude status', message)
+        self.assertIn('claude auth login', message)
+        self.assertNotIn('synthetic', message)
+        self.assertNotIn('claude auth login', p.engine_error_message(exc.exception, 'login'))
+        self.assertEqual(len(self.calls), 2)
+        self.assertFalse(self.sync_called)
 
     def test_stale_upload_never_syncs(self):
         with self.assertRaisesRegex(ValueError, 'generation_conflict'):

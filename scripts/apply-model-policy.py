@@ -328,9 +328,39 @@ def recovery(args, token):
         return {'status':'rolled_back','version':restored['version']}
 
 
+def update_pgx(args, token):
+    """Only alter the pinned PGX route, preserving concurrent edits to the pool."""
+    identity = {'id': 'pgx-glm53-flash', 'engine': 'pgx', 'account_id': 'pgx', 'model': 'pgx/glm-5.3-flash'}
+    enable = args.action == 'pgx-up'
+    for _ in range(3):
+        before = read_policy(args, token)
+        rows = list(before['candidates'])
+        for index, row in enumerate(rows):
+            if not any(row[key].lower() == value for key, value in identity.items()):
+                continue
+            if any(row[key] != value for key, value in identity.items()):
+                raise Problem('pgx_identity_mismatch')
+            rows[index] = dict(row, enabled=enable, weight=100 if enable else row['weight'])
+        if enable and not any(row['id'] == identity['id'] for row in rows):
+            rows.append(dict(identity, enabled=True, weight=100, capabilities=[]))
+        if rows == before['candidates']:
+            return {'version': before['version'], 'unchanged': True}
+        body = {'expected_version': before['version'], 'candidates': candidates(rows)}
+        status, payload = request(args.url, token, 'PUT', body)
+        if status == 409 and isinstance(payload, dict) and payload.get('error') == 'model_policy_version_conflict':
+            continue
+        if status != 200:
+            raise Problem('policy_apply_failed')
+        after = snapshot(status, payload)
+        if after['candidates'] != rows:
+            raise Problem('pgx_policy_response_mismatch')
+        return {'version': after['version'], 'unchanged': False}
+    raise Problem('model_policy_version_conflict')
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=['show','prepare','apply','rollback','commit'],nargs='?',default='show')
+    parser.add_argument('action',choices=['show','prepare','apply','rollback','commit','pgx-up','pgx-down'],nargs='?',default='show')
     parser.add_argument('--url',default=DEFAULT_URL); parser.add_argument('--file',type=Path,default=DEFAULT_CONFIG)
     parser.add_argument('--token-file',type=Path); parser.add_argument('--expected-version',type=int)
     parser.add_argument('--receipt',type=Path); parser.add_argument('--source-sha'); parser.add_argument('--transaction-token')
@@ -338,7 +368,11 @@ def main(argv=None):
     try:
         args.url=url(args.url); token=load_token(args)
         if (args.source_sha or args.transaction_token) and not args.receipt: raise Problem('receipt_required_for_source_identity')
-        if args.receipt or args.action in ('prepare','rollback','commit'):
+        if args.action in ('pgx-up', 'pgx-down'):
+            if args.receipt or args.expected_version is not None or args.file != DEFAULT_CONFIG:
+                raise Problem('invalid_pgx_options')
+            result = update_pgx(args, token)
+        elif args.receipt or args.action in ('prepare','rollback','commit'):
             if args.expected_version is not None: raise Problem('recovery_uses_receipt_cas')
             result=recovery(args,token)
         elif args.action=='show':

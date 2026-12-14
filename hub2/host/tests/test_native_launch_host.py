@@ -13,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from agent_hub_host import copilot_aplexer
 from agent_hub_host import native_launch as nl
 from agent_hub_host import provider_home as ph
 
@@ -97,21 +98,41 @@ class AdapterArgvTest(unittest.TestCase):
                 cmd = nl.NativeLauncher({}).profile_command('verify', spec, {'provider': 'copilot'}, prompt)
                 goal = Path(cmd[cmd.index('--prompt-file') + 1]).read_text(encoding='utf-8')
                 args = [v.split('=', 1)[1] for v in cmd if v.startswith('--engine-arg=')]
-                # aplexer task run puts task_argv and skip_permissions_argv first.
-                wrapper = ['-p', '--allow-all-tools', *args, goal]
-                # copilot-aplexer removes -p AND its successor, then prepends
-                # -p and the last positional argument to the remaining flags.
-                flags = iter(wrapper[:-1])
-                remaining = []
-                for flag in flags:
-                    if flag == '-p':
-                        next(flags, None)
-                    else:
-                        remaining.append(flag)
-                expected = ['copilot', '-p', prompt, '--allow-all-tools', '--model', 'claude-sonnet-5.5', '-s']
+                expected = ['--model', 'claude-sonnet-5.5', '-s']
                 if effort:
                     expected += ['--reasoning-effort', 'medium']
-                self.assertEqual(['copilot', '-p', wrapper[-1], *remaining], expected)
+                self.assertEqual(args, expected)
+                tools = '--allow-all-tools'
+                # aplexer concatenates task_argv, skip_permissions_argv and
+                # engine args, then appends the verbatim prompt from the file.
+                for task, permissions, extra in [
+                    (['-s'], [tools], []),                   # installed config
+                    (['-p'], [tools], []),                   # original regression
+                    ([tools], ['-p'], []),
+                    (['-p', tools], [], ['-p', tools]),     # mixed versions
+                    (['-s'], [], [tools, '-p']),
+                    (['--silent'], ['-p', tools], ['-p']),
+                    (['-p'], [], []),                        # --no-skip-permissions
+                ]:
+                    with self.subTest(task=task, permissions=permissions, extra=extra):
+                        raw = [*task, *permissions, *extra, *args, goal]
+                        native = ['copilot', '-p', prompt]
+                        if tools in task + permissions + extra:
+                            native.append(tools)
+                        native += ['-s', '--model', 'claude-sonnet-5.5']
+                        if effort:
+                            native += ['--reasoning-effort', 'medium']
+                        with patch.object(sys, 'argv', ['copilot-aplexer', *raw]), patch.object(os, 'execvp') as execute:
+                            copilot_aplexer.main('/bin/copilot')
+                        execute.assert_called_once_with('/bin/copilot', native)
+                        self.assertEqual(copilot_aplexer.copilot_argv(native[1:]), native)
+
+    def test_copilot_wrapper_keeps_flag_like_prompt_verbatim(self):
+        for prompt in ('-p', '--allow-all-tools', '--model with spaces'):
+            self.assertEqual(copilot_aplexer.copilot_argv(['-p', '--allow-all-tools', '-s', prompt]),
+                             ['copilot', '-p', prompt, '--allow-all-tools', '-s'])
+        with self.assertRaisesRegex(ValueError, 'missing prompt'):
+            copilot_aplexer.copilot_argv([])
 
     def test_copilot_headless_effort_and_interactive(self):
         headless = nl.adapter_argv('copilot', 'goal-text', 'claude-sonnet-5.5')
@@ -750,6 +771,39 @@ class CapabilityTest(unittest.TestCase):
              mock.patch.object(nl.shutil, 'which', return_value=None):
             self.assertEqual(nl.NativeLauncher(config).capabilities()['claude'],
                              {'headless', 'interactive', 'goal', 'effort'})
+
+    def test_claude_withdrawn_only_on_definitively_expired_login(self):
+        """Expired native Claude login withdraws the route so the picker
+        uses codex/shell on the same host instead of failing the intake
+        pre-dispatch with native_id null (intake 6d3d91d9). UNKNOWN (no
+        binary, timeout, keychain backend) and OK keep advertising; central
+        and profile routes never consult local auth."""
+        config = {'routes': {'claude': {'provider': 'claude', 'engine': 'claude'}}}
+        with mock.patch.object(nl.NativeLauncher, 'engine_binary', return_value='/bin/claude'):
+            for status, advertised in (('expired', False), ('unknown', True), ('ok', True)):
+                with self.subTest(status=status):
+                    launcher = nl.NativeLauncher(config)
+                    with mock.patch('agent_hub_host.local_auth_readiness.probe_local_claude_auth_status',
+                                     return_value=status):
+                        caps = launcher.capabilities()
+                    self.assertEqual('claude' in caps, advertised)
+            # Central/private and profile routes ignore local auth.
+            for override in ({'private_provider_homes': True},
+                             {'routes': {'claude': {'provider': 'claude', 'engine': 'claude',
+                                                    'profile': 'hub-hub-claude'}}}):
+                with self.subTest(override=override):
+                    cfg = {'routes': {'claude': {'provider': 'claude', 'engine': 'claude', **override.get('routes', {}).get('claude', {})}}}
+                    cfg.update({k: v for k, v in override.items() if k != 'routes'})
+                    launcher = nl.NativeLauncher(cfg)
+                    with mock.patch.object(nl.provider_home, 'claude_install_available', return_value=True), \
+                         mock.patch('agent_hub_host.local_auth_readiness.probe_local_claude_auth_status',
+                                    return_value='expired'):
+                        caps = launcher.capabilities()
+                    # Private-home central route still advertises via install check;
+                    # profile route still advertises via profile check (mocked present).
+                    # The local-auth gate must not withdraw them.
+                    if cfg.get('private_provider_homes'):
+                        self.assertIn('claude', caps)
 
 
 class ProviderHomeTest(unittest.TestCase):

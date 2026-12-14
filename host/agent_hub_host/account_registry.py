@@ -67,7 +67,7 @@ def policy_accounts(policy=None):
             raise ValueError("Account %s needs `aplexer_profile` null or hub-<name>" % account)
         credential = entry.get("credential")
         if not isinstance(credential, dict) or credential.get("mode") not in CREDENTIAL_MODES:
-            raise ValueError("Account %s needs a credential mode (managed-bundle/host-home)" % account)
+            raise ValueError("Account %s needs a credential mode (managed-bundle/host-home/none)" % account)
         if credential["mode"] == "managed-bundle":
             bundle = credential.get("bundle")
             if not isinstance(bundle, str) or not LABEL.fullmatch(bundle):
@@ -125,7 +125,7 @@ def diff_subscriptions(settings, accounts):
             "service": account["provider"],
             "engine": account["harness"],
             "profile": account["aplexer_profile"],
-            "quota_argv": list(account["quota_probe"] or []),
+            "quota_argv": list(account.get("quota_probe") or []),
         }
         for key, value in wanted.items():
             if sub.get(key) != value:
@@ -138,7 +138,7 @@ def diff_subscriptions(settings, accounts):
                 "service": account["provider"],
                 "engine": account["harness"],
                 "profile": account["aplexer_profile"],
-                "quota_argv": list(account["quota_probe"] or []),
+                "quota_argv": list(account.get("quota_probe") or []),
             })
             changes.append("subscriptions: %s: add entry" % account["account"])
     # Load-time validation rejects duplicate labels; keep that invariant here.
@@ -495,7 +495,7 @@ def check_drift(accounts, subscriptions, aplexer_text, routes, probe_results=Non
             problems.append("subscriptions: account %s has %d host entries" % (label, len(matches)))
         sub = matches[0]
         for key, want in (("service", account["provider"]), ("engine", account["harness"]),
-                          ("profile", account["aplexer_profile"]), ("quota_argv", list(account["quota_probe"] or []))):
+                          ("profile", account["aplexer_profile"]), ("quota_argv", list(account.get("quota_probe") or []))):
             if sub.get(key) != want:
                 problems.append("subscriptions: %s: %s drift (want %s)" % (
                     sub.get("account_label"), key, json.dumps(want)))
@@ -508,10 +508,8 @@ def check_drift(accounts, subscriptions, aplexer_text, routes, probe_results=Non
             hits = [p for p in root.glob(credential["bundle"] + "-*") if p.is_dir()] if root.is_dir() else []
             if not hits:
                 problems.append("credential: managed bundle %s for %s is not installed" % (credential["bundle"], label))
-        else:
-            if credential["mode"] == "host-home" and not Path(expand_home(credential["path"], home)).is_dir():
-                problems.append("credential: home path %s for %s is missing" % (credential["path"], label))
-            # Mode none carries no credential material: nothing to check.
+        elif credential["mode"] == "host-home" and not Path(expand_home(credential["path"], home)).is_dir():
+            problems.append("credential: home path %s for %s is missing" % (credential["path"], label))
     for route in routes or []:
         if not isinstance(route, dict):
             continue

@@ -1612,6 +1612,15 @@ class NativeLauncher:
                 # profile they cannot start, so the picker must not route here.
                 supported.discard('headless')
                 available = bool(supported) and bool(binary_path)
+            if provider == 'claude' and available and not self.config.get('private_provider_homes', False) \
+                    and isinstance(route, dict) and not route.get('profile') and not route.get('managed_credential_label'):
+                # Native-login claude only: a definitively expired OAuth session
+                # fails every headless start pre-dispatch as engine_auth_expired
+                # with native_id null. Withdraw so the picker uses codex/shell
+                # on the same host (e.g. Orin browser work) instead of failing
+                # the intake. Central/managed routes never consult local auth.
+                if not self._claude_auth_advertisable():
+                    available = False
             if supported and available:
                 result[engine] = set(supported)
         return result
@@ -1758,6 +1767,45 @@ class NativeLauncher:
             else:
                 print('RECOVERED hub2-host: go advertised again', file=sys.stderr, flush=True)
         return ready
+
+    def _claude_auth_advertisable(self):
+        """False only when the local Claude login is definitively expired.
+
+        Advertisement previously ignored auth: a desktop with an expired
+        OAuth session kept advertising claude, the picker routed Orin
+        browser work there (the only host with browser:orin-chrome), and
+        every headless start failed pre-dispatch as engine_auth_expired
+        with native_id null (intake 6d3d91d9). Withdrawing on a cached
+        EXPIRED probe forces the picker to codex/shell instead of
+        failing the intake. UNKNOWN (no binary, timeout, non-Linux
+        keychain backend) never withdraws; the launch-time probe still
+        fails closed with a typed reason and Hub marks the engine
+        unhealthy reactively.
+        """
+        now = time.monotonic()
+        cached = getattr(self, '_claude_auth_cache', None)
+        if cached is None or now - cached[0] > 60:
+            try:
+                from .local_auth_readiness import EXPIRED as _EXPIRED, probe_local_claude_auth_status
+                status = probe_local_claude_auth_status(spawn_environment(False))
+            except Exception:
+                status = 'unknown'
+            cached = (now, status)
+            self._claude_auth_cache = cached
+        else:
+            try:
+                from .local_auth_readiness import EXPIRED as _EXPIRED
+            except Exception:
+                return True
+        expired = cached[1] == _EXPIRED
+        if getattr(self, '_claude_auth_withdrawn', False) is not expired:
+            self._claude_auth_withdrawn = expired
+            if expired:
+                print('ALERT hub2-host: engine_auth_expired (claude login expired): claude capability withdrawn',
+                      file=sys.stderr, flush=True)
+            else:
+                print('RECOVERED hub2-host: claude advertised again', file=sys.stderr, flush=True)
+        return not expired
 
     def windows_credential_artifacts(self):
         """A held Windows artifact owner, not consumer enrollment/readiness.
@@ -2199,11 +2247,6 @@ class NativeLauncher:
         output_args = ['--output-dir', str(Path(specification['workspace']).resolve().joinpath(*output['parts']))] if output else []
         selector = ['--profile', profile] if profile else ['--engine', route.get('engine', provider)]
         args = ['--model', model]
-        if provider == 'copilot':
-            # task run prefixes -p and the skip-permissions flag. copilot-aplexer
-            # consumes that pair before moving the final prompt behind its own -p.
-            # Supply the tool permission in the surviving engine arguments.
-            args.insert(0, '--allow-all-tools')
         if provider == 'zai':
             args += ZAI_HARNESS_FLAGS
         args += HEADLESS_OUTPUT_FLAGS.get(provider, ())

@@ -497,6 +497,7 @@ _ANTIGRAVITY_QUOTA_FAILURE_PATTERNS = (
 # auto-expiry). Re-probe held engines periodically in the background.
 ENGINE_PREFLIGHT_HOLD_S = 30 * 60
 ENGINE_PREFLIGHT_PROBE_INTERVAL_S = 5 * 60
+PGX_PROBE_INTERVAL_S = 15
 ENGINE_PREFLIGHT_EVENT_ENGINE = 'go'
 _PREFLIGHT_FACT = re.compile(r'[a-z][a-z_]{0,39}')
 
@@ -605,6 +606,17 @@ def native_control_step(diagnostic, stage, operation, *args, **kwargs):
         raise
 
 
+def _due_engine_probes(bridge, now):
+    engines = bridge.preflight_held_engines()
+    # The self-hosted endpoint can disappear independently of the launcher.
+    # Keep checking it between launches and while recovering from a hold.
+    if 'pgx' in getattr(bridge, 'engines', ()):
+        engines.add('pgx')
+    last = getattr(bridge, '_engine_preflight_last_probe', None) or {}
+    return {engine for engine in engines if engine not in last or now - last[engine] >= (
+        PGX_PROBE_INTERVAL_S if engine == 'pgx' else ENGINE_PREFLIGHT_PROBE_INTERVAL_S)}
+
+
 class Bridge:
     admission_queue_horizon_seconds = ADMISSION_QUEUE_HORIZON_SECONDS
 
@@ -614,6 +626,9 @@ class Bridge:
         self.roots = [Path(root).resolve(strict=True) for root in roots]
         self.advertisement = Advertisement(self.roots, capabilities, workspaces)
         self.engines = set(engines) | {"shell"}
+        if 'pgx' in self.engines:
+            # Never advertise a cold endpoint before the first successful probe.
+            self._engine_preflight_holds = {'pgx': time.monotonic()}
         # The Hub picks a route; the host spawns it directly through aplexer.
         # The external launcher runtime is not consulted for admission or spawn.
         self.launcher = NativeLauncher(launcher_config or {}, runner, aplexer=executable, journal=journal)
@@ -2818,27 +2833,27 @@ class Bridge:
         return (bool(available.get(engine)), None if available.get(engine) else 'engine_unavailable')
 
     def check_held_engines_once(self, now=None, wall_now_ms=None):
-        """Probe any held engine whose probe interval has elapsed; clear only on pass."""
-        held = self.preflight_held_engines()
-        if not held:
-            return []
+        """Refresh PGX availability and clear held engines only on a real pass."""
         now = time.monotonic() if now is None else now
         wall_now_ms = int(time.time() * 1000) if wall_now_ms is None else wall_now_ms
         last_probes = getattr(self, '_engine_preflight_last_probe', None)
         if not isinstance(last_probes, dict):
             last_probes = self._engine_preflight_last_probe = {}
         cleared = []
-        for engine in sorted(held):
-            last = last_probes.get(engine)
-            if last is not None and now - last < ENGINE_PREFLIGHT_PROBE_INTERVAL_S:
-                continue
+        for engine in sorted(_due_engine_probes(self, now)):
             last_probes[engine] = now
             try:
                 res = self.probe_engine_health(engine)
                 ok = res[0] if isinstance(res, tuple) else bool(res)
             except Exception:
                 ok = False
-            if ok:
+            if not ok and engine == 'pgx':
+                holds = getattr(self, '_engine_preflight_holds', None)
+                if not isinstance(holds, dict):
+                    holds = self._engine_preflight_holds = {}
+                holds[engine] = now
+                (getattr(self, '_engine_health_passed', None) or {}).pop(engine, None)
+            if ok and engine in self.preflight_held_engines():
                 holds = getattr(self, '_engine_preflight_holds', None)
                 if isinstance(holds, dict):
                     holds.pop(engine, None)
@@ -2854,12 +2869,7 @@ class Bridge:
         return cleared
 
     def _schedule_held_engine_probes(self):
-        held = self.preflight_held_engines()
-        if not held or getattr(self, '_engine_health_probing', False):
-            return
-        now = time.monotonic()
-        last_probes = getattr(self, '_engine_preflight_last_probe', None) or {}
-        if not any(last_probes.get(e) is None or now - last_probes[e] >= ENGINE_PREFLIGHT_PROBE_INTERVAL_S for e in held):
+        if getattr(self, '_engine_health_probing', False) or not _due_engine_probes(self, time.monotonic()):
             return
         self._engine_health_probing = True
 

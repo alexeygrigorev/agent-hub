@@ -2742,6 +2742,21 @@ test('an unpinned task still repicks after repeated crashes and records no pin',
   }finally{f.close();}
 });
 
+test('d2e55585: a continuation never refuses on an engine the host stopped advertising and repicks an advertised one',async()=>{
+  const f=fixture([muse,candidates[0]]);
+  try{
+    const id=await createIntake(f,'engine-left-host');
+    assert.equal((await start(f,id,'first',{engine:'go',override_reason:'reproduce native failure'})).status,201);
+    await finish(f,await run(f,id),1);
+    f.advertised.set('h1',['codex','shell']);
+    await f.project.alarm();
+    const next=sagas(f,id).at(-1);
+    assert.equal(sagas(f,id).length,2);
+    assert.equal(JSON.parse(next.launch_spec_json).engine,'codex');
+    assert.ok(!events(f,id).some(e=>e.kind==='developer_alert_raised'&&e.body.kind==='recovery_start_refused'));
+  }finally{f.close();}
+});
+
 test('running intake can be amended with provenance, increments ac_revision, and gates stale session_finished',async()=>{
   const f=fixture([muse,candidates[0]]);
   try{

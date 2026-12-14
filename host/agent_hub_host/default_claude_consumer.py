@@ -391,6 +391,45 @@ def check(fetch):
     return dict(result, generation=request['generation'])
 
 
+def _enrollment_digest(store, identity, oauth, recover_malformed):
+    try:
+        return _read_local(store)[2]
+    except native.StoreRefused as refused:
+        if not recover_malformed or str(refused) not in ('store_missing', 'store_malformed'):
+            raise
+
+    native.verify_write_parent(store, identity)
+    with native.NativeLocks(store, wait_s=NATIVE_WAIT_S) as locks:
+        native.verify_write_parent(store, identity)
+        # Decide from one locked snapshot. Claude can leave both tokens empty
+        # on logout, but a surviving refresh token may still own a login.
+        raw = native.read_raw(store)
+        document = {}
+        if raw is not None:
+            try:
+                _, local = native.parse_document(raw)
+                return native.oauth_digest(local)
+            except native.StoreRefused as refused:
+                if str(refused) != 'store_malformed':
+                    raise
+            try:
+                parsed = native.loads_strict(raw.decode('utf8'))
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                document = parsed
+                prior = document.get('claudeAiOauth')
+                if isinstance(prior, dict) and prior.get('refreshToken'):
+                    raise Refused('local_differs_from_central')
+        document['claudeAiOauth'] = oauth
+        if locks.compromised():
+            raise Refused('lock_compromised')
+        native.write_document(store, native.render_document(document, raw))
+        if locks.compromised():
+            raise Refused('lock_compromised')
+        return _read_local(store)[2]
+
+
 def enroll(fetch, *, confirm_same_account, recover_malformed=False, environ=None):
     """Bind this host's native login as an OBSERVE-mode default consumer."""
     if not confirm_same_account:
@@ -402,43 +441,6 @@ def enroll(fetch, *, confirm_same_account, recover_malformed=False, environ=None
     try:
         store = native.effective_store(environ)
         identity = native.store_identity(store)
-        try:
-            _, _, local = _read_local(store)
-        except native.StoreRefused as refused:
-            if not recover_malformed or str(refused) not in ('store_malformed', 'store_missing'):
-                raise
-            native.verify_write_parent(store, identity)
-            with native.NativeLocks(store, wait_s=NATIVE_WAIT_S) as locks:
-                raw = native.read_raw(store)
-                try:
-                    if raw is not None:
-                        _, _, local = _read_local(store)
-                    else:
-                        raise native.StoreRefused('store_missing')
-                except native.StoreRefused as inner:
-                    if str(inner) not in ('store_malformed', 'store_missing'):
-                        raise
-                    existing_doc = {}
-                    if raw is not None:
-                        try:
-                            parsed = native.loads_strict(raw.decode('utf8'))
-                            if isinstance(parsed, dict):
-                                existing_doc = parsed
-                        except (ValueError, UnicodeDecodeError, AttributeError):
-                            existing_doc = {}
-                    updated = dict(existing_doc)
-                    updated['claudeAiOauth'] = oauth
-                    if locks.compromised():
-                        raise Refused('lock_compromised') from None
-                    native.write_document(store, native.render_document(updated, raw))
-                    if locks.compromised():
-                        raise Refused('lock_compromised') from None
-                    _, _, local = _read_local(store)
-    except native.StoreRefused as refused:
-        raise Refused(str(refused)) from None
-    if local != central:
-        raise Refused('local_differs_from_central')
-    try:
         executable = native.bind_executable(environ)
     except native.StoreRefused as refused:
         raise Refused(str(refused)) from None
@@ -451,9 +453,15 @@ def enroll(fetch, *, confirm_same_account, recover_malformed=False, environ=None
             if (existing['store'] != str(store) or identity != (existing['store_dev'], existing['store_ino'])
                     or existing['protocol'] != native.PROTOCOL):
                 raise Refused('enrolled_elsewhere')
-            if request['generation'] < existing['committed']['generation']:
+            if not _generation_ok(existing, request['generation'], central):
                 raise Refused('generation_refused')
             consumer, mode = existing['consumer_id'], existing['mode']
+        try:
+            local = _enrollment_digest(store, identity, oauth, recover_malformed)
+        except native.StoreRefused as refused:
+            raise Refused(str(refused)) from None
+        if local != central:
+            raise Refused('local_differs_from_central')
         state = {'version': 1, 'protocol': native.PROTOCOL, 'label': LABEL, 'account': ACCOUNT,
                  'consumer_id': consumer, 'store': str(store), 'store_dev': identity[0], 'store_ino': identity[1],
                  'revision': request['revision'], 'mode': mode, 'enrolled_generation': request['generation'], 'executable': executable,
@@ -559,7 +567,7 @@ def add_commands(commands):
     enroll_cmd.add_argument('--confirm-same-account', action='store_true',
                             help='You confirm the local default login and hub-claude are the same account')
     enroll_cmd.add_argument('--recover-malformed', action='store_true',
-                            help='Recover a missing or malformed native credential file from central hub-claude before enrolling')
+                            help='Recover missing, malformed or empty native Claude credentials from central hub-claude before enrolling')
     sub.add_parser('status', help='Local read-only enrollment state; no network, no credential content')
     sub.add_parser('check', help='Dry-run verdict for the current central generation; writes nothing')
     sub.add_parser('disable', help='Remove the enrollment; leaves credentials, locks and the legacy copier alone')

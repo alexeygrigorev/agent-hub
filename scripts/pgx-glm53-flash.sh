@@ -15,7 +15,7 @@
 # Health-gating afterwards is automatic: the host daemon probes the endpoint
 # (probe_pgx_endpoint_health) and the picker drops an unhealthy pgx engine, so
 # a later container stop also removes the route without a policy change.
-set -uo pipefail
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -52,6 +52,12 @@ Usage: scripts/pgx-glm53-flash.sh (up|down|status) [--help]
   status  Read-only: container state, endpoint health, live policy entry and
           host engine advertisement.
 
+Prerequisites:
+  Run on hetzner-aplexer with an enrolled PGX-capable daemon, hub policy
+  access, aplexer and OpenCode configured, and noninteractive SSH and sudo
+  Docker access on pgx1 and pgx2. Recreating missing ranks requires cached
+  weights and verify-model.py and launch.sh under /usr/local/lib/pgx-inference.
+
 Options:
   --help  Show this help.
 
@@ -67,15 +73,25 @@ need_ssh() {
   command -v ssh >/dev/null || die "ssh not found"
 }
 
+rank_ssh() {
+  ssh -o ConnectTimeout=10 -o BatchMode=yes "$@"
+}
+
 container_state() {
-  # $1 = pgx1|pgx2 ; prints running|stopped|missing. Dies when the box is
-  # unreachable: an unreachable box must never look like a stopped container.
-  local out
-  if ! out="$(ssh -o ConnectTimeout=10 -o BatchMode=yes "$1" \
-    "sudo -n docker inspect -f '{{.State.Running}}' ${CONTAINER} 2>/dev/null || echo missing" 2>/dev/null)"; then
-    die "$1 unreachable over ssh; refusing to assume container state"
-  fi
-  printf '%s' "${out}" | tr -d '\r'
+  # Only a successful, empty exact-name listing proves absence. A failed
+  # inspection (including a race with removal) must abort the operation.
+  local state
+  state="$(rank_ssh "$1" "
+    names=\$(sudo -n docker container ls -a --filter 'name=^/${CONTAINER}$' --format '{{.Names}}') || exit 1
+    if [ -z \"\$names\" ]; then
+      echo missing
+    else
+      sudo -n docker inspect -f '{{.State.Running}}' ${CONTAINER}
+    fi")" || die "cannot inspect ${CONTAINER} on $1"
+  case "$state" in
+    true|false|missing) printf '%s' "$state" ;;
+    *) die "invalid container state on $1" ;;
+  esac
 }
 
 start_rank() {
@@ -90,11 +106,11 @@ start_rank() {
   case "${state}" in
     true) log "$1 ${CONTAINER} already running" ;;
     false) log "starting $1 ${CONTAINER}"
-      ssh -o ConnectTimeout=10 "$1" "sudo -n docker start ${CONTAINER}" \
+      rank_ssh "$1" "sudo -n docker start ${CONTAINER}" \
         || die "docker start failed on $1" ;;
-    *)
+    missing)
       log "$1 ${CONTAINER} missing; recreating rank ${rank} from cached weights (first start takes ~15 min)"
-      ssh -o ConnectTimeout=10 "$1" "python3 /usr/local/lib/pgx-inference/verify-model.py && sudo -n bash /usr/local/lib/pgx-inference/launch.sh serve ${rank}" \
+      rank_ssh "$1" "python3 /usr/local/lib/pgx-inference/verify-model.py && sudo -n bash /usr/local/lib/pgx-inference/launch.sh serve ${rank}" \
         || die "recreate failed on $1; see the pgx-boxes skill, then rerun up"
       ;;
   esac
@@ -107,11 +123,13 @@ stop_rank() {
   state="$(container_state "$1")"
   case "${state}" in
     true) log "stopping $1 ${CONTAINER}"
-      ssh -o ConnectTimeout=10 "$1" "sudo -n docker stop ${CONTAINER}" >/dev/null \
+      rank_ssh "$1" "sudo -n docker stop ${CONTAINER}" >/dev/null \
         || die "docker stop failed on $1" ;;
     false) log "$1 ${CONTAINER} already stopped" ;;
     missing) log "$1 ${CONTAINER} absent (nothing to stop)" ;;
   esac
+  state="$(container_state "$1")"
+  [ "$state" != true ] || die "$1 still running after stop"
 }
 
 wait_health() {
@@ -144,7 +162,8 @@ req = urllib.request.Request(base + '/chat/completions', data=body,
                              headers={'Content-Type': 'application/json'})
 resp = urllib.request.urlopen(req, timeout=300)
 text = json.loads(resp.read())['choices'][0]['message']['content']
-assert 'PGX-ROUTE-OK' in text, 'unexpected completion: %r' % text[:200]
+if not isinstance(text, str) or 'PGX-ROUTE-OK' not in text:
+    raise SystemExit('unexpected PGX completion')
 print('real completion OK')
 EOF
 }
@@ -154,80 +173,38 @@ live_policy() {
 }
 
 apply_pgx_route() {
-  # $1 = up|down ; rebuilds the desired candidate list from the same versioned
-  # snapshot it CAS-applies, retrying on version conflicts. Up registers the
-  # pgx candidate when absent and enables it at weight 100; down disables it
-  # when present and is a no-op when already absent.
-  local mode="$1" attempt snapshot version desired out
-  for attempt in 1 2 3; do
-    snapshot="$(live_policy)" || die "cannot read live model policy"
-    version="$(printf '%s' "${snapshot}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
-    desired="$(printf '%s' "${snapshot}" | python3 -c "
-import json, sys
-mode = sys.argv[1]
-doc = json.load(sys.stdin)
-rows = doc.get('candidates', [])
-ids = [r.get('id') for r in rows]
-if mode == 'up' and '${POLICY_ID}' not in ids:
-    rows.append({'id': '${POLICY_ID}', 'engine': 'pgx', 'account_id': 'pgx',
-                 'model': 'pgx/glm-5.3-flash', 'weight': 100,
-                 'capabilities': [], 'enabled': True})
-for row in rows:
-    if row.get('id') == '${POLICY_ID}':
-        if mode == 'up':
-            row['enabled'] = True
-            row['weight'] = 100
-        else:
-            row['enabled'] = False
-json.dump({'candidates': rows}, sys.stdout)
-" "${mode}")" || die "cannot build desired policy"
-    if out="$(printf '%s' "${desired}" | python3 "${APPLY}" apply --file /dev/stdin --expected-version "${version}" 2>&1)"; then
-      printf '%s\n' "${out}"
-      log "live policy: ${POLICY_ID} ${mode} applied at version ${version}"
-      return 0
-    fi
-    log "apply attempt ${attempt} failed (version ${version} may be stale); re-reading: ${out}"
-    sleep 2
-  done
-  die "policy apply failed after 3 attempts: ${out}"
+  python3 "${APPLY}" "pgx-$1" || die "policy update failed"
 }
 
 ensure_launcher() {
+  local bin
+  bin="$(command -v opencode)" || die "opencode not found"
+  [ -x "$bin" ] || die "opencode is not executable"
   mkdir -p "$(dirname "${LAUNCHER}")"
-  if [ ! -x "${LAUNCHER}" ]; then
-    cat > "${LAUNCHER}" <<'EOF'
-#!/bin/sh
-# Managed PGX launcher (intake 82840a54): runs host opencode; the pgx provider
-# comes from the host opencode.json. No release pin, no credential.
-exec /home/alexey/.nvm/versions/node/v24.13.1/bin/opencode "$@"
+  python3 - "${LAUNCHER}" "$bin" <<'EOF'
+from pathlib import Path
+import shlex, sys
+path = Path(sys.argv[1])
+content = '#!/bin/sh\nexec ' + shlex.quote(sys.argv[2]) + ' "$@"\n'
+if not path.exists() or path.read_text() != content:
+    path.write_text(content)
+path.chmod(0o755)
 EOF
-    chmod 755 "${LAUNCHER}"
-    log "wrote ${LAUNCHER}"
-  fi
-  # Resolve opencode if the hardcoded path ever rots.
-  if [ ! -x "$(head -n 3 "${LAUNCHER}" | tail -n 1 | cut -d' ' -f2)" ]; then
-    bin="$(command -v opencode)" || die "opencode not found and launcher path is stale"
-    printf '#!/bin/sh\n# Managed PGX launcher (intake 82840a54).\nexec %s "$@"\n' "${bin}" > "${LAUNCHER}"
-    chmod 755 "${LAUNCHER}"
-    log "repointed launcher at ${bin}"
-  fi
 }
 
 ensure_aplexer_profile() {
   ensure_launcher
-  if [ -f "${APLEXER_CONFIG}" ] && grep -q "^\[profiles\.${APLEXER_PROFILE}\]" "${APLEXER_CONFIG}"; then
-    log "aplexer profile ${APLEXER_PROFILE} present"
-    return 0
-  fi
-  [ -f "${APLEXER_CONFIG}" ] || die "aplexer config ${APLEXER_CONFIG} missing; refusing to create it implicitly"
-  cat >> "${APLEXER_CONFIG}" <<EOF
-
-# PGX self-hosted GLM route (intake 82840a54): host opencode with the tailnet pgx provider.
-[profiles.${APLEXER_PROFILE}]
-engine = "opencode"
-command = ["${LAUNCHER}"]
+  python3 - "${APLEXER_CONFIG}" "${APLEXER_PROFILE}" "${LAUNCHER}" <<'EOF'
+import json, sys, tomllib
+from pathlib import Path
+path, name, launcher = sys.argv[1:]
+profile = tomllib.loads(Path(path).read_text()).get('profiles', {}).get(name)
+if profile is None:
+    with open(path, 'a') as config:
+        config.write(f'\n[profiles.{name}]\nengine = "opencode"\ncommand = [{json.dumps(launcher)}]\n')
+elif profile.get('engine') != 'opencode' or profile.get('command') != [launcher]:
+    raise SystemExit('existing PGX profile does not use the managed OpenCode launcher')
 EOF
-  log "appended aplexer profile ${APLEXER_PROFILE}"
 }
 
 ensure_opencode_provider() {
@@ -292,7 +269,11 @@ host_advertises_pgx() {
   hub routing-machines 2>/dev/null | python3 -c "
 import json, sys
 for m in json.load(sys.stdin).get('machines', []):
-    if m.get('machine_id') == 'hetzner-aplexer' and 'pgx' in (m.get('engines') or []):
+    modes = [cap for cap in m.get('capabilities', []) if cap.startswith('modes:v1:pgx:')]
+    if (m.get('machine_id') == 'hetzner-aplexer' and m.get('connected') is True
+            and 'pgx' in (m.get('engines') or [])
+            and modes and all(mode in ('modes:v1:pgx:h', 'modes:v1:pgx:hi') for mode in modes)
+            and not any(e.get('engine') == 'pgx' for e in m.get('unhealthy_engines', []))):
         print('advertised')
         break
 else:
@@ -308,13 +289,18 @@ cmd_up() {
   real_completion || die "real completion failed"
   ensure_aplexer_profile
   ensure_opencode_provider
-  maybe_restart_daemon "$(ensure_daemon_engines)"
+  local engines adv attempt
+  engines="$(ensure_daemon_engines)"
+  maybe_restart_daemon "$engines"
+  # A running daemon can need another probe and heartbeat after a restart
+  # or after a previous down left the endpoint held.
+  for attempt in {1..13}; do
+    adv="$(host_advertises_pgx)"
+    [ "$adv" != advertised ] || break
+    [ "$attempt" = 13 ] || sleep 5
+  done
+  [ "$adv" = advertised ] || die "host does not advertise a healthy pgx engine; policy unchanged"
   apply_pgx_route up
-  local adv
-  adv="$(host_advertises_pgx)"
-  log "hetzner-aplexer pgx engine: ${adv}"
-  [ "${adv}" = "advertised" ] || die "host does not advertise pgx yet (daemon restart or release pending); route registered but unpicked until then"
-  live_policy | python3 -c "import json,sys; d=json.load(sys.stdin); print('picker policy version %s; pgx enabled=%s' % (d['version'], [r for r in d['candidates'] if r['id']=='${POLICY_ID}'][0]['enabled']))"
   log "up complete: pgx route registered at weight 100"
 }
 
@@ -331,7 +317,10 @@ cmd_down() {
 
 cmd_status() {
   need_ssh
-  printf 'containers: pgx1=%s pgx2=%s\n' "$(container_state pgx1)" "$(container_state pgx2)"
+  local head worker
+  head="$(container_state pgx1)"
+  worker="$(container_state pgx2)"
+  printf 'containers: pgx1=%s pgx2=%s\n' "$head" "$worker"
   if curl -fsS -m 10 "${MODELS_URL}" 2>/dev/null | grep -q '"glm-5.3-flash"'; then
     printf 'endpoint: UP (%s)\n' "${MODELS_URL}"
   else

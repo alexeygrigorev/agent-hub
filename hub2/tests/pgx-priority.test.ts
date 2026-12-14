@@ -52,6 +52,28 @@ test('a host without the PGX engine never sees the route', () => {
   assert.deepEqual(new Set(result.diagnostics.pool.map(row => row.policy_id)), new Set(['go-muse', 'claude-sonnet-medium', 'claude-opus-medium']));
 });
 
+test('a failed PGX endpoint is never an advisory fallback, even when pinned or alone', () => {
+  const snap = snapshot(['pgx'], {unhealthyPgx: true});
+  snap.policy.candidates = [pgx];
+  snap.accounts.clear();
+  for (const input of [{interactive: false}, {interactive: false, model: pgx.id}])
+    assert.throws(() => buildRoutingPool(snap, input), {code: 'engine_unhealthy', status: 503});
+});
+
+test('all engines unhealthy keeps only non-PGX advisory fallback', () => {
+  const snap = snapshot(['pgx', 'go'], {unhealthyPgx: true});
+  snap.machines.get('h1')!.unhealthy_engines!.push({engine: 'go', reason: 'engine_unhealthy', gated: true});
+  const result = buildRoutingPool(snap, {interactive: false});
+  assert.deepEqual(result.diagnostics.pool.map(row => row.policy_id), [go.id]);
+  assert.ok(result.diagnostics.excluded.some(row => row.policy_id === pgx.id && row.reason === 'engine_unhealthy'));
+});
+
+test('disabling the live candidate removes priority without changing account settings', () => {
+  const snap = snapshot(['pgx', 'go']);
+  snap.policy.candidates = [{...pgx, enabled: false}, go];
+  assert.deepEqual(buildRoutingPool(snap, {interactive: false}).diagnostics.pool.map(row => row.policy_id), [go.id]);
+});
+
 test('explicit model override and deep tier are not hijacked by PGX priority', () => {
   const explicit = buildRoutingPool(snapshot(['pgx', 'go', 'claude']), {interactive: false, model: 'sonnet'} as any);
   assert.deepEqual(explicit.diagnostics.pool.map(row => row.policy_id), ['claude-sonnet-medium']);
