@@ -39,8 +39,17 @@ LAUNCH_QUEUE_REPORT_SECONDS = 30
 # unverified: a burst serializes claims in the machine Durable Object.
 CLAIM_ACK_WAIT_SECONDS = 15
 CLAIM_ACK_ATTEMPTS = 4
-# RAM-headroom refusals during a burst wait for reservations to settle.
-ADMISSION_BACKPRESSURE_SECONDS = 600
+# RAM-headroom refusals during a burst wait for reservations to settle: the
+# launch stays queued and retries until headroom frees, bounded by its own
+# runtime deadline and by the Hub queue horizon below. The wait never
+# converts scarce headroom into a host_launch_queue_full refusal (that used
+# to fail the session and intake as launch_failed after 600 s); past the
+# bound the ordinary expiry machinery owns the outcome. The horizon mirrors
+# the Hub's HOST_LAUNCH_QUEUE_MAX_MS queue cap (30 min from session
+# creation, machine-do.ts recordHostQueued): the Hub stops honouring queued
+# reports past it and its ordinary launch timeout takes over, so a host
+# thread must not out-wait it by hours while holding a launch slot.
+ADMISSION_QUEUE_HORIZON_SECONDS = 30 * 60
 ADMISSION_RETRY_SECONDS = 5
 
 
@@ -563,7 +572,7 @@ def native_control_step(diagnostic, stage, operation, *args, **kwargs):
 
 
 class Bridge:
-    admission_backpressure_seconds = ADMISSION_BACKPRESSURE_SECONDS
+    admission_queue_horizon_seconds = ADMISSION_QUEUE_HORIZON_SECONDS
 
     def __init__(self, client, journal, roots, engines, executable="a", runner=subprocess.run, launcher_config=None,machine_id=None,capabilities=None,workspaces=None,alert_observer=None):
         self.client, self.journal, self.runner = client, journal, runner
@@ -1182,12 +1191,20 @@ class Bridge:
     def mark_native_dispatch(self, operation, session, epoch, specification=None):
         """RAM-headroom refusal during a burst is backpressure: wait, report queued, retry.
 
-        Each retry is a complete fresh admission (a refusal commits nothing),
-        bounded by ADMISSION_BACKPRESSURE_SECONDS; then the refusal stands.
-        Every queued report and the host log name the real headroom
-        (available/floor/charged/allowance/remaining MiB), not only the
-        generic ram_headroom cause."""
-        deadline = time.monotonic() + self.admission_backpressure_seconds
+        Each retry is a complete fresh admission (a refusal commits nothing).
+        The wait never converts scarce headroom into a host_launch_queue_full
+        refusal: while the launch can still start, every wait is reported to
+        the Hub (which leases it per report, so the session stays queued
+        instead of failing the intake as launch_failed) with the real
+        headroom facts, and the retry continues until headroom frees. The
+        wait is bounded by the launch's own runtime deadline and by the Hub
+        queue horizon: past session expiry the launch can never run, so the
+        wait ends with an offer_expired settlement and the ordinary expiry
+        machinery (Hub launch timeout, host reaper, reconcile) owns the
+        outcome. Other refusals (stop fence, sampler failure, bad caps)
+        propagate unchanged.
+        """
+        wait_started = time.monotonic()
         next_report = 0.0
         while True:
             try:
@@ -1197,11 +1214,11 @@ class Bridge:
                 if not message.startswith('host_launch_queue_full'):
                     raise
                 facts = parse_admission_facts(message)
-                if time.monotonic() >= deadline:
+                if self._admission_wait_expired(operation, wait_started):
                     logging.getLogger(__name__).warning(
-                        'Launch refused: RAM headroom below admission floor after %ds session=%s %s',
-                        self.admission_backpressure_seconds, session, _admission_log_facts(facts))
-                    raise
+                        'Launch wait expired while waiting for RAM headroom session=%s %s',
+                        session, _admission_log_facts(facts))
+                    raise RuntimeError('offer_expired') from error
                 if time.monotonic() >= next_report:
                     if facts:
                         logging.getLogger(__name__).info(
@@ -1212,7 +1229,24 @@ class Bridge:
                                               {'session_id': session, 'epoch': epoch, 'operation_id': operation}, 0, 'ram_headroom',
                                               facts or None)
                     next_report = time.monotonic() + LAUNCH_QUEUE_REPORT_SECONDS
-            time.sleep(min(ADMISSION_RETRY_SECONDS, max(0.0, deadline - time.monotonic())))
+            time.sleep(min(ADMISSION_RETRY_SECONDS, max(0.0, self._admission_wait_remaining(operation, wait_started))))
+
+    def _admission_wait_remaining(self, operation, wait_started):
+        """Seconds left before the RAM wait must end (horizon and session expiry)."""
+        horizon_left = self.admission_queue_horizon_seconds - (time.monotonic() - wait_started)
+        try:
+            row = self.journal.db.execute('SELECT runtime_deadline FROM launches WHERE operation_id=?',
+                                          (operation,)).fetchone()
+        except Exception:
+            row = None
+        deadline = row['runtime_deadline'] if row is not None else None
+        if type(deadline) is int:
+            return min(horizon_left, deadline / 1000.0 - time.time())
+        return horizon_left
+
+    def _admission_wait_expired(self, operation, wait_started):
+        """True when the RAM wait has outlived the launch (session expiry or Hub queue horizon)."""
+        return self._admission_wait_remaining(operation, wait_started) <= 0
 
     def _admit_native_dispatch(self, operation, session, epoch, specification=None):
         """Admission and the durable 0->1 dispatch marker commit atomically.

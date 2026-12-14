@@ -749,7 +749,15 @@ def _uncovered_charges(db, observation, exclude_operation, now_ms, attempt_label
     qualified release - regardless of any terminal-looking launches state, so
     a retained expired_unconfirmed custody keeps its charge - plus every
     active launches attempt without a reservation (legacy marker-NULL rows
-    included). The complete reservation tuple (identity, digest, epoch,
+    included), EXCEPT undispatched attempts still waiting for RAM headroom:
+    a launches row in state launching with native_dispatch_started=0 and no
+    native_id owns no process and no reservation (the admission callback
+    commits marker 1 with its reservation strictly before the launcher
+    spawns anything, and binding a native id requires marker 1), so
+    charging it would make queued launches charge each other and deadlock
+    the queue. Every other unreserved active shape (dispatched but unbound,
+    legacy NULL-marker, bound rows) keeps the full conservative charge. The
+    complete reservation tuple (identity, digest, epoch,
     attempt label, native binding, allowance) is validated BEFORE any
     maturity zero-credit: an invalid, orphan or ambiguous current record
     charges the full conservative default even when OS proof exists. A fully
@@ -812,6 +820,11 @@ def _current_charges(db, residents, exclude_operation, now_ms, attempt_label=Non
     actives = db.execute(
         'SELECT operation_id, tag, workspace, native_id FROM launches '
         "WHERE state IN ('launching','running','aborting','deadline_stopping') "
+        # Undispatched waiters (state launching, admission never committed,
+        # no native bound) own no RAM: the admission callback commits marker
+        # 1 with its reservation strictly before the launcher spawns any
+        # process, so they must not inflate charged_mb for each other.
+        "AND NOT (state='launching' AND native_dispatch_started=0 AND native_id IS NULL) "
         'AND operation_id<>? LIMIT ?', (exclude_operation, MAX_INFLIGHT_ROWS + 1)).fetchall()
     if len(actives) > MAX_INFLIGHT_ROWS:
         raise RuntimeError('active_native_bound_exceeded')
@@ -821,6 +834,7 @@ def _current_charges(db, residents, exclude_operation, now_ms, attempt_label=Non
         # Active attempt without a guard reservation: pre-feature legacy rows
         # and upgrade/crash cases keep their full conservative allowance
         # unless positively OS-proven as current mature residents.
+        # Undispatched launching waiters never reach this pass (see above).
         if _mature_resident(row, residents, credited, now_ms):
             continue
         total += DEFAULT_ALLOWANCE_BYTES

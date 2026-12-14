@@ -2171,21 +2171,25 @@ class HostTests(unittest.TestCase):
         self.assertEqual(self.reservations(), [('operation-1', 'session-1', 1, native_id,
                                                 resource_admission.DEFAULT_ALLOWANCE_BYTES)])
 
-    def test_admission_refuses_one_byte_short_and_settles_no_dispatch(self):
+    def test_admission_wait_past_bound_settles_expired_not_queue_full(self):
+        # Intake a7a5b378: scarce headroom never converts into a
+        # host_launch_queue_full refusal. When the wait outlives the launch
+        # (here the queue horizon is already spent), the attempt settles as
+        # expired without starting and without failing the intake on the
+        # queue-full code.
         self.exact_headroom(-1)  # one byte below the floor+allowance headroom
         self.quiet_census()
-        self.bridge.admission_backpressure_seconds = 0  # the refusal itself, without the burst wait
-        self.assertIsNone(self.bridge.offer(self.offer()))
+        with patch('agent_hub_host.agent.ADMISSION_QUEUE_HORIZON_SECONDS', 0):
+            self.assertIsNone(self.bridge.offer(self.offer()))
         self.assertFalse(any(args[1] == 'start' for args, _ in self.native.calls))
         row = self.journal.db.execute('SELECT state,native_dispatch_started FROM launches').fetchone()
         self.assertEqual(tuple(row), ('stopped_before_dispatch', 0))
         self.assertEqual(self.reservations(), [])
         receipt = json.loads(self.journal.db.execute('SELECT payload FROM outbox').fetchone()[0])
         self.assertTrue(receipt['no_dispatch'])
-        self.assertEqual(receipt['failure_reason'], 'host_launch_queue_full')
-        self.assertEqual(receipt['detail'], 'Physical RAM headroom is below the launch admission floor. '
-                                            '(available_mb=3547 floor_mb=2048 charged_mb=0 allowance_mb=1500 '
-                                            'remaining_mb=2047 total_mb=0 shortfall_mb=1)')
+        self.assertEqual(receipt['failure_reason'], 'offer_expired')
+        self.assertFalse(any('host_launch_queue_full' in row[0] for row in
+                             self.journal.db.execute('SELECT payload FROM outbox').fetchall()))
 
     def test_ram_headroom_refusal_waits_reports_queued_and_launches_when_headroom_frees(self):
         # t4016u: a burst exhausts RAM headroom; the start waits (reported as
@@ -2215,6 +2219,51 @@ class HostTests(unittest.TestCase):
                                                  'shortfall_mb': 1})
         self.assertFalse(any('host_launch_queue_full' in row[0] for row in
                              self.journal.db.execute('SELECT payload FROM outbox').fetchall()))
+
+    def test_ram_headroom_waits_past_the_old_600s_refusal_without_failing(self):
+        # Intake a7a5b378: the old 600 s backpressure bound failed the
+        # session and intake as host_launch_queue_full / launch_failed. The
+        # wait now outlives it: headroom stays scarce for more retries than
+        # the old bound allowed (150 x 5 s), then frees, and the launch
+        # dispatches with no refusal recorded.
+        self.exact_headroom(-1)
+        self.quiet_census()
+        frames, samples = [], []
+        self.bridge._managed_socket = SimpleNamespace(send=lambda raw: frames.append(json.loads(raw)))
+        def sample(deadline):
+            samples.append(1)
+            if len(samples) >= 150:  # past the old 600 s / 5 s give-up
+                self.exact_headroom(4096)
+            return self.sample_available[0]
+        self.bridge.resource_sample = sample
+        with patch('agent_hub_host.agent.ADMISSION_RETRY_SECONDS', 0.001):
+            native = self.bridge.offer(self.offer())
+        self.assertIsNotNone(native)
+        self.assertGreaterEqual(len(samples), 150)
+        self.assertEqual(sum(args[1] == 'start' for args, _ in self.native.calls), 1)
+        self.assertEqual(tuple(self.journal.db.execute('SELECT state,native_dispatch_started FROM launches').fetchone()), ('running', 1))
+        queued = [frame for frame in frames if frame['type'] == 'offer_queued']
+        self.assertGreaterEqual(len(queued), 1)
+        for frame in queued:
+            self.assertEqual(frame['cause'], 'ram_headroom')
+            self.assertEqual(frame['admission']['shortfall_mb'], 1)
+        self.assertFalse(any('host_launch_queue_full' in row[0] for row in
+                             self.journal.db.execute('SELECT payload FROM outbox').fetchall()))
+
+    def test_admission_wait_bound_reads_session_expiry(self):
+        # The RAM wait ends at the launch's own runtime deadline (or the
+        # queue horizon), read fresh from the journal row each iteration.
+        with self.journal.db as db:
+            db.execute("INSERT INTO launches(operation_id,session_id,epoch,digest,workspace,tag,state,interactive,"
+                       "runtime_deadline,native_dispatch_started) VALUES(?,?,?,?,?,?,'launching',0,?,0)",
+                       ('op-wait', 'session-wait', 1, 'digest', '/owned', 'task-hub2-session-wait',
+                        int(time.time() * 1000) - 1000))
+        start = time.monotonic()
+        self.assertTrue(self.bridge._admission_wait_expired('op-wait', start))
+        with self.journal.db as db:
+            db.execute("UPDATE launches SET runtime_deadline=? WHERE operation_id='op-wait'",
+                       (int(time.time() * 1000) + 60000,))
+        self.assertFalse(self.bridge._admission_wait_expired('op-wait', start))
 
     def test_malformed_worker_caps_refuse_launch_without_clamping(self):
         for memory_mb, pids in ((1501, 256), (1500, 257), (True, 256), ('1500', 256), (0, 256)):

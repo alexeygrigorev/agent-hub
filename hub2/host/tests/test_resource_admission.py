@@ -429,10 +429,11 @@ class ConcurrentAdmissionTests(unittest.TestCase):
             results[operation] = error
 
     def test_simultaneous_preparations_serialize_and_cannot_double_spend(self):
-        # Each unreserved preparer is conservatively charged (plan: undispatched
-        # pending preparation is reserved while it can launch concurrently), so
-        # the sample covers exactly the two accounts; the serialized commits
-        # land both without spending any account twice.
+        # Undispatched waiting preparations own no process and no reservation
+        # (the admission callback commits strictly before any spawn), so they
+        # charge nothing for each other; the sample covers exactly the two
+        # accounts, and the serialized commits land both without spending
+        # any account twice.
         self.available = FLOOR + 2 * ALLOWANCE + 4096
         bridge_a = admit_bridge(self.journal, sample=lambda deadline: self.available)
         bridge_b = admit_bridge(self.journal, sample=lambda deadline: self.available)
@@ -482,6 +483,38 @@ class ConcurrentAdmissionTests(unittest.TestCase):
         self.assertEqual(rows, {'operation-a': 1, 'operation-b': 0})
         self.assertEqual(self.journal.db.execute(
             'SELECT COUNT(*) FROM resource_reservations').fetchone()[0], 1)
+
+    def test_concurrent_waiting_launches_do_not_charge_each_other(self):
+        # Intake a7a5b378: five desktop launches waited on RAM headroom and
+        # each refusal charged the full 1500 MB allowance for every other
+        # waiter (charged_mb rose 1500 per waiter), so no waiter could ever
+        # admit even though nothing was running. Waiting launches (state
+        # launching, admission never committed, no native bound) own no
+        # process and no reservation, so they charge nothing for each
+        # other; the next waiter admits on the same sample.
+        with self.journal.db as db:
+            db.execute("DELETE FROM launches WHERE operation_id='operation-b'")
+        for index in range(5):
+            launching_row(self.journal, 'waiter-%d' % index, 'waiter-session-%d' % index)
+        self.assertEqual(resource_admission._uncovered_charges(
+            self.journal.db, observation([]), 'operation-a', int(time.time() * 1000)), 0)
+        permit = resource_admission.admit_dispatch(
+            admit_bridge(self.journal), 'operation-a', 'session-a', 1,
+            {'memory_mb': 1500, 'pids': 256}, census=None,
+            sample=lambda deadline: FLOOR + ALLOWANCE + 4096)
+        self.assertIsInstance(permit, resource_admission.DispatchPermit)
+        # A dispatched-but-unbound attempt (marker 1, no native yet) may
+        # still own a starting process, so it keeps its full conservative
+        # charge: with its charge plus the new reservation, the next waiter
+        # refuses and names exactly those two accounts.
+        launching_row(self.journal, 'started-1', 'started-session-1', marker=1)
+        launching_row(self.journal, 'operation-b', 'session-b')
+        with self.assertRaisesRegex(RuntimeError, 'host_launch_queue_full .*charged_mb=3000') as caught:
+            resource_admission.admit_dispatch(
+                admit_bridge(self.journal), 'operation-b', 'session-b', 1,
+                {'memory_mb': 1500, 'pids': 256}, census=None,
+                sample=lambda deadline: FLOOR + ALLOWANCE + 4096)
+        self.assertIn('shortfall_mb=', str(caught.exception))
 
     def test_zcodex_ceiling_is_reserved_and_charged_at_its_full_size(self):
         # Intake f07c1f6c: the admission reservation matches the larger
