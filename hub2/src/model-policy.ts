@@ -78,8 +78,8 @@ export function modelPolicyCandidateViolation(candidate: ModelPolicyRoute): stri
     || (account === 'go-orin' && engine !== 'go' && engine !== 'opencode')
     || (/\bgo-orin\b/i.test(id) && account !== 'go-orin'))
     return 'go_orin_picker_route_forbidden';
-  if ((engine === 'pgx' && (account !== 'pgx' || model !== 'pgx/glm-5.3-flash'))
-    || (account === 'pgx' && engine !== 'pgx'))
+  if ((engine === 'pgx' || account === 'pgx' || id === 'pgx-glm53-flash')
+    && (engine !== 'pgx' || account !== 'pgx' || model !== 'pgx/glm-5.3-flash' || id !== 'pgx-glm53-flash'))
     return 'pgx_picker_route_forbidden';
   if (/haiku/i.test(`${id} ${model}`)) return 'haiku_picker_route_forbidden';
   if (engine === 'claude' && !(

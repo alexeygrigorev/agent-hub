@@ -38,9 +38,9 @@ def settings_with(subs):
 
 
 class CatalogTest(unittest.TestCase):
-    def test_loads_six_canonical_accounts(self):
+    def test_loads_seven_canonical_accounts(self):
         accounts = account_registry.policy_accounts(POLICY)
-        self.assertEqual(6, len(accounts))
+        self.assertEqual(7, len(accounts))
         by_account = {a["account"]: a for a in accounts}
         self.assertEqual("codex", by_account["shared-codex"]["harness"])
         self.assertEqual("hub-shared-codex", by_account["shared-codex"]["aplexer_profile"])
@@ -50,6 +50,8 @@ class CatalogTest(unittest.TestCase):
         self.assertIsNone(by_account["shared-zai"]["aplexer_profile"])
         self.assertEqual({"mode": "host-home", "path": "~/.zcode"},
                          by_account["shared-zai"]["credential"])
+        self.assertEqual({"mode": "none"}, by_account["pgx"]["credential"])
+        self.assertIsNone(by_account["pgx"]["quota_probe"])
 
     def test_rejects_duplicate_model_ids_via_policy(self):
         ids = [m["id"] for m in POLICY["models"]]
@@ -203,7 +205,7 @@ class DriftTest(unittest.TestCase):
     def _clean(self, accounts):
         subs = [{"account_label": ("urgent-muse" if a["account"] == "shared-go" else a["account"]),
                  "service": a["provider"], "engine": a["harness"], "profile": a["aplexer_profile"],
-                 "quota_argv": list(a["quota_probe"])} for a in accounts]
+                 "quota_argv": list(a["quota_probe"] or [])} for a in accounts]
         routes = [{"machine_id": "m1", "engine": a["harness"], "account": a["account"], "profile": a["aplexer_profile"]}
                   for a in accounts]
         aplexer = ("version = 1\n\n# BEGIN HUB MANAGED ENGINES\n\n"
