@@ -140,6 +140,39 @@ const sessionActor=(id:string,sessionId:string)=>({id:'session:'+sessionId,kind:
 const workerAppend=(f:F,id:string,body:object,sessionId=intakeRow(f,id).session_id)=>f.call('/api/intakes/'+id+'/events','POST',body,sessionActor(id,sessionId));
 const start=(f:F,id:string,key:string,extra:object={})=>f.call('/api/intakes/'+id+'/start','POST',{key,workspace:'/srv/work/feature',prompt:'Implement the requested feature end to end.',timeout_seconds:1800,...extra});
 
+test('full canary draws only from engines with native marker proof while ordinary reviews still allow Copilot',async()=>{
+  const copilot={...candidates[3],id:'copilot-sonnet-medium',engine:'copilot',model:'claude-sonnet-5.5',account_id:'copilot'};
+  const go={...candidates[0],id:'go-muse',engine:'go',model:'opencode-go/muse-spark-1.3-contributor',account_id:'shared-go'};
+  const routes=[copilot];
+  const f=fixture(routes);
+  try{
+    f.advertised.set('h1',['go','copilot']);
+    const ordinary=await createIntake(f,'ordinary-review');
+    assert.equal((await start(f,ordinary,'ordinary',{machine_id:'h1',purpose:'review'})).status,201);
+    assert.equal(f.reservations.at(-1).launch.engine,'copilot');
+    const key='canary-721402823060-0cd5a0001dc2',prompt='Print the canary marker and wait.';
+    const created=await f.call('/api/intakes?project=org/completion','POST',{
+      key:key+':intake',title:'hub-canary-full-721402823060-0cd5a0001dc2',text:prompt,acceptance_criteria:AC,
+    },admin,{'Idempotency-Key':key});
+    const id=(await json(created)).intake.id;
+    const dispatch=()=>start(f,id,key,{machine_id:'h1',purpose:'review',prompt});
+    const blocked=await dispatch();
+    assert.equal(blocked.status,503);
+    assert.equal((await json(blocked)).error,'model_policy_unavailable');
+    assert.equal(sagas(f,id).length,0);
+    routes.push(go);
+    assert.equal((await dispatch()).status,201);
+    assert.equal(f.reservations.at(-1).launch.engine,'go');
+    assert.equal(f.reservations.at(-1).launch.start_canary,true);
+    const before=sagas(f,id)[0];
+    const retry=await f.call('/_internal/auth-fallback','POST',{operation_id:before.operation_id,
+      attempt_operation_id:before.attempt_operation_id,session_id:before.session_id,machine_id:before.machine_id,
+      epoch:before.epoch,reason:'provider_auth_failed'});
+    assert.equal((await json(retry)).fallback,false);
+    assert.equal(f.reservations.length,2);
+  }finally{f.close();}
+});
+
 test('a full deploy canary can archive its intake after native retirement and the project alarm',async()=>{
   const f=fixture();
   try{

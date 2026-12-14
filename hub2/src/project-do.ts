@@ -1949,6 +1949,15 @@ if (url.pathname === '/api/intakes/funnel') {
     // repick. An operator pin keeps its accurate refusal and the managed contract never falls back.
     const quotaRouteRepeat=fallbackStart&&!modelPin&&typeof modelInput==='string'&&managedLabel===undefined;
     const quotaExhausted:PickDiagnostics['excluded']=[];
+    // The operator's start canary owns its cleanup. Bind the exemption to the
+    // helper's matching title and key and its auto-created intake.
+    const canaryRun = hasScope(actor, 'operator:admin') && purpose === 'review' && !interactive && absoluteWorkspace && machineInput
+      ? /^canary-([0-9a-f]{12}(?:-[0-9a-f]{12})?)$/.exec(key)?.[1] : undefined;
+    const startCanary = canaryRun !== undefined
+      && (intake.title === `hub-canary-full-${canaryRun}` || intake.title === `hub-canary-shell-${canaryRun}`)
+      // The CLI's Idempotency-Key header overrides the generated create body key.
+      && !!this.db.one("SELECT 1 FROM idempotency WHERE scope='intake:create' AND request_key IN (?,?) AND json_extract(response_json,'$.id')=?",
+        key, key+':intake', intakeId);
     let route: PickedRoute;
     let diagnostics:PickDiagnostics;
     let launchWorkspace = workspace;
@@ -2061,6 +2070,7 @@ if (url.pathname === '/api/intakes/funnel') {
         workspace, repository_clone_url: launchCloneUrl,
       } : undefined;
       const pickInput:PickInput={
+          ...(startCanary ? { start_canary: true } : {}),
           ...(modelConstraints.length?{model_constraints:modelConstraints.map(row=>row.constraint)}:{}),
           ...(typeof machineInput === 'string' ? { machine_id: machineInput } : {}),
           ...(typeof engineInput === 'string' ? { engine: engineInput } : {}),
@@ -2143,15 +2153,6 @@ if (url.pathname === '/api/intakes/funnel') {
       return saga ? this.startResponse(saga,200) : error('dispatch_state_unavailable', 503);
     }
     const accountId = route.engine.toLowerCase() === 'shell' ? null : route.account_id;
-    // The operator's start canary owns its cleanup. Bind the exemption to the
-    // helper's matching title and key and its auto-created intake.
-    const canaryRun = hasScope(actor, 'operator:admin') && purpose === 'review' && !interactive && absoluteWorkspace && machineInput
-      ? /^canary-([0-9a-f]{12}(?:-[0-9a-f]{12})?)$/.exec(key)?.[1] : undefined;
-    const startCanary = canaryRun !== undefined
-      && (intake.title === `hub-canary-full-${canaryRun}` || intake.title === `hub-canary-shell-${canaryRun}`)
-      // The CLI's Idempotency-Key header overrides the generated create body key.
-      && !!this.db.one("SELECT 1 FROM idempotency WHERE scope='intake:create' AND request_key IN (?,?) AND json_extract(response_json,'$.id')=?",
-        key, key+':intake', intakeId);
     const standingRole = isStandingRoleLaunch({ interactive, key, reason: overrideReason });
     const completionControlled = route.engine.toLowerCase() !== 'shell' && !intake.schedule_id && !startCanary && !standingRole;
     const orchestrator = isOrchestratorLaunch({ interactive, with_goal: withGoal, purpose, engine: route.engine })
@@ -2654,6 +2655,7 @@ if (url.pathname === '/api/intakes/funnel') {
     try{
       const launch=this.parse(saga.launch_spec_json) as JsonRecord;
       const picked=await pickCommittedModelRoute(this.env,{interactive:launch.interactive===true,
+        ...(launch.start_canary===true ? { start_canary: true } : {}),
         ...(modelConstraints.length?{model_constraints:modelConstraints.map(row=>row.constraint)}:{}),
         ...(typeof launch.workspace==='string'?{workspace:launch.workspace}:{}),
         ...(typeof launch.repository_clone_url==='string'?{repository_clone_url:launch.repository_clone_url}:{}),

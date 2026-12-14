@@ -62,10 +62,15 @@ export type PickInput = {
   tier?: string; interactive: boolean; with_goal?: boolean; required_capabilities?: string[]; exclude_policy_ids?: string[];
   /** Launch workspace: a label or an absolute path on the target host. */
   workspace?: string;
+  /** Only Hub's authenticated full start probe needs native tool-output proof. */
+  start_canary?: boolean;
   /** Registry origin a repo-clone:v1 host may clone when no host has the qualified checkout. */
   repository_clone_url?: string;
 };
 
+// Match scripts/hub_start_canary.py output_has_marker. Plain assistant
+// output (including silent Copilot) cannot prove a command ran.
+const CANARY_CAPTURE_ENGINES = new Set(['codex','zai','zcodex','go','claude','antigravity']);
 const REPOSITORY_IDENTITY_CAPABILITY = 'repo-identity:v1';
 const REPOSITORY_CLONE_CAPABILITY = 'repo-clone:v1';
 // Intake 6b3b340c (operation 35e2b548:0): hosts with the orchestrate
@@ -204,6 +209,7 @@ export function eligibleCandidates(policy: RoutingPolicy, input: PickInput): Can
   const deep = DEEP_TIERS.has((input.tier || '').toLowerCase());
   const ordinaryAutomatic = !input.model && !allowsAstra(purpose) && !deep;
   const candidates = policy.candidates.filter(candidate => candidate.enabled && !excluded.has(candidate.id)
+    && (!input.start_canary || CANARY_CAPTURE_ENGINES.has(candidate.engine))
     && modelConstraintsAllow(candidate,constraints)
     && (!isLunaModel(candidate) || lunaRequested)
     && (!ordinaryAutomatic || isOrdinaryWorkModel(candidate))
