@@ -231,11 +231,14 @@ class NativeImportTest(unittest.TestCase):
                 self.assertFalse(any(method=='POST' and path in ('/api/engines/hub-claude','/api/engines/sync-report') for method,path,payload in self.calls))
 
     def test_not_newer_explains_delivery_without_retry_or_sync(self):
-        with self.assertRaisesRegex(ValueError, '409 native_credential_not_newer') as exc:
+        with self.assertRaises(n.bus.HttpRequestError) as exc:
             self.run_command(fail_upload='not_newer')
-        self.assertIn('hub engines default-claude status', str(exc.exception))
-        self.assertIn('claude auth login', str(exc.exception))
-        self.assertNotIn('synthetic', str(exc.exception))
+        message = p.engine_error_message(exc.exception, 'import-native')
+        self.assertIn('409 native_credential_not_newer', message)
+        self.assertIn('hub engines default-claude status', message)
+        self.assertIn('claude auth login', message)
+        self.assertNotIn('synthetic', message)
+        self.assertNotIn('claude auth login', p.engine_error_message(exc.exception, 'login'))
         self.assertEqual(len(self.calls), 2)
         self.assertFalse(self.sync_called)
 
