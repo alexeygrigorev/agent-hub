@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from agent_hub_host.agent import Bridge, Journal
 from agent_hub_host.client import ApiError
-from agent_hub_host.native_launch import NativeLauncher, LOCAL_ROUTES
+from agent_hub_host.native_launch import NativeLauncher, LOCAL_ROUTES, PGX_MODEL, OPENCODE_MODEL
 
 
 class StopServe(BaseException):
@@ -106,10 +106,16 @@ class NonblockingLaunchTests(unittest.TestCase):
                         }), '')
                     launcher = NativeLauncher({}, runner=runner)
                     launcher.wait_first_action = Mock(side_effect=AssertionError('start must not wait for a model'))
+                    # The pgx profile (hub-pgx-flash) exists only after the up
+                    # command creates it on a real host; the launch contract
+                    # itself is profile-agnostic, so bless it here like the
+                    # codex wrapper above. Any other missing profile still fails.
+                    real_profile_readiness = launcher.local_profile_readiness
+                    launcher.local_profile_readiness = lambda route: True if route.get('profile') == 'hub-pgx-flash' else real_profile_readiness(route)
                     # Codex readiness needs an installed release archive; its own
                     # proof is covered in test_native_launch_host.
                     launcher.codex_exec_readiness = Mock(return_value={'wrapper': 'proof'})
-                    model = 'opencode-go/muse-spark-1.3-contributor' if engine == 'go' else 'test-model'
+                    model = OPENCODE_MODEL if engine == 'go' else PGX_MODEL if engine == 'pgx' else 'test-model'
                     receipt = launcher.launch('hub2-s', {'session_id': 's', 'workspace': temp, 'engine': engine,
                         'model': model, 'effort': None, 'prompt': 'Work', 'timeout_seconds': 600})
                     self.assertFalse(receipt['first_action_verified'])
