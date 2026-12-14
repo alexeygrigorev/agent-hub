@@ -3668,8 +3668,25 @@ if (url.pathname === '/api/intakes/funnel') {
       body.prompt=continuationPrompt(intake.id,depth,record.session_id,reason,basePrompt(String(launch.prompt??''))||intake.text,this.continuationSnapshot(intake,action.snapshot_seq??this.latestSeq(intake.id)),budget,
         recordedPrListText(this.unmergedRecordedPrs(intake.id)));
       const actor:Actor={id:COMPLETION_ACTOR,kind:'agent',resource_id:intake.project,scopes:['session:start','intake:read','project:'+intake.project]};
-      const response=await this.startIntake(new Request('https://project.internal/api/intakes/'+encodeURIComponent(intake.id)+'/start',{method:'POST',
-        headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify(body)}),intake.id,launch);
+      const send=(payload:JsonRecord)=>this.startIntake(new Request('https://project.internal/api/intakes/'+encodeURIComponent(intake.id)+'/start',{method:'POST',
+        headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor)},body:JSON.stringify(payload)}),intake.id,launch);
+      // The pinned engine may have left the host's advertised set since the
+      // original start (login expired, release downgrade). An unpinned
+      // continuation falls back to a fresh pick instead of refusing the recovery.
+      const unadvertised=(payload:JsonRecord)=>canRepick&&!repick&&!credentialRelaunch&&payload.engine!==undefined;
+      const repickBody=():JsonRecord=>{
+        const {machine_id:_machine,engine:_engine,model:_model,effort:_effort,...rest}=body;
+        return {...rest,key:action.key+':engine-repick',
+          ...(typeof launch.workspace==='string'&&QUALIFIED_REPOSITORY_WORKSPACE.test(launch.workspace)?{workspace:launch.workspace}:{}),
+          ...(policyId!==undefined?{exclude_policy_ids:[...new Set([...(Array.isArray(route?.exclude_policy_ids)?route.exclude_policy_ids.filter((id):id is string=>typeof id==='string'):[]),policyId])]}:{})};
+      };
+      let response:Response|undefined;
+      try{response=await send(body);}
+      catch(caught){
+        if(!(caught instanceof HttpError&&caught.code==='engine_not_advertised'&&unadvertised(body)))throw caught;
+      }
+      if(!response||(response.status===503&&unadvertised(body)
+        &&(await response.clone().json().catch(()=>({})) as JsonRecord).error==='engine_not_advertised'))response=await send(repickBody());
       const result=await response.json().catch(()=>({})) as JsonRecord;
       const detail=typeof result.detail==='string'&&result.detail.trim()?result.detail.trim():undefined;
       if(response.ok)outcome={state:'started',session:result.session as JsonRecord|undefined};
