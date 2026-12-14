@@ -124,6 +124,10 @@ class NonblockingLaunchTests(unittest.TestCase):
                     self.assertIn('hub.managed=true', argv)
                     self.assertIn('hub.session=s', argv)
                     child = argv[argv.index('--') + 1:]
+                    if engine == 'pgx' and __import__('os').name == 'nt':
+                        self.assertEqual(child[1], 'run')
+                        self.assertIn('pgx/glm-5.3-flash', child)
+                        continue
                     if engine == 'codex':
                         # Local Codex is the native login (wrapper on Linux), never task run.
                         self.assertIn('exec', child)
@@ -140,6 +144,25 @@ class NonblockingLaunchTests(unittest.TestCase):
                     self.assertTrue(prompt_text.startswith('Work'))
                     self.assertIn('First action (required before any other work)', prompt_text)
                     launcher.wait_first_action.assert_not_called()
+
+    def test_local_pgx_uses_native_adapter_when_profile_is_missing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            calls = []
+
+            def runner(argv, **options):
+                calls.append(argv)
+                return subprocess.CompletedProcess(argv, 0, json.dumps({
+                    'id': 'd6cf9872-8597-48a5-be64-990cdef4db31', 'tag': 'task-hub2-s',
+                    'workspace': temp, 'command': argv[argv.index('--') + 1:],
+                }), '')
+
+            launcher = NativeLauncher({}, runner=runner)
+            launcher.local_profile_readiness = Mock(return_value=False)
+            launcher.launch('hub2-s', {'session_id': 's', 'workspace': temp, 'engine': 'pgx',
+                'model': PGX_MODEL, 'effort': None, 'prompt': 'Work', 'timeout_seconds': 600})
+            argv = calls[0]
+            self.assertEqual(argv[argv.index('--') + 2], 'run')
+            self.assertTrue(any(arg.startswith('OPENCODE_CONFIG_CONTENT=') for arg in argv))
 
     @unittest.skipUnless(__import__('os').name == 'posix', 'POSIX shell command contract')
     def test_shell_job_uses_native_containment_without_provider_or_model(self):

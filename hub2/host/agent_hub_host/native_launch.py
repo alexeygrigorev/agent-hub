@@ -113,7 +113,19 @@ TOMBSTONE_METADATA_BYTES = 65536
 OPENCODE_MODEL = "opencode-go/muse-spark-1.3-contributor"
 PGX_MODEL = "pgx/glm-5.3-flash"
 PGX_ENDPOINT_BASE_URL = "http://100.94.38.85:8000/v1"
-PGX_ENDPOINT_MODELS_URL = "http://100.94.38.85:8000/v1/models"
+PGX_ENDPOINT_MODELS_URL = PGX_ENDPOINT_BASE_URL + "/models"
+PGX_OPENCODE_CONFIG = json.dumps({
+    "provider": {
+        "pgx": {
+            "npm": "@ai-sdk/openai-compatible",
+            "name": "PGX GLM-5.3-Flash",
+            "options": {"baseURL": PGX_ENDPOINT_BASE_URL, "apiKey": "none"},
+            "models": {"glm-5.3-flash": {
+                "name": "PGX GLM-5.3-Flash", "limit": {"context": 32768, "output": 4096},
+            }},
+        },
+    },
+})
 PROVIDER_CAPABILITIES = {"shell": {"headless", "interactive"}, "zai": {"headless", "interactive", "goal", "effort"},
                          "codex": {"headless", "interactive", "goal", "effort"},
                          "go": {"headless", "interactive"},
@@ -138,9 +150,8 @@ LOCAL_ROUTES = {
     # An explicitly configured profile route keeps the profile path.
     "codex": {"provider": "codex", "engine": "codex"},
     "go": {"provider": "go", "profile": "hub-shared-go"},
-    # Self-hosted PGX GLM-5.3-Flash (intake 82840a54): the host's own opencode
-    # binary with the tailnet-only pgx provider from the host opencode.json.
-    # No subscription, no credential: the endpoint answers or the engine holds.
+    # Keep the existing managed profile when present. New hosts can run the
+    # native OpenCode adapter directly with the same per-session provider.
     "pgx": {"provider": "pgx", "profile": "hub-pgx-flash"},
     "zai": {"provider": "zai", "profile": "hub-zai-central"},
     "zcodex": {"provider": "zai", "profile": "hub-zai-central"},
@@ -329,7 +340,7 @@ def local_profile_readiness(route, runner=None):
         return True
     config_path = Path(os.environ.get('APLEXER_CONFIG') or (Path.home() / '.config' / 'aplexer' / 'config.toml'))
     if not config_path.is_file():
-        return 'APLEXER_CONFIG' not in os.environ
+        return route.get('provider') != 'pgx' and 'APLEXER_CONFIG' not in os.environ
     try:
         import tomllib
         parsed = tomllib.loads(config_path.read_text(encoding='utf-8'))
@@ -1379,6 +1390,7 @@ class NativeLauncher:
             self.config["routes"] = ({**configuration["routes"]} if "routes" in configuration else
                                      {engine: dict(route) for engine, route in CENTRAL_ROUTES.items()})
         self.config.setdefault("routes", {})["shell"] = {"provider": "shell"}
+        self.config["routes"].setdefault("pgx", {"provider": "pgx"})
         self.runner, self.journal = runner, journal
         self.native_binary = self.config.get("aplexer") or aplexer
         self.state_dir = self.config.get("aplexer_state_dir")
@@ -1653,7 +1665,7 @@ class NativeLauncher:
                 else:
                     supported.discard('headless')
                     available = bool(supported) and bool(binary_path)
-            elif (provider not in ('codex', 'go', 'shell') and not self.config.get('private_provider_homes', False)
+            elif (provider not in ('codex', 'go', 'pgx', 'shell') and not self.config.get('private_provider_homes', False)
                   and isinstance(route, dict) and route.get('profile') and not self._profile_advertisable(engine, route)):
                 # Headless local starts run `a task run --profile`; without the
                 # profile they cannot start, so the picker must not route here.
@@ -2024,6 +2036,8 @@ class NativeLauncher:
         # on Linux the verified wrapper replaces the SDK executable below.
         native_codex = provider == 'codex' and not route.get('profile')
         local = provider == 'shell' or bool(specification.get('managed_credential_label')) or (not specification.get('provider_home') and not self.config.get("private_provider_homes", False) and not specification.get("interactive") and not native_codex)
+        if local and provider == 'pgx':
+            local = bool(os.name != 'nt' and route.get('profile') and self.local_profile_readiness(route))
         if local:
             if codex_wrapper and not self.codex_exec_readiness(route, codex_wrapper):
                 raise RuntimeError('codex_launch_wrapper_unavailable')
@@ -2114,6 +2128,8 @@ class NativeLauncher:
                 child_env["AGENT_HUB_GO_ACCOUNT"] = go_account
             elif go_account == "go-orin":
                 raise RuntimeError("engine_auth_expired")
+        if provider == "pgx":
+            child_env["OPENCODE_CONFIG_CONTENT"] = PGX_OPENCODE_CONFIG
         if provider == "zai":
             # Fixed per-attempt metadata diagnostics only. Trusted child values
             # and a managed profile's existing explicit env retain precedence.

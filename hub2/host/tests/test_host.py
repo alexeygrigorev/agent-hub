@@ -878,7 +878,6 @@ class HostTests(unittest.TestCase):
 
     def test_central_host_launches_pgx_without_provisioning_a_provider_home(self):
         self.bridge.engines.add('pgx')
-        self.bridge.launcher.config['routes']['pgx'] = {'provider': 'pgx'}
         self.bridge.launcher.capabilities = lambda: {'pgx': {'headless', 'interactive'}}
 
         with patch('agent_hub_host.providers.provision') as provision:
@@ -894,6 +893,10 @@ class HostTests(unittest.TestCase):
                     child = start[boundary + 1:]
                     self.assertIn(native_launch.PGX_MODEL, child)
                     self.assertIn('mini' if mode == 'interactive' else 'run', child)
+                    config_arg = next(arg for arg in start[:boundary] if arg.startswith('OPENCODE_CONFIG_CONTENT='))
+                    provider = json.loads(config_arg.split('=', 1)[1])['provider']['pgx']
+                    self.assertEqual(provider['options']['baseURL'], native_launch.PGX_ENDPOINT_BASE_URL)
+                    self.assertIn('glm-5.3-flash', provider['models'])
                     if mode == 'interactive':
                         self.assertEqual(start[start.index('--engine') + 1], 'opencode')
             provision.assert_not_called()
