@@ -2150,15 +2150,16 @@ class Bridge:
             try:
                 inventory = self.launcher.inventory()
                 absence = inventory.absence_evidence(row['workspace'], row['tag'], native_id=native_id)
+                containment = launch_reaper.missing_containment(db, row) if absence else None
                 if bounded_stop:
                     remaining_stop()
             except (RuntimeError, ValueError, OSError, AttributeError, subprocess.SubprocessError):
                 absence = None
-            if absence:
+            if absence and containment:
                 with db:
-                    if launch_reaper.release_absent_binding(db, row, inventory):
+                    if launch_reaper.release_absent_binding(db, row, inventory, containment):
                         result = {'stopped': True, 'evidence': 'native_absent', 'native_id': native_id,
-                                  'absence': absence}
+                                  'absence': absence, 'containment': containment}
                         self.begin_command(identity, digest)
                         self.finish_command(identity, command, result)
                         return result

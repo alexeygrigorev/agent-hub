@@ -9,7 +9,7 @@ import subprocess
 import threading
 import time
 
-from . import resource_admission
+from . import native_containment, resource_admission
 
 ADMISSION_WINDOW_MS = 60_000
 CENSUS_RETRY_SECONDS = 5
@@ -38,7 +38,9 @@ def _observer(bridge):
     with _OBSERVER_LOCK:
         state = getattr(bridge, '_launch_reaper_observer', None)
         if state is None:
-            state = bridge._launch_reaper_observer = {'thread': None, 'inventory': None, 'retry_at': 0.0}
+            state = bridge._launch_reaper_observer = {
+                'thread': None, 'inventory': None, 'retry_at': 0.0, 'pending': {},
+            }
         return state
 
 
@@ -47,7 +49,7 @@ def observation_thread(bridge):
     return _observer(bridge)['thread']
 
 
-def _observe(bridge, state, running):
+def _observe(bridge, state):
     """Collect one registry census off the control loop, then settle with it.
 
     Runs on a daemon thread with no bridge lock held. The subprocess has its own
@@ -55,6 +57,9 @@ def _observe(bridge, state, running):
     """
     log = logging.getLogger(__name__)
     try:
+        with _OBSERVER_LOCK:
+            running = state['pending']
+            state['pending'] = {}
         try:
             inventory = bridge.launcher.inventory()
         except _CENSUS_ERRORS:
@@ -64,16 +69,19 @@ def _observe(bridge, state, running):
             return
         with _OBSERVER_LOCK:
             state['inventory'] = inventory
-        for row in running:
+        for row in running.values():
             try:
                 evidence = inventory.absence_evidence(row['workspace'], row['tag'], native_id=row['native_id'])
             except _CENSUS_ERRORS:
                 continue
             if evidence and (row['runtime_deadline'] is None or row['runtime_deadline'] > inventory.observed_at_ms):
+                proof = missing_containment(bridge.journal.db, row)
+                if not proof:
+                    continue
                 with bridge._inflight_lock:
                     if row['session_id'] not in bridge._inflight:
                         with bridge.journal.db as db:
-                            release_absent_binding(db, row, inventory)
+                            release_absent_binding(db, row, inventory, proof)
         # Settle immediately: freshness is short and the next control sweep may be late.
         _sweep(bridge, None, inventory)
         settle_legacy = getattr(bridge, 'settle_legacy_census', None)
@@ -95,6 +103,8 @@ def request_census(bridge, refresh=False, *, running=()):
     """Return a fresh cached census, or start one single-inflight observation and return None. Never blocks."""
     state = _observer(bridge)
     with _OBSERVER_LOCK:
+        for row in running:
+            state['pending'][row['session_id']] = row
         inventory = state['inventory']
         try:
             if inventory is not None and not refresh and inventory.fresh():
@@ -107,9 +117,7 @@ def request_census(bridge, refresh=False, *, running=()):
             return None
         if not callable(getattr(getattr(bridge, 'launcher', None), 'inventory', None)):
             return None
-        # Only the bindings supplied before issuing the native query can use
-        # this observation for pre-deadline reclamation.
-        thread = state['thread'] = threading.Thread(target=_observe, args=(bridge, state, running), name='hub2-launch-reaper-census', daemon=True)
+        thread = state['thread'] = threading.Thread(target=_observe, args=(bridge, state), name='hub2-launch-reaper-census', daemon=True)
         thread.start()
     return None
 
@@ -119,9 +127,20 @@ def reap_expired_launches(bridge, now=None):
     _sweep(bridge, now, None)
 
 
-def release_absent_binding(db, row, inventory):
-    """Apply a qualified census to the same binding without recording an exit."""
-    if not inventory.fresh():
+def missing_containment(db, row):
+    """Only a guard-owned attempt is known to have launched with native caps."""
+    if row['native_id'] and (row['state'] == 'native_absent' or db.execute(
+        'SELECT 1 FROM resource_reservations WHERE operation_id=? AND session_id=? AND epoch=? '
+        'AND digest=? AND (native_id IS NULL OR native_id=?)',
+        (row['operation_id'], row['session_id'], row['epoch'], row['digest'], row['native_id']),
+    ).fetchone()):
+        return native_containment.missing(row['native_id'])
+    return None
+
+
+def release_absent_binding(db, row, inventory, containment):
+    """Apply already-qualified census and kernel evidence without recording an exit."""
+    if not containment or not inventory.fresh():
         return False
     # Acquire the journal write lock before rechecking the observation age.
     cursor = db.execute(
@@ -163,6 +182,7 @@ def _sweep(bridge, now, inventory):
     refreshed = False
     for row in rows:
         evidence = None
+        containment = None
         needs_census = (row['state'] in _CENSUS_STATES
                         and type(row['runtime_deadline']) is int and row['runtime_deadline'] <= now)
         if needs_census:
@@ -189,6 +209,7 @@ def _sweep(bridge, now, inventory):
                     request_census(bridge, refresh=True)
                 continue
             evidence = {**evidence, 'dispatch_provenance': 'host_journal'}
+            containment = missing_containment(db, row)
         with bridge._inflight_lock:
             if row['session_id'] in bridge._inflight:
                 continue
@@ -225,7 +246,7 @@ def _sweep(bridge, now, inventory):
                     if needs_census and not inventory.fresh():
                         db.rollback()
                         continue
-                    if state in {'stopped_before_dispatch', 'expired_unconfirmed'}:
+                    if state == 'stopped_before_dispatch' or state == 'expired_unconfirmed' and containment:
                         resource_admission.release_reservation(db, row['operation_id'], row['session_id'], row['epoch'])
                     # The expiry was already reported for historical rows.
                     # Keep the original outcome and allow later verified exits.

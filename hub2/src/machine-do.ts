@@ -694,7 +694,7 @@ export class MachineDO {
       `SELECT s.* FROM sessions s WHERE s.state IN ('staged','offered','claimed') AND s.native_id IS NULL AND s.created_at<=? AND ${LAUNCH_DEADLINE_SQL}<=? ORDER BY s.created_at,s.id LIMIT 100`,
       now-CLAIMED_WITHOUT_NATIVE_GRACE_MS, now);
     for (const session of expired) await this.recordLaunchTimeout(session, now);
-    this.db.run("UPDATE session_commands SET state='failed',result_json=?,updated_at=? WHERE kind='stop' AND state='pending' AND created_at<=?",
+    this.db.run("UPDATE session_commands SET state='failed',result_json=?,updated_at=? WHERE kind IN ('stop','cancel') AND state='pending' AND created_at<=?",
       JSON.stringify({stopped:false,error:'stop_unconfirmed',reason:'stop_unconfirmed',stage:'host_stop'}),now,now-60_000);
     await this.reapInactive(false);
     await this.checkHostPresence(now);
@@ -1929,7 +1929,7 @@ export class MachineDO {
       UNION ALL SELECT MIN(MAX(s.created_at+?,${LAUNCH_DEADLINE_SQL})) AS due FROM sessions s WHERE s.state IN ('staged','offered','claimed') AND s.native_id IS NULL
       UNION ALL SELECT MIN(MAX(updated_at,COALESCE((SELECT observed_at FROM machine_liveness WHERE singleton=1),0))+?) AS due
         FROM sessions WHERE state='running' AND native_id IS NOT NULL
-      UNION ALL SELECT MIN(created_at+60000) AS due FROM session_commands WHERE kind='stop' AND state='pending'
+      UNION ALL SELECT MIN(created_at+60000) AS due FROM session_commands WHERE kind IN ('stop','cancel') AND state='pending'
       UNION ALL SELECT ? AS due
       UNION ALL SELECT ? AS due
       UNION ALL SELECT ? AS due
@@ -2139,6 +2139,7 @@ export class MachineDO {
     const key = request.headers.get('Idempotency-Key') || body.key;
     if(typeof key==='string'&&key.startsWith('hub-wake:'))return error('reserved_command_key',400);
     if (typeof key !== 'string' || !/^[A-Za-z0-9_.:-]{1,120}$/.test(key)) return error('idempotency_key_required', 400);
+    const storedKind = cancelOnly ? 'cancel' : kind;
     const digest = await sha256Hex(JSON.stringify({ kind, text: commandText ?? null, epoch: session.epoch,
       ...(captureMode ? {mode:captureMode} : {}), ...(cancelOnly ? {cancel:true} : {}) }));
     // Schema6 is the first rollout bridge: keep its legacy command wire and
@@ -2157,7 +2158,7 @@ export class MachineDO {
       : (session.state !== 'running' || !session.native_id)&&!(retained&&this.retainedCaptureReady(session))) return error('session_not_running', 409);
     const now = Date.now(), id = crypto.randomUUID();
     let stopNote: JsonRecord | undefined;
-    if (kind === 'stop') {
+    if (kind === 'stop' && !cancelOnly) {
       if (body.reason !== undefined && (typeof body.reason !== 'string' || body.reason.length > 500)) return error('invalid_stop_reason', 400);
       const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
       const healthy = this.stopsRecentWork(session, now);
@@ -2166,7 +2167,7 @@ export class MachineDO {
     }
     if (immediateStop) {
       const applied = await this.recordStopped(session, 'stop_confirmed', now, prior ? undefined : {
-        id, request_key: key, request_digest: digest,
+        id, request_key: key, request_digest: digest, cancelOnly,
       }, true);
       if (!applied) {
         const raced = this.db.one<CommandRow>('SELECT * FROM session_commands WHERE session_id=? AND request_key=?', sessionId, key);
@@ -2187,17 +2188,16 @@ export class MachineDO {
           ? this.canDispatchStop(current)
           : current.state==='running'&&!!current.native_id||retained&&this.retainedCaptureReady(current))) throw new HttpError('session_not_running', 409);
         // Preserve the pre-delivery native binding in both schema readers.
-        const pendingResult = cancelOnly ? JSON.stringify({cancel_only:true})
-          : kind === 'stop' && current.native_id ? JSON.stringify({dispatch_native_id:current.native_id})
+        const pendingResult = kind === 'stop' && current.native_id ? JSON.stringify({dispatch_native_id:current.native_id})
           :binding?JSON.stringify({capture_binding:binding}):null;
         if(binding&&(current.native_id!==binding.native_id||current.operation_id!==binding.operation_id))throw new HttpError('stale_command',409);
         if(this.db.schemaVersion>=7){
           this.db.run(`INSERT INTO session_commands(id,session_id,machine_id,epoch,request_key,request_digest,kind,text,capture_mode,state,result_json,created_at,updated_at)
-            VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?)`, id, sessionId, session.machine_id, session.epoch, key, digest, kind,
+            VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?)`, id, sessionId, session.machine_id, session.epoch, key, digest, storedKind,
             commandText ?? null,captureMode ?? null,pendingResult,now,now);
         }else{
           this.db.run(`INSERT INTO session_commands(id,session_id,machine_id,epoch,request_key,request_digest,kind,text,state,result_json,created_at,updated_at)
-            VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?)`, id, sessionId, session.machine_id, session.epoch, key, digest, kind,
+            VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?)`, id, sessionId, session.machine_id, session.epoch, key, digest, storedKind,
             commandText ?? null,pendingResult,now,now);
         }
         this.noteStop(sessionId, stopNote);
@@ -2237,8 +2237,9 @@ export class MachineDO {
     if(row.kind==='wake_send'){const current=this.db.one<CommandRow>('SELECT * FROM session_commands WHERE id=? AND session_id=? AND machine_id=?',commandId,sessionId,machineId);if(!current)return error('stale_command',409);row=current;}
     if (new TextEncoder().encode(JSON.stringify(body.result)).byteLength > resultLimit) return error('command_ack_too_large', 413);
     if (row.epoch !== body.epoch) return error('stale_command', 409);
-    if(safety&&row.kind!=='stop')return error('safety_command_refused',403);
-    const session = row.kind === 'stop'
+    const stopCommand = row.kind === 'stop' || row.kind === 'cancel';
+    if(safety&&!stopCommand)return error('safety_command_refused',403);
+    const session = stopCommand
       ? this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=? AND machine_id=? AND epoch=?',sessionId,machineId,row.epoch)
       : null;
     let result={...body.result as JsonRecord};
@@ -2315,8 +2316,7 @@ export class MachineDO {
     }
     if (session) {
       const priorResult=this.parse(row.result_json) as JsonRecord|null;
-      const cancelRefused=(priorResult?.cancel_only===true||priorResult?.error==='session_not_cancellable')
-        && result.evidence!=='dispatch_fenced';
+      const cancelRefused=row.kind==='cancel' && result.evidence!=='dispatch_fenced';
       const staleAbsence=result.evidence==='native_absent'&&(!isJsonRecord(result.absence)
         ||Number(result.absence.started_at_ms)<row.created_at-5000
         ||Number(result.absence.observed_at_ms)>row.created_at+65000);
@@ -2338,7 +2338,7 @@ export class MachineDO {
     }
     const resultJson = JSON.stringify(result);
     if(new TextEncoder().encode(resultJson).length>resultLimit)return error('command_ack_too_large',413);
-    const unconfirmed=row.kind==='stop'&&result.stopped===false;
+    const unconfirmed=stopCommand&&result.stopped===false;
     if (row.state === 'acked' || (row.state === 'failed' && (unconfirmed||captureBinding||captureFailed||sendRejected) && row.result_json === resultJson)) {
       if(row.result_json!==resultJson)return error('command_ack_conflict',409);
       if(wakeBinding){await this.wakes.reconcile(sessionId,String(wakeBinding.id));await this.scheduleNext();}
@@ -2352,7 +2352,7 @@ export class MachineDO {
         ||!captureFailed&&(body.result as JsonRecord).capture_source!=='retained_task_output'))return error('unqualified_retained_capture',409);
     }
     const now=Date.now();
-    if (row.kind === 'stop' && result.stopped === true) {
+    if (stopCommand && result.stopped === true) {
       const nativeId = result.evidence === 'native_exit' || result.evidence === 'native_absent' ? result.native_id as string : undefined;
       if (!session || !await this.recordStopped(session,'stop_confirmed',now,{id:commandId,result_json:resultJson,native_id:nativeId})) {
         return error('stale_command',409);
@@ -2361,7 +2361,7 @@ export class MachineDO {
       this.db.run("UPDATE session_commands SET state=?,result_json=?,updated_at=? WHERE id=? AND (state='pending' OR (?=1 AND state IN ('wake_pending','wake_failed'))) AND epoch=?",
         unconfirmed||captureFailed||sendRejected?'failed':'acked', resultJson, now, commandId,wakeBinding?1:0, row.epoch);
     }
-    if(row.kind==='stop'&&result.stopped===true)await this.scheduleNext();
+    if(stopCommand&&result.stopped===true)await this.scheduleNext();
     if(wakeBinding){await this.wakes.reconcile(sessionId,String(wakeBinding.id));await this.wakes.sweep();await this.scheduleNext();}
     await this.notifyPendingCommands(machineId);
     return json({ acknowledged: true });
@@ -2381,14 +2381,14 @@ export class MachineDO {
         s.state IN ('claimed','running') OR (c.kind='capture' AND s.state='completed-awaiting-review' AND s.exit_code=0
           AND CASE WHEN json_valid(c.result_json) THEN json_extract(c.result_json,'$.capture_binding.native_id') END=s.native_id
           AND CASE WHEN json_valid(c.result_json) THEN json_extract(c.result_json,'$.capture_binding.operation_id') END=s.operation_id
-        ) OR (c.kind='stop' AND (
+        ) OR (c.kind IN ('stop','cancel') AND (
           (s.state='lost' AND s.native_id IS NOT NULL) OR
           (s.state='failed' AND s.native_id IS NULL) OR
           (s.state='expired' AND EXISTS(SELECT 1 FROM launch_admissions a
             WHERE a.operation_id=s.operation_id AND a.session_id=s.id AND a.epoch=s.epoch))
         ))
-      ) ${stop?"AND c.kind='stop'":''}
-      ORDER BY CASE WHEN c.kind='stop' THEN 0 WHEN c.kind='wake_send' THEN 2 ELSE 1 END,c.created_at,c.rowid,c.id LIMIT 500`,machineId,strictWakes?1:0,inboxWakes?1:0,supportsWakes?1:0,Date.now());
+      ) ${stop?"AND c.kind IN ('stop','cancel')":''}
+      ORDER BY CASE WHEN c.kind IN ('stop','cancel') THEN 0 WHEN c.kind='wake_send' THEN 2 ELSE 1 END,c.created_at,c.rowid,c.id LIMIT 500`,machineId,strictWakes?1:0,inboxWakes?1:0,supportsWakes?1:0,Date.now());
     if(!stop){
       const native=this.nativeCommands.next();
       if(native&&await this.authorizedAttachment(socket,'machine:offer',true,env)){
@@ -2405,7 +2405,7 @@ export class MachineDO {
     for(const command of candidates){
       if(selected.length>=64)break;
       if(stoppedSessions.has(command.session_id))continue;
-      if(command.kind==='stop'){
+      if(command.kind==='stop'||command.kind==='cancel'){
         stoppedSessions.add(command.session_id);
         mutatingSessions.add(command.session_id);
         selected.push(command);
@@ -2423,10 +2423,8 @@ export class MachineDO {
     for(const command of selected){
       try{
         const view=this.commandView(command);
-        if(command.kind==='stop'&&(this.parse(command.result_json) as JsonRecord|null)?.cancel_only===true)
-          view.kind='cancel'; // Older hosts refuse this kind rather than stopping a dispatched launch.
         const session=this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=? AND machine_id=?',command.session_id,machineId);
-        if(session&&command.kind!=='stop'){
+        if(session&&command.kind!=='stop'&&command.kind!=='cancel'){
           const launch=this.parse(session.launch_json) as JsonRecord;
           if(String(launch.engine??'').toLowerCase()==='shell'&&launch.interactive===true){
             const grantState=typeof launch.shell_actor_id==='string'
@@ -2852,6 +2850,7 @@ export class MachineDO {
     if (result.evidence === 'native_absent') {
       const e=result.absence;
       return !!session.native_id && result.native_id===session.native_id && isJsonRecord(e)
+        && ['linux_cgroup_absent','windows_job_absent'].includes(String(result.containment))
         && e.source==='aplexer_all_registry_census' && e.complete===true && e.match_count===0
         && e.workspace===boundWorkspace(this.parse(session.launch_json) as JsonRecord)
         && e.tag===`task-hub2-${session.id}`
@@ -2919,7 +2918,7 @@ export class MachineDO {
   }
 
   private async recordStopped(session:SessionRow,reason:string,observedAt:number,
-    stopCommand?:{id:string;request_key:string;request_digest:string}|{id:string;result_json:string;native_id?:string},
+    stopCommand?:{id:string;request_key:string;request_digest:string;cancelOnly?:boolean}|{id:string;result_json:string;native_id?:string},
     requireUnclaimed=false):Promise<boolean>{
     const nativeId = session.native_id ?? (stopCommand && 'result_json' in stopCommand ? stopCommand.native_id ?? null : null);
     const now=Date.now(),payload={operation_id:session.dispatch_id,attempt_operation_id:session.operation_id,session_id:session.id,
@@ -2939,20 +2938,20 @@ export class MachineDO {
       const receipt=stopCommand && 'result_json' in stopCommand ? this.parse(stopCommand.result_json) as JsonRecord : null;
       const absent=receipt?.evidence==='native_absent';
       if (stopCommand && 'result_json' in stopCommand) {
-        const pending=this.db.one("SELECT id FROM session_commands WHERE id=? AND session_id=? AND machine_id=? AND epoch=? AND kind='stop' AND state='pending'",
+        const pending=this.db.one("SELECT id FROM session_commands WHERE id=? AND session_id=? AND machine_id=? AND epoch=? AND kind IN ('stop','cancel') AND state='pending'",
           stopCommand.id,session.id,session.machine_id,session.epoch);
         if(!pending)return false;
         this.db.run("UPDATE session_commands SET state='acked',result_json=?,updated_at=? WHERE id=?",
           stopCommand.result_json,now,stopCommand.id);
       } else if(stopCommand)this.db.run(`INSERT INTO session_commands(id,session_id,machine_id,epoch,request_key,request_digest,kind,text,state,result_json,created_at,updated_at)
-        VALUES(?,?,?,?,?,?, 'stop',NULL,'pending',NULL,?,?)`,stopCommand.id,session.id,session.machine_id,session.epoch,
-        stopCommand.request_key,stopCommand.request_digest,now,now);
+        VALUES(?,?,?,?,?,?, ?,NULL,'pending',NULL,?,?)`,stopCommand.id,session.id,session.machine_id,session.epoch,
+        stopCommand.request_key,stopCommand.request_digest,stopCommand.cancelOnly?'cancel':'stop',now,now);
       if (!lost) {
         this.db.run("UPDATE sessions SET state='stopped',native_id=?,updated_at=? WHERE id=?",nativeId,now,session.id);
         this.db.run("UPDATE machine_session_operations SET state='stopped' WHERE operation_id=? AND session_id=? AND epoch=?",session.operation_id,session.id,session.epoch);
       }
       this.settlePendingCommands(session,now,'stop_confirmed',nativeId
-        ? absent ? {evidence:'native_absent',native_id:nativeId,absence:receipt?.absence}
+        ? absent ? {evidence:'native_absent',native_id:nativeId,absence:receipt?.absence,containment:receipt?.containment}
           : {evidence:'native_exit',native_id:nativeId} : {evidence:'dispatch_fenced'});
       this.db.run(`INSERT INTO native_sessions(session_id,native_id,phase,last_activity_at,exit_code,containment_empty,observed_at)
         VALUES(?,?,?, ?,NULL,?,?) ON CONFLICT(session_id) DO UPDATE SET native_id=excluded.native_id,
@@ -3116,15 +3115,14 @@ export class MachineDO {
     const stopResult=JSON.stringify({stopped:true,reason,...stopEvidence});
     const unconfirmedStopResult=JSON.stringify({stopped:false,error:'stop_unconfirmed',reason:'stop_unconfirmed',detail:reason});
     const failedResult=JSON.stringify({error:'session_ended_before_command_execution',reason});
-    if(stopEvidence?.evidence!=='dispatch_fenced'){
-      const refused=JSON.stringify({stopped:false,error:'session_not_cancellable',reason:'session_not_cancellable'});
-      this.db.run(`UPDATE session_commands SET state='failed',result_json=?,updated_at=?
-        WHERE session_id=? AND machine_id=? AND epoch=? AND state='pending' AND kind='stop'
-        AND json_extract(result_json,'$.cancel_only')=1`,refused,now,session.id,session.machine_id,session.epoch);
-    }
+    const cancelled=stopEvidence?.evidence==='dispatch_fenced';
+    const refused=JSON.stringify({stopped:false,error:'session_not_cancellable',reason:'session_not_cancellable'});
+    this.db.run(`UPDATE session_commands SET state=?,result_json=?,updated_at=?
+      WHERE session_id=? AND machine_id=? AND epoch=? AND state='pending' AND kind='cancel'`,
+      cancelled?'acked':'failed',cancelled?stopResult:refused,now,session.id,session.machine_id,session.epoch);
     this.db.run(`UPDATE session_commands SET state=CASE WHEN kind='stop' AND ? THEN 'acked' ELSE 'failed' END,
       result_json=CASE WHEN kind='stop' AND ? THEN ? WHEN kind='stop' THEN ? ELSE ? END,updated_at=?
-      WHERE session_id=? AND machine_id=? AND epoch=? AND state='pending'`,
+      WHERE session_id=? AND machine_id=? AND epoch=? AND state='pending' AND kind<>'cancel'`,
       stopEvidence?1:0,stopEvidence?1:0,stopResult,unconfirmedStopResult,failedResult,now,session.id,session.machine_id,session.epoch);
   }
 
@@ -3601,7 +3599,7 @@ export class MachineDO {
 
   private commandView(row: CommandRow): JsonRecord {
     return { id: row.id, session_id: row.session_id, epoch: row.epoch, kind: row.kind==='wake_send'?'send':row.kind,
-      ...(row.kind === 'stop' ? {deadline_ms: row.created_at + 60000} : {}),
+      ...(row.kind === 'stop' || row.kind === 'cancel' ? {deadline_ms: row.created_at + 60000} : {}),
       ...(row.capture_mode ? {mode:row.capture_mode} : {}),
       ...(row.kind==='capture'&&(this.parse(row.result_json) as JsonRecord|null)?.capture_binding
         ?{capture_binding:(this.parse(row.result_json) as JsonRecord).capture_binding}:{}),
