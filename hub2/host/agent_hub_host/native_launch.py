@@ -2199,11 +2199,6 @@ class NativeLauncher:
         output_args = ['--output-dir', str(Path(specification['workspace']).resolve().joinpath(*output['parts']))] if output else []
         selector = ['--profile', profile] if profile else ['--engine', route.get('engine', provider)]
         args = ['--model', model]
-        if provider == 'copilot':
-            # task run prefixes -p and the skip-permissions flag. copilot-aplexer
-            # consumes that pair before moving the final prompt behind its own -p.
-            # Supply the tool permission in the surviving engine arguments.
-            args.insert(0, '--allow-all-tools')
         if provider == 'zai':
             args += ZAI_HARNESS_FLAGS
         args += HEADLESS_OUTPUT_FLAGS.get(provider, ())
