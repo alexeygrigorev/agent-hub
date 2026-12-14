@@ -817,6 +817,29 @@ class SessionBindingTest(unittest.TestCase):
                 ph.session_binding(manifest, client, 's1', 'op1', 2)
 
 
+    def test_session_binding_tolerates_host_clock_behind_server(self):
+        # DESKTOP-FP4OP26 (intake 5a539b73): a Windows clock a few seconds behind
+        # the server put a full 3 h deadline past host now+3h and refused every
+        # central session with central_runtime_deadline_unverified.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'providers'
+            files = {ph.PATHS['zai']: json.dumps(ProviderHomeTest.zai_bundle)}
+            manifest = ph.materialize(str(root), 'zai-central', 'zai', 3, files, 'glm-5.3-flash')
+            server_now = time.time() * 1000 + 30000  # host clock 30 s behind
+            base = {'session_id': 's1', 'operation_id': 'op1', 'epoch': 2, 'account_id': 'zai-central',
+                    'launch_allowed': True, 'model': 'glm-5.3-flash', 'observed_at': int(server_now),
+                    'runtime_deadline': int(server_now + 10800000)}
+            client = mock.Mock()
+            client.request.return_value = base
+            self.assertEqual(ph.session_binding(manifest, client, 's1', 'op1', 2)['runtime_deadline'], base['runtime_deadline'])
+            client.request.return_value = base | {'runtime_deadline': int(server_now + 10800001)}
+            with self.assertRaises(ValueError):
+                ph.session_binding(manifest, client, 's1', 'op1', 2)
+            client.request.return_value = base | {'observed_at': int(server_now - 20000000), 'runtime_deadline': int(time.time() * 1000 - 1)}
+            with self.assertRaises(ValueError):
+                ph.session_binding(manifest, client, 's1', 'op1', 2)
+
+
 class SpawnEnvironmentTest(unittest.TestCase):
     def test_fixed_credentials_always_stripped_provider_prefixes_only_with_central_home(self):
         hostile = {'OPENAI_API_KEY': 'ambient', 'ANTHROPIC_AUTH_TOKEN': 'ambient',

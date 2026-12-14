@@ -692,8 +692,18 @@ def session_binding(manifest, client, session_id, operation_id, epoch):
     if result.get('launch_allowed') is not True or result.get('model') != data['model']:
         raise ValueError('central_provider_binding_mismatch')
     deadline = result.get('runtime_deadline')
+    observed = result.get('observed_at')
     # The longest start timeout (3 h implement default, intake 10d768d9).
-    if type(deadline) is not int or not now < deadline <= now + 10800000:
+    # The deadline is the server's admission time plus the start timeout, so
+    # bound its length against the server's own clock (host clock skew, common
+    # on Windows desktops, must not push a legitimate 3 h deadline over a
+    # host-clock now+3h ceiling). The host clock still has to see it in the future.
+    if type(deadline) is not int or not now < deadline:
+        raise ValueError('central_runtime_deadline_unverified')
+    if type(observed) is int:
+        if not observed < deadline <= observed + 10800000:
+            raise ValueError('central_runtime_deadline_unverified')
+    elif deadline > now + 10800000:  # legacy admission without the server clock
         raise ValueError('central_runtime_deadline_unverified')
     data['runtime_deadline'] = deadline
     return data

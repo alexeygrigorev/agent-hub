@@ -140,6 +140,11 @@ class PinnedFile:
             handle = a.CreateFileW(self.path, 0x80000000 | fs.READ_CONTROL, 1,
                                    None, 3, 0x00200000, None)
             if handle == fs.PTR(-1).value:
+                error = C.get_last_error()
+                if error in (2, 3):  # ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+                    # Callers (first publication, WindowsRelease.open) rely on
+                    # FileNotFoundError for an absent pointer; never Refused.
+                    raise FileNotFoundError(2, 'file not found', self.path)
                 raise Refused('file_open')
             try:
                 _info(a, handle)

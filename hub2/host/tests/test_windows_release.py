@@ -15,6 +15,7 @@ from agent_hub_host import windows_release as release
 
 VERSION = 'a' * 40
 HELPER = b'def main():\n    pass\n'
+ORIGINAL_PINNED_FILE = release.PinnedFile
 ROOT = r'C:\fixture\agent-hub2'
 CHAIN = {'launcher': ROOT + r'\venv\Scripts\python.exe',
          'venv_config': ROOT + r'\venv\pyvenv.cfg',
@@ -98,6 +99,7 @@ class Artifacts(unittest.TestCase):
         self.stack.enter_context(patch.object(release, '_chain_paths', return_value=(ROOT, CHAIN)))
         self.stack.enter_context(patch.object(release, '_helper_pin', return_value=release.digest(HELPER)))
         self.stack.enter_context(patch.object(release, '_consumer_pin', return_value=release.digest(HELPER)))
+        self._real_pin = lambda path: ORIGINAL_PINNED_FILE(path, 32768, True)
         self.stack.enter_context(patch.object(release, 'PinnedFile', self.store.pin))
         self.stack.enter_context(patch.object(release, '_new_capsule', side_effect=lambda path: nullcontext()))
         self.stack.enter_context(patch.object(release.private_fs, 'exclusive_lock', side_effect=lambda path: nullcontext()))
@@ -130,6 +132,23 @@ class Artifacts(unittest.TestCase):
         with self.assertRaisesRegex(release.Refused, 'consumer_source'):
             self.publish()
         self.assertNotIn(self.pointer, self.store.entries)
+
+    def test_pinned_file_missing_is_file_not_found_not_refused(self):
+        """First publication: the absent pointer must surface as FileNotFoundError."""
+        class Api:
+            def CreateFileW(self, *args):
+                return release.fs.PTR(-1).value
+        for code in (2, 3):
+            with self.subTest(error=code), patch.object(release, '_parents', side_effect=lambda path, private: nullcontext()), \
+                    patch.object(release.fs, 'api', return_value=Api()), \
+                    patch.object(release.C, 'get_last_error', create=True, return_value=code):
+                with self.assertRaises(FileNotFoundError):
+                    self._real_pin(self.pointer)
+        with patch.object(release, '_parents', side_effect=lambda path, private: nullcontext()), \
+                patch.object(release.fs, 'api', return_value=Api()), \
+                patch.object(release.C, 'get_last_error', create=True, return_value=5):
+            with self.assertRaisesRegex(release.Refused, 'file_open'):
+                self._real_pin(self.pointer)
 
     def test_missing_receipt_refuses(self):
         with self.assertRaises(FileNotFoundError):

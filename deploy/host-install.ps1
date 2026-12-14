@@ -139,6 +139,29 @@ function Get-Verified([string]$Name, $Record, [string]$Directory) {
   return $target
 }
 
+function Test-ReparsePath([string]$Path) {
+  # True when the path or any ancestor is a reparse point (junction/symlink).
+  $current = $Path
+  while ($current) {
+    $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+    if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $true }
+    $parent = Split-Path -Parent $current
+    if (-not $parent -or $parent -eq $current) { break }
+    $current = $parent
+  }
+  return $false
+}
+
+function Test-VenvHomeClean([string]$VenvPath) {
+  # False when pyvenv.cfg `home` (or its ancestors) is a reparse point.
+  $config = Join-Path $VenvPath 'pyvenv.cfg'
+  if (-not (Test-Path -LiteralPath $config -PathType Leaf)) { return $true }
+  foreach ($line in [System.IO.File]::ReadAllLines($config)) {
+    if ($line -match '^\s*home\s*=\s*(.+?)\s*$') { return -not (Test-ReparsePath $Matches[1]) }
+  }
+  return $true
+}
+
 function Find-BasePython {
   $candidates = @()
   if ($env:HUB2_PYTHON) { $candidates += , @($env:HUB2_PYTHON) }
@@ -151,7 +174,19 @@ function Find-BasePython {
     $exe = $candidate[0]; $extra = @($candidate | Select-Object -Skip 1)
     try {
       $ok = & $exe @extra -c 'import sys; print(int(sys.version_info >= (3, 11)))' 2>$null
-      if ($LASTEXITCODE -eq 0 -and "$ok".Trim() -eq '1') { return , $candidate }
+      if ($LASTEXITCODE -eq 0 -and "$ok".Trim() -eq '1') {
+        # A venv records the interpreter directory as pyvenv.cfg `home` exactly
+        # as invoked. uv-managed Pythons are reached through a directory
+        # junction (cpython-3.12-... -> cpython-3.12.16-...) and
+        # windows_release._parents refuses reparse points, so the venv must be
+        # built from the real interpreter path.
+        $real = & $exe @extra -c 'import os, sys; print(os.path.realpath(sys.executable))' 2>$null
+        $real = "$real".Trim()
+        if ($LASTEXITCODE -eq 0 -and $real -and (Test-Path -LiteralPath $real -PathType Leaf) -and -not (Test-ReparsePath $real)) {
+          return , @($real)
+        }
+        return , $candidate
+      }
     } catch { }
   }
   throw 'Python 3.11+ not found; install it or set HUB2_PYTHON'
@@ -470,7 +505,8 @@ function New-ProtectedVenvStage {
   # ancestor grant, so it is rebuilt once, version-bound, in a NEW protected
   # directory while the running daemon is untouched. Existing ACLs are never
   # rewritten; a protected venv is reused as before.
-  if (Test-ProtectedDirectory $Venv) { return $null }
+  if ((Test-ProtectedDirectory $Venv) -and (Test-VenvHomeClean $Venv)) { return $null }
+  if (-not (Test-VenvHomeClean $Venv)) { Write-Step 'existing venv home passes through a junction; rebuilding it from the real interpreter path' }
   $stage = Join-Path $Root ('venv.stage-' + [guid]::NewGuid().ToString('N'))
   Write-Step "staging installer-protected venv $stage (existing venv is not protected)"
   try {
