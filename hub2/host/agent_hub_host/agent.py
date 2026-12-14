@@ -617,6 +617,7 @@ class Bridge:
         self.launcher = NativeLauncher(launcher_config or {}, runner, aplexer=executable, journal=journal)
         if not self.launcher.config.get('private_provider_homes'):
             self.engines.add('antigravity')
+            self.engines.add('copilot')
         self._session_locks = {}
         self._inflight = set()
         self._inflight_commands = set()
