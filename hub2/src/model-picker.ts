@@ -1,6 +1,6 @@
 import { HttpError } from './http';
 import type { CredentialMonitorEvidence, EvidenceInvalidationReason, Hub2Env, PickerDiagnosticProducer } from './types';
-import { buildRoutingPool, eligibleCandidates, weightedChoice, QUOTA_EXHAUSTED, type AccountView, type MachineView,
+import { buildRoutingPool, eligibleCandidates, quotaExhaustedRefusal, weightedChoice, QUOTA_EXHAUSTED, type AccountView, type MachineView,
   type RoutingPolicy, type RoutingSnapshot, type PickInput, type PickedRoute, type PickDiagnostics } from './routing-pool';
 export { weightedChoice, buildRoutingPool, quotaExhaustedRefusal, QUOTA_EXHAUSTED } from './routing-pool';
 export type { PickInput, PickedRoute, PickDiagnostics, RoutingSnapshot } from './routing-pool';
@@ -117,20 +117,46 @@ const HOST_REPICK_ERRORS = new Set([
   'interactive_launch_unproven', 'browser_bridge_unavailable',
 ]);
 
+const WORKSHOP_ROUTE_UNAVAILABLE = new Set([
+  'model_quota_exhausted', 'engine_not_advertised', 'engine_unhealthy', 'engine_auth_expired', 'model_policy_unavailable',
+]);
+
+async function workshopPreparationPool(env: Hub2Env, input: PickInput): Promise<ReturnType<typeof buildRoutingPool>> {
+  const { effort, ...base } = input;
+  const routes: PickInput[] = [
+    { ...base, effort, require_healthy_engine: true },
+    { ...base, engine: 'codex', model: 'gpt-6.2-sol', require_healthy_engine: true },
+    { ...base, engine: 'go', model: undefined, require_healthy_engine: true },
+  ];
+  const excluded: PickDiagnostics['excluded'] = [];
+  for (const [index, route] of routes.entries()) {
+    try {
+      const pool = buildRoutingPool(await loadRoutingSnapshot(env, route), route);
+      pool.diagnostics.excluded.unshift(...excluded);
+      return pool;
+    } catch (caught) {
+      if (index === routes.length - 1 || !(caught instanceof HttpError) || !WORKSHOP_ROUTE_UNAVAILABLE.has(caught.code))
+        throw caught;
+      excluded.push(...quotaExhaustedRefusal(caught.detail));
+    }
+  }
+  throw new HttpError('model_policy_unavailable', 503);
+}
+
 export async function pickModelRouteDetailed(env: Hub2Env, input: PickInput, random = Math.random): Promise<ModelPick> {
   const excluded = diagnosticObservation(env, 'picker_excluded');
   const quota = diagnosticObservation(env, 'picker_quota_stale');
   let stage: PickerStage = 'snapshot';
   let failureReason: EvidenceInvalidationReason = 'picker_decision_incomplete';
   try {
-    const snapshot = await loadRoutingSnapshot(env, input);
+    const snapshot = input.workshop_preparation_fallback ? undefined : await loadRoutingSnapshot(env, input);
     stage = 'pool';
     let usedHostFallback = false;
     let pool: ReturnType<typeof buildRoutingPool>;
     try {
-      pool = buildRoutingPool(snapshot, input);
+      pool = snapshot ? buildRoutingPool(snapshot, input) : await workshopPreparationPool(env, input);
     } catch (caught) {
-      if (!input.host_fallback || (!input.machine_id && (caught as HttpError)?.code !== 'workspace_host_os_mismatch') || !(caught instanceof HttpError) || !HOST_REPICK_ERRORS.has(caught.code))
+      if (!snapshot || !input.host_fallback || (!input.machine_id && (caught as HttpError)?.code !== 'workspace_host_os_mismatch') || !(caught instanceof HttpError) || !HOST_REPICK_ERRORS.has(caught.code))
         throw caught;
       // Select from the same observation set and commit one draw for the start.
       // A transport retry then replays the chosen host and workspace together.

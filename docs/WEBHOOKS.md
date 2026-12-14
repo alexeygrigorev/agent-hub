@@ -148,9 +148,11 @@ and `RECORDING_PREPARATION_HUB_TOKEN` integration settings (confirm current key
 names against the website settings registry). Route config is operator-only.
 The producer cannot supply a project, machine, credential, model or launch
 parameter; only the operator-authored template renders its source fields.
-Draft jobs use Opus with high effort, as required by
-`workshop-followup-materials`. Missing quota or host availability remains a
-durable pending delivery and retries every minute, at most five attempts.
+The `aisl-workshop-preparation` route prefers Opus with high effort. If that
+route is quota-gated, exhausted, unhealthy or unadvertised, Hub tries Codex
+(`gpt-6.2-sol`) and then Go on the configured host, subject to normal placement
+and quota checks. Missing quota or host availability leaves a durable pending
+delivery that retries every minute, at most five attempts.
 AISL monitors the receipt independently and raises existing staff alerts.
 
 For each delivery the adapter calls Hub2's existing session-start saga with
@@ -160,6 +162,15 @@ started: `pending` is queued in the webhook, `queued` means Hub accepted a
 session start, and `running` requires the native-start evidence in intake
 stats. `finished` requires the intake's independently verified `accepted`
 state, never process exit or a worker's completion claim alone.
+
+An operator admin can requeue an exhausted dispatch with
+`POST /api/webhooks/<route id>/deliveries/<delivery id>/replay`. Use the original
+delivery UUID. A `202` response with `requeued: true` resets its dispatch retry
+budget and schedules the stored brief. A `200` with `requeued: false` returns the
+existing delivery and its session ID, if assigned. Both paths keep the delivery
+key and UUID. If Hub already accepted the start but its response was lost,
+dispatch recovers that same intake and session. The producer's same-key resend
+returns the existing delivery without resetting the budget.
 
 Producers use the same route token to read:
 
