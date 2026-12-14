@@ -27,6 +27,7 @@ function fixture(routes=candidates, projectName='org/completion'){
   let control:ControlDO,sql:NodeSqlStorage,project:ProjectDO;
   const reservations:any[]=[],mail:any[]=[],attentionResolves:any[]=[];
   let hostOs='linux';
+  const advertised=new Map<string,string[]>();
   let capDenials=0,mailFailures=0;
   const exhaustedAccounts=new Set<string>();
   let preflightHandler:((workspace:string)=>{checked:boolean;ok?:boolean;reason?:string;detail?:string})|null=null;
@@ -37,13 +38,14 @@ function fixture(routes=candidates, projectName='org/completion'){
     CONTROL:namespace(async(_id,r)=>{
       const path=new URL(r.url).pathname;
       if(path==='/_internal/picker/draw')return control.fetch(r);
+      if(path==='/api/directory')return Response.json({items:[...advertised.keys()].map(id=>({id}))});
       if(path==='/_routing-policy')return Response.json({version:1,candidates:routes});
       if(path==='/_internal/session-cap/check'&&capDenials>0){capDenials--;return Response.json({error:'active_session_limit'},{status:429});}
       return Response.json({registered:true,accepted:true});
     }),
     MACHINES:namespace(async(id,r)=>{
       const path=new URL(r.url).pathname;
-      if(path==='/_internal/routing')return Response.json({machine_id:id,os:hostOs,connected:true,engines:['antigravity','codex','claude','go','shell'],capabilities:['headless','interactive','session-memory:v1'],
+      if(path==='/_internal/routing')return Response.json({machine_id:id,os:hostOs,connected:true,engines:advertised.get(id)??['antigravity','codex','claude','go','shell'],capabilities:['headless','interactive','session-memory:v1'],
         unhealthy_engines:unhealthyEngines.map(engine=>({engine,reason:'native_exit_127',until:Date.now()+1800000}))});
       const body=await r.json() as any;
       if(path==='/_internal/workspace-preflight'){
@@ -70,7 +72,7 @@ function fixture(routes=candidates, projectName='org/completion'){
   const call=(path:string,method='GET',body?:unknown,actor:object=admin,headers:Record<string,string>={})=>project.fetch(new Request('https://project.test'+path,{method,
     headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor),...headers},...(body===undefined?{}:{body:JSON.stringify(body)})}));
   const db=()=>(project as any).db;
-  return {call,projectName,reservations,mail,attentionResolves,setHostOs(os:string){hostOs=os;},db,get project(){return project;},
+  return {call,projectName,reservations,mail,attentionResolves,advertised,setHostOs(os:string){hostOs=os;},db,get project(){return project;},
     denyCapacity(n:number){capDenials=n;},failMail(n:number){mailFailures=n;},
     exhaustQuota(account:string){exhaustedAccounts.add(account);},
     setPreflight(fn:((workspace:string)=>{checked:boolean;ok?:boolean;reason?:string;detail?:string})|null){preflightHandler=fn;},
@@ -3025,6 +3027,54 @@ test('a review-purpose intake skips the merge gate after a verifier pass; a code
     assert.equal(intakeRow(f,code).status,'failed');
     assert.equal(events(f,code).find(e=>e.kind==='task_acceptance_verification_failed').body.reason,'verifier_verdict_pass_merge_gate_blocked');
   }finally{f.close();}
+});
+
+test('32f4c5eb: verifier retry relocates to an advertised engine or waits until a fresh operator round',async()=>{
+  for(const relocate of [true,false]){
+    const go={...candidates[0],id:'go-muse',engine:'go',model:'opencode-go/muse-spark-1.3-contributor',account_id:'shared-go'};
+    const copilot={...candidates[3],id:'copilot-sonnet-medium',engine:'copilot',model:'claude-sonnet-5.5',account_id:'copilot'};
+    const routes=[go];
+    const f=fixture(routes);
+    try{
+      f.advertised.set('h1',['go','copilot']);
+      const id=await createIntake(f,'advertised-verifier');
+      assert.equal((await start(f,id,'first')).status,201);
+      const first=await run(f,id);
+      await claim(f,id,first.session_id);
+      await finish(f,first,0);
+      routes.push(copilot,candidates[3]); // Claude is absent on h1.
+      await f.project.alarm();
+      assert.equal(JSON.parse(activeSaga(f,id).routing_json).picker.policy_id,copilot.id);
+      const verifier=await run(f,id);
+      await finish(f,verifier,1); // no verdict
+      if(relocate)f.advertised.set('h2',['claude']);
+      await f.project.alarm();
+      if(relocate){
+        const retry=activeSaga(f,id);
+        assert.equal(retry.machine_id,'h2');
+        assert.equal(JSON.parse(retry.routing_json).picker.engine,'claude');
+      }else{
+        const action=completion(f,id).verification;
+        assert.equal(action.last_reason,'engine_not_advertised');
+        assert.equal(JSON.parse(action.last_detail).engine,'claude');
+        assert.equal(action.state,'pending');
+        assert.equal(action.tries,0);
+        assert.ok(action.next_action_at>Date.now());
+        assert.equal(sagas(f,id).length,2);
+        assert.ok(events(f,id).some(e=>e.kind==='task_verification_waiting_on_placement'));
+        // Once the wrapper is repaired, a new operator round may use Copilot
+        // again. The Go implementer remains excluded.
+        const request=await f.call('/api/intakes/'+id+'/reevaluate','POST',{key:'wrapper-repaired'});
+        assert.equal(request.status,202,await request.clone().text());
+        await f.project.alarm();
+        const retry=activeSaga(f,id),route=JSON.parse(retry.routing_json);
+        assert.notEqual(retry.session_id,verifier.session_id);
+        assert.deepEqual(route.exclude_policy_ids,[go.id]);
+        assert.equal(retry.machine_id,'h1');
+        assert.equal(route.picker.policy_id,copilot.id);
+      }
+    }finally{f.close();}
+  }
 });
 
 test('094e8ca9: policy exclusions wait across retries and resume when an independent route appears',async()=>{
