@@ -345,10 +345,11 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
     const localHosts = observedHosts.filter(id => local(candidate,id));
     const knownLocalMissing = originalHosts.length>0 && observedHosts.length===0;
     const enabled = accounts.get(candidate.account_id)?.account?.enabled;
+    const isSelfHostedNoAuth = candidate.engine === 'pgx';
     return [{ candidate, left, base, hosts: !centralReady(candidate) && localHosts.length ? localHosts : hosts,
       credentialObserved: managedCentral
         ? centralReady(candidate)&&hosts.some(id=>(accounts.get(candidate.account_id)?.hosts||[]).includes(id))
-        : !knownLocalMissing && enabled !== false && enabled !== 0 && (centralReady(candidate) || localHosts.length > 0), localHosts,knownLocalMissing }];
+        : !knownLocalMissing && enabled !== false && enabled !== 0 && (isSelfHostedNoAuth || centralReady(candidate) || localHosts.length > 0), localHosts,knownLocalMissing }];
   });
   if (!scored.length) {
     const engines = [...new Set(live.map(candidate => candidate.engine))];
@@ -587,6 +588,18 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   // preference never restores an excluded route and never refuses when no strong route survives.
   if (deep) pool = narrow(pool, row => isStrongModel(row.candidate), () => 'deep_prefers_strong_model');
   if (deep && !input.effort) pool = narrow(pool, row => isElevatedEffort(row.candidate), () => 'deep_prefers_high_effort');
+  // A healthy priority route (weight >= 100, e.g. self-hosted PGX) takes 100%
+  // of eligible ordinary traffic while available instead of losing share to
+  // MIN_SHARE. Deep tiers, explicit overrides, desktop-browser pins, and
+  // exclusions already narrowed the pool above so unrelated paths are preserved.
+  const priority = pool.filter(row => row.candidate.weight >= 100);
+  if (priority.length > 0 && priority.length < pool.length) {
+    for (const row of pool) {
+      if (row.candidate.weight < 100)
+        dropped.push({ policy_id: row.candidate.id, account_id: row.candidate.account_id, reason: 'priority_route_available' });
+    }
+    pool = priority;
+  }
   for (const row of pool) if (row.localHosts.length) advisories.push({policy_id:row.candidate.id, account_id:row.candidate.account_id, reason:'local_login_unverified'});
   const others = pool.filter(row => !/luna/i.test(row.candidate.model)).map(row => row.base);
   const cap = others.length ? others.reduce((sum, weight) => sum + weight, 0) / others.length : Infinity;
