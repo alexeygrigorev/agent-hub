@@ -5608,7 +5608,8 @@ class AdmissionTests(unittest.TestCase):
         # the native argv; the source must show that exact plumbing.
         self.assertRegex(launch, r'caps = resource_admission\.validate_worker_caps\('
                          r'self\.config\.get\("memory_mb"\), self\.config\.get\("pids"\),\s*'
-                         r'PROVIDER_BINARIES\.get\(provider\)\)')
+                         r'PROVIDER_BINARIES\.get\(provider\),\s*'
+                         r"session_memory_mb=specification\.get\('memory_mb'\)\)")
         self.assertIn('specification["admission_caps"] = caps', launch)
         self.assertIn('"--memory", f"{caps[\'memory_mb\']}M"', launch)
         self.assertIn('"--pids", str(caps[\'pids\'])', launch)
@@ -5623,7 +5624,7 @@ class AdmissionTests(unittest.TestCase):
         admission = (ROOT / "hub2/host/agent_hub_host/resource_admission.py").read_text()
         wanted_functions = {"_validated_cap", "validate_worker_caps"}
         wanted_constants = {"DEFAULT_MEMORY_MB", "MAX_MEMORY_MB", "DEFAULT_PIDS", "MAX_PIDS",
-                            "ENGINE_MEMORY_MB"}
+                            "ENGINE_MEMORY_MB", "MAX_SESSION_MEMORY_MB"}
         body = []
         for node in ast.parse(admission).body:
             if isinstance(node, ast.Assign):
@@ -5655,6 +5656,8 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(namespace["MAX_MEMORY_MB"], mod.LAUNCHER_DEFAULT_MEMORY_MB)
         self.assertEqual(namespace["DEFAULT_PIDS"], mod.LAUNCHER_DEFAULT_PIDS)
         self.assertEqual(namespace["MAX_PIDS"], mod.LAUNCHER_DEFAULT_PIDS)
+        self.assertEqual(namespace["validate_worker_caps"](None, None, session_memory_mb=6144),
+                         {"memory_mb": 6144, "pids": mod.LAUNCHER_DEFAULT_PIDS})
         # Strict refusal semantics, really executed: above-ceiling and
         # non-strict-int values raise instead of being clamped to the cap.
         for label, memory, pids in (

@@ -1306,6 +1306,46 @@ class HostTests(unittest.TestCase):
         self.assertIs(finished["native_exit_confirmed"], True)
         self.assertEqual(self.journal.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0)
 
+    def test_session_memory_cap_is_reserved_and_reported_for_a_collected_oom_scope(self):
+        offer = self.offer()
+        offer['launch']['memory_mb'] = 6144
+        self.bridge.offer(offer)
+        argv = next(args for args, _ in self.native.calls if args[1] == 'start')
+        self.assertEqual(argv[argv.index('--memory') + 1], '6144M')
+        reservation = self.journal.db.execute('SELECT allowance_bytes FROM resource_reservations').fetchone()
+        self.assertEqual(reservation['allowance_bytes'], 6 * 1024**3)
+
+        native_id = self.native.process['id']
+        exited_at = int(time.time() * 1000) - 3000
+        retired = dict(self.native.process, phase='exited', containment_empty=True, retirement='verified_finished',
+                       exit={'code': None, 'signal': 9, 'exited_at_ms': exited_at, 'oom_killed': False})
+        self.native.process = None
+        with patch.object(self.bridge.launcher, 'retired', return_value=retired), \
+                patch.object(self.bridge.launcher, 'finalize', return_value='retired-finished'), \
+                patch('agent_hub_host.agent.sys.platform', 'linux'), \
+                patch('agent_hub_host.native_launch.systemd_scope_oom', return_value=True) as oom:
+            self.bridge.reconcile()
+        oom.assert_called_once_with(native_id, exited_at)
+        payload = json.loads(self.journal.db.execute("SELECT payload FROM outbox WHERE key LIKE 'finish:%'").fetchone()[0])
+        self.assertEqual(payload['exit_code'], -9)
+        self.assertEqual(payload['evidence']['source'], 'aplexer_retirement')
+        self.assertEqual(payload['evidence']['native_exit'], {
+            'code': None, 'signal': 9, 'exited_at_ms': exited_at, 'oom_killed': True,
+            'oom_source': 'systemd_scope', 'memory_limit_bytes': 6 * 1024**3,
+        })
+
+    def test_sigkill_without_oom_evidence_remains_a_signal_exit(self):
+        self.bridge.offer(self.offer())
+        self.native.process.update(phase='exited', containment_empty=True,
+                                   exit={'code': None, 'signal': 9, 'exited_at_ms': int(time.time()*1000)-3000,
+                                         'oom_killed': False})
+        with patch('agent_hub_host.native_launch.systemd_scope_oom', return_value=False):
+            self.bridge.reconcile()
+        payload = json.loads(self.journal.db.execute("SELECT payload FROM outbox WHERE key LIKE 'finish:%'").fetchone()[0])
+        self.assertEqual(payload['exit_code'], -9)
+        self.assertFalse(payload['evidence']['native_exit']['oom_killed'])
+        self.assertNotIn('memory_limit_bytes', payload['evidence']['native_exit'])
+
     def test_deadline_evidence_keeps_actual_zero_exit_through_durable_replay(self):
         self.bridge.offer(self.offer())
         self.journal.db.execute("UPDATE launches SET runtime_deadline=123456")

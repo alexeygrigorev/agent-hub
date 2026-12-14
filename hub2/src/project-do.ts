@@ -39,6 +39,7 @@ function startFailureCause(reason: string | undefined, detail: string | undefine
 }
 import {buildStartPickerEvidence, normalizeStartPickerEvidence} from './start-picker-evidence';
 import { isOrchestratorLaunch, sessionPurpose, defaultTimeoutSeconds } from './session-purpose';
+import { defaultSessionMemoryMb, SESSION_MEMORY_CAPABILITY, validSessionMemoryMb } from './session-memory';
 import {inheritedModelConstraints,normalizeModelConstraint,remoteAncestors,type InheritedModelConstraint,type Parent as ConstraintAncestor} from './intake-model-constraints';
 import { codeTask, commitCitesIntake, directMainAllowed, mergeEvidenceShapeError, mergeGateAll, mergeGaps, prOnlyOrdered, readOnlyBrief } from './merge-gate';
 import { githubClient, hubGitHubToken, observeLandedCommit, readSweepMarker, sweepDue, tallyChecks,
@@ -53,7 +54,7 @@ import {
   stewardPass, unmergedPrs,
   type FixStart, type PrHeadState, type PrStewardGitHub, type RecordedPr, type StewardOutcome,
 } from './pr-steward';
-import { nativeReturncode } from './native-exit';
+import { nativeOom, nativeReturncode } from './native-exit';
 import { HOST_INVENTORY_LOST_MS } from './session-liveness';
 import { PROJECT_WORK_SCHEMA, ProjectWork, type ProjectWorkHooks } from './project-work';
 import {
@@ -1827,6 +1828,8 @@ if (url.pathname === '/api/intakes/funnel') {
     const modelInput = body.model;
     const effortInput = body.effort;
     const purpose = sessionPurpose(body.purpose);
+    if (body.memory_mb !== undefined && !validSessionMemoryMb(body.memory_mb)) return error('invalid_session_memory', 400);
+    const memoryMb = body.memory_mb ?? defaultSessionMemoryMb(intake.project, purpose);
     const intakeWorktreeInput = body.intake_worktree === undefined ? undefined : body.intake_worktree;
     if (intakeWorktreeInput !== undefined && intakeWorktreeInput !== 'detached' && intakeWorktreeInput !== 'successor')
       return error('invalid_intake_worktree', 400);
@@ -1887,14 +1890,16 @@ if (url.pathname === '/api/intakes/funnel') {
     const capabilities = body.required_capabilities === undefined ? [] : body.required_capabilities;
     if (!Array.isArray(capabilities) || capabilities.length > 32
       || capabilities.some(value => typeof value !== 'string' || value.length < 1 || value.length > 80)) return error('invalid_required_capabilities', 400);
-    const requiredCapabilities = [...new Set([...(capabilities as string[]),
+    const requestedCapabilities = [...new Set([...(capabilities as string[]),
       ...(managedLabel!==undefined?['managed:hub-claude:opus:medium:v1']:[])])].sort();
+    const requiredCapabilities = memoryMb === undefined || requestedCapabilities.includes(SESSION_MEMORY_CAPABILITY)
+      ? requestedCapabilities : [...requestedCapabilities, SESSION_MEMORY_CAPABILITY].sort();
     if(requiredCapabilities.length>32)return error('invalid_required_capabilities',400);
     const overrideReason = typeof reasonInput === 'string' ? reasonInput.trim() : undefined;
     const requestedRoute = {
       machine_id: machineInput ?? null, engine: engineInput ?? null, model: modelInput ?? null,
       effort: effortInput ?? null, override_reason: overrideReason ?? null,
-      required_capabilities: requiredCapabilities, with_goal: withGoal,
+      required_capabilities: requestedCapabilities, with_goal: withGoal,
       ...(purpose !== 'implement' ? { purpose } : {}),
       ...(intakeWorktree !== undefined ? { intake_worktree: intakeWorktree } : {}),
       ...(verificationOf!==undefined?{verification_of_session_id:verificationOf,verification_origin_session_id:verificationOrigin,
@@ -1905,6 +1910,7 @@ if (url.pathname === '/api/intakes/funnel') {
     };
     const digest = await sha256Hex(JSON.stringify({
       intake_id: intakeId, criteria, workspace, prompt, interactive,with_goal:withGoal, timeout_seconds: Number(timeoutSeconds), route: requestedRoute,
+      ...(body.memory_mb !== undefined ? { memory_mb: body.memory_mb } : {}),
       ...(typeof cloneUrl === 'string' ? { repository_clone_url: cloneUrl } : {}),
     }));
     const scope = `session:start:${intakeId}`;
@@ -2136,6 +2142,7 @@ if (url.pathname === '/api/intakes/funnel') {
     const launchSpec = {
       workspace: launchWorkspace, engine: route.engine, model: route.model, ...(route.effort ? { effort: route.effort } : {}),
       prompt, interactive, purpose, with_goal:withGoal, timeout_seconds: Number(timeoutSeconds), start_deadline_at: Date.now()+120_000,
+      ...(memoryMb !== undefined ? { memory_mb: memoryMb } : {}),
       ...(orchestrator ? { orchestrator: true } : {}),
       ...(standingRole ? { standing_role: true } : {}),
       ...(startCanary ? { start_canary: true } : {}),
@@ -2837,15 +2844,15 @@ if (url.pathname === '/api/intakes/funnel') {
     const deadlineExceeded = nativeDeadline?.exceeded === true;
     // Typed native cause first: a deadline or memcg-OOM exit is never relabelled
     // as a launch/host failure, whatever else the host's journal recorded.
-    const oomKilled=(evidence.native_exit as JsonRecord|undefined)?.oom_killed===true;
+    const oom = nativeOom(evidence.native_exit);
     // A stop the progress watchdog requested is Hub's own early recovery of a
     // silent session, not an operator stop: it stays continuable and switches route.
     if(body.watchdog_stop!==undefined&&body.watchdog_stop!==true)return error('invalid_completion',400);
     // Only the machine's first-stop check decides: an intake marker never turns
     // an operator/deadline stop into a continuable watchdog stop.
     const watchdogStop=stopRequested&&!launchFailed&&body.watchdog_stop===true;
-    const typedExit:string|undefined=watchdogStop?NO_PROGRESS_REASON:stopRequested?undefined:deadlineExceeded?DEADLINE_REASON:oomKilled?OOM_REASON:undefined;
-    const finishedStatus = body.exit_code === 0 && !launchFailed && !deadlineExceeded ? 'completed-awaiting-review' : 'failed';
+    const typedExit:string|undefined=watchdogStop?NO_PROGRESS_REASON:stopRequested?undefined:deadlineExceeded?DEADLINE_REASON:oom?OOM_REASON:undefined;
+    const finishedStatus = body.exit_code === 0 && !launchFailed && !deadlineExceeded && !oom ? 'completed-awaiting-review' : 'failed';
     // The host names an engine that refused to start on its auth/preflight
     // check; recovery must repick instead of retrying that engine (intake 62ccfa1e).
     const preflight = typeof body.failure_reason === 'string' && ENGINE_PREFLIGHT_FAILURES.has(body.failure_reason)
@@ -2859,7 +2866,7 @@ if (url.pathname === '/api/intakes/funnel') {
     // authentication_failed / 401 (a launch during a credential rotation). Name
     // it instead of native_exit_<n>; the completion loop relaunches the same
     // route after the credential sync without spending a recovery session.
-    const authRejected = !preflight && !hostGateUnavailable && !launchFailed && !stopRequested && !deadlineExceeded && !oomKilled
+    const authRejected = !preflight && !hostGateUnavailable && !launchFailed && !stopRequested && !deadlineExceeded && !oom
       && body.exit_code !== 0 && engineAuthRejected(evidence);
     const duplicate=this.transaction(() => {
       const currentSaga=this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE operation_id=?',saga.operation_id);
@@ -2908,7 +2915,7 @@ if (url.pathname === '/api/intakes/funnel') {
         }else{
           const claim=launchFailed?undefined:this.findCompletionClaim(current,saga);
           status=claim?'completed-awaiting-review':'failed';
-          completion=this.completionOutcome(current,saga,claim,standingExitReason,(!launchFailed||typedExit!==undefined)&&(!stopRequested||watchdogStop),true,now);
+          completion=this.completionOutcome(current,saga,claim,standingExitReason,(!launchFailed||typedExit!==undefined)&&(!stopRequested||watchdogStop),true,now,undefined,oom?.detail);
         }
       }
       // An uncontrolled failed exit is Hub's own retry candidate: schedule its
@@ -2920,10 +2927,10 @@ if (url.pathname === '/api/intakes/funnel') {
       // auto-retry or immediate recovery_exhausted.
       const retryable=!standingRole&&((status==='failed'&&!completion&&currentLaunch?.start_canary!==true)||(status==='failed'&&hostGateUnavailable&&currentLaunch?.start_canary!==true));
       this.db.run('UPDATE intakes SET status=?, final_evidence_json=?, updated_at=? WHERE id=?', status, JSON.stringify({ ...stripCompletion(evidence), native_id: body.native_id, exit_code: body.exit_code,native_exit_confirmed:true,
-        stop_requested:stopRequested,...(launchFailed?{launch_failed:true}:{}),...(preflight?{failure_reason:preflight}:{}),...(!preflight&&hostGateUnavailable?{failure_reason:'host_gh_auth_unavailable'}:{}),...(authRejected?{failure_reason:ENGINE_AUTH_REJECTED_REASON}:{}),...(completion?{completion}:standingRole&&status==='failed'?{standing_role_down:this.standingRoleDownMarker(saga.session_id,standingExitReason,now)}:{...(retryable?{auto_retry:this.failedRetryMarker(intake.id,now)}:{})}) }), now, intake.id);
+        stop_requested:stopRequested,...(launchFailed?{launch_failed:true}:{}),...(preflight?{failure_reason:preflight}:{}),...(!preflight&&hostGateUnavailable?{failure_reason:'host_gh_auth_unavailable'}:{}),...(authRejected?{failure_reason:ENGINE_AUTH_REJECTED_REASON}:{}),...(oom?{failure_reason:OOM_REASON}:{}),...(completion?{completion}:standingRole&&status==='failed'?{standing_role_down:this.standingRoleDownMarker(saga.session_id,standingExitReason,now)}:{...(retryable?{auto_retry:this.failedRetryMarker(intake.id,now)}:{})}) }), now, intake.id);
       if(preflight)this.engineUnhealthyAlert(intake.id,saga,preflight,now);
       else if(hostGateUnavailable)this.engineUnhealthyAlert(intake.id,saga,'host_gh_auth_unavailable',now);
-      else if(!launchFailed&&!stopRequested&&!deadlineExceeded&&isFastStartRefusal(body.exit_code,saga.created_at,now))
+      else if(!launchFailed&&!stopRequested&&!deadlineExceeded&&!oom&&isFastStartRefusal(body.exit_code,saga.created_at,now))
         this.engineUnhealthyAlert(intake.id,saga,'native_exit_'+String(body.exit_code),now);
       this.db.run("UPDATE dispatch_sagas SET state='complete', native_id=?, next_action_at=NULL, last_reason=NULL, updated_at=? WHERE operation_id=?", body.native_id, now, saga.operation_id);
       this.appendEvent(intake.id, `finish:${saga.operation_id}`, 'hub2-host', 'finish_evidence_received', { session_id: saga.session_id, native_id: body.native_id, exit_code: body.exit_code, evidence,completion_digest:completionDigest,...(launchFailed?{launch_failed:true}:{}),...(reconcileLost?{late_lost:true}:{}) }, now);
@@ -3207,10 +3214,10 @@ if (url.pathname === '/api/intakes/funnel') {
 
   /** Records the task outcome of a terminal attempt (inside its transaction) and
    * schedules at most one follow-up action: a continuation or a delivery. */
-  private completionOutcome(intake:IntakeRow,saga:SagaRow,claim:CompletionClaim|undefined,reason:string,continuable:boolean,deliver:boolean,now:number,launchFailure?:{failureReason:string;detail?:string}):CompletionRecord{
+  private completionOutcome(intake:IntakeRow,saga:SagaRow,claim:CompletionClaim|undefined,reason:string,continuable:boolean,deliver:boolean,now:number,launchFailure?:{failureReason:string;detail?:string}, exitDetail?:string):CompletionRecord{
     const depth=this.continuationDepth(intake.id);
     const contractOmitted=(this.parse(saga.routing_json) as JsonRecord|null)?.completion_contract_omitted==='launch_budget';
-    const baseUnfinished=claim?undefined:this.unfinishedCause(intake,saga,reason,launchFailure?(launchFailure.detail??launchFailure.failureReason):undefined);
+    const baseUnfinished=claim?undefined:this.unfinishedCause(intake,saga,reason,launchFailure?(launchFailure.detail??launchFailure.failureReason):exitDetail);
     const unfinished=baseUnfinished&&launchFailure?{...baseUnfinished,failureReason:launchFailure.failureReason}:baseUnfinished;
     // Only a session that ended on its own is judged by its blocker; an operator
     // stop, a lost host or a failed launch keeps its own reason and alert policy.
@@ -3447,9 +3454,9 @@ if (url.pathname === '/api/intakes/funnel') {
         // A wake that was pending when the session died at its hard deadline (or OOM) is a
         // consequence of that exit, not a delivery fault: name the real cause.
         const ended=(this.parse(intake.final_evidence_json??'{}') as JsonRecord|null)??{};
-        const cause=(ended.native_deadline as JsonRecord|undefined)?.exceeded===true?DEADLINE_REASON
-          :((ended.native_exit as JsonRecord|undefined)?.oom_killed===true?OOM_REASON:undefined);
-        this.raiseDeveloperAlert(intake.id,b.session_id as string,cause??'missed_wake',cause??'missed_wake',0,now,cause?{cause:exitCause(cause)}:undefined,b.wake_id as string);
+        const oom=nativeOom(ended.native_exit);
+        const cause=(ended.native_deadline as JsonRecord|undefined)?.exceeded===true?DEADLINE_REASON:oom?OOM_REASON:undefined;
+        this.raiseDeveloperAlert(intake.id,b.session_id as string,cause??'missed_wake',cause??'missed_wake',0,now,cause?{cause:exitCause(cause,undefined,undefined,oom?.detail)}:undefined,b.wake_id as string);
       }
     });return json({recorded:true});
   }
@@ -3622,6 +3629,7 @@ if (url.pathname === '/api/intakes/funnel') {
         interactive:launch.interactive===true,with_goal:launch.with_goal===true,
         ...(launch.orchestrator===true?{orchestrator:true}:{}),
         purpose:launch.purpose??'implement',override_reason:credentialRelaunch?CREDENTIAL_RELAUNCH_OVERRIDE:mustSwitch?'hub_deadline_silent_failover':'hub_completion_continuation',continuation_of:record.session_id,
+        ...(launch.memory_mb!==undefined?{memory_mb:launch.memory_mb}:{}),
         ...(launch.intake_worktree==='detached'?{intake_worktree:'detached'}:{}),
         ...(launch.managed_credential_label!==undefined?{managed_credential_label:launch.managed_credential_label}:{}),
         ...(Array.isArray(route?.required_capabilities)?{required_capabilities:route!.required_capabilities}:{}),
@@ -3749,8 +3757,8 @@ if (url.pathname === '/api/intakes/funnel') {
         const evidence=(this.parse(intake.final_evidence_json) as JsonRecord|null)??{};
         const deadlineExceeded=(evidence.native_deadline as JsonRecord|undefined)?.exceeded===true;
         const exitCode=typeof evidence.exit_code==='number'?evidence.exit_code:null;
-        const oomKilled=((evidence.native_exit as JsonRecord|undefined)?.oom_killed)===true;
-        const reason=deadlineExceeded?DEADLINE_REASON:oomKilled?OOM_REASON:exitCode===0?'exit_without_completion_claim':'native_exit_'+String(exitCode??'unknown');
+        const oom=nativeOom(evidence.native_exit);
+        const reason=deadlineExceeded?DEADLINE_REASON:oom?OOM_REASON:exitCode===0?'exit_without_completion_claim':'native_exit_'+String(exitCode??'unknown');
         const route=(this.parse(saga.routing_json) as JsonRecord|null)??{};
         if(route.completion_contract!==true){
           this.db.run('UPDATE dispatch_sagas SET routing_json=?,updated_at=? WHERE operation_id=?',
@@ -3760,7 +3768,7 @@ if (url.pathname === '/api/intakes/funnel') {
         // A reopened intake is never left open without an owner: Hub schedules a
         // bounded recovery continuation, or alerts the developer when the bound is spent.
         const depth=this.continuationDepth(intake.id);
-        const why=this.unfinishedCause(intake,saga,reason),hard=!!why.blocker&&HARD_BLOCKERS.includes(why.blocker.cause);
+        const why=this.unfinishedCause(intake,saga,reason,oom?.detail),hard=!!why.blocker&&HARD_BLOCKERS.includes(why.blocker.cause);
         const completion:CompletionRecord={controlled:true,session_id:saga.session_id,outcome:'unfinished',reason:hard?'blocked_'+why.blocker!.cause:reason,depth,cause:why.cause,
           ...(why.blocker?{blocker:why.blocker}:{}),
           ...(depth<continuationLimit(reason)&&!hard?{continuation:{state:'pending',key:'continue:'+saga.operation_id,tries:0,next_action_at:why.blocker?.cause==='waiting'?now+BLOCKED_WAIT_MS:now}}:{})};
@@ -4194,6 +4202,7 @@ if (url.pathname === '/api/intakes/funnel') {
       ...(typeof launch.model === 'string' ? { model: launch.model } : {}),
       ...(typeof launch.effort === 'string' ? { effort: launch.effort } : {}),
       purpose: 'implement', timeout_seconds: Number(launch.timeout_seconds) || 1800,
+      ...(launch.memory_mb !== undefined ? { memory_mb: launch.memory_mb } : {}),
       override_reason: 'hub_pr_steward_fix', prompt: prFixPrompt(intakeId, pr, pull, reason),
     };
     let response: Response;
@@ -4309,6 +4318,7 @@ if (url.pathname === '/api/intakes/funnel') {
       interactive:launch.interactive===true,with_goal:launch.with_goal===true,
       ...(launch.orchestrator===true?{orchestrator:true}:{}),
       purpose:launch.purpose??'implement',override_reason:'hub_failed_intake_retry',
+      ...(launch.memory_mb!==undefined?{memory_mb:launch.memory_mb}:{}),
       ...(launch.intake_worktree==='detached'?{intake_worktree:'detached'}:{}),
       ...(Array.isArray(route.required_capabilities)?{required_capabilities:route.required_capabilities}:{}),
       ...(routeFallback?{exclude_policy_ids:[String(route.policy_id)]}:{}),

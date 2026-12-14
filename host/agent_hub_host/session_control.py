@@ -27,6 +27,7 @@ MAX_BRIEF = 32768
 MAX_BRIEF_CHARS = 32000
 MAX_BODY = 16384
 SESSION_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+MAX_SESSION_MEMORY_MB = 6144
 TIERS = ('quick', 'daily', 'deep')
 PURPOSES = ('fix', 'implement', 'review', 'think', 'orchestrate')
 WAIT_DEFAULT_TIMEOUT = 300.0
@@ -61,6 +62,15 @@ _URL_CREDENTIAL = re.compile(r'https?://[^\s/@]+@', re.IGNORECASE)
 _TOKEN_CREDENTIAL = re.compile(r'\b(?:gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[A-Z0-9]{16})\b')
 # Error bodies are small; refuse unexpectedly large responses before parsing.
 MAX_ERROR_RESPONSE = 64 * 1024
+
+
+def session_memory_mb(value):
+    match = re.fullmatch(r'([1-9][0-9]{0,3})([mMgG]?)', value)
+    if match:
+        mib = int(match[1]) * (1024 if match[2].lower() == 'g' else 1)
+        if mib <= MAX_SESSION_MEMORY_MB:
+            return mib
+    raise argparse.ArgumentTypeError('Memory must be 1–6144 MiB (e.g. 2048, 2048M, or 6G)')
 
 
 def sanitize_start_detail(value):
@@ -761,6 +771,8 @@ def add_commands(sub):
     start.add_argument('--scratch', action='store_true', help='Start a repo-less session in a per-session scratch workspace on the target host')
     start.add_argument('--force', action='store_true', help='Operator only: start despite unresolved intake dependencies')
     start.add_argument('--task-kind', choices=['implement','review','ask','goal'], help='Task kind for measured resource placement and session statistics')
+    start.add_argument('--memory', type=session_memory_mb, metavar='SIZE',
+                       help='Per-session memory cap, 1–6144 MiB (e.g. 2048M or 6G)')
     start.add_argument('--tier', choices=TIERS, help='deep/daily/quick task tier')
     start.add_argument('--effort', choices=['low', 'medium', 'high', 'max'], help='Per-session model reasoning effort')
     start.add_argument('--cwd')
@@ -1424,6 +1436,8 @@ def _execute(args):
             payload['needs'] = list(needs)
         if getattr(args, 'task_kind', None) is not None:
             payload['task_kind'] = args.task_kind
+        if getattr(args, 'memory', None) is not None:
+            payload['memory_mb'] = args.memory
         payload['purpose'] = getattr(args, 'purpose', None) or 'implement'
         if getattr(args, 'force', False):
             payload['force'] = True

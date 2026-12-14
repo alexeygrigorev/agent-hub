@@ -4,6 +4,7 @@ import { safeEqual } from './crypto';
 import { bodyObject, boundedText, error, forbiddenScope, hasScope, HttpError, HUB2_FORWARD_BODY_LIMIT, json } from './http';
 import { pickModelRouteDetailed, simulateModelRoutes, type PickInput } from './model-picker';
 import { sessionPurpose } from './session-purpose';
+import { validSessionMemoryMb } from './session-memory';
 import { isLiveActiveSession, type LiveSession } from './session-liveness';
 import { qualifiedRepositoryWorkspace, repositoryCloneUrl, REPOSITORY_IDENTITY_CAPABILITY } from './repository-identity';
 import { ARTIFACT_BODY_LIMIT, ARTIFACT_MAX_BYTES, PREREQUISITE_HEADER } from './intake-relations';
@@ -845,6 +846,7 @@ export async function startSession(request: Request, env: Hub2Env, actor: Actor,
   const key = request.headers.get('idempotency-key') || body.key;
   if (typeof key !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(key)) return error('idempotency_key_required', 400);
   const purpose = sessionPurpose(body.purpose);
+  if (body.memory_mb !== undefined && !validSessionMemoryMb(body.memory_mb)) return error('invalid_session_memory', 400);
   const text = (field: string): string | undefined => typeof body[field] === 'string' && (body[field] as string).trim() ? (body[field] as string).trim() : undefined;
   const requestedProject = text('repo') ?? text('project');
   const label = text('workspace');
@@ -974,6 +976,7 @@ export async function startSession(request: Request, env: Hub2Env, actor: Actor,
     return error('invalid_intake_worktree', 400);
   const start: JsonRecord = {
     key, workspace, interactive, purpose, with_goal: body.with_goal === true,
+    ...(body.memory_mb !== undefined ? { memory_mb: body.memory_mb } : {}),
     ...(brief ? { prompt: brief } : {}),
     ...(text('machine') ? { machine_id: text('machine') } : {}),
     ...(text('engine') ? { engine: text('engine') } : {}),

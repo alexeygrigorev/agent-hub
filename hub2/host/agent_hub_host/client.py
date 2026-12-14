@@ -211,7 +211,8 @@ class Client:
     def heartbeat(self, labels, engines=None, capabilities=None, native_sessions=None, engine_health_checks=None):
         body = {"os": platform.system().lower(),
                 "arch": platform.machine().lower(), "labels": labels,
-                "engines": engines or [], "capabilities": capabilities or []}
+                "engines": engines or [], "capabilities": capabilities or [],
+                "session_memory": True}
         if native_sessions is not None:
             body["native_sessions"] = native_sessions
         if engine_health_checks:

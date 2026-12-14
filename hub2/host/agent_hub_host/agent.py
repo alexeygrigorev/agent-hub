@@ -690,6 +690,12 @@ class Bridge:
         timeout = launch.get("timeout_seconds", 1800)
         if isinstance(timeout, bool) or not isinstance(timeout, int) or not 60 <= timeout <= MAX_TASK_TIMEOUT_SECONDS:
             raise ValueError("invalid_task_timeout")
+        memory = {}
+        if 'memory_mb' in launch:
+            memory_mb = launch['memory_mb']
+            if type(memory_mb) is not int or not 1 <= memory_mb <= resource_admission.MAX_SESSION_MEMORY_MB:
+                raise ValueError('invalid_session_memory')
+            memory['memory_mb'] = memory_mb
         with_goal=launch.get('with_goal',False)
         effort=launch.get('effort')
         if type(with_goal) is not bool or (with_goal and not launch.get('interactive')):raise ValueError('invalid_goal_mode')
@@ -713,7 +719,7 @@ class Bridge:
                        'request_digest':offer['request_digest'],'machine_id':self.machine_id}
         return {"workspace": str(workspace), "engine": engine, "model": model,
                 "prompt": prompt, "interactive": bool(launch.get("interactive", False)), "timeout_seconds": timeout,
-                'with_goal':with_goal,'effort':effort,**managed}
+                'with_goal':with_goal,'effort':effort,**memory,**managed}
 
     def _unwrap_missing_implement_worktree(self, value, purpose, intake_id, project_id):
         if (not isinstance(value, str)
@@ -1499,6 +1505,17 @@ class Bridge:
                 # STOP ACK for a session already finished (409 stale_command) and the stop
                 # would stay pending. The next sweep reports the exit once the ACK is journaled.
                 continue
+            # A collected scope's memory.events can disappear before aplexer
+            # reads it. Give the manager journal a moment to record the exact
+            # unit's OOM before settling a possible SIGKILL exit.
+            if sys.platform == 'linux' and code in (-9, 137) and exit_info.get('oom_killed') is not True:
+                exited_at = exit_info.get('exited_at_ms')
+                if type(exited_at) is int and 0 <= time.time() * 1000 - exited_at < 2000:
+                    continue
+                if native_launch.systemd_scope_oom(row['native_id'], exited_at):
+                    exit_info = dict(exit_info, oom_killed=True, oom_source='systemd_scope')
+            if exit_info.get('oom_killed') is True:
+                exit_info = self._oom_exit_with_limit(row, native, exit_info)
             launcher_state = (
                 "retired-finished" if not workspace_available or native.get("retirement") == "verified_origin"
                 else self.launcher.finalize(row["native_id"], {"tag": row["tag"], "workspace": row["workspace"]})
@@ -1564,6 +1581,19 @@ class Bridge:
                 self.journal.db.execute("INSERT OR REPLACE INTO outbox VALUES(?,?,?)",
                                        (f'finish:{row["operation_id"]}', f'/api/sessions/{row["session_id"]}/finish', canonical(payload)))
             getattr(self, '_runtime_failure_reasons', {}).pop((row['operation_id'], row['epoch']), None)
+
+    def _oom_exit_with_limit(self, row, native, exit_info):
+        limits = native.get('limits')
+        limit = limits.get('memory_bytes') if isinstance(limits, dict) else None
+        if type(limit) is not int or limit <= 0:
+            # Retirement tombstones lack limits. The admission record used the
+            # same validated value as aplexer's --memory argument.
+            reservation = self.journal.db.execute(
+                'SELECT allowance_bytes FROM resource_reservations '
+                'WHERE operation_id=? AND session_id=? AND epoch=? AND digest=? AND native_id=?',
+                (row['operation_id'], row['session_id'], row['epoch'], row['digest'], row['native_id'])).fetchone()
+            limit = reservation['allowance_bytes'] if reservation else None
+        return dict(exit_info, memory_limit_bytes=limit) if type(limit) is int and limit > 0 else exit_info
 
     def _push_holds(self):
         """Owner push holds from Hub (intake 925137a1); None when unreadable (callers fail closed)."""

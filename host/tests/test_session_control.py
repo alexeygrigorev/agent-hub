@@ -154,6 +154,16 @@ class TestSessionControlCli(unittest.TestCase):
             with self.assertRaises(ValueError):
                 session_control.execute(conflicting)
 
+    def test_start_memory_accepts_mib_and_gib_and_rejects_out_of_range(self):
+        for value, expected in [('3072', 3072), ('2048M', 2048), ('6G', 6144)]:
+            args = self.parse('start', '--no-wait', '--workspace', 'demo', '--interactive', '--memory', value)
+            with patch.object(session_control, 'request', return_value={'id': 'session-memory'}) as transport:
+                session_control.execute(args)
+            self.assertEqual(transport.call_args.args[2]['memory_mb'], expected)
+        for value in ('0', '-1', '1.5G', '6145M', '7G', 'unlimited'):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                session_control.session_memory_mb(value)
+
     def test_start_repo_only_sends_repo_without_client_host_path(self):
         args = self.parse('start', '--no-wait', '--repo', 'DataTalksClub/relay', '--prompt', 'do relay work', '--key', 'repo-key', '--no-wait')
         with patch.object(session_control, 'request', return_value={'id': 'session-repo', 'state': 'offered'}) as transport:

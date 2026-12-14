@@ -118,6 +118,27 @@ def native_returncode(value):
     return None
 
 
+def systemd_scope_oom(native_id, exited_at_ms, runner=subprocess.run):
+    """Recover a memcg OOM after systemd collected the scope and its counters."""
+    if (sys.platform != 'linux' or not isinstance(native_id, str) or not UUID_RE.fullmatch(native_id)
+            or type(exited_at_ms) is not int or not 5_000 < exited_at_ms <= int(time.time() * 1000) + 30_000):
+        return False
+    scope = f'aplexer-workload-{native_id.lower()}.scope'
+    # SD_MESSAGE_UNIT_OOM, emitted by the scope's systemd manager. Filtering
+    # on trusted journal fields prevents matching arbitrary workload output.
+    message = 'MESSAGE_ID=fe6faa94e7774663a0da52717891d8ef'
+    systemd = f'_EXE={Path("/lib/systemd/systemd").resolve()}'
+    argv = ['journalctl', '--quiet', '--no-pager', '--lines=1', '--output=json', '--output-fields=MESSAGE_ID',
+            f'--since=@{(exited_at_ms - 5000) // 1000}', f'--until=@{(exited_at_ms + 5000) // 1000}',
+            message, f'USER_UNIT={scope}', '_SYSTEMD_USER_UNIT=init.scope', systemd,
+            '+', message, f'UNIT={scope}', '_PID=1', systemd]
+    try:
+        result = runner(argv, capture_output=True, text=True, timeout=2, check=False)
+        return result.returncode == 0 and json.loads(result.stdout).get('MESSAGE_ID') == message.split('=', 1)[1]
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return False
+
+
 # Inherited credentials that must never reach aplexer or the native SDK,
 # where the ambient value would override the central private home.
 INHERITED_SECRET_VARS = ('HUB2_LAUNCH_CONTEXT', 'HUB2_TOKEN', 'HUB2_SERVER', 'HUB2_CONFIG', 'HUB_TOKEN', 'HUB_JOB_TOKEN',
@@ -1822,10 +1843,10 @@ class NativeLauncher:
         workspace = Path(specification["workspace"])
         # One validated cap snapshot feeds both the argv below and the admission
         # transaction; malformed or oversized values refuse instead of clamping.
-        # The per-engine ceiling keys on the resolved binary, so both the Hub
-        # 'zcodex' engine and a direct 'zai' route get the zcodex cap.
+        # Engine defaults key on the resolved binary, including the 'zai' alias.
         caps = resource_admission.validate_worker_caps(self.config.get("memory_mb"), self.config.get("pids"),
-                                                       PROVIDER_BINARIES.get(provider))
+                                                       PROVIDER_BINARIES.get(provider),
+                                                       session_memory_mb=specification.get('memory_mb'))
         specification["admission_caps"] = caps
         goal = specification["prompt"]
         fa_path = workspace / ".local" / f"first-action-{task_id}.json"

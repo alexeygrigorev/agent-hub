@@ -20,7 +20,7 @@ const candidates=[
 ];
 const AC=['Feature works for the requester','PR merged with green CI (t1a)'];
 
-function fixture(routes=candidates){
+function fixture(routes=candidates, projectName='org/completion'){
   const parent=resolve('.local/tmp');mkdirSync(parent,{recursive:true});
   const directory=mkdtempSync(join(parent,'task-completion-')),file=join(directory,'project.sqlite');
   const controlSql=new NodeSqlStorage(join(directory,'control.sqlite'));
@@ -43,7 +43,7 @@ function fixture(routes=candidates){
     }),
     MACHINES:namespace(async(id,r)=>{
       const path=new URL(r.url).pathname;
-      if(path==='/_internal/routing')return Response.json({machine_id:id,os:hostOs,connected:true,engines:['antigravity','codex','claude','go','shell'],capabilities:['headless','interactive'],
+      if(path==='/_internal/routing')return Response.json({machine_id:id,os:hostOs,connected:true,engines:['antigravity','codex','claude','go','shell'],capabilities:['headless','interactive','session-memory:v1'],
         unhealthy_engines:unhealthyEngines.map(engine=>({engine,reason:'native_exit_127',until:Date.now()+1800000}))});
       const body=await r.json() as any;
       if(path==='/_internal/workspace-preflight'){
@@ -64,13 +64,13 @@ function fixture(routes=candidates){
     }),
   };
   control=new ControlDO({storage:new NodeDurableStorage(controlSql),blockConcurrencyWhile:(callback:any)=>Promise.resolve().then(callback)} as any,env);
-  const open=()=>{sql=new NodeSqlStorage(file);project=new ProjectDO({id:{toString:()=> 'PROJECTS/org/completion'},storage:new NodeDurableStorage(sql),
+  const open=()=>{sql=new NodeSqlStorage(file);project=new ProjectDO({id:{toString:()=> 'PROJECTS/'+projectName},storage:new NodeDurableStorage(sql),
     blockConcurrencyWhile:(callback:any)=>Promise.resolve().then(callback)} as any,env);};
   open();
   const call=(path:string,method='GET',body?:unknown,actor:object=admin,headers:Record<string,string>={})=>project.fetch(new Request('https://project.test'+path,{method,
     headers:{'Content-Type':'application/json','x-hub2-actor':JSON.stringify(actor),...headers},...(body===undefined?{}:{body:JSON.stringify(body)})}));
   const db=()=>(project as any).db;
-  return {call,reservations,mail,attentionResolves,setHostOs(os:string){hostOs=os;},db,get project(){return project;},
+  return {call,projectName,reservations,mail,attentionResolves,setHostOs(os:string){hostOs=os;},db,get project(){return project;},
     denyCapacity(n:number){capDenials=n;},failMail(n:number){mailFailures=n;},
     exhaustQuota(account:string){exhaustedAccounts.add(account);},
     setPreflight(fn:((workspace:string)=>{checked:boolean;ok?:boolean;reason?:string;detail?:string})|null){preflightHandler=fn;},
@@ -81,7 +81,7 @@ type F=ReturnType<typeof fixture>;
 const json=async(r:Response)=>await r.json() as any;
 
 async function createIntake(f:F,key:string,codeTask=false,extra:object={}){
-  const r=await f.call('/api/intakes?project=org/completion','POST',{key,title:'Ship the requested feature',text:'Implement the requested feature end to end.',acceptance_criteria:AC,code_task:codeTask,...extra});
+  const r=await f.call('/api/intakes?project='+f.projectName,'POST',{key,title:'Ship the requested feature',text:'Implement the requested feature end to end.',acceptance_criteria:AC,code_task:codeTask,...extra});
   assert.equal(r.status,201);return (await json(r)).intake.id as string;
 }
 const intakeRow=(f:F,id:string)=>f.db().one('SELECT * FROM intakes WHERE id=?',id);
@@ -2608,15 +2608,33 @@ test('a SIGHUP exit at the 2 h deadline is native_deadline_exceeded, not host_op
     assert(!events(f,id).some(e=>e.kind==='developer_alert_raised'&&e.body.reason==='host_operation_failed'));
   }finally{f.close();}
 });
-test('a workload memcg OOM exit is typed oom and continued',async()=>{
+test('website implement and fix starts get 6 GiB and review retains the host default',async()=>{
+  const f=fixture(candidates,'DataTalksClub/website');
+  try{
+    for (const [purpose,expected] of [['implement',6144],['fix',6144],['review',undefined]] as const) {
+      const id=await createIntake(f,'website-memory-'+purpose);
+      const response=await start(f,id,'start',{purpose});
+      assert.equal(response.status,201,await response.text());
+      assert.equal(f.reservations.at(-1).launch.memory_mb,expected);
+    }
+  }finally{f.close();}
+});
+
+test('an OOM exit reports the cap and the continuation preserves the requested memory',async()=>{
   const f=fixture();
   try{
-    const id=await createIntake(f,'oom-exit');await start(f,id,'first');const current=await run(f,id);
-    const r=await f.call('/_internal/finish','POST',{...current,exit_code:137,native_exit_confirmed:true,
-      evidence:{source:'aplexer_status',containment_empty:true,native_exit:{code:137,exited_at_ms:Date.now(),oom_killed:true,signal:null},native_deadline:{exceeded:false}}});
+    const id=await createIntake(f,'oom-exit');
+    assert.equal((await start(f,id,'first',{memory_mb:3072})).status,201);
+    assert.equal((await start(f,id,'first',{memory_mb:4096})).status,409);
+    const current=await run(f,id);
+    const r=await f.call('/_internal/finish','POST',{...current,exit_code:-9,native_exit_confirmed:true,
+      evidence:{source:'aplexer_retirement',containment_empty:true,native_exit:{code:null,exited_at_ms:Date.now(),oom_killed:true,signal:9,memory_limit_bytes:3221225472},native_deadline:{exceeded:false}}});
     assert.equal(r.status,200,JSON.stringify(await r.clone().json()));
-    assert.equal(completion(f,id).reason,'oom');assert.match(completion(f,id).cause,/memory cap/);
+    assert.equal(completion(f,id).reason,'oom_killed');assert.match(completion(f,id).cause,/cgroup memory limit was 3221225472 bytes/);
     assert.equal(completion(f,id).continuation?.state,'pending');
+    await f.project.alarm();
+    assert.equal(sagas(f,id).length,2);
+    assert.equal(f.reservations.at(-1).launch.memory_mb,3072);
   }finally{f.close();}
 });
 

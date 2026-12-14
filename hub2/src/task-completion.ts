@@ -19,7 +19,7 @@ const PREVIOUS_CONTINUATIONS = [[CONTINUATION_MARKER, '\n=== Original task ===\n
 export const MAX_AUTO_CONTINUATIONS = 2;
 /** Typed exit reasons from native evidence (never folded into launch/wake failures). */
 export const DEADLINE_REASON = 'native_deadline_exceeded';
-export const OOM_REASON = 'oom';
+export const OOM_REASON = 'oom_killed';
 /** A session killed at its hard runtime deadline was working, not failing: the
  * 3 h cap matches the longest credential validity Hub requests, so Hub
  * renews it with two extra continuations beyond the ordinary budget. */
@@ -599,7 +599,8 @@ const REASON_TEXT: Record<string, string> = {
   exit_without_completion_claim: 'the session exited on its own without a completion record',
   [DEADLINE_REASON]: 'the session was killed at its hard runtime deadline (launch timeout_seconds, at most 3 h from admission, enforced by SIGHUP)',
   deadline_exceeded: 'the session was killed at its hard runtime deadline (launch timeout_seconds, at most 3 h from admission, enforced by SIGHUP)',
-  [OOM_REASON]: 'the session workload hit its memory cap (kernel memcg OOM kill); run tests inside capped-test-run or a bounded sub-scope',
+  [OOM_REASON]: 'the session workload was OOM-killed under its memory cap',
+  oom: 'the session workload was OOM-killed under its memory cap',
   launch_failed: 'the session failed to launch',
   engine_auth_check_unavailable: 'the engine failed its authentication check before starting; Hub repicks another engine',
   engine_auth_expired: 'the engine login expired before starting; Hub repicks another engine',

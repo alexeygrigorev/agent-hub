@@ -48,11 +48,10 @@ MAX_MEMORY_MB = 1500
 # before any tool runs; under 1500 MiB the kernel memcg OOM killer picked the
 # zcodex leader itself mid-turn (exit -9) as soon as tests or a headless
 # browser started. The admission reservation charges the same larger value.
-# Rollback: delete the 'zcodex' entry (leaving `{}`); every engine then gets
-# the 1500 MiB launcher default and the allowance ceiling drops back to it.
+# With no engine entry or session cap, use the validated launcher default.
 ENGINE_MEMORY_MB = {'zcodex': 4096}
-MAX_ENGINE_MEMORY_MB = max([MAX_MEMORY_MB, *ENGINE_MEMORY_MB.values()])
-MAX_ALLOWANCE_BYTES = MAX_ENGINE_MEMORY_MB * 1024 * 1024
+MAX_SESSION_MEMORY_MB = 6144
+MAX_ALLOWANCE_BYTES = MAX_SESSION_MEMORY_MB * 1024 * 1024
 DEFAULT_PIDS = 256
 MAX_PIDS = 256
 # ONE original monotonic deadline, established before any evidence
@@ -134,27 +133,25 @@ def reserved_floor_bytes(launcher_config):
     return raw * 1024 * 1024
 
 
-def validate_worker_caps(memory_mb, pids, engine=None):
+def validate_worker_caps(memory_mb, pids, engine=None, *, session_memory_mb=None):
     """Validate the exact caps the argv will emit; defaults only when absent.
 
     The launcher config value is always validated against MAX_MEMORY_MB; an
-    engine listed in ENGINE_MEMORY_MB then gets that engine's ceiling."""
+    engine listed in ENGINE_MEMORY_MB gets that engine's default unless the
+    Hub assigned an explicit cap for this launch."""
     caps = {'memory_mb': _validated_cap(memory_mb, DEFAULT_MEMORY_MB, MAX_MEMORY_MB),
             'pids': _validated_cap(pids, DEFAULT_PIDS, MAX_PIDS)}
     if engine in ENGINE_MEMORY_MB:
         caps['memory_mb'] = ENGINE_MEMORY_MB[engine]
+    if session_memory_mb is not None:
+        caps['memory_mb'] = _validated_cap(session_memory_mb, DEFAULT_MEMORY_MB, MAX_SESSION_MEMORY_MB)
     return caps
 
 
 def validate_resolved_caps(caps):
-    """Re-validate caps already resolved by validate_worker_caps.
-
-    Memory is a launcher-range value (<= MAX_MEMORY_MB) or exactly one of the
-    per-engine ceilings; anything else refuses instead of clamping."""
-    memory_mb = caps.get('memory_mb')
-    if not (type(memory_mb) is int and memory_mb in ENGINE_MEMORY_MB.values()):
-        memory_mb = _validated_cap(memory_mb, DEFAULT_MEMORY_MB, MAX_MEMORY_MB)
-    return {'memory_mb': memory_mb, 'pids': _validated_cap(caps.get('pids'), DEFAULT_PIDS, MAX_PIDS)}
+    """Re-validate the resolved cap used for both reservation and launch."""
+    return {'memory_mb': _validated_cap(caps.get('memory_mb'), DEFAULT_MEMORY_MB, MAX_SESSION_MEMORY_MB),
+            'pids': _validated_cap(caps.get('pids'), DEFAULT_PIDS, MAX_PIDS)}
 
 
 def parse_linux_meminfo(raw):

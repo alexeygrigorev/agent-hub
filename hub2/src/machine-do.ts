@@ -3,8 +3,9 @@ import { linkSession } from './session-intake-link';
 import {MachineNativeCommands,NATIVE_COMMAND_SCHEMA} from './machine-native-commands';
 import {boundWorkspace,mergeWorkspaceBinding,WORKSPACE_BINDING_FIELD,WORKSPACE_REPAIR_FIELD,WORKSPACE_RECOVERY_TURN_FIELD} from './workspace-binding';
 import {MachineNativeInventory, NATIVE_INVENTORY_SCHEMA, validNativeAbsenceEvidence, nativeAbsenceObservation, type Meta, type NativeAbsenceEvidence} from './machine-native-inventory';
-import { nativeReturncode } from './native-exit';
-import { ENGINE_PREFLIGHT_FAILURES, FAST_START_FAILURE_MS, isFastStartRefusal, MAX_START_TIMEOUT_SECONDS, NO_PROGRESS_REASON, nativeSilent, updateCompletionDeadline } from './task-completion';
+import { nativeOom, nativeReturncode } from './native-exit';
+import { SESSION_MEMORY_CAPABILITY } from './session-memory';
+import { ENGINE_PREFLIGHT_FAILURES, FAST_START_FAILURE_MS, isFastStartRefusal, MAX_START_TIMEOUT_SECONDS, NO_PROGRESS_REASON, OOM_REASON, nativeSilent, updateCompletionDeadline } from './task-completion';
 import { normalizeStartPickerEvidence } from './start-picker-evidence';
 import { MeteredDb, initializeSchema, schemaMigrationCeiling } from './db';
 import { SqlReceiptMeter, SQL_PROBE_HEADER, wrapSqlNamespaces } from './sql-receipt';
@@ -711,7 +712,11 @@ export class MachineDO {
     // consume the 32 engine/resource observations needed for placement.
     const workspaces=capabilities.filter(v=>typeof v==='string'&&/^workspace:[a-z0-9][a-z0-9._-]{0,63}$/.test(v));
     if(workspaces.length>2048||capabilities.length-workspaces.length>32)return error('invalid_capabilities',400);
-    const enginesJson=JSON.stringify([...new Set(engines as string[])].sort()),capabilitiesJson=JSON.stringify([...new Set(capabilities as string[])].sort());
+    // Transport support has its own field so it never consumes an engine,
+    // resource, or wake slot in the legacy capability list.
+    const routingCapabilities = capabilities.filter(value => value !== SESSION_MEMORY_CAPABILITY);
+    if (body.session_memory === true) routingCapabilities.push(SESSION_MEMORY_CAPABILITY);
+    const enginesJson=JSON.stringify([...new Set(engines as string[])].sort()),capabilitiesJson=JSON.stringify([...new Set(routingCapabilities as string[])].sort());
     if (labels.length > 64 || !labels.every(value => typeof value === 'string' && value.length > 0 && value.length <= 80)) return error('invalid_capabilities', 400);
     const now = Date.now();
     const existing = this.db.one<MachineRow>('SELECT * FROM machines WHERE machine_id=?', machineId);
@@ -1572,6 +1577,7 @@ export class MachineDO {
     if (!['aplexer_status', 'aplexer_retirement'].includes(String(evidence.source)) || evidence.containment_empty !== true
       || !identity || identity.id !== body.native_id || identity.tag !== `task-hub2-${row.id}`
       || identity.workspace !== boundWorkspace(launch) || !nativeExit || nativeReturncode(nativeExit) !== body.exit_code) return error('unqualified_native_exit_evidence', 409);
+    const oom = nativeOom(nativeExit);
     const lateLaunchFailure=launchFailed&&row.state==='failed'&&row.native_id===null&&row.evidence_digest===null;
     if (row.state === 'completed-awaiting-review' || (row.state === 'failed'&&!lateLaunchFailure)) {
       return row.evidence_digest === evidenceDigest||(lateReplayDigest!==null&&row.evidence_digest===lateReplayDigest) ? json({ ok: true, duplicate: true, state: row.state }) : error('finish_conflict', 409);
@@ -1591,6 +1597,7 @@ export class MachineDO {
       const now=Date.now(),key=`stopped-finish:${row.operation_id}:${row.epoch}`;
       const payload={operation_id:row.dispatch_id,attempt_operation_id:row.operation_id,session_id:row.id,
         intake_id:row.intake_id,machine_id:row.machine_id,epoch:row.epoch,native_id:body.native_id,
+        ...(oom?{failure_reason:OOM_REASON,detail:oom.detail}:{}),
         state:'stopped',exit_code:body.exit_code,native_exit_confirmed:true,evidence,evidence_digest:evidenceDigest};
       this.db.transaction(this.ctx,()=>{
         if(row.evidence_digest!==null)return;
@@ -1615,12 +1622,12 @@ export class MachineDO {
     const now = Date.now();
     const typedFailure = typeof body.failure_reason === 'string' && Object.hasOwn(HOST_FAILURE_DETAILS, body.failure_reason)
       ? body.failure_reason : null;
-    const state = !launchFailed&&!typedFailure&&nativeDeadline?.exceeded!==true&&Number(body.exit_code) === 0 ? 'completed-awaiting-review' : 'failed';
+    const state = !launchFailed&&!typedFailure&&!oom&&nativeDeadline?.exceeded!==true&&Number(body.exit_code) === 0 ? 'completed-awaiting-review' : 'failed';
     const payload = { operation_id: row.dispatch_id, attempt_operation_id: row.operation_id, session_id: row.id,
       machine_id: row.machine_id,intake_id:row.intake_id, epoch: row.epoch, native_id: body.native_id,
       ...(launch[WORKSPACE_BINDING_FIELD]?{workspace_binding:launch[WORKSPACE_BINDING_FIELD]}:{}),
       ...(launchFailed?{launch_failed:true}:{}),
-      ...(typedFailure?{failure_reason:typedFailure,detail:hostDetail(typedFailure,body.detail)}:{}),
+      ...(oom?{failure_reason:OOM_REASON,detail:oom.detail}:typedFailure?{failure_reason:typedFailure,detail:hostDetail(typedFailure,body.detail)}:{}),
       ...(failureNotification?{after_notification:failureNotification.id}:{}),
       // An accepted STOP remains intent even if its ACK failed or timed out.
       // Freeze it before forwarding; this is never proof of STOP confirmation.
@@ -1659,19 +1666,19 @@ export class MachineDO {
     const failureDetail = typeof body.detail === 'string' && body.detail.trim() ? body.detail.trim().slice(0, 300)
       : (isJsonRecord(evidence) && typeof evidence.failure_detail === 'string' && evidence.failure_detail.trim()
         ? evidence.failure_detail.trim().slice(0, 300) : undefined);
-    if(typedFailure&&ENGINE_PREFLIGHT_FAILURES.has(typedFailure)&&typeof launch.engine==='string')
+    if(!oom&&typedFailure&&ENGINE_PREFLIGHT_FAILURES.has(typedFailure)&&typeof launch.engine==='string')
       await this.markEngineUnhealthy(launch.engine,typedFailure,row.id,now,failureDetail);
-    else if(typedFailure==='host_gh_auth_unavailable'&&typeof launch.engine==='string'&&launch.engine!=='shell')
+    else if(!oom&&typedFailure==='host_gh_auth_unavailable'&&typeof launch.engine==='string'&&launch.engine!=='shell')
       // Intake 7051a7c4: a host release whose GitHub gate refuses every managed
       // start must stop receiving placements here within seconds: quarantine
       // this engine and mode until it backs off and a canary passes, instead of
       // failing every intake as generic native_dispatch_not_started.
       await this.markLaunchQuarantine(launch.engine,launch.interactive===true,typedFailure,row.id,now,failureDetail);
-    else if(!typedFailure&&!launchFailed&&!payload.stop_requested&&nativeDeadline?.exceeded!==true&&typeof launch.engine==='string'
+    else if(!oom&&!typedFailure&&!launchFailed&&!payload.stop_requested&&nativeDeadline?.exceeded!==true&&typeof launch.engine==='string'
       &&launch.engine!=='shell'&&isFastStartRefusal(Number(body.exit_code),row.created_at,now))
       // The launcher refused within seconds (exit 75/127): route around this engine here too.
       await this.markEngineUnhealthy(launch.engine,'native_exit_'+String(body.exit_code),row.id,now,failureDetail);
-    else if(state==='failed'&&!typedFailure&&!payload.stop_requested&&nativeDeadline?.exceeded!==true&&typeof launch.engine==='string'
+    else if(state==='failed'&&!oom&&!typedFailure&&!payload.stop_requested&&nativeDeadline?.exceeded!==true&&typeof launch.engine==='string'
       &&launch.engine!=='shell'&&((launchFailed&&!lateReapedExit)||(launch.interactive===true&&Number(body.exit_code)!==0&&Number.isFinite(row.created_at)&&now-row.created_at<=FAST_START_FAILURE_MS)))
       // Untyped launch failure or fast nonzero exit of an interactive pane (intake 2699b8d7: DESKTOP-FP4OP26 interactive exit 1 after ~40 s
       // was re-picked): quarantine this engine and mode here until it backs off and a canary passes.
@@ -3371,14 +3378,18 @@ export class MachineDO {
     for (const item of outbox) {
       const payload = this.parse(item.payload_json) as JsonRecord | null;
       if (payload?.session_id !== row.id) continue;
+      const oom = item.kind === 'finish' || item.kind === 'stopped-finish'
+        ? nativeOom((payload.evidence as JsonRecord | undefined)?.native_exit) : undefined;
       events.push({
         kind: item.kind,
         state: item.state,
         operation_id: item.operation_id,
         created_at: new Date(item.created_at).toISOString(),
         ...(typeof payload?.reason === 'string' ? { reason: closedHostReason(payload.reason) } : {}),
-        ...(typeof payload?.failure_reason === 'string' ? { failure_reason: closedLaunchReason(payload.failure_reason) } : {}),
-        ...(typeof payload?.detail === 'string' ? { detail: hostDetail(payload?.failure_reason,payload.detail) } : {}),
+        ...(oom ? { failure_reason: OOM_REASON, detail: oom.detail, memory_limit_bytes: oom.memoryLimitBytes } : {
+          ...(typeof payload.failure_reason === 'string' ? { failure_reason: closedLaunchReason(payload.failure_reason) } : {}),
+          ...(typeof payload.detail === 'string' ? { detail: hostDetail(payload.failure_reason,payload.detail) } : {}),
+        }),
       });
     }
     return json({ session_id: row.id, state: row.state, events });
@@ -3395,6 +3406,7 @@ export class MachineDO {
       epoch:row.epoch,operation_id:row.operation_id,native_id:row.native_id,engine:launch.engine,model:launch.model,
       managed:true,host:row.machine_id,machine:row.machine_id,workspace:boundWorkspace(launch),requested_workspace:launch.workspace,
       start_deadline_at:launch.start_deadline_at??null,
+      ...(launch.memory_mb !== undefined ? {memory_mb:launch.memory_mb} : {}),
       account_id:row.account_id,account:row.account_id,effort:launch.effort??null,
       ...(launch.managed_credential_label?{managed_credential_label:launch.managed_credential_label}:{}),
       ...(picker ? { picker, policy_id: picker.policy_id, policy_version: picker.policy_version } : {}),

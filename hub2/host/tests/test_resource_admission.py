@@ -370,12 +370,14 @@ class WorkerCapsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             resource_admission.validate_worker_caps(1501, 256, 'zcodex')
 
-    def test_resolved_caps_accept_only_launcher_range_or_exact_engine_ceiling(self):
+    def test_resolved_caps_accept_session_range(self):
         self.assertEqual(resource_admission.validate_resolved_caps({'memory_mb': 4096, 'pids': 256}),
                          {'memory_mb': 4096, 'pids': 256})
         self.assertEqual(resource_admission.validate_resolved_caps({'memory_mb': 1500, 'pids': 256}),
                          {'memory_mb': 1500, 'pids': 256})
-        for memory in (1501, 4095, 4097, True, '4096', 4096.0):
+        self.assertEqual(resource_admission.validate_resolved_caps({'memory_mb': 6144, 'pids': 256}),
+                         {'memory_mb': 6144, 'pids': 256})
+        for memory in (0, 6145, True, '4096', 4096.0):
             with self.assertRaises(ValueError, msg=repr(memory)):
                 resource_admission.validate_resolved_caps({'memory_mb': memory, 'pids': 256})
 
@@ -394,16 +396,13 @@ class WorkerCapsTests(unittest.TestCase):
         exec(compile(source.replace(entry, 'ENGINE_MEMORY_MB = {}\n'), str(source_path), 'exec'),
              rolled.__dict__)
         self.assertEqual(rolled.ENGINE_MEMORY_MB, {})
-        self.assertEqual(rolled.MAX_ENGINE_MEMORY_MB, 1500)
-        self.assertEqual(rolled.MAX_ALLOWANCE_BYTES, rolled.DEFAULT_ALLOWANCE_BYTES)
         for engine in (None, 'zcodex', 'codex', 'claude', 'opencode', 'agy', 'zai'):
             self.assertEqual(rolled.validate_worker_caps(None, None, engine),
                              {'memory_mb': 1500, 'pids': 256}, msg=engine)
         self.assertEqual(rolled.validate_resolved_caps({'memory_mb': 1500, 'pids': 256}),
                          {'memory_mb': 1500, 'pids': 256})
-        for memory in (1501, 4096):
-            with self.assertRaises(ValueError, msg=memory):
-                rolled.validate_resolved_caps({'memory_mb': memory, 'pids': 256})
+        self.assertEqual(rolled.validate_worker_caps(None, None, 'codex', session_memory_mb=6144),
+                         {'memory_mb': 6144, 'pids': 256})
 
 
 class ConcurrentAdmissionTests(unittest.TestCase):

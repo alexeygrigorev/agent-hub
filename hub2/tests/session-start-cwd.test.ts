@@ -59,6 +59,19 @@ test('--cwd is the launch workspace; the repository only names the project', asy
   assert.equal(started.body.workspace, '/home/user/work/2026-11-10-task');
 });
 
+test('session memory overrides reach the project and invalid caps cannot create an intake', async () => {
+  const f = fixture();
+  assert.equal((await f.start({ repo: 'org/app', memory_mb: 6144 })).status, 201);
+  assert.equal(f.projectCalls.at(-1)?.body.memory_mb, 6144);
+  for (const memory_mb of [null, true, '6144', 1.5, 0, 6145]) {
+    const invalid = fixture();
+    const response = await invalid.start({ repo: 'org/app', memory_mb });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json() as {error: string}).error, 'invalid_session_memory');
+    assert.equal(invalid.projectCalls.length, 0);
+  }
+});
+
 test('repo-only launch workspace comes from the canonical registry origin', async () => {
   const f = fixture();
   assert.equal((await f.start({ repo: 'org/app' })).status, 201);
