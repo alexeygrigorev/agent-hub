@@ -55,6 +55,8 @@ export type PickInput = {
   machine_id?: string; engine?: string; model?: string; effort?: string; override_reason?: string;
   /** Hub recovery must not reuse a route with an active engine health failure. */
   require_healthy_engine?: boolean;
+  /** Hub workshop webhooks can repick on their configured host before dispatch. */
+  workshop_preparation_fallback?: true;
   /** Hub recovery can lift its inherited host pin and use a portable workspace. */
   host_fallback?: { workspace: string; repository_clone_url?: string };
   tier?: string; interactive: boolean; with_goal?: boolean; required_capabilities?: string[]; exclude_policy_ids?: string[];
