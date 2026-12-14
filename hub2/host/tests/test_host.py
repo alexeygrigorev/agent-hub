@@ -876,6 +876,28 @@ class HostTests(unittest.TestCase):
         self.assertFalse(any(call[1] == "send" for call, _ in self.native.calls))
         self.assertEqual(len(self.journal.db.execute("SELECT * FROM outbox").fetchall()), 1)
 
+    def test_central_host_launches_pgx_without_provisioning_a_provider_home(self):
+        self.bridge.engines.add('pgx')
+        self.bridge.launcher.config['routes']['pgx'] = {'provider': 'pgx'}
+        self.bridge.launcher.capabilities = lambda: {'pgx': {'headless', 'interactive'}}
+
+        with patch('agent_hub_host.providers.provision') as provision:
+            for mode in ('headless', 'interactive'):
+                with self.subTest(mode=mode):
+                    offer = self.offer(operation_id=f'operation-{mode}', session_id=f'session-{mode}',
+                                       account_id='pgx')
+                    offer['launch'].update(engine='pgx', model=native_launch.PGX_MODEL,
+                                           interactive=mode == 'interactive')
+                    self.bridge.offer(offer)
+                    start = [args for args, _ in self.native.calls if args[1] == 'start'][-1]
+                    boundary = start.index('--')
+                    child = start[boundary + 1:]
+                    self.assertIn(native_launch.PGX_MODEL, child)
+                    self.assertIn('mini' if mode == 'interactive' else 'run', child)
+                    if mode == 'interactive':
+                        self.assertEqual(start[start.index('--engine') + 1], 'opencode')
+            provision.assert_not_called()
+
     def test_lost_offer_ack_recovers_only_a_matching_committed_claim(self):
         workspace = self.root / 'relay'
         workspace.mkdir()

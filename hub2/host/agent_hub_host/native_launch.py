@@ -2143,7 +2143,7 @@ class NativeLauncher:
             # interactive TUI needs its family for input framing/readiness;
             # /goal registration remains conditional on objective below.
             native_engine = {"codex": "codex", "zai": "codex", "claude": "claude",
-                             "go": "opencode", "antigravity": "antigravity"}[provider]
+                             "go": "opencode", "pgx": "opencode", "antigravity": "antigravity"}[provider]
             argv += ["--engine", native_engine]
         elif specification.get("interactive") and provider == "shell":
             argv += ["--engine", "shell"]

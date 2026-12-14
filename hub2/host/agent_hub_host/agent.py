@@ -1088,7 +1088,8 @@ class Bridge:
             launch['worker_context']['machine_id']=self.machine_id
             routes = self.launcher.config.get('routes') or {}
             provider = routes.get(launch['engine'], {}).get('provider')
-            if launch['engine']!='shell' and not launch.get('managed_credential_label'):
+            no_auth_pgx = launch['engine'] == provider == offer.get('account_id') == 'pgx'
+            if launch['engine']!='shell' and not no_auth_pgx and not launch.get('managed_credential_label'):
                 if self.launcher.config.get('private_provider_homes', False):
                     from .providers import provision
                     launch['provider_home']=provision(self.client,offer,launch,self.journal.directory,routes)
