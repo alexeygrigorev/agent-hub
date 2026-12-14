@@ -11,10 +11,10 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from agent_hub_host.agent import Bridge, Journal, offer_ack_frame, OfferAcknowledgement, OfferAcknowledgementInterrupted
-from agent_hub_host import resource_admission
+from agent_hub_host import native_launch, resource_admission
 from agent_hub_host.client import ApiError, Client, save_config
 from agent_hub_host.cli import main as cli_main
 
@@ -2421,6 +2421,43 @@ class HostTests(unittest.TestCase):
         self.assertEqual(len(self.reservations()), 1)
         self.assertFalse(any(json.loads(item['payload']).get('no_dispatch')
                              for item in self.journal.db.execute('SELECT payload FROM outbox')))
+
+    def test_missing_native_executable_releases_the_committed_reservation(self):
+        self.exact_headroom(4096)
+        self.quiet_census()
+        offer = self.offer()
+
+        def start(argv, **kwargs):
+            with patch.object(subprocess, 'Popen', side_effect=FileNotFoundError):
+                return native_launch._run_native_start_process(argv, **kwargs)
+
+        with patch.object(self.bridge.launcher, '_invoke_native_start', side_effect=start) as invoke:
+            self.assertIsNone(self.bridge.offer(offer))
+            self.assertIsNone(self.bridge.offer(offer))
+        invoke.assert_called_once()
+        row = self.journal.db.execute('SELECT state,native_dispatch_started,native_id FROM launches').fetchone()
+        self.assertEqual(tuple(row), ('stopped_before_dispatch', 1, None))
+        self.assertEqual(self.reservations(), [])
+        self.assertTrue(json.loads(self.journal.db.execute('SELECT payload FROM outbox').fetchone()[0])['no_dispatch'])
+
+    def test_os_error_after_child_creation_does_not_prove_no_dispatch(self):
+        self.exact_headroom(4096)
+        self.quiet_census()
+        process = MagicMock()
+        process.communicate.side_effect = FileNotFoundError
+
+        def start(argv, **kwargs):
+            with patch.object(subprocess, 'Popen', return_value=process):
+                return native_launch._run_native_start_process(argv, **kwargs)
+
+        with patch.object(self.bridge.launcher, '_invoke_native_start', side_effect=start):
+            with self.assertRaisesRegex(RuntimeError, 'start_command_unavailable'):
+                self.bridge.offer(self.offer())
+        process.communicate.assert_called_once_with(timeout=35)
+        process.kill.assert_called_once()
+        self.assertEqual(self.journal.db.execute('SELECT state FROM launches').fetchone()[0], 'aborting')
+        self.assertEqual(len(self.reservations()), 1)
+        self.assertIsNone(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
 
     def test_stop_fenced_midlaunch_admission_refuses_pre_commit(self):
         self.quiet_census()
