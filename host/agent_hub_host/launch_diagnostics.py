@@ -60,6 +60,28 @@ REFUSALS = {
 
 AUTH_EXPIRED_MESSAGE = 'The engine authentication failed or API key has expired.'
 
+QUOTA_EXHAUSTED_MESSAGE = 'The engine quota is exhausted; wait for reset or use another route.'
+
+QUOTA_EXHAUSTED_PATTERNS = [
+    re.compile(r'quota\s*exhausted', re.I),
+    re.compile(r'quotas?\s*exceed', re.I),
+    re.compile(r'exceed\w*\s*(your\s*)?quota', re.I),
+    re.compile(r'over\s*(your\s*)?quota', re.I),
+    re.compile(r'usage\s*limit', re.I),
+    re.compile(r'weekly\s*limit', re.I),
+    re.compile(r'limit\s*(will\s*)?to\s*reset', re.I),
+    re.compile(r'limit\s*reset', re.I),
+    re.compile(r'hit\s*(your\s*)?(weekly|daily|hourly|5-hour|5h|7d|monthly)\s*limit', re.I),
+    re.compile(r'hit\s*your\s*weekly\s*limit', re.I),
+    re.compile(r'reached\s*(your\s*)?(weekly|daily|hourly|usage|rate|quota|5-hour|5h|7d|monthly)\s*limit', re.I),
+    re.compile(r'you[\u2019\']?ve\s+reached\s+your\s+limit', re.I),
+    re.compile(r'rate\s*limit', re.I),
+    re.compile(r'rate.?limit\s*exceed', re.I),
+    re.compile(r'too\s*many\s*requests', re.I),
+    re.compile(r'\b429\b', re.I),
+    re.compile(r'credit\s*balance\s*(is\s*)?too\s*low', re.I),
+]
+
 AUTH_EXPIRED_PATTERNS = [
     re.compile(r'api\s*key\s*has\s*expired', re.I),
     re.compile(r'this\s*api\s*key\s*has\s*expired', re.I),
@@ -90,6 +112,9 @@ def check_auth_expired_text(text: str) -> bool:
     """Return True if text contains genuine provider authentication failure in an error context."""
     if not text:
         return False
+    # Quota exhaustion wins over auth: a quota message must never read as expired login.
+    if check_quota_exhausted_text(text):
+        return False
     for line in text.splitlines():
         clean = line.strip()
         if not clean:
@@ -109,6 +134,36 @@ def check_auth_expired_text(text: str) -> bool:
             continue
         # Check patterns
         for pat in AUTH_EXPIRED_PATTERNS:
+            if pat.search(clean):
+                if any(x in clean for x in ('Implement Hub intake', 'acceptance criteria', 'YOUR SLICE', 'echo ')):
+                    continue
+                return True
+    return False
+
+
+def check_quota_exhausted_text(text: str) -> bool:
+    """Return True if text contains a quota/usage-limit exhaustion signal in an error context."""
+    if not text:
+        return False
+    for line in text.splitlines():
+        clean = line.strip()
+        if not clean:
+            continue
+        if clean.startswith('{"goal":') or clean.startswith('args=') or clean.startswith('command=') or 'message="cli starting"' in clean:
+            continue
+        if re.match(r'^(?:\[aplexer\]|\s*(?:level=INFO|INFO:))', clean):
+            continue
+        if clean.startswith('Task:') or clean.startswith('Prompt:') or clean.startswith('Instruction:'):
+            continue
+        # A bare quota slug from the launcher gate is itself evidence.
+        if clean in ('quota_exhausted', 'ValueError: quota_exhausted', 'RuntimeError: quota_exhausted'):
+            return True
+        has_error_indicator = bool(
+            re.search(r'(?:error|failed|failure|exception|limit|quota|rate|exhaust|exceed|too many|429|cause=|status\s*429|weekly|usage|reset)', clean, re.I)
+        )
+        if not has_error_indicator:
+            continue
+        for pat in QUOTA_EXHAUSTED_PATTERNS:
             if pat.search(clean):
                 if any(x in clean for x in ('Implement Hub intake', 'acceptance criteria', 'YOUR SLICE', 'echo ')):
                     continue
@@ -679,13 +734,20 @@ def diagnostic(raw='', *, error_type='RuntimeError', exit_code=None, stage='laun
             reason, message = 'launcher_model_unsupported', 'The requested model is not supported by the host launcher route.'
             refusal_found = True
             break
+        elif candidate == 'quota_exhausted':
+            reason, message = 'quota_exhausted', QUOTA_EXHAUSTED_MESSAGE
+            refusal_found = True
+            break
         elif candidate.startswith('{') and candidate.endswith('}'):
             try:
                 parsed_json = json.loads(candidate)
             except Exception:
                 parsed_json = None
             if isinstance(parsed_json, dict) and parsed_json.get('launch_allowed') is False and isinstance(parsed_json.get('reason'), str):
-                reason, message = 'launcher_quota_gate_refused', 'The host Codex quota gate refused launch before execution.'
+                if parsed_json.get('reason') == 'quota_exhausted':
+                    reason, message = 'quota_exhausted', QUOTA_EXHAUSTED_MESSAGE
+                else:
+                    reason, message = 'launcher_quota_gate_refused', 'The host Codex quota gate refused launch before execution.'
                 refusal_found = True
                 break
         cli_line = _sanitize_cli_error_line(candidate)
@@ -695,9 +757,12 @@ def diagnostic(raw='', *, error_type='RuntimeError', exit_code=None, stage='laun
             refusal_found = True
             break
 
-    # If no exact known refusal was present in raw output, check for auth failure in raw or launch-correlated log
+    # If no exact known refusal was present in raw output, check quota first:
+    # a quota-exhausted launch must report quota_exhausted, never engine_auth_expired.
     if not refusal_found:
-        if check_auth_expired_text(raw_str):
+        if check_quota_exhausted_text(raw_str):
+            reason, message = 'quota_exhausted', QUOTA_EXHAUSTED_MESSAGE
+        elif check_auth_expired_text(raw_str):
             reason, message = 'engine_auth_expired', AUTH_EXPIRED_MESSAGE
         elif check_engine_auth_expired(raw_str, engine=engine, cwd=cwd, task_id=task_id, launched_at=launched_at, start_offsets=start_offsets):
             reason, message = 'engine_auth_expired', AUTH_EXPIRED_MESSAGE
@@ -765,8 +830,19 @@ def exception_diagnostic(exc, stage, engine=None, cwd=None, task_id=None, launch
     existing = getattr(exc, 'diagnostic', None)
     if isinstance(existing, dict):
         diag = {**existing, 'stage': stage}
-        if diag.get('reason') == 'launcher_command_failed' and check_engine_auth_expired(str(exc), engine=engine, cwd=cwd, task_id=task_id, launched_at=launched_at, start_offsets=start_offsets):
-            diag['reason'] = 'engine_auth_expired'
-            diag['message'] = AUTH_EXPIRED_MESSAGE
+        # Quota wins: a quota-exhausted launch reports quota_exhausted, never engine_auth_expired.
+        if check_quota_exhausted_text(str(exc)):
+            diag['reason'] = 'quota_exhausted'
+            diag['message'] = QUOTA_EXHAUSTED_MESSAGE
+        elif diag.get('reason') in ('launcher_command_failed', 'engine_auth_expired') and check_engine_auth_expired(str(exc), engine=engine, cwd=cwd, task_id=task_id, launched_at=launched_at, start_offsets=start_offsets):
+            # check_engine_auth_expired already excludes quota text; still only
+            # overwrite a generic failure, and overwrite a stale auth label when
+            # the exception carries genuine auth evidence.
+            if diag.get('reason') == 'launcher_command_failed' or check_auth_expired_text(str(exc)):
+                diag['reason'] = 'engine_auth_expired'
+                diag['message'] = AUTH_EXPIRED_MESSAGE
+        elif diag.get('reason') == 'engine_auth_expired' and check_quota_exhausted_text(str(diag.get('message') or '')):
+            diag['reason'] = 'quota_exhausted'
+            diag['message'] = QUOTA_EXHAUSTED_MESSAGE
         return diag
     return diagnostic(str(exc), error_type=type(exc).__name__, stage=stage, engine=engine, cwd=cwd, task_id=task_id, launched_at=launched_at, start_offsets=start_offsets)

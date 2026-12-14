@@ -2856,9 +2856,16 @@ class Dispatcher:
                 fatal_runtime = runtime_failure and (runtime_failure['reason'] in {
                     'engine_oom_killed', 'engine_runtime_timeout', 'engine_signal_exit'}
                     or runtime_failure.get('exit_code') not in (None, 0))
-                from .launch_diagnostics import check_engine_auth_expired
+                from .launch_diagnostics import check_engine_auth_expired, check_quota_exhausted_text, QUOTA_EXHAUSTED_MESSAGE
                 raw_text = str(reconcile_out.get('reason') or reconcile_out.get('error') or '')
-                if fleet_state == 'failed' and not fatal_runtime and check_engine_auth_expired(raw_text, engine=engine, cwd=record.get("workspace"), task_id=task_id, launched_at=record.get("launched_at_ts") or (record.get("incarnation", 0) / 1000.0 if record.get("incarnation") else None), start_offsets=record.get("log_offsets")):
+                if fleet_state == 'failed' and not fatal_runtime and check_quota_exhausted_text(raw_text):
+                    result_payload["diagnostic"] = {
+                        "reason": "quota_exhausted",
+                        "message": QUOTA_EXHAUSTED_MESSAGE,
+                        "error_type": "QuotaExhaustedError",
+                        "stage": "dispatch_headless",
+                    }
+                elif fleet_state == 'failed' and not fatal_runtime and check_engine_auth_expired(raw_text, engine=engine, cwd=record.get("workspace"), task_id=task_id, launched_at=record.get("launched_at_ts") or (record.get("incarnation", 0) / 1000.0 if record.get("incarnation") else None), start_offsets=record.get("log_offsets")):
                     result_payload["diagnostic"] = {
                         "reason": "engine_auth_expired",
                         "message": "The engine authentication failed or API key has expired.",
@@ -4398,10 +4405,18 @@ class Dispatcher:
                 if type(details.get('exit_code')) is int:
                     result = {'state': 'exited' if details['exit_code'] == 0 else 'failed', 'confirmed_exit': True, 'native_id': native_id, 'launcher_task_id': task_id}
                     if details['exit_code'] != 0:
-                        from .launch_diagnostics import check_engine_auth_expired
+                        from .launch_diagnostics import check_engine_auth_expired, check_quota_exhausted_text, QUOTA_EXHAUSTED_MESSAGE
                         engine_name = offer.get("engine") or (sub.get("engine") if 'sub' in locals() and isinstance(sub, dict) else None) or (sub.get("service") if 'sub' in locals() and isinstance(sub, dict) else None)
                         raw_text = str(details.get('stderr') or details.get('stdout') or details.get('error') or '')
-                        if check_engine_auth_expired(raw_text, engine=engine_name, cwd=target_cwd, task_id=task_id, launched_at=launched_at_ts, start_offsets=log_offsets):
+                        if check_quota_exhausted_text(raw_text):
+                            result['diagnostic'] = {
+                                'reason': 'quota_exhausted',
+                                'message': QUOTA_EXHAUSTED_MESSAGE,
+                                'error_type': 'QuotaExhaustedError',
+                                'exit_code': details['exit_code'],
+                                'stage': 'launcher_run',
+                            }
+                        elif check_engine_auth_expired(raw_text, engine=engine_name, cwd=target_cwd, task_id=task_id, launched_at=launched_at_ts, start_offsets=log_offsets):
                             result['diagnostic'] = {
                                 'reason': 'engine_auth_expired',
                                 'message': 'The engine authentication failed or API key has expired.',

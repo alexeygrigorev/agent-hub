@@ -250,6 +250,7 @@ HOST_FAILURE_DETAILS = {'access_lifetime_insufficient': 'Provider credential pre
  'duplicate_terminal_field': 'Launch preparation was refused.',
  'engine_auth_check_unavailable': 'Engine authentication check failed before the session started.',
  'engine_auth_expired': 'Engine login expired before the session started.',
+ 'quota_exhausted': 'The engine quota is exhausted; wait for reset or use another route.',
  'engine_binary_unavailable': 'Engine binary or managed launcher is unavailable on this host.',
  'engine_not_allowed': 'Engine is not allowed.',
  'generation_conflict': 'Provider credential preparation was refused.',
@@ -459,6 +460,25 @@ _CLAUDE_AUTH_FAILURE_PATTERNS = (
     'please run /login',
     'run /login',
 )
+_CLAUDE_QUOTA_FAILURE_PATTERNS = (
+    'quota_exhausted',
+    'quota exhausted',
+    'usage limit',
+    'weekly limit',
+    'weeklylimit',
+    'limit to reset',
+    'limit will reset',
+    'you have hit your',
+    "you've reached your limit",
+    'you have reached your limit',
+    'reached your limit',
+    'rate limit',
+    'rate_limit',
+    'too many requests',
+    'over quota',
+    'quota exceeded',
+    'credit balance is too low',
+)
 
 
 # Intake f488c75c AC3: an engine whose bootstrap refused to start (e.g. the go
@@ -496,10 +516,13 @@ def engine_preflight_failure(output):
 
     Only a whole line that is exactly one bootstrap event object counts for
     structured events; Claude auth-expired/logged-out banners also map to
-    engine_auth_expired. The line's other fields are never forwarded."""
+    engine_auth_expired, and Claude quota/usage-limit banners map to
+    quota_exhausted (quota wins over auth). The line's other fields are never forwarded."""
     for line in reversed((output or '').splitlines()[-64:]):
         line = line.strip()
         lower = line.lower()
+        if any(pattern in lower for pattern in _CLAUDE_QUOTA_FAILURE_PATTERNS):
+            return 'quota_exhausted'
         if any(pattern in lower for pattern in _CLAUDE_AUTH_FAILURE_PATTERNS):
             return 'engine_auth_expired'
         if not line.startswith('{"event"'):

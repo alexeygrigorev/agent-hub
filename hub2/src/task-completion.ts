@@ -607,6 +607,7 @@ const REASON_TEXT: Record<string, string> = {
   engine_binary_unavailable: 'the engine binary or managed launcher is unavailable on the host; Hub repicks another engine',
   codex_launch_wrapper_unavailable: 'the Codex launch wrapper is unavailable on the host; Hub repicks another engine',
   [ENGINE_AUTH_REJECTED_REASON]: 'the engine API rejected the managed credential (authentication_failed, HTTP 401), as during a credential rotation before the host synced the new generation',
+  quota_exhausted: 'the engine quota was exhausted; Hub waits for reset or repicks another route',
 };
 
 /** One human-readable cause for an unfinished exit: the session's blocker

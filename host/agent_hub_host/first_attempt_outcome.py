@@ -109,6 +109,7 @@ REASONS = {
     'engine_runtime_timeout': ('runtime', 'headless_exit'),
     'engine_children_running': ('runtime', 'headless_exit'),
     'engine_auth_expired': ('runtime', 'auth_expired'),
+    'quota_exhausted': ('dispatch_route', 'quota_blocked'),
     'engine_tool_permission_refused': ('runtime', 'headless_exit'),
     'engine_interactive_prompt': ('runtime', 'headless_exit'),
     # Model support (stage dispatch_route).
@@ -146,6 +147,7 @@ REASONS = {
     'codex_quota_gate_stale_window_evidence': ('dispatch_route', 'quota_blocked'),
     'codex_quota_gate_quota_check_failed': ('dispatch_route', 'quota_blocked'),
     'not_logged_in': ('dispatch_route', 'auth_expired'),
+    'quota_exhausted': ('dispatch_route', 'quota_blocked'),
     # Finish-report overlay (stage report).
     'missing_report': ('report', 'missing_report'),
     # Bare lifecycle fallbacks (stage lifecycle).

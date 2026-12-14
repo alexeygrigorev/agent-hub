@@ -125,6 +125,7 @@ const HOST_FAILURE_DETAILS:Readonly<Record<string,string>> = {
   "antigravity_first_run_blocked": "Antigravity is blocked on first-run onboarding or Terms of Service.",
   "engine_auth_check_unavailable": "Engine authentication check failed before the session started.",
   "engine_auth_expired": "Engine login expired before the session started.",
+  "quota_exhausted": "The engine quota is exhausted; wait for reset or use another route.",
   "antigravity_settings_unverified": "Launch preparation was refused.",
   "invalid_native_send": "Launch preparation was refused.",
   "native_prompt_invalid": "Launch preparation was refused.",

@@ -49,6 +49,7 @@ MESSAGES = {
     'admission_unconfigured': 'This local route has no maintained fresh admission adapter.',
     'admission_refused': 'Fresh admission refused this account or could not verify its timestamp and model.',
     'admission_quota_unverified': 'The maintained launcher could not read a trusted quota observation for this managed account (probe unavailable or rate-limited).',
+    'quota_exhausted': 'The engine quota is exhausted; wait for reset or use another route.',
     'engine_auth_expired': 'The engine authentication is unavailable or expired.',
     'not_logged_in': 'The engine profile on this host is not logged in (no credential).',
     'codex_quota_gate_quota_unavailable': 'The managed Codex account quota gate refused launch before execution.',
@@ -177,7 +178,7 @@ def classify(exc, *, workspace_available=True, value_error_fallback=None):
             else:
                 reason = 'codex_quota_gate_quota_unavailable'
         else:
-            reason = prefix if prefix in {'repo_clone_failed','repo_proxy_unreachable','repo_checkout_missing','repo_origin_missing','host_gh_auth_unavailable','host_disk_warn_no_clone','host_disk_critical','model_unsupported', 'model_unverified', 'admission_unconfigured', 'admission_quota_unverified', 'engine_auth_expired', 'not_logged_in', 'repo_clone_auth_failed', 'repo_not_found', 'host_overload', 'host_load_high', 'cpu_headroom', 'cpu_pressure', 'cpu_usage_unknown', 'memory_pressure', 'host_oom', 'host_runtime_choking'} else EXACT.get(value, reason)
+            reason = prefix if prefix in {'repo_clone_failed','repo_proxy_unreachable','repo_checkout_missing','repo_origin_missing','host_gh_auth_unavailable','host_disk_warn_no_clone','host_disk_critical','model_unsupported', 'model_unverified', 'admission_unconfigured', 'admission_quota_unverified', 'quota_exhausted', 'engine_auth_expired', 'not_logged_in', 'repo_clone_auth_failed', 'repo_not_found', 'host_overload', 'host_load_high', 'cpu_headroom', 'cpu_pressure', 'cpu_usage_unknown', 'memory_pressure', 'host_oom', 'host_runtime_choking'} else EXACT.get(value, reason)
             if reason == 'dispatch_internal_error':
                 reason = next((slug for head, slug in PREFIXES if value.startswith(head)), reason)
             if reason == 'dispatch_internal_error':
