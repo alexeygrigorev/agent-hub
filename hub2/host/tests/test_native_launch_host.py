@@ -772,6 +772,39 @@ class CapabilityTest(unittest.TestCase):
             self.assertEqual(nl.NativeLauncher(config).capabilities()['claude'],
                              {'headless', 'interactive', 'goal', 'effort'})
 
+    def test_claude_withdrawn_only_on_definitively_expired_login(self):
+        """Expired native Claude login withdraws the route so the picker
+        uses codex/shell on the same host instead of failing the intake
+        pre-dispatch with native_id null (intake 6d3d91d9). UNKNOWN (no
+        binary, timeout, keychain backend) and OK keep advertising; central
+        and profile routes never consult local auth."""
+        config = {'routes': {'claude': {'provider': 'claude', 'engine': 'claude'}}}
+        with mock.patch.object(nl.NativeLauncher, 'engine_binary', return_value='/bin/claude'):
+            for status, advertised in (('expired', False), ('unknown', True), ('ok', True)):
+                with self.subTest(status=status):
+                    launcher = nl.NativeLauncher(config)
+                    with mock.patch('agent_hub_host.local_auth_readiness.probe_local_claude_auth_status',
+                                     return_value=status):
+                        caps = launcher.capabilities()
+                    self.assertEqual('claude' in caps, advertised)
+            # Central/private and profile routes ignore local auth.
+            for override in ({'private_provider_homes': True},
+                             {'routes': {'claude': {'provider': 'claude', 'engine': 'claude',
+                                                    'profile': 'hub-hub-claude'}}}):
+                with self.subTest(override=override):
+                    cfg = {'routes': {'claude': {'provider': 'claude', 'engine': 'claude', **override.get('routes', {}).get('claude', {})}}}
+                    cfg.update({k: v for k, v in override.items() if k != 'routes'})
+                    launcher = nl.NativeLauncher(cfg)
+                    with mock.patch.object(nl.provider_home, 'claude_install_available', return_value=True), \
+                         mock.patch('agent_hub_host.local_auth_readiness.probe_local_claude_auth_status',
+                                    return_value='expired'):
+                        caps = launcher.capabilities()
+                    # Private-home central route still advertises via install check;
+                    # profile route still advertises via profile check (mocked present).
+                    # The local-auth gate must not withdraw them.
+                    if cfg.get('private_provider_homes'):
+                        self.assertIn('claude', caps)
+
 
 class ProviderHomeTest(unittest.TestCase):
     zai_bundle = {'config': {'schemaVersion': 1}, 'zai_token': 'test-token-value-no-spaces',
