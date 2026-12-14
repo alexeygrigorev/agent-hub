@@ -9,7 +9,7 @@ import subprocess
 import threading
 import time
 
-from . import resource_admission
+from . import native_containment, resource_admission
 
 ADMISSION_WINDOW_MS = 60_000
 CENSUS_RETRY_SECONDS = 5
@@ -38,7 +38,9 @@ def _observer(bridge):
     with _OBSERVER_LOCK:
         state = getattr(bridge, '_launch_reaper_observer', None)
         if state is None:
-            state = bridge._launch_reaper_observer = {'thread': None, 'inventory': None, 'retry_at': 0.0}
+            state = bridge._launch_reaper_observer = {
+                'thread': None, 'inventory': None, 'retry_at': 0.0, 'pending': {},
+            }
         return state
 
 
@@ -55,6 +57,9 @@ def _observe(bridge, state):
     """
     log = logging.getLogger(__name__)
     try:
+        with _OBSERVER_LOCK:
+            running = state['pending']
+            state['pending'] = {}
         try:
             inventory = bridge.launcher.inventory()
         except _CENSUS_ERRORS:
@@ -64,6 +69,19 @@ def _observe(bridge, state):
             return
         with _OBSERVER_LOCK:
             state['inventory'] = inventory
+        for row in running.values():
+            try:
+                evidence = inventory.absence_evidence(row['workspace'], row['tag'], native_id=row['native_id'])
+            except _CENSUS_ERRORS:
+                continue
+            if evidence and (row['runtime_deadline'] is None or row['runtime_deadline'] > inventory.observed_at_ms):
+                proof = missing_containment(bridge.journal.db, row)
+                if not proof:
+                    continue
+                with bridge._inflight_lock:
+                    if row['session_id'] not in bridge._inflight:
+                        with bridge.journal.db as db:
+                            release_absent_binding(db, row, inventory, proof)
         # Settle immediately: freshness is short and the next control sweep may be late.
         _sweep(bridge, None, inventory)
         settle_legacy = getattr(bridge, 'settle_legacy_census', None)
@@ -81,10 +99,12 @@ def _observe(bridge, state):
                 state['thread'] = None
 
 
-def request_census(bridge, refresh=False):
+def request_census(bridge, refresh=False, *, running=()):
     """Return a fresh cached census, or start one single-inflight observation and return None. Never blocks."""
     state = _observer(bridge)
     with _OBSERVER_LOCK:
+        for row in running:
+            state['pending'][row['session_id']] = row
         inventory = state['inventory']
         try:
             if inventory is not None and not refresh and inventory.fresh():
@@ -92,8 +112,8 @@ def request_census(bridge, refresh=False):
         except _CENSUS_ERRORS:
             pass
         state['inventory'] = None
-        running = state['thread']
-        if (running is not None and running.is_alive()) or time.monotonic() < state['retry_at']:
+        observer = state['thread']
+        if (observer is not None and observer.is_alive()) or time.monotonic() < state['retry_at']:
             return None
         if not callable(getattr(getattr(bridge, 'launcher', None), 'inventory', None)):
             return None
@@ -105,6 +125,48 @@ def request_census(bridge, refresh=False):
 def reap_expired_launches(bridge, now=None):
     """Settle overdue launches without waiting on native I/O; census rows settle from a background observation."""
     _sweep(bridge, now, None)
+
+
+def missing_containment(db, row):
+    """Only a guard-owned attempt is known to have launched with native caps."""
+    # Re-read the exact binding. STOP may have snapshotted a running row just
+    # before the reaper made guard custody durable in its native_absent state.
+    if row['native_id'] and db.execute(
+        'SELECT 1 FROM launches l LEFT JOIN resource_reservations r '
+        'ON r.operation_id=l.operation_id AND r.session_id=l.session_id AND r.epoch=l.epoch '
+        'AND r.digest=l.digest AND (r.native_id IS NULL OR r.native_id=l.native_id) '
+        'WHERE l.operation_id=? AND l.session_id=? AND l.epoch=? AND l.digest=? AND l.native_id=? '
+        "AND l.workspace=? AND l.tag=? AND (l.state='native_absent' OR r.operation_id IS NOT NULL)",
+        (row['operation_id'], row['session_id'], row['epoch'], row['digest'], row['native_id'],
+         row['workspace'], row['tag']),
+    ).fetchone():
+        return native_containment.missing(row['native_id'])
+    return None
+
+
+def release_absent_binding(db, row, inventory, containment):
+    """Apply already-qualified census and kernel evidence without recording an exit."""
+    if not containment or not inventory.fresh():
+        return False
+    # Acquire the journal write lock before rechecking the observation age.
+    cursor = db.execute(
+        "UPDATE launches SET state='native_absent' WHERE operation_id=? AND session_id=? "
+        "AND epoch=? AND digest=? AND workspace=? AND tag=? AND native_id=? "
+        "AND (state=? OR state='native_absent' OR (state='expired_unconfirmed' AND ?='running'))",
+        (row['operation_id'], row['session_id'], row['epoch'], row['digest'],
+         row['workspace'], row['tag'], row['native_id'], row['state'], row['state']),
+    )
+    if cursor.rowcount != 1:
+        return False
+    if not inventory.fresh():
+        db.rollback()
+        return False
+    db.execute(
+        "DELETE FROM resource_reservations WHERE operation_id=? AND session_id=? AND epoch=? "
+        "AND digest=? AND (native_id IS NULL OR native_id=?)",
+        (row['operation_id'], row['session_id'], row['epoch'], row['digest'], row['native_id']),
+    )
+    return True
 
 
 def _sweep(bridge, now, inventory):
@@ -126,6 +188,7 @@ def _sweep(bridge, now, inventory):
     refreshed = False
     for row in rows:
         evidence = None
+        containment = None
         needs_census = (row['state'] in _CENSUS_STATES
                         and type(row['runtime_deadline']) is int and row['runtime_deadline'] <= now)
         if needs_census:
@@ -152,6 +215,7 @@ def _sweep(bridge, now, inventory):
                     request_census(bridge, refresh=True)
                 continue
             evidence = {**evidence, 'dispatch_provenance': 'host_journal'}
+            containment = missing_containment(db, row)
         with bridge._inflight_lock:
             if row['session_id'] in bridge._inflight:
                 continue
@@ -167,7 +231,11 @@ def _sweep(bridge, now, inventory):
                 payload = {'operation_id': row['operation_id'], 'epoch': row['epoch'], 'native_id': row['native_id'],
                            'launch_expired': True, 'native_outcome': 'unconfirmed',
                            'runtime_deadline': row['runtime_deadline'], 'evidence': evidence}
-                state, key = 'expired_unconfirmed', f"launch-expired:{row['operation_id']}:{row['epoch']}"
+                # The expiry report records no native exit. Persist exact
+                # guard custody separately from that wire outcome so later
+                # STOP can re-prove census and containment after RAM is freed.
+                state = 'native_absent' if containment else 'expired_unconfirmed'
+                key = f"launch-expired:{row['operation_id']}:{row['epoch']}"
             elif row['state'] in _CENSUS_STATES:
                 continue
             else:
@@ -188,7 +256,7 @@ def _sweep(bridge, now, inventory):
                     if needs_census and not inventory.fresh():
                         db.rollback()
                         continue
-                    if state in {'stopped_before_dispatch', 'expired_unconfirmed'}:
+                    if state in {'stopped_before_dispatch', 'native_absent'}:
                         resource_admission.release_reservation(db, row['operation_id'], row['session_id'], row['epoch'])
                     # The expiry was already reported for historical rows.
                     # Keep the original outcome and allow later verified exits.

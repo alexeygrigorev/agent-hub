@@ -996,6 +996,75 @@ test('pre-native stop accepts only qualified evidence and keeps an unconfirmed s
  }
 });
 
+test('cancel fences a claimed launch and refuses to stop a dispatch that already won',async()=>{
+ const actor={'x-hub2-actor':JSON.stringify({id:'admin',kind:'operator',scopes:['operator:admin']})};
+ for(const dispatchWon of [false,true]){
+  const f=fixture(),session='cancel-claimed',epoch=await startClaimed(f,session,null),frames:any[]=[];
+  f.sockets.push({readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:'socket'}),send:(v:string)=>frames.push(JSON.parse(v))});
+  const path='/api/sessions/'+session+'/cancel',request={key:'cancel-claimed'};
+  const queued=await f.call(path,'POST',request,actor);
+  assert.equal(queued.status,202);
+  const {command_id:id}=await queued.json() as any;
+  assert.equal(frames.at(-1)?.command?.kind,'cancel');
+  assert.equal(frames.at(-1)?.command?.pre_native,true);
+  const result=dispatchWon ? {stopped:true,evidence:'native_exit',native_id:'native-raced'}
+   : {stopped:true,evidence:'dispatch_fenced'};
+  assert.equal((await f.call('/api/sessions/'+session+'/commands/'+id+'/ack','POST',{epoch,result})).status,200);
+  const replay=await f.call(path,'POST',request,actor);
+  assert.equal(replay.status,dispatchWon?409:200);
+  const reply=await replay.json() as any;
+  assert.equal(reply.cancellation?.effect,dispatchWon?undefined:'no_native_start');
+  assert.equal((f.database.prepare('SELECT state FROM sessions WHERE id=?').get(session) as any).state,dispatchWon?'claimed':'stopped');
+  assert.equal(f.events.some(e=>e.path==='/_internal/stopped'&&e.body.no_dispatch===true),!dispatchWon);
+ }
+});
+
+test('cancelling an offer raced by its claim requires a host dispatch fence',async()=>{
+ const f=fixture(),session='cancel-raced-claim',epoch=await startOffered(f,session);
+ const actor={'x-hub2-actor':JSON.stringify({id:'admin',kind:'operator',scopes:['operator:admin']})};
+ // The first admission lookup sees the offer. Persist a claim before the
+ // stop transaction re-reads the session to decide whether it can stop locally.
+ f.onSql((query)=>{
+  if(!query.includes('SELECT * FROM session_commands WHERE session_id=? AND request_key=?'))return;
+  f.onSql(undefined);
+  f.database.prepare("UPDATE sessions SET state='claimed' WHERE id=?").run(session);
+  f.database.prepare('INSERT INTO launch_admissions VALUES(?,?,?,?)').run('op-'+session,session,epoch,Date.now());
+  f.clearCache();
+ });
+ const path='/api/sessions/'+session+'/cancel',request={key:'cancel-raced-claim'};
+ assert.equal((await f.call(path,'POST',request,actor)).status,409);
+ assert.equal(f.database.prepare('SELECT state FROM sessions WHERE id=?').get(session)!.state,'claimed');
+ assert.equal((await f.call(path,'POST',request,actor)).status,202);
+ assert.equal(f.events.some(e=>e.path==='/_internal/stopped'),false);
+});
+
+test('managed stop accepts exact census absence without recording a native exit',async()=>{
+ const actor={'x-hub2-actor':JSON.stringify({id:'admin',kind:'operator',scopes:['operator:admin']})};
+ const f=fixture(),session='absent-stop',native='11111111-2222-4333-8444-555555555555';
+ const epoch=await startClaimed(f,session,native),base='/api/sessions/'+session;
+ for(const [index,{complete,containment}] of [
+  {complete:false,containment:'linux_cgroup_absent'},
+  {complete:true,containment:undefined},
+  {complete:true,containment:'linux_cgroup_absent'},
+ ].entries()){
+  const confirmed=complete&&containment!==undefined;
+  const queued=await f.call(base+'/stop','POST',{key:'absent-'+index},actor);
+  assert.equal(queued.status,201);
+  const {command_id:id}=await queued.json() as any,now=Date.now();
+  const result={stopped:true,evidence:'native_absent',native_id:native,containment,absence:{
+   source:'aplexer_all_registry_census',complete,match_count:0,workspace:'/tmp',tag:'task-hub2-'+session,
+   started_at_ms:now,observed_at_ms:now,row_count:0,sha256:'a'.repeat(64),
+  }};
+  assert.equal((await f.call(base+'/commands/'+id+'/ack','POST',{epoch,result})).status,200);
+  const {commands:[receipt]}=await (await f.call(base+'/commands?command_id='+id,'GET',undefined,actor)).json() as any;
+  assert.equal(receipt.state,confirmed?'acked':'failed');
+  assert.equal(receipt.ack.confirmed_exit,false);
+  assert.equal(receipt.ack.confirmed_absent,confirmed?true:undefined);
+ }
+ assert.deepEqual({...f.database.prepare('SELECT phase,containment_empty FROM native_sessions WHERE session_id=?').get(session)},
+  {phase:'missing',containment_empty:0});
+});
+
 test('a legacy pre-native acknowledgment stays unconfirmed after the native ID binds',async()=>{
  const f=fixture(),session='legacy-stop-late-bind',epoch=await startClaimed(f,session,null);
  f.database.prepare('INSERT INTO launch_admissions VALUES(?,?,?,?)').run('op-'+session,session,epoch,Date.now());
@@ -2696,6 +2765,50 @@ test('progress watchdog stops a natively silent running session',async()=>{
  assert.equal(result.stopped,true);assert.equal(result.outcome,'stop_requested');
  assert.equal(stops.length,1);assert.match(stops[0].request_key,/^progress-watchdog:/);
  assert.equal(JSON.parse(stops[0].result_json).reason,'silent_no_progress');
+});
+
+test('refused or timed-out cancellation never counts as a stop intent after dispatch',async()=>{
+ const actor={'x-hub2-actor':JSON.stringify({id:'admin',kind:'operator',scopes:['operator:admin']})};
+ for(const timeout of [false,true]){
+  for(const withWatchdog of [false,true]){
+   const f=fixture(),session='cancel-dispatch-then-finish',native='11111111-2222-4333-8444-555555555555';
+   const epoch=await startClaimed(f,session,null),base='/api/sessions/'+session,now=Date.now();
+   const queued=await f.call(base+'/cancel','POST',{key:'cancel-dispatch'},actor);
+   assert.equal(queued.status,202);
+   const {command_id:id}=await queued.json() as any;
+   f.database.prepare("UPDATE sessions SET state='running',native_id=?,launch_json=json_set(launch_json,'$.timeout_seconds',7200) WHERE id=?").run(native,session);
+   f.database.prepare('INSERT INTO launch_admissions VALUES(?,?,?,?)').run('op-'+session,session,epoch,now);
+   f.clearCache();
+   if(timeout){
+    f.database.prepare('UPDATE session_commands SET created_at=? WHERE id=?').run(now-61000,id);
+    await f.machine.alarm();
+   }else{
+    const result={stopped:false,error:'session_not_cancellable',reason:'session_not_cancellable'};
+    assert.equal((await f.call(base+'/commands/'+id+'/ack','POST',{epoch,result})).status,200);
+   }
+   assert.equal((await f.call(base+'/cancel','POST',{key:'cancel-dispatch'},actor)).status,409);
+   assert.deepEqual({...f.database.prepare('SELECT kind,state FROM session_commands WHERE id=?').get(id)},
+    {kind:'cancel',state:'failed'});
+   if(withWatchdog){
+    assert.equal((await f.call('/api/heartbeat','POST',{labels:[],engines:['codex'],capabilities:['headless'],native_sessions:[{
+     session_id:session,native_id:native,phase:'running',last_activity_at:now-31*60_000,exit_code:null,containment_empty:false,progress_age_ms:31*60_000,
+    }]})).status,200);
+    const {outcome}=await (await f.call('/_internal/progress-stop','POST',{
+     session_id:session,epoch,attempt_operation_id:'op-'+session,
+    })).json() as any;
+    assert.equal(outcome,'stop_requested');
+   }
+   const finish={operation_id:'op-'+session,epoch,native_id:native,exit_code:1,native_exit_confirmed:true,evidence:{
+    source:'aplexer_status',containment_empty:true,native_identity:{id:native,tag:'task-hub2-'+session,workspace:'/tmp'},
+    native_exit:{code:1,exited_at_ms:Date.now()},native_deadline:{deadline_ms:now+7200_000,exceeded:false},
+   }};
+   const finished=await f.call(base+'/finish','POST',finish);
+   assert.equal(finished.status,201,await finished.clone().text());
+   const receipt=f.events.find(event=>event.path==='/_internal/finish')?.body;
+   assert.equal(receipt?.stop_requested,withWatchdog);
+   assert.equal(receipt?.watchdog_stop,withWatchdog?true:undefined);
+  }
+ }
 });
 
 test('progress watchdog never stops a session whose output log or hooks moved recently',async()=>{

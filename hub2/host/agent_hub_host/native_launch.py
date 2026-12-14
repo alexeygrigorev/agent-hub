@@ -4,6 +4,7 @@ The Hub picks a model and host, then this adapter returns the native pane
 identity immediately and preserves evidence for qualified exit and recovery. The
 external Agent Quota Launcher remains untouched for its other consumers.
 """
+import errno
 import hashlib
 import json
 import math
@@ -33,6 +34,52 @@ FIRST_ACTION_INSTRUCTION = (
 )
 REQUIRED_WHOAMI_FIELDS = {"id", "tag", "workspace", "command", "phase", "schema_version", "worker_pid"}
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+class NativeStartCreationRefused(RuntimeError):
+    """The OS refused to create the native start command."""
+
+
+# These are pipe allocation, fork/CreateProcess, or exec refusals. An
+# unknown error in the Popen constructor may have happened after creation.
+_CREATION_ERRNOS = {
+    'E2BIG', 'EACCES', 'EAGAIN', 'EMFILE', 'ENFILE', 'ENAMETOOLONG', 'ENOENT',
+    'ENOEXEC', 'ENOMEM', 'ENOTDIR', 'EPERM', 'ETXTBSY',
+}
+_WINDOWS_CREATION_ERRORS = {
+    4, 8, 14, 1450, 1455,  # Open-file, memory, or commitment limits.
+    193, 206, 267,        # Invalid executable, name too long, or invalid directory.
+}
+
+
+def _run_native_start_process(argv, *, env, cwd):
+    # Keep process-creation errors distinct from anything raised after a child
+    # exists. Only the former can prove that aplexer never received the start.
+    try:
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, encoding='utf-8', errors='replace', env=env, cwd=cwd)
+    except OSError as error:
+        if (isinstance(error, (FileNotFoundError, PermissionError, NotADirectoryError))
+                or errno.errorcode.get(error.errno) in _CREATION_ERRNOS
+                or getattr(error, 'winerror', None) in _WINDOWS_CREATION_ERRORS):
+            raise NativeStartCreationRefused('native_start_refused reason=start_command_unavailable') from None
+        raise
+    with process:
+        try:
+            stdout, stderr = process.communicate(timeout=35)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            if sys.platform == 'win32':
+                process.communicate()
+            else:
+                process.wait()
+            raise
+        except BaseException:
+            process.kill()
+            raise
+        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
 def native_submission(command):
     """Validate the private immutable strict-SEND wire intent, without effects."""
     submission = command.get('submission')
@@ -2128,6 +2175,7 @@ class NativeLauncher:
         # returns the short original-monotonic permit; the check below is
         # read-only and never renews the sample clock or resets the marker.
         permit = before_dispatch() if before_dispatch else None
+        refused = specification.get('native_dispatch_not_invoked')
         try:
             # The admission's one original deadline may already be consumed by
             # the committed admission or by verify_permit's own final state/
@@ -2137,9 +2185,16 @@ class NativeLauncher:
             if diagnostic is not None:
                 diagnostic.check()
             resource_admission.verify_permit(permit, journal=self.journal)
-            result = self.runner(argv, text=True, encoding='utf-8', errors='replace', capture_output=True,
-                                 timeout=35, check=False,
-                                 env=env, cwd=specification["workspace"])
+        except Exception as error:
+            if permit is not None and refused is not None:
+                refused(permit, error)
+            raise
+        try:
+            result = self._invoke_native_start(argv, env=env, cwd=specification["workspace"])
+        except NativeStartCreationRefused as error:
+            if permit is not None and refused is not None:
+                refused(permit, error)
+            raise
         except subprocess.TimeoutExpired:
             raise RuntimeError("native_start_uncertain") from None
         except OSError:
@@ -2626,9 +2681,15 @@ class NativeLauncher:
             raise RuntimeError("native_launch_recovery_unverified")
         return native_id
 
-    def aborted_identity(self, task_id, workspace, attempt):
+    def _invoke_native_start(self, argv, *, env, cwd):
+        if self.runner is subprocess.run:
+            return _run_native_start_process(argv, env=env, cwd=cwd)
+        return self.runner(argv, text=True, encoding='utf-8', errors='replace', capture_output=True,
+                           timeout=35, check=False, env=env, cwd=cwd)
+
+    def aborted_identity(self, task_id, workspace, attempt, *, timeout=30):
         for selector in (f"{workspace}:task-{task_id}", "task-" + task_id):
-            row = self.status(selector, workspace=workspace)
+            row = self.status(selector, workspace=workspace, timeout=timeout)
             labels = row.get('labels') if row else None
             if row and same_workspace(row.get("workspace"), workspace) and row.get("tag") == "task-" + task_id \
                     and isinstance(row.get("id"), str) and UUID_RE.fullmatch(row["id"]) \

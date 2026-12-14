@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 GO_ACCOUNTS = ('shared-go', 'go-orin')
 OPENCODE_GO_PROVIDER = 'opencode-go'
@@ -65,7 +66,31 @@ def _default_subscriptions_path():
 
 def _default_managed_dir():
     raw = os.environ.get('AGENT_HUB_MANAGED_DIR')
-    return Path(raw) if raw else (Path.home() / '.config' / 'agent-hub' / 'managed-engines')
+    if raw:
+        return Path(raw)
+    appdata = os.environ.get('APPDATA')
+    if sys.platform == 'win32' and appdata and Path(appdata).is_absolute():
+        return Path(appdata) / 'agent-hub' / 'managed-engines'
+    return Path.home() / '.config' / 'agent-hub' / 'managed-engines'
+
+
+def _windows_store(managed, account, cfg):
+    # A revision rotation can leave only the device directory or an obsolete
+    # descriptor. Accept one unambiguous managed executable, never a PATH shim.
+    if cfg is not None and (not isinstance(cfg.get('binary'), str) or Path(cfg['binary']).is_file()):
+        return cfg
+    base = managed / ('opencode-device-' + account)
+    if not (base / 'source' / 'opencode' / 'opencode.db').is_file():
+        return cfg
+    binaries = [p for p in managed.glob(
+        account + '-*/engine/node_modules/@opencode/cli-windows-*/bin/opencode.exe')
+        if p.is_file() and p.resolve().is_relative_to(managed.resolve())]
+    if len(binaries) != 1:
+        return cfg
+    store = cfg if cfg is not None else {
+        'source_data': str(base / 'source'), 'source_config': str(base / 'source-config'),
+        'target_data': str(base / 'runtime')}
+    return {**store, 'binary': str(binaries[0])}
 
 
 def _read_json_file(path):
@@ -88,13 +113,20 @@ def load_go_account_auths(host_config=None, subscriptions_path=None, managed_dir
     candidates = {}
 
     managed = Path(managed_dir) if managed_dir is not None else _default_managed_dir()
-    legacy_default = _read_json_file(managed / 'opencode-device-default.json')
-    if isinstance(legacy_default, dict):
-        candidates['shared-go'] = legacy_default
-    for account in GO_ACCOUNTS:
-        per_account = _read_json_file(managed / f'opencode-device-{account}.json')
-        if isinstance(per_account, dict):
-            candidates[account] = per_account
+    roots = [managed]
+    if managed_dir is None and not os.environ.get('AGENT_HUB_MANAGED_DIR'):
+        legacy = Path.home() / '.config' / 'agent-hub' / 'managed-engines'
+        if legacy != managed:
+            roots.append(legacy)
+    for root in reversed(roots):
+        for account in GO_ACCOUNTS:
+            cfg = _read_json_file(root / f'opencode-device-{account}.json')
+            if not isinstance(cfg, dict) and account == 'shared-go':
+                cfg = _read_json_file(root / 'opencode-device-default.json')
+            if sys.platform == 'win32':
+                cfg = _windows_store(root, account, cfg if isinstance(cfg, dict) else None)
+            if isinstance(cfg, dict):
+                candidates[account] = cfg
 
     subs_path = Path(subscriptions_path) if subscriptions_path is not None else _default_subscriptions_path()
     subs = _read_json_file(subs_path)
@@ -149,6 +181,12 @@ def resolve_go_account_auth(host_config=None, account_id=None, subscriptions_pat
 def _model_list_has_go_model(payload):
     if not isinstance(payload, dict):
         return False
+    data = payload.get('data')
+    if isinstance(data, list) and any(
+        isinstance(model, dict) and model.get('providerID') == OPENCODE_GO_PROVIDER
+        and model.get('id') == OPENCODE_GO_MODEL for model in data
+    ):
+        return True
     providers = payload.get('providers')
     if isinstance(providers, dict):
         go_provider = providers.get(OPENCODE_GO_PROVIDER)
@@ -191,14 +229,16 @@ def probe_go_account_health(cfg, runner=subprocess.run, base_env=None):
     runtime_db = Path(cfg['target_data']) / 'opencode' / 'opencode.db'
     source_db = Path(cfg['source_data']) / 'opencode' / 'opencode.db'
     if runtime_db.is_file():
-        data_dir = cfg['target_data']
-        config_dir = str(Path(cfg['target_data']) / 'config')
-    elif source_db.is_file():
-        data_dir = cfg['source_data']
-        config_dir = cfg['source_config']
-    else:
+        result = _probe_store(cfg['binary'], cfg['target_data'], str(Path(cfg['target_data']) / 'config'),
+                              runner, base_env)
+        if result != (False, 'model_unavailable') or not source_db.is_file():
+            return result
+    if not source_db.is_file():
         return False, 'missing_store'
+    return _probe_store(cfg['binary'], cfg['source_data'], cfg['source_config'], runner, base_env)
 
+
+def _probe_store(binary, data_dir, config_dir, runner, base_env):
     env = dict(os.environ if base_env is None else base_env)
     for key in STRIP_ENV:
         env.pop(key, None)
@@ -207,7 +247,7 @@ def probe_go_account_health(cfg, runner=subprocess.run, base_env=None):
     env['OPENCODE_DB'] = str(Path(data_dir) / 'opencode' / 'opencode.db')
     try:
         result = runner(
-            [cfg['binary'], 'api', 'model.list', '--standalone'],
+            [binary, 'api', 'model.list', '--standalone'],
             capture_output=True,
             text=True,
             encoding='utf-8',

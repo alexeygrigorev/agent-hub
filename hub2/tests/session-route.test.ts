@@ -32,10 +32,10 @@ function fixture() {
   };
 }
 
-test('public session stop route reaches the selected machine unchanged', async () => {
+for (const action of ['stop', 'cancel']) test(`public session ${action} reaches the selected machine unchanged`, async () => {
   const f = fixture();
   const response = await worker.fetch(new Request(
-    `https://hub.test/api/sessions/${sessionId}/stop?machine_id=hetzner`,
+    `https://hub.test/api/sessions/${sessionId}/${action}?machine_id=hetzner`,
     {
       method: 'POST',
       headers: {
@@ -47,13 +47,13 @@ test('public session stop route reaches the selected machine unchanged', async (
     },
   ), f.env);
 
-  assert.equal(response.status, 200, 'stop route response');
+  assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { forwarded: true });
 
   assert.equal(f.forwarded.length, 1);
   const request = f.forwarded[0];
   assert.equal(request.method, 'POST');
-  assert.equal(new URL(request.url).pathname, `/api/sessions/${sessionId}/stop`);
+  assert.equal(new URL(request.url).pathname, `/api/sessions/${sessionId}/${action}`);
   assert.equal(new URL(request.url).searchParams.get('machine_id'), 'hetzner');
   assert.deepEqual(await request.json(), { key: 'session-stop-82872611-20261110' });
   assert.equal(JSON.parse(request.headers.get('x-hub2-actor') || '{}').id, 'human:dev');

@@ -6,8 +6,9 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from agent_hub_host.agent import Journal
-from agent_hub_host.launch_reaper import initialize, remember, reap_expired_launches, observation_thread
+from agent_hub_host.launch_reaper import initialize, remember, reap_expired_launches, observation_thread, request_census
 from agent_hub_host.native_inventory import collect_native_inventory
 
 
@@ -258,6 +259,72 @@ class LaunchReaperTests(unittest.TestCase):
     def reservations(self):
         return {row[0] for row in self.journal.db.execute('SELECT operation_id FROM resource_reservations')}
 
+    def test_running_reservation_released_before_deadline_for_exact_census_absence(self):
+        native_id = '11111111-1111-4111-8111-111111111111'
+        self.row('running', deadline=int(time.time()*1000)+3600_000, native=native_id, dispatch=1)
+        self.reserve(native=native_id)
+        self.reserve('unrelated', 'other-session')
+        # An exact UUID at a different workspace is still present.
+        native = {'id': native_id, 'tag': 'other-tag', 'workspace': '/renamed', 'schema_version': 1}
+        running = self.journal.db.execute('SELECT * FROM launches').fetchall()
+        self.bridge.launcher = SimpleNamespace(inventory=lambda: collect_native_inventory(
+            lambda: subprocess.CompletedProcess(['a'], 0, json.dumps([native]), '')))
+        request_census(self.bridge, running=running)
+        self.wait_census()
+        self.assertEqual(self.state(), 'running')
+        self.assertEqual(self.reservations(), {'operation', 'unrelated'})
+
+        # Refresh the observation as the next sweep would after the cache ages.
+        self.bridge.launcher.inventory = lambda: collect_native_inventory(
+            lambda: subprocess.CompletedProcess(['a'], 0, '[]', ''))
+        with patch('agent_hub_host.native_containment.missing', return_value='linux_cgroup_absent'):
+            request_census(self.bridge, refresh=True, running=running)
+            self.wait_census()
+        self.assertEqual(self.state(), 'native_absent')
+        self.assertEqual(self.reservations(), {'unrelated'})
+        self.assertIsNone(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
+
+    def test_running_binding_queued_behind_a_present_overdue_launch(self):
+        now = int(time.time() * 1000)
+        self.row('aborting', deadline=now-1000, native='overdue-native', dispatch=1)
+        running_id = '11111111-1111-4111-8111-111111111111'
+        with self.journal.db as db:
+            db.execute("INSERT INTO launches(operation_id,session_id,epoch,digest,workspace,tag,native_id,state,runtime_deadline)"
+                       " VALUES('running-operation','running-session',1,'digest','/owned','task-running',?,'running',?)",
+                       (running_id, now+3600_000))
+        self.reserve('running-operation', 'running-session', native=running_id)
+        running = self.journal.db.execute("SELECT * FROM launches WHERE state='running'").fetchall()
+        started, allow_first = threading.Event(), threading.Event()
+        self.addCleanup(allow_first.set)
+        first = SimpleNamespace(fresh=lambda: True, absence_evidence=lambda *_, **kw: None)
+        evidence = lambda *_, native_id: None if native_id == 'overdue-native' else {'started_at_ms':now}
+        second = SimpleNamespace(fresh=lambda: True, absence_evidence=evidence, observed_at_ms=now)
+        inspections = iter([first, second])
+
+        def inventory():
+            observation = next(inspections)
+            if observation is first:
+                started.set()
+                self.assertTrue(allow_first.wait(10))
+            return observation
+
+        self.bridge.launcher = SimpleNamespace(inventory=inventory)
+        with patch('agent_hub_host.native_containment.missing', return_value='linux_cgroup_absent'):
+            reap_expired_launches(self.bridge, now)
+            self.assertTrue(started.wait(5))
+            request_census(self.bridge, running=running)
+            allow_first.set()
+            self.wait_census()
+            self.assertEqual(self.reservations(), {'running-operation'})
+            # The next overdue sweep consumes the queued binding without the
+            # missed-binding caller having to force a refresh or enqueue it again.
+            first.fresh = lambda: False
+            reap_expired_launches(self.bridge, now+5000)
+            self.wait_census()
+        self.assertEqual(self.state_of('running-operation'), 'native_absent')
+        self.assertEqual(self.state_of('operation'), 'aborting')
+        self.assertEqual(self.reservations(), set())
+
     def test_no_dispatch_expiry_releases_only_the_exact_reservation(self):
         self.row('pending_admission')
         self.reserve()  # defensively present; the qualified no-dispatch expiry releases it
@@ -273,15 +340,16 @@ class LaunchReaperTests(unittest.TestCase):
         self.reserve('operation-held', 'session-held', 3)
         evidence={'source':'aplexer_all_registry_census','complete':True,'match_count':0,'started_at_ms':150,'observed_at_ms':160}
         self.bridge.launcher=SimpleNamespace(inventory=lambda:SimpleNamespace(fresh=lambda:True,absence_evidence=lambda *_, **kw:evidence))
-        self.settle()
-        self.assertEqual(self.state(),'expired_unconfirmed')
+        with patch('agent_hub_host.native_containment.missing', return_value='linux_cgroup_absent'):
+            self.settle()
+        self.assertEqual(self.state(),'native_absent')
         self.assertEqual(self.reservations(), {'operation-held'})
         self.assertTrue(self.receipt()['launch_expired'])
 
     def test_startup_reconcile_releases_stuck_reservation_after_post_deadline_census(self):
         from agent_hub_host.agent import Bridge
 
-        self.row('expired_unconfirmed', deadline=100, dispatch=1)
+        self.row('expired_unconfirmed', deadline=100, native='11111111-1111-4111-8111-111111111111', dispatch=1)
         self.reserve()
         # Reopen an existing journal and use the same reconciliation entry
         # point as daemon startup.
@@ -289,18 +357,34 @@ class LaunchReaperTests(unittest.TestCase):
         self.addCleanup(journal.db.close)
         self.bridge = Bridge(SimpleNamespace(), journal, [self.temp.name], ['codex'], executable='python3')
         calls = self.sequenced([99, 101])
-        self.bridge.reconcile()
-        self.wait_census()
-        self.assertEqual(self.reservations(), {'operation'})
-        self.bridge.reconcile()
-        self.wait_census()
+        self.bridge.launcher.retired = lambda *_: None
+        with patch('agent_hub_host.native_containment.missing', return_value='linux_cgroup_absent'):
+            self.bridge.reconcile()
+            self.wait_census()
+            self.assertEqual(self.reservations(), {'operation'})
+            self.bridge.reconcile()
+            self.wait_census()
         self.assertEqual(calls, [99, 101])
         self.assertEqual(self.reservations(), set())
-        self.assertEqual(self.state(), 'expired_unconfirmed')
+        self.assertEqual(self.state(), 'native_absent')
         self.assertIsNone(self.journal.db.execute('SELECT 1 FROM outbox').fetchone())
         self.bridge.reconcile()
         self.wait_census()
         self.assertEqual(calls, [99, 101])
+
+    def test_expiry_report_does_not_release_ram_without_kernel_absence(self):
+        native_id = '11111111-1111-4111-8111-111111111111'
+        self.row('running', deadline=100, native=native_id, dispatch=1)
+        self.reserve(native=native_id)
+        self.sequenced([101])
+        with patch('agent_hub_host.native_containment.missing', return_value=None):
+            self.settle()
+            self.assertEqual(self.state(), 'expired_unconfirmed')
+            self.assertEqual(self.reservations(), {'operation'})
+        with patch('agent_hub_host.native_containment.missing', return_value='linux_cgroup_absent'):
+            self.settle()
+            self.assertEqual(self.reservations(), set())
+        self.assertEqual(self.journal.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 1)
 
     def test_stuck_reservation_stays_held_while_native_is_alive(self):
         native_id = '11111111-1111-4111-8111-111111111111'

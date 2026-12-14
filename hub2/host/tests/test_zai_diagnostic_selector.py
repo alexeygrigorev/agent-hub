@@ -448,7 +448,10 @@ class ActualLaunchDeadlineTests(unittest.TestCase):
         source = Path(selector.__file__).resolve().with_name('native_launch.py')
         tree = ast.parse(source.read_bytes())
         cls = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='NativeLauncher')
-        method = next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=='launch')
+        methods = [n for n in cls.body if isinstance(n,ast.FunctionDef)
+                   and n.name in {'launch','_invoke_native_start'}]
+        creation_refusal = next(n for n in tree.body if isinstance(n,ast.ClassDef)
+                                and n.name=='NativeStartCreationRefused')
         namespace = dict(__name__='agent_hub_host.native_launch',__package__='agent_hub_host',
                          Path=Path,time=clock,os=os,sys=sys,json=json,subprocess=subprocess,
                          PROVIDER_CAPABILITIES={'zai':{}},FIRST_ACTION_PROVIDERS=set(),
@@ -464,7 +467,8 @@ class ActualLaunchDeadlineTests(unittest.TestCase):
                          same_workspace=lambda left,right:left==right,
                          validate_first_action=lambda *args:False,
                          resource_admission=resource_admission)
-        exec(compile(ast.Module(body=[method],type_ignores=[]),str(source),'exec'),namespace)
+        exec(compile(ast.Module(body=[creation_refusal,*methods],type_ignores=[]),str(source),'exec'),namespace)
+        launcher._invoke_native_start = types.MethodType(namespace['_invoke_native_start'],launcher)
         with patch.object(selector,'time',clock):
             return namespace['launch'](launcher,'hub2-'+SID,spec)
 

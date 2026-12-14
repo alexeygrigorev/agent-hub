@@ -3,6 +3,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch, Mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -26,6 +27,43 @@ def _make_store(root, name, *, create_runtime_db=True):
 
 
 class OpencodeAccountsTest(unittest.TestCase):
+    def test_model_list_2032_and_legacy_providers(self):
+        model = {'id': 'muse-spark-1.3-contributor', 'providerID': 'opencode-go'}
+        check = opencode_accounts._model_list_has_go_model
+        self.assertTrue(check({'location': {'directory': 'desktop'}, 'data': [model]}))
+        self.assertFalse(check({'data': [None, dict(model, providerID='opencode'), dict(model, id='free')]}))
+        self.assertTrue(check({'providers': [{'id': 'opencode-go', 'models': [model]}]}))
+        self.assertTrue(check({'providers': {'opencode-go': {'models': [model['id']]}}}))
+
+    def test_appdata_revision_and_runtime_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(opencode_accounts.sys, 'platform', 'win32'), \
+                patch.dict('os.environ', {'APPDATA': tmp, 'AGENT_HUB_MANAGED_DIR': ''}), patch.object(Path, 'home', return_value=Path(tmp)):
+            managed = Path(tmp) / 'agent-hub' / 'managed-engines'
+            cfg = _make_store(managed, 'opencode-device-shared-go')
+            (Path(cfg['source_data']) / 'opencode' / 'opencode.db').touch()
+            (managed / 'opencode-device-default.json').write_text(json.dumps(cfg), encoding='utf-8')
+            binary = managed / 'shared-go-new/engine/node_modules/@opencode/cli-windows-x64-baseline/bin/opencode.exe'
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            runner = Mock(side_effect=[Mock(returncode=0, stdout='{"data":[]}'), Mock(
+                returncode=0, stdout='{"location":{}, "data":[{"id":"muse-spark-1.3-contributor","providerID":"opencode-go"}]}')])
+            self.assertEqual(opencode_accounts.probe_go_engine_health(runner=runner), (True, None))
+            self.assertEqual([call.args[0][0] for call in runner.call_args_list], [str(binary)] * 2)
+            runtime, source = [call.kwargs['env'] for call in runner.call_args_list]
+            self.assertEqual(runtime['XDG_DATA_HOME'], cfg['target_data'])
+            self.assertEqual(source['XDG_CONFIG_HOME'], cfg['source_config'])
+            self.assertEqual(source['OPENCODE_DB'], str(Path(cfg['source_data']) / 'opencode' / 'opencode.db'))
+            self.assertEqual(opencode_accounts.load_go_account_auths(managed_dir=Path(tmp)), {})
+
+    def test_spawn_error_tries_next_configured_account(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts = {name: _make_store(tmp, name) for name in opencode_accounts.GO_ACCOUNTS}
+            runner = Mock(side_effect=[FileNotFoundError(), Mock(returncode=0,
+                stdout='{"providers":{"opencode-go":{"models":["muse-spark-1.3-contributor"]}}}')])
+            self.assertEqual(opencode_accounts.probe_go_engine_health(
+                {'opencode_auth_accounts': accounts}, runner, Path(tmp)/'subscriptions', tmp), (True, None))
+            self.assertEqual(runner.call_count, 2)
+
     def test_per_account_resolution_never_falls_back_across_accounts(self):
         with tempfile.TemporaryDirectory() as tmp:
             shared = _make_store(tmp, 'shared-go')

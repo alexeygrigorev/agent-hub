@@ -176,11 +176,11 @@ class NonblockingLaunchTests(unittest.TestCase):
                         self.assertIn('--engine-arg=-c',command)
                         self.assertIn('--engine-arg=model_reasoning_effort='+json.dumps(expected),command)
 
-    def test_stop_for_another_session_and_ack_are_received_during_slow_launch(self):
+    def test_stop_and_pre_dispatch_cancel_are_received_during_slow_launch(self):
         with tempfile.TemporaryDirectory() as temp:
             journal = Journal(Path(temp) / 'journal.sqlite')
             incoming = queue.Queue()
-            launched, release, stopped = threading.Event(), threading.Event(), threading.Event()
+            launched, release, stopped, cancelled = [threading.Event() for _ in range(4)]
             readers, failures = set(), []
             class Socket:
                 def __enter__(self): return self
@@ -207,7 +207,9 @@ class NonblockingLaunchTests(unittest.TestCase):
                 if not release.wait(30): raise AssertionError('launch was never released')
                 journal.emit('started', '/api/sessions/slow/started', {'native_id': 'native'})
             bridge.offer = offer
-            bridge.command = lambda command: stopped.set()
+            def command(value):
+                (cancelled if value['kind'] == 'cancel' else stopped).set()
+            bridge.command = command
             def serve():
                 try: bridge.serve('machine', [])
                 except StopServe: pass
@@ -221,6 +223,9 @@ class NonblockingLaunchTests(unittest.TestCase):
                 incoming.put({'type': 'session.command', 'command': {'session_id': 'other', 'kind': 'stop'}})
                 # The launch holds until release (30 s fallback), so a STOP within 10 s was not queued behind it.
                 self.assertTrue(stopped.wait(10), 'stop blocked behind unrelated launch')
+                incoming.put({'type': 'session.command', 'command': {
+                    'session_id': 'slow', 'kind': 'cancel', 'pre_native': True}})
+                self.assertTrue(cancelled.wait(10), 'cancel blocked behind its own launch')
                 self.assertEqual(len(readers), 1, 'launch worker read the shared socket')
             finally:
                 release.set()

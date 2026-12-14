@@ -1098,6 +1098,27 @@ class ReleaseCustodyTests(unittest.TestCase):
         self.assertEqual(result, {'stopped': True, 'evidence': 'dispatch_fenced'})
         self.assertEqual(self.reservations(), {'operation-held'})
 
+    def test_cancel_cannot_cross_the_native_dispatch_marker(self):
+        fixture = test_host.HostTests('runTest')
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        bridge = fixture.bridge
+        bridge.journal = self.journal
+        launching_row(self.journal, marker=0)
+        reserve(self.journal, 'operation-held', 'session-held', 3)
+        bridge.resolve_launch_native = unittest.mock.Mock(side_effect=AssertionError('unexpected native control'))
+        result = bridge.command({'id': 'cancel-before', 'session_id': 'session-1', 'epoch': 1, 'kind': 'cancel'})
+        self.assertEqual(result, {'stopped': True, 'evidence': 'dispatch_fenced'})
+        with self.assertRaisesRegex(RuntimeError, 'native_dispatch_fence_conflict'):
+            bridge.mark_native_dispatch('operation-1', 'session-1', 1)
+
+        launching_row(self.journal, 'operation-dispatched', 'session-dispatched', marker=1)
+        reserve(self.journal, 'operation-dispatched', 'session-dispatched')
+        result = bridge.command({'id': 'cancel-after', 'session_id': 'session-dispatched', 'epoch': 1, 'kind': 'cancel'})
+        self.assertEqual(result['error'], 'session_not_cancellable')
+        self.assertEqual(self.reservations(), {'operation-held', 'operation-dispatched'})
+        bridge.resolve_launch_native.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()
