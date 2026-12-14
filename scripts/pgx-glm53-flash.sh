@@ -6,9 +6,12 @@
 #   scripts/pgx-glm53-flash.sh down    # disable the Hub route first, then stop both ranks (frees GPUs)
 #   scripts/pgx-glm53-flash.sh status  # read-only: endpoint, containers, live policy, host advertisement
 #
-# Idempotent: running up twice or down twice is safe. up waits for /health plus
-# one real completion before touching Hub policy; down disables the route in Hub
-# before stopping any container so no new session lands on a dead endpoint.
+# Idempotent: running up twice or down twice is safe. up waits for /v1/models
+# plus one real completion before touching Hub policy (vLLM answers /health
+# with an empty 200 while still loading, so the models list is the gate);
+# down disables the route in Hub before stopping any container so no new
+# session lands on a dead endpoint. Containers report missing only when the
+# box answers: unreachable boxes fail closed, never "stopped".
 # Health-gating afterwards is automatic: the host daemon probes the endpoint
 # (probe_pgx_endpoint_health) and the picker drops an unhealthy pgx engine, so
 # a later container stop also removes the route without a policy change.
@@ -37,12 +40,15 @@ usage() {
   cat <<'EOF'
 Usage: scripts/pgx-glm53-flash.sh (up|down|status) [--help]
 
-  up      Start pgx2 then pgx1 containers if stopped, wait for /health and a
-          real completion, ensure host wiring (aplexer profile, opencode
+  up      Start pgx2 then pgx1 containers if stopped (a missing rank is
+          recreated from cached weights), wait for /v1/models plus a real
+          completion, ensure host wiring (aplexer profile, opencode
           provider, daemon engines), then register/enable the Hub route at
           weight 100 via the live model policy.
-  down    Disable the Hub route first, then stop both ranks so the GPUs are
-          free (STT and deslop need them). The endpoint stays stopped until up.
+  down    Disable the Hub route first (no-op if already absent), then stop
+          both ranks so the GPUs are free (STT and deslop need them);
+          fails closed on unreachable boxes or failed stops. The endpoint
+          stays stopped until up.
   status  Read-only: container state, endpoint health, live policy entry and
           host engine advertisement.
 
@@ -50,7 +56,7 @@ Options:
   --help  Show this help.
 
 Environment:
-  PGX_HEALTH_WAIT_SECS  Seconds to wait for /health during up (default 1200).
+  PGX_HEALTH_WAIT_SECS  Seconds to wait for /v1/models during up (default 1200).
 
 The endpoint is tailnet-only (Hetzner uses the tail IP: no MagicDNS, no port
 forward, no public listener). Details: bots-management context/infra/pgx-glm53-flash.md.
@@ -62,34 +68,56 @@ need_ssh() {
 }
 
 container_state() {
-  # $1 = pgx1|pgx2 ; prints running|stopped|missing
-  ssh -o ConnectTimeout=10 -o BatchMode=yes "$1" \
-    "sudo -n docker inspect -f '{{.State.Running}}' ${CONTAINER} 2>/dev/null || echo missing" 2>/dev/null | tr -d '\r'
+  # $1 = pgx1|pgx2 ; prints running|stopped|missing. Dies when the box is
+  # unreachable: an unreachable box must never look like a stopped container.
+  local out
+  if ! out="$(ssh -o ConnectTimeout=10 -o BatchMode=yes "$1" \
+    "sudo -n docker inspect -f '{{.State.Running}}' ${CONTAINER} 2>/dev/null || echo missing" 2>/dev/null)"; then
+    die "$1 unreachable over ssh; refusing to assume container state"
+  fi
+  printf '%s' "${out}" | tr -d '\r'
 }
 
 start_rank() {
-  # $1 = pgx1|pgx2
-  local state
+  # $1 = pgx1|pgx2 ; rank number follows the box (pgx1=head rank 0, pgx2=worker rank 1)
+  local rank state
+  case "$1" in
+    pgx1) rank=0 ;;
+    pgx2) rank=1 ;;
+    *) die "unknown rank host $1" ;;
+  esac
   state="$(container_state "$1")"
   case "${state}" in
     true) log "$1 ${CONTAINER} already running" ;;
-    false) log "starting $1 ${CONTAINER}"; ssh -o ConnectTimeout=10 "$1" "sudo -n docker start ${CONTAINER}" ;;
-    *) die "$1: container ${CONTAINER} missing (state=${state}); recreate per the pgx-boxes skill, then rerun up" ;;
+    false) log "starting $1 ${CONTAINER}"
+      ssh -o ConnectTimeout=10 "$1" "sudo -n docker start ${CONTAINER}" \
+        || die "docker start failed on $1" ;;
+    *)
+      log "$1 ${CONTAINER} missing; recreating rank ${rank} from cached weights (first start takes ~15 min)"
+      ssh -o ConnectTimeout=10 "$1" "python3 /usr/local/lib/pgx-inference/verify-model.py && sudo -n bash /usr/local/lib/pgx-inference/launch.sh serve ${rank}" \
+        || die "recreate failed on $1; see the pgx-boxes skill, then rerun up"
+      ;;
   esac
 }
 
 stop_rank() {
-  # $1 = pgx1|pgx2
+  # $1 = pgx1|pgx2 ; a failed stop is fatal: a half-stopped pair must never
+  # report success.
   local state
   state="$(container_state "$1")"
   case "${state}" in
-    true) log "stopping $1 ${CONTAINER}"; ssh -o ConnectTimeout=10 "$1" "sudo -n docker stop ${CONTAINER}" >/dev/null ;;
-    *) log "$1 ${CONTAINER} already stopped (${state})" ;;
+    true) log "stopping $1 ${CONTAINER}"
+      ssh -o ConnectTimeout=10 "$1" "sudo -n docker stop ${CONTAINER}" >/dev/null \
+        || die "docker stop failed on $1" ;;
+    false) log "$1 ${CONTAINER} already stopped" ;;
+    missing) log "$1 ${CONTAINER} absent (nothing to stop)" ;;
   esac
 }
 
 wait_health() {
-  log "waiting for ${MODELS_URL} (up to ${HEALTH_WAIT_SECS}s)"
+  # vLLM answers /health with an empty 200 while still loading; the real gate
+  # is /v1/models listing glm-5.3-flash.
+  log "waiting for ${MODELS_URL} to list glm-5.3-flash (up to ${HEALTH_WAIT_SECS}s)"
   local waited=0
   while [ "${waited}" -lt "${HEALTH_WAIT_SECS}" ]; do
     if curl -fsS -m 10 "${MODELS_URL}" 2>/dev/null | grep -q '"glm-5.3-flash"'; then
@@ -125,44 +153,43 @@ live_policy() {
   python3 "${APPLY}" show 2>/dev/null || die "cannot read live model policy (scripts/apply-model-policy.py show failed)"
 }
 
-apply_policy_file() {
-  # $1 = policy json file with {"candidates":[...]} ; uses CAS with one retry
-  local file="$1" attempt out version
+apply_pgx_route() {
+  # $1 = up|down ; rebuilds the desired candidate list from the same versioned
+  # snapshot it CAS-applies, retrying on version conflicts. Up registers the
+  # pgx candidate when absent and enables it at weight 100; down disables it
+  # when present and is a no-op when already absent.
+  local mode="$1" attempt snapshot version desired out
   for attempt in 1 2 3; do
-    version="$(live_policy | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
-    if out="$(python3 "${APPLY}" apply --file "${file}" --expected-version "${version}" 2>&1)"; then
+    snapshot="$(live_policy)" || die "cannot read live model policy"
+    version="$(printf '%s' "${snapshot}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+    desired="$(printf '%s' "${snapshot}" | python3 -c "
+import json, sys
+mode = sys.argv[1]
+doc = json.load(sys.stdin)
+rows = doc.get('candidates', [])
+ids = [r.get('id') for r in rows]
+if mode == 'up' and '${POLICY_ID}' not in ids:
+    rows.append({'id': '${POLICY_ID}', 'engine': 'pgx', 'account_id': 'pgx',
+                 'model': 'pgx/glm-5.3-flash', 'weight': 100,
+                 'capabilities': [], 'enabled': True})
+for row in rows:
+    if row.get('id') == '${POLICY_ID}':
+        if mode == 'up':
+            row['enabled'] = True
+            row['weight'] = 100
+        else:
+            row['enabled'] = False
+json.dump({'candidates': rows}, sys.stdout)
+" "${mode}")" || die "cannot build desired policy"
+    if out="$(printf '%s' "${desired}" | python3 "${APPLY}" apply --file /dev/stdin --expected-version "${version}" 2>&1)"; then
       printf '%s\n' "${out}"
+      log "live policy: ${POLICY_ID} ${mode} applied at version ${version}"
       return 0
     fi
-    log "apply attempt ${attempt} failed (version ${version} may be stale); refreshing: ${out}"
+    log "apply attempt ${attempt} failed (version ${version} may be stale); re-reading: ${out}"
     sleep 2
   done
   die "policy apply failed after 3 attempts: ${out}"
-}
-
-set_pgx_enabled() {
-  # $1 = true|false
-  local want="$1" tmp current
-  tmp="$(mktemp)" || die "mktemp failed"
-  current="$(live_policy)"
-  printf '%s' "${current}" | python3 -c "
-import json, sys
-want = sys.argv[1] == 'true'
-doc = json.load(sys.stdin)
-found = False
-for row in doc['candidates']:
-    if row['id'] == '${POLICY_ID}':
-        row['enabled'] = want
-        if want:
-            row['weight'] = 100
-        found = True
-if not found:
-    raise SystemExit('pgx candidate ${POLICY_ID} missing from live policy; register it by applying config/model-policy.json first')
-json.dump({'candidates': doc['candidates']}, sys.stdout)
-" "${want}" > "${tmp}" || { rm -f "${tmp}"; die "pgx candidate missing from live policy"; }
-  apply_policy_file "${tmp}"
-  rm -f "${tmp}"
-  log "live policy: ${POLICY_ID} enabled=${want}"
 }
 
 ensure_launcher() {
@@ -282,7 +309,7 @@ cmd_up() {
   ensure_aplexer_profile
   ensure_opencode_provider
   maybe_restart_daemon "$(ensure_daemon_engines)"
-  set_pgx_enabled true
+  apply_pgx_route up
   local adv
   adv="$(host_advertises_pgx)"
   log "hetzner-aplexer pgx engine: ${adv}"
@@ -293,11 +320,11 @@ cmd_up() {
 
 cmd_down() {
   need_ssh
-  set_pgx_enabled false
+  apply_pgx_route down
   stop_rank pgx1
   stop_rank pgx2
   if curl -fsS -m 10 "${MODELS_URL}" 2>/dev/null | grep -q '"glm-5.3-flash"'; then
-    die "endpoint still answers after stop; inspect ssh pgx1 docker ps"
+    die "endpoint still answers after both ranks stopped; inspect ssh pgx1 docker ps"
   fi
   log "down complete: route disabled in Hub policy and both ranks stopped (GPUs free)"
 }

@@ -36,7 +36,7 @@ from .model_contract import canonical_account_label
 
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 HUB_PROFILE = re.compile(r"hub-[a-z0-9-]+\Z")
-CREDENTIAL_MODES = ("managed-bundle", "host-home")
+CREDENTIAL_MODES = ("managed-bundle", "host-home", "none")
 
 
 
@@ -72,6 +72,13 @@ def policy_accounts(policy=None):
             bundle = credential.get("bundle")
             if not isinstance(bundle, str) or not LABEL.fullmatch(bundle):
                 raise ValueError("Account %s needs a credential bundle label" % account)
+        elif credential["mode"] == "none":
+            # Self-hosted no-auth route (intake 82840a54, PGX): no credential
+            # material, no bundle, no path, and nothing to probe.
+            if set(credential) != {"mode"}:
+                raise ValueError("Account %s with credential mode none takes no bundle or path" % account)
+            if entry.get("quota_probe") is not None:
+                raise ValueError("Account %s with credential mode none takes no quota probe" % account)
         else:
             path = credential.get("path")
             if not isinstance(path, str) or not path.startswith("~/") or "\0" in path:
@@ -97,7 +104,13 @@ def diff_subscriptions(settings, accounts):
     an entry whose label canonicalizes to a catalog account keeps its label
     and gains the catalog-owned fields; a catalog account with no entry is
     appended under its canonical label.
+
+    Credential-mode-none accounts (intake 82840a54, self-hosted PGX: no
+    credential, no probe) are daemon-only and render no host subscription:
+    there is no credential to manage and nothing to probe, and the Hub1
+    fleet service allowlist stays closed.
     """
+    accounts = [a for a in accounts if a.get("credential", {}).get("mode") != "none"]
     index = _catalog_index(accounts)
     entries = [dict(s) for s in settings.get("subscriptions", [])]
     changes = []
@@ -112,7 +125,7 @@ def diff_subscriptions(settings, accounts):
             "service": account["provider"],
             "engine": account["harness"],
             "profile": account["aplexer_profile"],
-            "quota_argv": list(account["quota_probe"]),
+            "quota_argv": list(account["quota_probe"] or []),
         }
         for key, value in wanted.items():
             if sub.get(key) != value:
@@ -125,7 +138,7 @@ def diff_subscriptions(settings, accounts):
                 "service": account["provider"],
                 "engine": account["harness"],
                 "profile": account["aplexer_profile"],
-                "quota_argv": list(account["quota_probe"]),
+                "quota_argv": list(account["quota_probe"] or []),
             })
             changes.append("subscriptions: %s: add entry" % account["account"])
     # Load-time validation rejects duplicate labels; keep that invariant here.
@@ -469,6 +482,10 @@ def check_drift(accounts, subscriptions, aplexer_text, routes, probe_results=Non
         key = (canonical_account_label(sub.get("account_label")), sub.get("engine", sub.get("service")), sub.get("profile"))
         by_canonical.setdefault(key, []).append(sub)
     for account in accounts:
+        if account.get("credential", {}).get("mode") == "none":
+            # Daemon-only route (see diff_subscriptions): no host entry, no
+            # credential material, nothing to probe.
+            continue
         label = account["account"]
         matches = [s for s in subs if canonical_account_label(s.get("account_label")) == label]
         if not matches:
@@ -478,7 +495,7 @@ def check_drift(accounts, subscriptions, aplexer_text, routes, probe_results=Non
             problems.append("subscriptions: account %s has %d host entries" % (label, len(matches)))
         sub = matches[0]
         for key, want in (("service", account["provider"]), ("engine", account["harness"]),
-                          ("profile", account["aplexer_profile"]), ("quota_argv", account["quota_probe"])):
+                          ("profile", account["aplexer_profile"]), ("quota_argv", list(account["quota_probe"] or []))):
             if sub.get(key) != want:
                 problems.append("subscriptions: %s: %s drift (want %s)" % (
                     sub.get("account_label"), key, json.dumps(want)))
@@ -492,8 +509,9 @@ def check_drift(accounts, subscriptions, aplexer_text, routes, probe_results=Non
             if not hits:
                 problems.append("credential: managed bundle %s for %s is not installed" % (credential["bundle"], label))
         else:
-            if not Path(expand_home(credential["path"], home)).is_dir():
+            if credential["mode"] == "host-home" and not Path(expand_home(credential["path"], home)).is_dir():
                 problems.append("credential: home path %s for %s is missing" % (credential["path"], label))
+            # Mode none carries no credential material: nothing to check.
     for route in routes or []:
         if not isinstance(route, dict):
             continue
