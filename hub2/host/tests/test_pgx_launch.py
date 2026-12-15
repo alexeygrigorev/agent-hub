@@ -6,6 +6,8 @@ leaves the zai route, and the endpoint answers or the engine holds.
 """
 import io
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +17,22 @@ from agent_hub_host import agent, native_launch as nl
 
 
 class PgxAdapterArgvTest(unittest.TestCase):
+    def test_pgx_config_pins_the_packaged_retry_to_the_native_endpoint(self):
+        config = json.loads(nl.PGX_OPENCODE_CONFIG)
+        plugin, = config['plugins']
+        package = Path(nl.__file__).with_name('pgx-compaction').resolve()
+        self.assertEqual(plugin['package'], package.as_uri())
+        self.assertTrue((package / 'index.mjs').is_file())
+        self.assertEqual(plugin['options']['completionURL'], nl.PGX_ENDPOINT_BASE_URL + '/chat/completions')
+        self.assertEqual(config['provider']['pgx']['models']['glm-5.3-flash']['limit'],
+                         {'context': 32768, 'output': 4096})
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is required for the OpenCode plugin contract test')
+    def test_pgx_compaction_plugin(self):
+        run = subprocess.run(['node', '--test', str(Path(__file__).with_name('pgx-compaction.test.mjs'))],
+                             capture_output=True, text=True, timeout=20)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_pgx_route_pins_exact_self_hosted_model(self):
         argv = nl.adapter_argv('pgx', 'goal-text', nl.PGX_MODEL)
         self.assertEqual(argv, ['opencode', 'run', '--standalone', '--auto', '--format', 'json',
@@ -53,6 +71,7 @@ class PgxProfileCommandTest(unittest.TestCase):
             self.assertEqual(argv[argv.index('--profile') + 1], 'hub-pgx-flash')
             self.assertIn('--engine-arg=--model', argv)
             self.assertIn('--engine-arg=' + nl.PGX_MODEL, argv)
+            self.assertIn('--engine-arg=--standalone', argv)
             self.assertIn('--engine-arg=--format', argv)
             self.assertIn('--engine-arg=json', argv)
 

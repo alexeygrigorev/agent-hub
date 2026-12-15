@@ -21,3 +21,6 @@ hub2 = "agent_hub_host.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["agent_hub_host*"]
+
+[tool.setuptools.package-data]
+agent_hub_host = ["pgx-compaction/*.mjs", "pgx-compaction/package.json"]

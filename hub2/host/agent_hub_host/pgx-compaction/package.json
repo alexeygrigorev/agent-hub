@@ -1,0 +1,5 @@
+{
+  "name": "agent-hub-pgx-compaction",
+  "private": true,
+  "main": "./index.mjs"
+}

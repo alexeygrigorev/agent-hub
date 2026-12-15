@@ -116,6 +116,10 @@ PGX_MODEL = "pgx/glm-5.3-flash"
 PGX_ENDPOINT_BASE_URL = "http://100.94.38.85:8000/v1"
 PGX_ENDPOINT_MODELS_URL = PGX_ENDPOINT_BASE_URL + "/models"
 PGX_OPENCODE_CONFIG = json.dumps({
+    "plugins": [{
+        "package": Path(__file__).with_name("pgx-compaction").resolve().as_uri(),
+        "options": {"completionURL": PGX_ENDPOINT_BASE_URL + "/chat/completions"},
+    }],
     "provider": {
         "pgx": {
             "npm": "@ai-sdk/openai-compatible",
@@ -2334,7 +2338,8 @@ class NativeLauncher:
         if provider == 'go':
             args += ['--format', 'json']
         if provider == 'pgx':
-            args += ['--format', 'json']
+            # The shared service does not inherit this session's PGX plugin config.
+            args += ['--standalone', '--format', 'json']
         if specification.get('managed_credential_label'):
             if self.journal is None:
                 raise RuntimeError('managed_exec_unavailable')
