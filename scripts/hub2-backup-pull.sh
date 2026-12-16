@@ -199,6 +199,17 @@ alert() {
   backup_alert_terminal "$rc"
 }
 trap 'alert "$?"' EXIT
+if [[ "${HUB2_VM_CACHE_DAYS:-0}" != 0 ]]; then
+  if [[ ! "$HUB2_VM_CACHE_DAYS" =~ ^([7-9]|[12][0-9]|30)$ ]]; then
+    echo "HUB2_VM_CACHE_DAYS must be between 7 and 30" >&2
+    exit 1
+  fi
+  # The independent Storage Box mount must be present, not its local mountpoint.
+  if [[ "$(findmnt -n -o FSTYPE -T "$STORAGEBOX_DIR")" != fuse.sshfs ]]; then
+    echo "Storage Box is not mounted at $STORAGEBOX_DIR" >&2
+    exit 1
+  fi
+fi
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes -i "$SSH_KEY")
 # Explicit non-secret configuration: no VM mail transport. This coordinator
 # reports failures through RMTHZ instead. VACUUM is online; no service restart.
@@ -213,4 +224,55 @@ for tree in "$BACKUP_DIR" "$STORAGEBOX_DIR"; do
   find "$tree" -type f -name 'hub2-db-*.tar.gz' -mtime "+$RETENTION_DAYS" -delete
 done
 HUB_BACKUP_ALERT_PARENT_CLAIM="$_BACKUP_ALERT_CLAIM" HUB_DB_BACKUP_ENV_FILE="$ENV_FILE" "${STALENESS_SCRIPT:-/usr/local/sbin/hub2-db-backup-staleness.sh}" --check-only
+# Keep a short VM cache only after both independent, longer-lived copies
+# have been verified. A failed transfer, checksum or lock leaves VM files in
+# place. Legacy Hub1 exports are never candidates.
+if [[ "${HUB2_VM_CACHE_DAYS:-0}" != 0 ]]; then
+  expire_age=$((HUB2_VM_CACHE_DAYS - 1))
+  candidates="$("${SSH[@]}" "$VM_HOST" "sudo -n find /var/backups/hub-do -mindepth 4 -maxdepth 4 -type f -name 'hub2-db-*.tar.gz' -mtime +$expire_age -printf '%P\\n'")"
+  receipts=""
+  while IFS= read -r rel; do
+    [[ -n "$rel" ]] || continue
+    [[ "$rel" =~ ^[0-9]{4}/[0-9]{2}/[0-9]{2}/hub2-db-[0-9]{8}T[0-9]{4}[+-][0-9]{4}\.tar\.gz$ ]]
+    local_copy="$(sha256sum <"$BACKUP_DIR/$rel")"
+    storagebox_copy="$(sha256sum <"$STORAGEBOX_DIR/$rel")"
+    if [[ "$local_copy" != "$storagebox_copy" ]]; then
+      echo "Off-VM archive checksum mismatch: $rel" >&2
+      exit 1
+    fi
+    receipts+="${local_copy%% *} $rel"$'\n'
+  done <<<"$candidates"
+
+  if [[ -n "$receipts" ]]; then
+    # Send code and strictly validated receipt records as one SSH stdin stream.
+    {
+      cat <<'REMOTE'
+set -euo pipefail
+primary=/var/backups/hub-do
+mirror=/var/backups/hub-do-mirror
+archive_digest() {
+  local sum
+  sum="$(sha256sum <"$1")"
+  [[ "${sum%% *}" == "$digest" ]]
+}
+while read -r digest rel; do
+  [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+  [[ "$rel" =~ ^[0-9]{4}/[0-9]{2}/[0-9]{2}/hub2-db-[0-9]{8}T[0-9]{4}[+-][0-9]{4}\.tar\.gz$ ]]
+  [[ -f "$primary/$rel" && ! -L "$primary/$rel" ]]
+  [[ -n "$(find "$primary/$rel" -maxdepth 0 -type f -mtime "+$1" -print -quit)" ]]
+  archive_digest "$primary/$rel"
+  if [[ -e "$mirror/$rel" || -L "$mirror/$rel" ]]; then
+    [[ -f "$mirror/$rel" && ! -L "$mirror/$rel" ]]
+    [[ "$primary/$rel" -ef "$mirror/$rel" ]] || archive_digest "$mirror/$rel"
+    unlink "$mirror/$rel"
+  fi
+  unlink "$primary/$rel"
+  printf 'offloaded VM snapshot %s\n' "$rel"
+done <<'RECEIPTS'
+REMOTE
+      printf '%s' "$receipts"
+      printf 'RECEIPTS\n'
+    } | "${SSH[@]}" "$VM_HOST" "sudo -n flock -n /var/lib/hub2-db-backup/hub2-db-backup.lock bash -s -- $expire_age"
+  fi
+fi
 echo 'OK: Hub2 snapshot and RMTHZ/Storagebox copies complete'

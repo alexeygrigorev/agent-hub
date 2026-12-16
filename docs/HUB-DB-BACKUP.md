@@ -21,6 +21,10 @@ one over SSH if needed. It copies Hub2 artifacts to `/var/backups/hub-do` and
 `/home/alexey/storagebox/backups/hub-do` and prunes Hub2 artifacts older than
 30 whole days. The VM mirror shares the archive inode when both paths are on one
 filesystem. RMTHZ and Storage Box hold independent copies.
+Set `HUB2_VM_CACHE_DAYS=7` on RMTHZ to limit the VM cache to seven days.
+The pull checks the Storage Box mount and removes an older VM archive only when
+SHA-256 matches on the VM and both off-VM destinations. The off-VM retention
+stays at 30 days.
 Configuration: `/etc/hub2-backup-pull.env` (0600), with `VM_HOST`,
 `SSH_KEY` (existing local key path), `BACKUP_DIR`, `STORAGEBOX_DIR`,
 `STATE_DIR`, `BACKUP_GLOB`, and optional `RETENTION_DAYS`/`STALENESS_SCRIPT`.
