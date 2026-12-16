@@ -520,7 +520,7 @@ preferred, fallback, excluded, role, quota_ok = sys.argv[1:6]
 routes = {
     "opencode": ("go", "go", "opencode-go/muse-spark-1.3-contributor", "-", "go-muse"),
     "antigravity": ("gemini", "antigravity", "gemini-4-hydrogen-medium", "medium", "antigravity-hydrogen-medium"),
-    "zcodex": ("zai", "zcodex", "glm-5.4", "medium", "glm-flash-zcodex"),
+    "zcodex": ("zai", "zcodex", "glm-5.3-flash", "medium", "glm-flash-zcodex"),
 }
 aliases = {"gemini": "antigravity", "go": "opencode"}
 norm = lambda v: aliases.get(v.strip().lower(), v.strip().lower())

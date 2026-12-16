@@ -10,11 +10,11 @@ export type ModelPolicyRoute = {
 
 // Z.ai policy writes accept two shapes so a deploy can still prove every
 // previously stored policy restorable: the canonical `zai` engine on zai-central,
-// and — since GLM 5.4 (t3897u, 2026-11-23) — the `zcodex` engine on zai-central.
+// and the `zcodex` engine on zai-central.
 // Both are illegal on any other account; shared-zai/zcodex stay retired.
 const FORBIDDEN_ZAI_ENGINES = new Set(['goz']);
 const FORBIDDEN_ZAI_ACCOUNTS = new Set(['shared-zai', 'zcodex']);
-// Standing policy updated for GLM 5.4 (t3897u): the picker may select Z.ai only
+// The picker may select Z.ai Flash only
 // through the `zcodex` engine on zai-central. Every other Z.ai shape (the bare
 // `zai`/`goz` engines, the retired shared-zai/zcodex accounts, and zai-central on
 // any other engine) stays excluded from the runtime picker.
@@ -67,7 +67,9 @@ export function modelPolicyCandidateViolation(candidate: ModelPolicyRoute): stri
     || !carbonCapabilitiesValid
   )) return 'carbon_policy_contract_invalid';
 
-  if (FORBIDDEN_ZAI_ENGINES.has(engine) || FORBIDDEN_ZAI_ACCOUNTS.has(account)
+  // Validate the actual launch model, even when a stale policy still calls it Flash.
+  if (engine === 'zcodex' && candidate.model !== 'glm-5.3-flash'
+    || FORBIDDEN_ZAI_ENGINES.has(engine) || FORBIDDEN_ZAI_ACCOUNTS.has(account)
     || account === 'zai-central' && engine !== 'zai' && engine !== 'zcodex'
     || (engine === 'zai' || engine === 'zcodex') && account !== 'zai-central')
     return 'zai_picker_route_forbidden';
@@ -98,8 +100,8 @@ export function modelPolicyCandidateViolation(candidate: ModelPolicyRoute): stri
   return null;
 }
 
-/** True when the runtime picker must never select this route. The GLM 5.4
- * zcodex route (t3897u) is the only Z.ai shape the picker may choose. */
+/** True when the runtime picker must never select this route. The GLM 5.3 Flash
+ * zcodex route is the only Z.ai shape the picker may choose. */
 export function isPickerExcludedZaiRoute(candidate: Pick<ModelPolicyRoute, 'engine' | 'account_id'>): boolean {
   const engine = candidate.engine.toLowerCase();
   const account = candidate.account_id.toLowerCase();

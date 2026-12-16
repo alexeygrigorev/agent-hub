@@ -228,7 +228,7 @@
     },
     {
       "id": "glm-flash",
-      "model": "glm-5.4",
+      "model": "glm-5.3-flash",
       "provider": "zai",
       "engine": "codex",
       "profile": "zcodex",
@@ -260,7 +260,7 @@
     },
     {
       "id": "glm-flash-zcodex",
-      "model": "glm-5.4",
+      "model": "glm-5.3-flash",
       "provider": "zai",
       "engine": "zcodex",
       "profile": null,

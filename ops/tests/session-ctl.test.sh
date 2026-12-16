@@ -208,7 +208,7 @@ class ManagedOps(unittest.TestCase):
    {'provider':'anthropic','harness':['claude'],'state':'fresh','remaining_percent':90,'limit_reached':False}]})
   for quota,engine,model,effort in ((pools(50,50,50),'go','opencode-go/muse-spark-1.3-contributor',None),
                                     (pools(0,50,50),'antigravity','gemini-4-hydrogen-medium','medium'),
-                                    (pools(0,0,50),'zcodex','glm-5.4','medium')):
+                                    (pools(0,0,50),'zcodex','glm-5.3-flash','medium')):
    with self.subTest(engine=engine):
     shutil.rmtree(self.home/'tmp',ignore_errors=True);(self.fake/'hub.jsonl').unlink(missing_ok=True)
     self.ctl(extra={'FAKE_QUOTA':quota});start=self.start_args()

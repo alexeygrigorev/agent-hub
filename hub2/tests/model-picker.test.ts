@@ -743,10 +743,10 @@ test('an Antigravity-only ordinary automatic pool selects Hydrogen/Neon/Carbon, 
 });
 
 
-test('Every Z.ai shape except the committed GLM 5.4 zcodex route stays out of the picker', () => {
+test('Every Z.ai shape except the committed GLM 5.3 Flash zcodex route stays out of the picker', () => {
  assert(hydrogenPolicy.candidates.filter((row:any)=>['zai','goz'].includes(row.engine)||['shared-zai','zcodex'].includes(row.account_id)).length===0);
- const glm54=hydrogenPolicy.candidates.find((row:any)=>row.account_id==='zai-central');
- assert.deepEqual([glm54.id,glm54.engine,glm54.model,glm54.effort],['glm-flash-zcodex','zcodex','glm-5.4','medium']);
+ const glmFlash=hydrogenPolicy.candidates.find((row:any)=>row.account_id==='zai-central');
+ assert.deepEqual([glmFlash.id,glmFlash.engine,glmFlash.model,glmFlash.effort],['glm-flash-zcodex','zcodex','glm-5.3-flash','medium']);
  // hydrogenFixture still carries a zai-engine zai-central row with a huge weight, a healthy account and an advertised zai engine.
  const snapshot=hydrogenFixture();
  snapshot.machines.get('h1')!.capabilities!.push('effort:zai');
@@ -756,27 +756,35 @@ test('Every Z.ai shape except the committed GLM 5.4 zcodex route stays out of th
   // The committed zcodex candidate is only pooled where a host advertises the engine.
   assert(result.options.every(row=>row.value.engine!=='zcodex'));
  }
- for(const input of [{engine:'zai'},{model:'glm-5.3-flash'},{model:'zai-glm-flash'},{engine:'zai',model:'glm-5.3-flash',effort:'medium'}]){
+ assert.throws(()=>buildRoutingPool(snapshot,{interactive:false,model:'glm-5.3-flash'}),(e:any)=>e.code==='engine_not_advertised');
+ for(const input of [{engine:'zai'},{model:'zai-glm-flash'},{engine:'zai',model:'glm-5.3-flash',effort:'medium'}]){
   assert.throws(()=>buildRoutingPool(snapshot,{interactive:false,...input}),(e:any)=>e.code==='model_policy_unavailable',JSON.stringify(input));
  }
 });
 
-test('the GLM 5.4 zcodex route is selectable: ordinary, pinned engine and pinned model', () => {
+test('the GLM 5.3 Flash zcodex route is selectable: ordinary, pinned engine and pinned model', () => {
  const snapshot=hydrogenFixture();
  snapshot.machines.set('h1',{connected:true,engines:['codex','claude','antigravity','go','zcodex'],
   capabilities:['headless','interactive','effort:codex','effort:claude','effort:antigravity','effort:zcodex']});
- // Ordinary default pool carries the medium-effort GLM 5.4 route next to the others.
+ // Ordinary default pool carries the medium-effort GLM 5.3 Flash route next to the others.
  const ordinary=buildRoutingPool(snapshot,{interactive:false});
- const glm54=ordinary.options.filter(row=>row.value.engine==='zcodex');
- assert.equal(glm54.length,1);
- assert.deepEqual([glm54[0].value.policy_id,glm54[0].value.model,glm54[0].value.account_id],['glm-flash-zcodex','glm-5.4','zai-central']);
+ const glmFlash=ordinary.options.filter(row=>row.value.engine==='zcodex');
+ assert.equal(glmFlash.length,1);
+ assert.deepEqual([glmFlash[0].value.policy_id,glmFlash[0].value.model,glmFlash[0].value.account_id],['glm-flash-zcodex','glm-5.3-flash','zai-central']);
  // Explicit --engine zcodex pins the route even without other surviving candidates.
  const pinned=buildRoutingPool(snapshot,{interactive:false,engine:'zcodex'});
- assert.deepEqual(pinned.options.map(row=>row.value.model),['glm-5.4']);
- const byModel=buildRoutingPool(snapshot,{interactive:false,model:'glm-5.4'});
+ assert.deepEqual(pinned.options.map(row=>row.value.model),['glm-5.3-flash']);
+ const byModel=buildRoutingPool(snapshot,{interactive:false,model:'glm-5.3-flash'});
  assert.equal(byModel.options[0].value.policy_id,'glm-flash-zcodex');
  const byId=buildRoutingPool(snapshot,{interactive:false,model:'glm-flash-zcodex'});
- assert.equal(byId.options[0].value.model,'glm-5.4');
+ assert.equal(byId.options[0].value.model,'glm-5.3-flash');
+ // A restored pre-Flash policy must fail closed even for explicit pins.
+ const stale = structuredClone(snapshot);
+ stale.policy.candidates.find(row=>row.engine==='zcodex')!.model='glm-5.4';
+ assert(!buildRoutingPool(stale,{interactive:false}).options.some(row=>row.value.engine==='zcodex'));
+ for (const pin of [{engine:'zcodex'}, {model:'glm-5.4'}, {model:'glm-flash-zcodex'}]) {
+  assert.throws(()=>buildRoutingPool(stale,{interactive:false,...pin}),(e:any)=>e.code==='model_policy_unavailable');
+ }
 });
 
 // ---- Codex reserve (AGENTS.md quota gate): fresh known quota strictly above 15%, fail closed ----
@@ -1460,7 +1468,7 @@ test('model picker automatically prefers the latest generation per engine and fa
  const env=poolEnv({codex:true,'zai-central':true},{codex:90,'zai-central':90},['codex','zcodex'],policy);
  for(const draw of [0,0.5,0.99]){
   const picked=await pickModelRouteDetailed(env,{interactive:false},()=>draw);
-  assert.ok(['gpt-6.2-sol','glm-5.4'].includes(picked.route.model),`unexpected older generation ${picked.route.model}`);
+  assert.equal(picked.route.model,'gpt-6.2-sol',`unexpected older generation ${picked.route.model}`);
   assert.ok(!picked.diagnostics.pool.some(row=>row.model==='gpt-6.1-sol'||row.model==='glm-5.3'));
  }
  const codexOnly=await pickModelRouteDetailed(env,{interactive:false,engine:'codex'},()=>0);

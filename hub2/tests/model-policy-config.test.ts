@@ -57,34 +57,34 @@ test('the Hub policy validator accepts the committed pool and rejects banned can
     id: 'test-candidate', engine: 'codex', model: 'gpt-6.1-sol', account_id: 'codex', weight: 1,
     capabilities: [], enabled: true, ...overrides,
   });
-  // GLM 5.4 (t3897u): the zcodex engine is writable only on zai-central; the
+  // GLM 5.3 Flash: the zcodex engine is writable only on zai-central; the
   // retired shared-zai/zcodex accounts and every other account stay forbidden.
-  assert.equal(modelPolicyCandidateViolation(route({id: 'glm-flash-zcodex', engine: 'zcodex', model: 'glm-5.4', account_id: 'zai-central'})), null);
+  assert.equal(modelPolicyCandidateViolation(route({id: 'glm-flash-zcodex', engine: 'zcodex', model: 'glm-5.3-flash', account_id: 'zai-central'})), null);
   assert.equal(modelPolicyCandidateViolation(route({id: 'zai-central', engine: 'zcodex', model: 'glm-flash', account_id: 'shared-zai'})), 'zai_picker_route_forbidden');
   assert.equal(modelPolicyCandidateViolation(route({id: 'zai-central', engine: 'zcodex', model: 'glm-flash', account_id: 'zai-other'})), 'zai_picker_route_forbidden');
   assert.equal(modelPolicyCandidateViolation(route({id: 'zai-glm', engine: 'zai', model: 'glm-5.3-flash', account_id: 'shared-zai'})), 'zai_picker_route_forbidden');
   // Standing policy: "No zai-central in the Hub picker" applies to every shape
-  // except the GLM 5.4 zcodex route. Writes still accept the previously deployed
+  // except the GLM 5.3 Flash zcodex route. Writes still accept the previously deployed
   // zai-engine zai-central shape so a deploy can prove v22 restorable, but the
   // runtime picker never selects it.
   const central = route({id: 'zai-glm', engine: 'zai', model: 'glm-5.3-flash', account_id: 'zai-central'});
-  const glm54 = route({id: 'glm-flash-zcodex', engine: 'zcodex', model: 'glm-5.4', effort: 'medium', account_id: 'zai-central'});
+  const glmFlash = route({id: 'glm-flash-zcodex', engine: 'zcodex', model: 'glm-5.3-flash', effort: 'medium', account_id: 'zai-central'});
   assert.equal(modelPolicyCandidateViolation(central), null);
   assert.equal(isModelPolicyCandidateAllowed(central), false);
-  assert.equal(modelPolicyCandidateViolation(glm54), null);
-  assert.equal(isModelPolicyCandidateAllowed(glm54), true);
-  assert.equal(modelPolicyCandidateViolation(route({id: 'goz-central', engine: 'goz', model: 'glm-5.4', account_id: 'zai-central'})), 'zai_picker_route_forbidden');
+  assert.equal(modelPolicyCandidateViolation(glmFlash), null);
+  assert.equal(isModelPolicyCandidateAllowed(glmFlash), true);
+  assert.equal(modelPolicyCandidateViolation(route({id: 'goz-central', engine: 'goz', model: 'glm-5.3-flash', account_id: 'zai-central'})), 'zai_picker_route_forbidden');
   // zai-central never pairs with an unrelated engine (review of 10fade21f): the
   // account is reachable only through the zai and zcodex Z.ai engines.
-  assert.equal(modelPolicyCandidateViolation(route({id: 'bad-zai-account', engine: 'codex', model: 'glm-5.4', effort: 'medium', account_id: 'zai-central'})), 'zai_picker_route_forbidden');
-  assert.equal(modelPolicyCandidateViolation(route({id: 'bad-zai-account', engine: 'claude', model: 'glm-5.4', effort: 'medium', account_id: 'zai-central'})), 'zai_picker_route_forbidden');
+  assert.equal(modelPolicyCandidateViolation(route({id: 'bad-zai-account', engine: 'codex', model: 'glm-5.3-flash', effort: 'medium', account_id: 'zai-central'})), 'zai_picker_route_forbidden');
+  assert.equal(modelPolicyCandidateViolation(route({id: 'bad-zai-account', engine: 'claude', model: 'glm-5.3-flash', effort: 'medium', account_id: 'zai-central'})), 'zai_picker_route_forbidden');
   assert.equal(isModelPolicyCandidateAllowed(route({id: 'sneaky', engine: 'codex', model: 'gpt-6.1-sol', effort: 'medium', account_id: 'zai-central'})), false);
   assert.equal(modelPolicyCandidateViolation(route({id: 'zai-glm', engine: 'zai', model: 'glm-5.3-flash', account_id: 'zai-other'})), 'zai_picker_route_forbidden');
   assert.equal(isModelPolicyCandidateAllowed(route({id: 'sol', engine: 'codex', model: 'gpt-6.1-sol', effort: 'medium', account_id: 'codex'})), true);
   const zaiRoutes = policy.candidates.filter(c => c.account_id === 'zai-central' || c.engine === 'zai');
   assert.deepEqual(zaiRoutes.map(c => [c.id, c.engine, c.model, c.account_id]),
-    [['glm-flash-zcodex', 'zcodex', 'glm-5.4', 'zai-central']],
-    'the committed policy carries exactly the GLM 5.4 zcodex route');
+    [['glm-flash-zcodex', 'zcodex', 'glm-5.3-flash', 'zai-central']],
+    'the committed policy carries exactly the GLM 5.3 Flash zcodex route');
   assert.equal(modelPolicyCandidateViolation(route({id: 'go-orin-muse', engine: 'go', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'go-orin'})), null);
   assert.equal(modelPolicyCandidateViolation(route({id: 'opencode-go', engine: 'opencode', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'go-orin'})), null);
   assert.equal(modelPolicyCandidateViolation(route({id: 'go-orin-claude', engine: 'claude', model: 'sonnet', effort: 'medium', account_id: 'go-orin'})), 'go_orin_picker_route_forbidden');
@@ -106,12 +106,12 @@ test('the Hub policy validator accepts the committed pool and rejects banned can
   assert.equal(isDeepWorkModel({engine: 'codex', model: 'gpt-6.3-sol'}), true);
 });
 
-test('Z.ai reaches the picker only through the GLM 5.4 zcodex route on zai-central', () => {
+test('Z.ai reaches the picker only through the GLM 5.3 Flash zcodex route on zai-central', () => {
   const zai = policy.candidates.filter(candidate => ['zai', 'zcodex', 'goz'].includes(candidate.engine)
     || ['zai-central', 'shared-zai', 'zcodex'].includes(candidate.account_id));
   assert.deepEqual(zai.map(candidate => [candidate.id, candidate.engine, candidate.model, candidate.effort, candidate.account_id]),
-    [['glm-flash-zcodex', 'zcodex', 'glm-5.4', 'medium', 'zai-central']],
-    'exactly one Z.ai route exists: the GLM 5.4 zcodex candidate');
+    [['glm-flash-zcodex', 'zcodex', 'glm-5.3-flash', 'medium', 'zai-central']],
+    'exactly one Z.ai route exists: the GLM 5.3 Flash zcodex candidate');
   for (const candidate of policy.candidates) {
     assert.ok(candidate.engine !== 'zai' && candidate.engine !== 'goz', `candidate ${candidate.id} uses a bare zai engine`);
     assert.ok(!['shared-zai', 'zcodex'].includes(candidate.account_id), `candidate ${candidate.id} uses a retired zai account`);
@@ -131,8 +131,8 @@ test('Gemini 4 Hydrogen via Antigravity replaces the flash route for ordinary pi
   const ordinary = policy.candidates.filter(isOrdinaryWorkModel);
   assert.ok(!ordinary.some(candidate => candidate.engine === 'antigravity' && /flash|argon/i.test(`${candidate.id} ${candidate.model}`)), 'no antigravity flash/argon route remains in the ordinary automatic pool');
   assert.ok(ordinary.filter(candidate => candidate.account_id === 'zai-central')
-    .every(candidate => candidate.id === 'glm-flash-zcodex' && candidate.engine === 'zcodex' && candidate.model === 'glm-5.4'),
-    'zai-central reaches the ordinary pool only through the GLM 5.4 zcodex route');
+    .every(candidate => candidate.id === 'glm-flash-zcodex' && candidate.engine === 'zcodex' && candidate.model === 'glm-5.3-flash'),
+    'zai-central reaches the ordinary pool only through the GLM 5.3 Flash zcodex route');
   assert.equal(modelPolicyCandidateViolation({id: hydrogen.id, engine: 'antigravity', model: hydrogen.model, effort: 'medium', account_id: 'gemini', capabilities: []}), null);
 });
 
@@ -262,9 +262,9 @@ test('Astra policy writes require review-only capability for both id and model a
 });
 
 
-test('The committed Z.ai route is the GLM 5.4 zcodex candidate, Go stays on Muse, and PGX is the self-hosted GLM route', () => {
+test('The committed Z.ai route is the GLM 5.3 Flash zcodex candidate, Go stays on Muse, and PGX is the self-hosted GLM route', () => {
   assert.deepEqual(policy.candidates.filter(candidate => /glm/i.test(candidate.model)),
-    [{id: 'glm-flash-zcodex', engine: 'zcodex', model: 'glm-5.4', effort: 'medium', account_id: 'zai-central', weight: 1, capabilities: [], enabled: true},
+    [{id: 'glm-flash-zcodex', engine: 'zcodex', model: 'glm-5.3-flash', effort: 'medium', account_id: 'zai-central', weight: 1, capabilities: [], enabled: true},
      {id: 'pgx-glm53-flash', engine: 'pgx', model: 'pgx/glm-5.3-flash', account_id: 'pgx', weight: 100, capabilities: [], enabled: true}]);
   assert.deepEqual(policy.candidates.filter(candidate => candidate.engine === 'go').map(candidate => candidate.model),
     ['opencode-go/muse-spark-1.3-contributor']);

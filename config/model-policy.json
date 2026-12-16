@@ -142,7 +142,7 @@
     {
       "id": "glm-flash-zcodex",
       "engine": "zcodex",
-      "model": "glm-5.4",
+      "model": "glm-5.3-flash",
       "effort": "medium",
       "account_id": "zai-central",
       "weight": 1,
