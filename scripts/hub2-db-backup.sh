@@ -113,10 +113,30 @@ if ! flock -n 9; then
   exit 0
 fi
 
+# Reuse only a completed snapshot from today's VM run. The pull coordinator
+# can still produce a fresh snapshot if that run failed or has not run yet.
+RELDIR="$(TZ=Europe/Berlin date +%Y/%m/%d)"
+LAST_COMPLETE="$STATE_DIR/last-completed"
+if [[ "${HUB2_BACKUP_REUSE_TODAY:-0}" == 1 && -r "$LAST_COMPLETE" ]]; then
+  read -r completed <"$LAST_COMPLETE" || completed=""
+  if [[ "$completed" =~ ^${RELDIR}/hub2-db-[0-9]{8}T[0-9]{4}[+-][0-9]{4}\.tar\.gz$ &&
+        -s "$BACKUP_DIR/$completed" &&
+        ( -z "$MIRROR_DIR" || -s "$MIRROR_DIR/$completed" ) ]]; then
+    log "OK: reusing completed snapshot $completed"
+    exit 0
+  fi
+fi
+
 # ---- collect DO databases ----------------------------------------------------
 WORK="$(mktemp -d "$TMPROOT/hub2-backup.XXXXXXXX")"
 chmod 700 "$WORK"
-cleanup() { rm -rf "$WORK"; }
+PUBLISH_FILE=""
+cleanup() {
+  rm -rf "$WORK"
+  if [[ -n "$PUBLISH_FILE" && -e "$PUBLISH_FILE" ]]; then
+    unlink "$PUBLISH_FILE"
+  fi
+}
 trap cleanup EXIT
 
 mapfile -t DBS < <(find "$HUB2_DB_DIR" -maxdepth 1 -type f -name "*.sqlite" | sort)
@@ -169,22 +189,33 @@ printf '\n  ]\n}\n' >>"$MANIFEST"
 # ---- assemble artifact -------------------------------------------------------
 STAMP="$(TZ=Europe/Berlin date +%Y%m%dT%H%M%z)"
 ARTIFACT="hub2-db-${STAMP}.tar.gz"
-RELDIR="$(TZ=Europe/Berlin date +%Y/%m/%d)"
 mkdir -p "$WORK/pack/$RELDIR"
 # shellcheck disable=SC2211  # intentional: paths inside the tarball are relative
 tar -C "$WORK" -czf "$WORK/pack/$RELDIR/$ARTIFACT" \
   --transform "s|^snapshot/||" snapshot manifest.json
 chmod 600 "$WORK/pack/$RELDIR/$ARTIFACT"
 
-stored=0
-install -D -m 600 "$WORK/pack/$RELDIR/$ARTIFACT" "$BACKUP_DIR/$RELDIR/$ARTIFACT"
-log "stored $BACKUP_DIR/$RELDIR/$ARTIFACT"
+# Stage beside the final path so both a link and a cross-filesystem copy
+# become visible atomically. Never overwrite the contents of an archived inode.
+publish() {
+  local source="$1" destination="$2" parent
+  parent="$(dirname "$destination")"
+  mkdir -p "$parent" || fail "cannot create $parent"
+  PUBLISH_FILE="$(mktemp "$parent/.publish.XXXXXXXX")" || fail "cannot stage $destination"
+  if ! ln -fT "$source" "$PUBLISH_FILE" 2>/dev/null; then
+    install -m 600 "$source" "$PUBLISH_FILE" || fail "copy failed: $destination"
+  fi
+  mv -fT "$PUBLISH_FILE" "$destination" || fail "publish failed: $destination"
+  PUBLISH_FILE=""
+}
+
+primary="$BACKUP_DIR/$RELDIR/$ARTIFACT"
+publish "$WORK/pack/$RELDIR/$ARTIFACT" "$primary"
+log "stored $primary"
 stored=1
 if [[ -n "$MIRROR_DIR" ]]; then
-  case "$MIRROR_DIR" in /tmp/*|/var/tmp/*) fail "MIRROR_DIR must not live under /tmp or /var/tmp";; esac
-  mkdir -p "$MIRROR_DIR" 2>/dev/null || fail "cannot create MIRROR_DIR $MIRROR_DIR"
-  install -D -m 600 "$WORK/pack/$RELDIR/$ARTIFACT" "$MIRROR_DIR/$RELDIR/$ARTIFACT" ||
-    fail "mirror write failed: $MIRROR_DIR/$RELDIR/$ARTIFACT"
+  case "$MIRROR_DIR" in /tmp/*|/var/tmp/*|/tmp|/var/tmp) fail "MIRROR_DIR must not live under /tmp or /var/tmp";; esac
+  publish "$primary" "$MIRROR_DIR/$RELDIR/$ARTIFACT"
   log "mirrored $MIRROR_DIR/$RELDIR/$ARTIFACT"
   stored=2
 fi
@@ -197,6 +228,9 @@ prune() {
 }
 prune "$BACKUP_DIR"
 if [[ -n "$MIRROR_DIR" ]]; then prune "$MIRROR_DIR"; fi
+
+printf '%s\n' "$RELDIR/$ARTIFACT" >"$WORK/last-completed"
+mv -fT "$WORK/last-completed" "$LAST_COMPLETE"
 
 dbs="${#DBS[@]}"
 log "OK: snapshot=$ARTIFACT databases=$dbs copies=$stored retention_days=$RETENTION_DAYS"

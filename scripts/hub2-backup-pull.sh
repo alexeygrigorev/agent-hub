@@ -202,7 +202,7 @@ trap 'alert "$?"' EXIT
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes -i "$SSH_KEY")
 # Explicit non-secret configuration: no VM mail transport. This coordinator
 # reports failures through RMTHZ instead. VACUUM is online; no service restart.
-"${SSH[@]}" "$VM_HOST" 'sudo -n env HUB2_DB_BACKUP_ENV_FILE=/dev/null MIRROR_DIR=/var/backups/hub-do-mirror ALERT_CMD=/bin/true /usr/local/sbin/hub2-db-backup.sh'
+"${SSH[@]}" "$VM_HOST" 'sudo -n env HUB2_DB_BACKUP_ENV_FILE=/dev/null MIRROR_DIR=/var/backups/hub-do-mirror ALERT_CMD=/bin/true HUB2_BACKUP_REUSE_TODAY=1 /usr/local/sbin/hub2-db-backup.sh'
 for tree in "$BACKUP_DIR" "$STORAGEBOX_DIR"; do
   mkdir -p "$tree"
   rsync -rt --chmod=F600 --rsync-path='sudo -n rsync' \

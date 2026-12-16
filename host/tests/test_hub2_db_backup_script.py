@@ -130,13 +130,37 @@ class Hub2BackupTestCase(unittest.TestCase):
             ).stdout.strip().split("/")
             self.assertEqual(rel[:3], tuple(expected_date), "YYYY/MM/DD tree layout")
 
+        primary = self.newest_artifact()
+        self.assertTrue(primary.samefile(self.mirror / primary.relative_to(self.backup)))
+
         drill = subprocess.run(
-            ["python3", str(DRILL), str(self.newest_artifact()),
+            ["python3", str(DRILL), str(primary),
              "--out-dir", str(self.root / "drill")],
             capture_output=True, text=True, timeout=120,
         )
         self.assertEqual(drill.returncode, 0, drill.stdout + drill.stderr)
         self.assertIn("PASS", drill.stdout)
+
+    def test_pull_reuses_completed_snapshot_and_rebuilds_missing_mirror(self) -> None:
+        self.fake_do_state()
+        reuse = {"HUB2_BACKUP_REUSE_TODAY": "1"}
+        first = self.run_backup(reuse)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        primary = self.newest_artifact()
+        inode = primary.stat().st_ino
+
+        second = self.run_backup(reuse)
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertIn("reusing completed snapshot", second.stdout)
+        self.assertEqual(primary.stat().st_ino, inode)
+
+        mirror = self.mirror / primary.relative_to(self.backup)
+        mirror.unlink()
+        rebuilt = self.run_backup(reuse)
+        self.assertEqual(rebuilt.returncode, 0, rebuilt.stdout + rebuilt.stderr)
+        self.assertIn("databases=3", rebuilt.stdout)
+        primary = self.newest_artifact()
+        self.assertTrue(primary.samefile(self.mirror / primary.relative_to(self.backup)))
 
     def test_drill_detects_tampered_counts(self) -> None:
         self.fake_do_state()

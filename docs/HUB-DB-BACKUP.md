@@ -15,11 +15,12 @@ active service and `CONTROL-global-7d0fe8fd2c.sqlite` plus WAL/SHM there.
 VM snapshots use `scripts/hub2-db-backup.sh` (online `VACUUM INTO`, manifest,
 mode 600, 30-day retention) into `/var/backups/hub-do` and
 `/var/backups/hub-do-mirror`. The VM daily snapshot cron remains 04:20 UTC.
-RMTHZ runs `/usr/local/sbin/hub2-backup-pull.sh` at 05:35 Europe/Berlin (04:35 UTC in winter): it takes a
-fresh snapshot over existing host-local SSH credentials, copies only Hub2
-artifacts into `/var/backups/hub-do` and
-`/home/alexey/storagebox/backups/hub-do`, and prunes only Hub2 artifacts older
-than 30 whole days. The VM mirror is local; RMTHZ/Storagebox provide off-VM copies.
+RMTHZ runs `/usr/local/sbin/hub2-backup-pull.sh` at 05:35 Europe/Berlin
+(04:35 UTC in winter). It reuses that day's completed VM snapshot or creates
+one over SSH if needed. It copies Hub2 artifacts to `/var/backups/hub-do` and
+`/home/alexey/storagebox/backups/hub-do` and prunes Hub2 artifacts older than
+30 whole days. The VM mirror shares the archive inode when both paths are on one
+filesystem. RMTHZ and Storage Box hold independent copies.
 Configuration: `/etc/hub2-backup-pull.env` (0600), with `VM_HOST`,
 `SSH_KEY` (existing local key path), `BACKUP_DIR`, `STORAGEBOX_DIR`,
 `STATE_DIR`, `BACKUP_GLOB`, and optional `RETENTION_DAYS`/`STALENESS_SCRIPT`.
