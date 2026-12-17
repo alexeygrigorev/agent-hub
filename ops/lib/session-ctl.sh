@@ -859,6 +859,11 @@ class Unknown(Exception):pass
 class SessionMissing(Unknown):pass
 class StartReplay(Unknown):pass
 class AckUnconfirmed(Unknown):pass
+class IntakeAlreadyAssigned(Unknown):pass
+class DispatchRefused(Unknown):
+    # The standing intake's dispatch names a session this run could not confirm.
+    # The detail names the failed check so the journal does not hide it.
+    def __init__(self,detail):super().__init__(detail);self.detail=detail
 class StopRefused(Unknown):
     # Hub answered the STOP with an explicit 409 session_not_running: the
     # session is already terminal on the Hub side and can take no fresh STOP.
@@ -919,6 +924,7 @@ def call(argv,timeout=20):
         if argv[:2]==['sessions','start']:
             refusal=re.match(r'^Session HTTP request failed with status [45][0-9]{2} \([a-z0-9_]+\)',err)
             if refusal:print(refusal.group(),file=sys.stderr)
+            if '(intake_already_assigned)' in err:raise IntakeAlreadyAssigned()
         if argv[:2]==['sessions','stop'] and 'session_not_running' in err:raise StopRefused()
         # Intake 120ee511 live shape is 404 (route_not_found); also accept the
         # bare not_found / session_not_found variants so a renamed Hub code
@@ -967,15 +973,24 @@ def rebind(r,allow_replay):
     operation=dispatch.get('attempt_operation_id')
     require(type(operation) is str and re.fullmatch(r'[0-9a-f-]{36}:(0|[1-9][0-9]{0,3})',operation))
     uid(operation.split(':')[0])
-    s,binding=session_identity(r,session_id,re.escape(operation))
-    require(s.get('state')=='running' and s.get('interactive') is True)
+    try:s,binding=session_identity(r,session_id,re.escape(operation))
+    except SessionMissing:raise DispatchRefused(f'dispatch session {session_id} is not visible to this credential') from None
+    except Unknown:raise DispatchRefused(f'dispatch session {session_id} does not match the intake dispatch') from None
+    # Hub's dispatcher may run the standing intake as a headless task session
+    # (its bounded continuation of an unfinished role). The canonical intake's
+    # dispatch already proves this is the role's live session; interactivity is
+    # not custody, and refusing it paged every tick for a session that ran.
+    if s.get('state')!='running':raise DispatchRefused(f'dispatch session {session_id} is {s.get("state")}, not running')
     uid(binding['native'])
-    require((dispatch.get('machine_id'),dispatch.get('epoch'),dispatch.get('native_id'))==
-            (binding['machine'],binding['epoch'],binding['native']))
+    if (dispatch.get('machine_id'),dispatch.get('epoch'),dispatch.get('native_id'))!=(binding['machine'],binding['epoch'],binding['native']):
+        raise DispatchRefused(f'dispatch session {session_id} does not match the intake dispatch') from None
     r['rebound']={'id':session_id,'operation':operation,'binding':binding,'at':int(time.time())}
-    r['brief_sent']=False
+    # Hub refuses send to a headless session (409 headless_send_refused): the
+    # dispatcher's own prompt drives it, so the watchdog brief is not retried.
+    r['brief_sent']=s.get('interactive') is not True
     save(r)
     print(f"rebound missing managed oncall request {r['id']} to {session_id}",file=sys.stderr)
+    print(f"dispatch session {session_id} read by this credential: state={s['state']} operation={operation} native={binding['native']} interactive={s.get('interactive') is True}",file=sys.stderr)
     return s
 def view(r,allow_rebind=False,allow_replay=False):
     chosen=managed_target(r)
@@ -989,7 +1004,7 @@ def view(r,allow_rebind=False,allow_replay=False):
         return rebind(r,allow_replay)
     bound=chosen.get('binding')
     if chosen is not r:
-        require(bound==candidate and s.get('interactive') is True)
+        require(bound==candidate)
         return s
     machine=candidate['machine'];native=candidate['native']
     assignment={'machine':machine,'epoch':s['epoch']}
@@ -1057,6 +1072,11 @@ def submit_start(r):
     argv=['sessions','start','--repo',project,'--cwd',requested,'--name',name,'--machine',r['target_machine'],'--interactive','--purpose','implement','--intake-task-id',intake,'--key',r['key'],
           '--engine',engine,'--model',model,*(['--effort',effort] if effort else []),'--reason','ops-watchdog '+role+' pinned route '+policy+' (non-Claude, non-Astra, no high effort)','--no-wait']
     try:call(argv)
+    except IntakeAlreadyAssigned:
+        # Hub's dispatcher already runs this standing intake. No new session is
+        # needed: the view below binds this ledger to that live dispatch instead
+        # of failing the recovery for a session that is running.
+        print(f'intake_already_assigned: the dispatcher owns the {role} session; binding to its live dispatch',file=sys.stderr)
     except Unknown:pass # The receipt may have been lost. Reconcile through Hub.
 try:
     trusted_parents()
@@ -1182,7 +1202,8 @@ try:
         after=view(r);require((after.get('state')=='stopped' or after.get('stop_confirmed') is True) and after.get('state') in ('stopped','failed'))
         r['retired']=True;r['stopped_native']=after.get('native_id');save(r)
     else:raise Unknown()
-except (Unknown,OSError,ValueError,TypeError,KeyError):
+except (Unknown,OSError,ValueError,TypeError,KeyError) as caught:
+    if isinstance(caught,DispatchRefused):print('managed refusal: '+caught.detail,file=sys.stderr)
     print('managed_outcome_unconfirmed; retain owned request and reconcile, no native fallback',file=sys.stderr);sys.exit(1)
 PY_MANAGED
 }

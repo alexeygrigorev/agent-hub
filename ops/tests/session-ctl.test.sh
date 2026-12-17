@@ -96,6 +96,7 @@ if args and args[0]=='quota':
  print(q);sys.exit(0)
 if args[:2]==['sessions','start']:
  if os.environ.get('FAKE_START_REJECT')=='1':sys.exit(1)
+ if os.environ.get('FAKE_START_ASSIGNED')=='1':print('Session HTTP request failed with status 409 (intake_already_assigned)',file=sys.stderr);sys.exit(1)
  if os.environ.get('FAKE_START_REJECT_ONCE')=='1' and not (root/'start-rejected').exists():
   (root/'start-rejected').touch();sys.exit(1)
  key=option('--key');project=option('--repo');intake=option('--intake-task-id');workspace=option('--cwd')
@@ -110,7 +111,12 @@ if args[:2]==['sessions','start']:
  print(json.dumps({'session':s}));sys.exit(0)
 if args[:2]==['sessions','show']:
  if os.environ.get('FAKE_SHOW_FAIL')=='1':sys.exit(124)
+ if os.environ.get('FAKE_SHOW_HIDDEN')=='1':
+  print('Session HTTP request failed with status 404 (session_not_found)',file=sys.stderr);sys.exit(1)
  s=load();case=os.environ.get('FAKE_FOREIGN','')
+ ended=root/'ended.json'
+ if ended.exists() and args[2] in json.loads(ended.read_text()):
+  print(json.dumps({'session':json.loads(ended.read_text())[args[2]]}));sys.exit(0)
  if os.environ.get('FAKE_FIRST_SHOW_CLAIMED')=='1' and not (root/'claimed').exists():
   (root/'claimed').touch();s.update(state='claimed',native_id=None)
  if (root/'dispatch.json').exists() and args[2]!=s['id']:
@@ -151,7 +157,16 @@ if args[:2]==['sessions','stop']:
  if os.environ.get('FAKE_STOP_FAIL')=='1':sys.exit(1)
  if os.environ.get('FAKE_STOP_REFUSED')=='1':print('Session HTTP request failed with status 409 (session_not_running)',file=sys.stderr);sys.exit(1)
  if '--reason' not in args or not option('--reason').strip():sys.exit(1) # Hub2 409 stop_reason_required for a recently active session
- s=load();s['state']='stopped';s['stop_confirmed']=True;save(s);print(json.dumps({'stop_wait':s}));sys.exit(0)
+ s=load();s['state']='stopped';s['stop_confirmed']=True;stopped=s
+ if os.environ.get('FAKE_DISPATCH_RESTART')=='1':
+  # Hub's dispatcher superseded the stopped session before the replacement start.
+  ended=root/'ended.json';previous=json.loads(ended.read_text()) if ended.exists() else {}
+  previous[s['id']]=s;ended.write_text(json.dumps(previous))
+  d=json.loads((root/'dispatch.json').read_text())
+  s={**s,'id':'e7b2cde4-7534-6a15-b2c9-8e21a4b7f901','operation_id':'3fbd665d-72ed-62a7-be96-9c30b9b6c249:0','native_id':'87654321-4321-4321-a321-210987654321','state':'running','stop_confirmed':False}
+  d['intake']['session_id']=s['id'];d['intake']['dispatch'].update(id=s['id'],attempt_operation_id=s['operation_id'],native_id=s['native_id'])
+  (root/'dispatch.json').write_text(json.dumps(d))
+ save(s);print(json.dumps({'stop_wait':stopped}));sys.exit(0)
 sys.exit(99)
 '''
 class ManagedOps(unittest.TestCase):
@@ -306,7 +321,7 @@ class ManagedOps(unittest.TestCase):
   self.assertTrue(self.record()['brief_sent'])
   self.assertEqual(self.count('start'),1);self.assertEqual(self.count('send'),1)
   self.assert_no_native_mutations()
- def missing_start_with_live_dispatch(self):
+ def missing_start_with_live_dispatch(self,interactive=True):
   self.ctl(success=False,extra={'FAKE_START_REJECT':'1'})
   old=self.record()
   digest=__import__('hashlib').sha256(json.dumps(
@@ -316,7 +331,7 @@ class ManagedOps(unittest.TestCase):
             native_id='12345678-1234-4123-a123-123456789012',
             project_id=old['project'],intake_id=old['intake'],machine_id=old['target_machine'],
             requested_workspace=old['requested'],workspace=old['requested']+'/.local/hub-worktrees/'+digest,
-            epoch=8,state='running',managed=True,interactive=True)
+            epoch=8,state='running',managed=True,interactive=interactive)
   dispatch=dict(id=live['id'],attempt_operation_id=live['operation_id'],state='running',
                 machine_id=live['machine_id'],epoch=live['epoch'],native_id=live['native_id'])
   (self.fake/'session.json').write_text(json.dumps(live))
@@ -344,6 +359,52 @@ class ManagedOps(unittest.TestCase):
     sends=[a for a in self.calls() if a[:2]==['sessions','send']]
     self.assertTrue(all(a[2]==live['id'] and '--wait' in a for a in sends))
     self.assertEqual(self.count('start'),1);self.assertEqual(self.count('stop'),0);self.assert_no_native_mutations()
+ def test_start_refused_intake_already_assigned_binds_to_headless_dispatch(self):
+  # Intake bdc67836: Hub's dispatcher ran the standing intake as a headless task
+  # session and refused the watchdog's replacement start with 409; rebind then
+  # refused the non-interactive session and paged every tick while it ran.
+  _,live=self.missing_start_with_live_dispatch(interactive=False)
+  shutil.rmtree(self.state()/'managed')
+  for path in self.fake.glob('*.jsonl'):path.unlink()
+  out=self.ctl('start',extra={'FAKE_START_ASSIGNED':'1'})
+  self.assertIn('Session HTTP request failed with status 409 (intake_already_assigned)',out)
+  self.assertIn('intake_already_assigned: the dispatcher owns the oncall session; binding to its live dispatch',out)
+  row=self.record()
+  self.assertIn(f"rebound missing managed oncall request {row['id']} to {live['id']}",out)
+  self.assertIn(f"dispatch session {live['id']} read by this credential: state=running operation={live['operation_id']} native={live['native_id']} interactive=False",out)
+  self.assertEqual((row['rebound']['id'],row['rebound']['operation'],row['rebound']['binding']['native']),
+                   (live['id'],live['operation_id'],live['native_id']))
+  # Hub refuses send to a headless session (409 headless_send_refused).
+  self.assertTrue(row['brief_sent']);self.assertEqual(self.count('send'),0)
+  # The watchdog reports the bound session by its native id.
+  for _ in range(3):
+   tick=self.ctl('check')
+   self.assertIn(f"OK session={live['native_id']}",tick);self.assertNotIn('recovery FAILED',tick)
+  self.assertEqual((self.state()/'restart_failures').read_text(),'0\n')
+  self.assertFalse(any((self.home/'tmp/agent-reports/oncall/inbox').glob('watchdog-*.md')))
+  self.assertEqual(self.count('start'),1);self.assertEqual(self.count('stop'),0)
+  self.assert_no_native_mutations()
+  # Planned pre-deadline rotation of a dispatcher-started session: the owned STOP
+  # lands, the replacement start is refused the same way and binds to the successor.
+  rotation=self.ctl('check',extra={'MAX_SESSION_AGE':'1','FAKE_START_ASSIGNED':'1','FAKE_DISPATCH_RESTART':'1'})
+  self.assertIn(f"ROTATE session={live['native_id']}: age",rotation)
+  self.assertIn('intake_already_assigned: the dispatcher owns the oncall session; binding to its live dispatch',rotation)
+  self.assertIn('rotated session=87654321-4321-4321-a321-210987654321',rotation)
+  self.assertNotIn('recovery FAILED',rotation)
+  self.assertEqual(self.count('stop'),1);self.assertEqual(self.count('start'),2)
+  self.assertEqual(self.record()['rebound']['id'],'e7b2cde4-7534-6a15-b2c9-8e21a4b7f901')
+  self.assertIn('OK session=87654321-4321-4321-a321-210987654321',self.ctl('check'))
+ def test_rebind_refusal_names_the_failed_check(self):
+  # The watchdog journal must tell an invisible dispatch session (credential
+  # scope) from one that does not match the intake dispatch.
+  old,live=self.missing_start_with_live_dispatch()
+  hidden=self.ctl('reconcile-only',success=False,extra={'FAKE_SHOW_HIDDEN':'1'})
+  self.assertIn(f'managed refusal: dispatch session {live["id"]} is not visible to this credential',hidden)
+  self.assertEqual(self.record(),old)
+  foreign=self.ctl('reconcile-only',success=False,extra={'FAKE_FOREIGN':'epoch'})
+  self.assertIn(f'managed refusal: dispatch session {live["id"]} does not match the intake dispatch',foreign)
+  self.assertEqual(self.record(),old)
+  self.assertEqual(self.count('send'),0);self.assertEqual(self.count('stop'),0)
  def test_rebind_accepts_bare_not_found_variant(self):
   # Intake 120ee511: Hub's 404 code wording may vary (route_not_found live,
   # bare not_found possible); every *not_found variant must rebind.
