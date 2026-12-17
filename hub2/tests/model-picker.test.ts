@@ -743,27 +743,28 @@ test('an Antigravity-only ordinary automatic pool selects Hydrogen/Neon/Carbon, 
 });
 
 
-test('Every Z.ai shape except the committed GLM 5.3 Flash zcodex route stays out of the picker', () => {
+test('The committed policy excludes every Z.ai route from the picker', () => {
  assert(hydrogenPolicy.candidates.filter((row:any)=>['zai','goz'].includes(row.engine)||['shared-zai','zcodex'].includes(row.account_id)).length===0);
  const glmFlash=hydrogenPolicy.candidates.find((row:any)=>row.account_id==='zai-central');
- assert.deepEqual([glmFlash.id,glmFlash.engine,glmFlash.model,glmFlash.effort],['glm-flash-zcodex','zcodex','glm-5.3-flash','medium']);
+ assert.deepEqual([glmFlash.id,glmFlash.engine,glmFlash.model,glmFlash.effort,glmFlash.enabled],['glm-flash-zcodex','zcodex','glm-5.3-flash','medium',false]);
  // hydrogenFixture still carries a zai-engine zai-central row with a huge weight, a healthy account and an advertised zai engine.
  const snapshot=hydrogenFixture();
- snapshot.machines.get('h1')!.capabilities!.push('effort:zai');
+ snapshot.machines.get('h1')!.engines.push('zcodex');
+ snapshot.machines.get('h1')!.capabilities!.push('effort:zai','effort:zcodex');
  for(const purpose of [undefined,'fix','implement','review','think'] as const)for(const interactive of [false,true])for(const tier of [undefined,'quick','daily','deep']){
   const result=buildRoutingPool(snapshot,{interactive,purpose,tier});
   assert(!result.options.some(row=>row.value.engine==='zai'||row.value.engine==='goz'||['shared-zai','zcodex'].includes(row.value.account_id)));
-  // The committed zcodex candidate is only pooled where a host advertises the engine.
   assert(result.options.every(row=>row.value.engine!=='zcodex'));
  }
- assert.throws(()=>buildRoutingPool(snapshot,{interactive:false,model:'glm-5.3-flash'}),(e:any)=>e.code==='engine_not_advertised');
- for(const input of [{engine:'zai'},{model:'zai-glm-flash'},{engine:'zai',model:'glm-5.3-flash',effort:'medium'}]){
+ for(const input of [{engine:'zcodex'},{model:'glm-5.3-flash'},{model:'glm-flash-zcodex'},{model:'glm-5.4'},
+   {engine:'zai'},{model:'zai-glm-flash'},{engine:'zai',model:'glm-5.3-flash',effort:'medium'}]){
   assert.throws(()=>buildRoutingPool(snapshot,{interactive:false,...input}),(e:any)=>e.code==='model_policy_unavailable',JSON.stringify(input));
  }
 });
 
-test('the GLM 5.3 Flash zcodex route is selectable: ordinary, pinned engine and pinned model', () => {
+test('an enabled GLM 5.3 Flash zcodex route is selectable in a policy fixture', () => {
  const snapshot=hydrogenFixture();
+ snapshot.policy.candidates=snapshot.policy.candidates.map(row=>row.engine==='zcodex'?{...row,enabled:true}:row);
  snapshot.machines.set('h1',{connected:true,engines:['codex','claude','antigravity','go','zcodex'],
   capabilities:['headless','interactive','effort:codex','effort:claude','effort:antigravity','effort:zcodex']});
  // Ordinary default pool carries the medium-effort GLM 5.3 Flash route next to the others.

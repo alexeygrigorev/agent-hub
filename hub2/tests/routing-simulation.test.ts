@@ -145,18 +145,15 @@ test('1000 simulated draws use one passive observation set and the committed ord
  assert.ok(result.pool.every(row=>Math.abs(row.share-1/7)<1e-12));
  for(const kind of ['accounts','machines']){
   const rows=f.calls.filter(call=>call.kind===kind);
-  // Seven accounts: the four legacy routes plus zai-central, copilot and PGX.
-  // h1 advertises no zcodex/copilot/pgx engine, so those routes stay out of
-  // the pool here.
-  assert.equal(rows.length,kind==='accounts'?7:1);
+  // The disabled zcodex route requires no account observation.
+  assert.equal(rows.length,kind==='accounts'?6:1);
   assert.ok(rows.every(call=>call.path==='/_internal/routing-snapshot'&&call.method==='GET'));
  }
  assert.equal(result.advisories.filter(row=>row.reason==='local_login_unverified').length,result.pool.length);
  assert.equal(result.advisories.filter(row=>row.reason==='capability_not_advertised').length,result.pool.length);
- // The committed GLM 5.4 zcodex, copilot and PGX routes stay out of the h1
- // pool (no zcodex/copilot/pgx engine on this host).
+ // Copilot and PGX are enabled but unadvertised on h1.
  assert.deepEqual(result.excluded.map(row=>[row.policy_id,row.reason]),
-  [['glm-flash-zcodex','engine_not_advertised'],['copilot-sonnet-medium','engine_not_advertised'],['pgx-glm53-flash','engine_not_advertised']]);
+  [['copilot-sonnet-medium','engine_not_advertised'],['pgx-glm53-flash','engine_not_advertised']]);
  assert.ok(result.advisories.every(row=>['local_login_unverified','capability_not_advertised'].includes(row.reason)));
 });
 
@@ -228,9 +225,9 @@ test('an explicitly pinned engine fails closed when only another host advertises
 test('unhealthy observations retained by soft fallback are advisories, never claimed exclusions',async()=>{
  const f=fixture();f.machines.get('h1').capabilities=[];
  const {diagnostics}=buildRoutingPool(await loadRoutingSnapshot(f.env,{interactive:false},true),{interactive:false});
- // No host advertises zcodex/copilot/pgx. Credential advisories only cover the remaining routes.
+ // No host advertises copilot or PGX. Credential advisories only cover the remaining routes.
  assert.deepEqual(diagnostics.excluded.map(row=>[row.policy_id,row.reason]),
-  [['glm-flash-zcodex','engine_not_advertised'],['copilot-sonnet-medium','engine_not_advertised'],['pgx-glm53-flash','engine_not_advertised']]);
+  [['copilot-sonnet-medium','engine_not_advertised'],['pgx-glm53-flash','engine_not_advertised']]);
  assert.equal(diagnostics.advisories.filter(row=>row.reason==='credential_missing').length,diagnostics.pool.length);
  assert.equal(diagnostics.advisories.filter(row=>row.reason==='capability_not_advertised').length,diagnostics.pool.length);
  assert.ok(diagnostics.advisories.every(row=>['credential_missing','capability_not_advertised'].includes(row.reason)));
@@ -260,7 +257,7 @@ test('legacy monitor retains all-bad credential diagnostics while passive simula
  assert.ok(!old.excluded.some((row:any)=>row.policy_id==='glm-flash-zcodex'));
  const passive=await (await f.get('?n=1')).json() as any;
  assert.deepEqual(passive.excluded.map((row:any)=>[row.policy_id,row.reason]),
-  [['glm-flash-zcodex','engine_not_advertised'],['copilot-sonnet-medium','engine_not_advertised'],['pgx-glm53-flash','engine_not_advertised']]);
+  [['copilot-sonnet-medium','engine_not_advertised'],['pgx-glm53-flash','engine_not_advertised']]);
  assert.equal(passive.advisories.filter((row:any)=>row.reason==='credential_missing').length,passive.pool.length);
  assert.equal(passive.advisories.filter((row:any)=>row.reason==='capability_not_advertised').length,passive.pool.length);
  assert.ok(passive.advisories.every((row:any)=>['credential_missing','capability_not_advertised'].includes(row.reason)));
