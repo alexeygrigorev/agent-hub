@@ -147,7 +147,7 @@
       "account_id": "zai-central",
       "weight": 1,
       "capabilities": [],
-      "enabled": true
+      "enabled": false
     },
     {
       "id": "copilot-sonnet-medium",

@@ -41,7 +41,6 @@ test('policy candidates pass the model-policy wire validation', () => {
     assert.equal(typeof candidate.weight, 'number');
     assert.ok(Number.isFinite(candidate.weight) && candidate.weight > 0 && candidate.weight <= 1_000_000);
     assert.equal(typeof candidate.enabled, 'boolean');
-    assert.ok(candidate.enabled, 'committed policy ships only enabled candidates');
     assert.ok(Array.isArray(candidate.capabilities) && candidate.capabilities.length <= 32);
     if (candidate.effort !== undefined) assert.ok(EFFORTS.has(candidate.effort), `effort ${candidate.effort} is outside the wire enum`);
     assert.ok(!ids.has(candidate.id), 'candidate ids are unique');
@@ -262,9 +261,9 @@ test('Astra policy writes require review-only capability for both id and model a
 });
 
 
-test('The committed Z.ai route is the GLM 5.3 Flash zcodex candidate, Go stays on Muse, and PGX is the self-hosted GLM route', () => {
+test('The committed policy disables zcodex, keeps Go on Muse, and enables PGX Flash', () => {
   assert.deepEqual(policy.candidates.filter(candidate => /glm/i.test(candidate.model)),
-    [{id: 'glm-flash-zcodex', engine: 'zcodex', model: 'glm-5.3-flash', effort: 'medium', account_id: 'zai-central', weight: 1, capabilities: [], enabled: true},
+    [{id: 'glm-flash-zcodex', engine: 'zcodex', model: 'glm-5.3-flash', effort: 'medium', account_id: 'zai-central', weight: 1, capabilities: [], enabled: false},
      {id: 'pgx-glm53-flash', engine: 'pgx', model: 'pgx/glm-5.3-flash', account_id: 'pgx', weight: 100, capabilities: [], enabled: true}]);
   assert.deepEqual(policy.candidates.filter(candidate => candidate.engine === 'go').map(candidate => candidate.model),
     ['opencode-go/muse-spark-1.3-contributor']);
