@@ -29,6 +29,12 @@ VALID_MS = 15 * 60 * 1000
 # which Hub reports as quota_unavailable even with headroom.
 DEFAULT_CAPACITY = 8
 QUSE_TIMEOUT = 90
+# Transient Go probe failures get one re-probe after a short pause. Bounded so the
+# whole `hub quota publish` stays well inside the wrapper's 120 s CLI timeout.
+# Missing credentials are permanent for this run and never re-probed.
+GO_PERMANENT_ERRORS = frozenset(('no-credentials', 'unsupported'))
+GO_RETRY_DELAY = 3
+GO_RETRY_TIMEOUT = 20
 # GrokBot's <1% export (GET /api/quota/grokbot, read by Dapier) mirrors the measured `grok`
 # pool on every publish. Two five-minute publisher cycles of validity: one late run keeps it
 # fresh, a stopped publisher lets it go stale (never below_threshold) within ten minutes.
@@ -58,7 +64,7 @@ def _configured_go_accounts():
         return {}
 
 
-def read_go_account_quse(cfg, runner=subprocess.run):
+def read_go_account_quse(cfg, runner=subprocess.run, timeout=QUSE_TIMEOUT):
     """Run `quse go --json` against one Go account's own OpenCode login store."""
     from . import opencode_auth
     cfg = opencode_auth.validate(cfg)
@@ -69,7 +75,7 @@ def read_go_account_quse(cfg, runner=subprocess.run):
         return {'status': 'unavailable'}
     env = opencode_auth.environment(cfg, source=use_source)
     try:
-        done = runner(['quse', 'go', '--json'], capture_output=True, text=True, timeout=QUSE_TIMEOUT, env=env)
+        done = runner(['quse', 'go', '--json'], capture_output=True, text=True, timeout=timeout, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return {'status': 'unavailable'}
     if done.returncode:
@@ -104,7 +110,7 @@ def _managed_claude_quse(runner):
     return None
 
 
-def read_quse(opencode_accounts=None, runner=subprocess.run):
+def read_quse(opencode_accounts=None, runner=subprocess.run, sleep=time.sleep):
     try:
         done = runner(['quse', '--json'], capture_output=True, text=True, timeout=QUSE_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -126,7 +132,41 @@ def read_quse(opencode_accounts=None, runner=subprocess.run):
     for account, key in GO_QUSE_KEYS.items():
         if account in per_account:
             data[key] = read_go_account_quse(per_account[account], runner=runner)
+    # One bounded re-probe for a Go account whose probe failed transiently
+    # (upstream error, timeout, missing record): a single blip otherwise drops
+    # the account from this five-minute publish and flaps quota_stale.
+    retry = [(account, key) for account, key in GO_QUSE_KEYS.items() if _go_retryable(data.get(key))]
+    if retry:
+        sleep(GO_RETRY_DELAY)
+        for account, key in retry:
+            if account in per_account:
+                data[key] = read_go_account_quse(per_account[account], runner=runner, timeout=GO_RETRY_TIMEOUT)
+            else:
+                data[key] = _read_single_quse(key, runner)
     return data
+
+
+def _go_retryable(entry):
+    if not isinstance(entry, dict):
+        return False
+    status = entry.get('status')
+    return status == 'unavailable' or (status == 'error' and entry.get('error') not in GO_PERMANENT_ERRORS)
+
+
+def _read_single_quse(key, runner):
+    try:
+        done = runner(['quse', key, '--json'], capture_output=True, text=True, timeout=GO_RETRY_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return {'status': 'unavailable'}
+    if done.returncode:
+        return {'status': 'error'}
+    try:
+        parsed = json.loads(done.stdout)
+    except json.JSONDecodeError:
+        return {'status': 'error'}
+    if not isinstance(parsed, dict):
+        return {'status': 'error'}
+    return parsed[key] if isinstance(parsed.get(key), dict) else parsed
 
 
 def _ms(value):
@@ -136,39 +176,55 @@ def _ms(value):
     return int(stamp.timestamp() * 1000)
 
 
-def evidence(entry, now_ms):
-    """Lowest measured remaining, or zero for an explicit current provider limit."""
-    if not isinstance(entry, dict) or entry.get('status') != 'ok' or entry.get('error'):
-        return None
+def assess(entry, now_ms):
+    """(evidence, None) or (None, fixed skip slug) for one quse entry.
+
+    0% remaining (or an explicit provider limit) is a real reading and is
+    published as remaining=0; it is never treated as missing.
+    """
+    if not isinstance(entry, dict):
+        return None, 'quota_missing'
+    status = entry.get('status')
+    if status != 'ok':
+        return None, 'quota_' + (status if status in {'stale', 'error', 'unavailable'} else 'unmeasured')
+    if entry.get('error'):
+        return None, 'quota_error'
     exhausted = isinstance(entry.get('details'), dict) and entry['details'].get('limit_reached') is True
     windows = entry.get('windows')
     if windows is None and exhausted:
         windows = {}
     if not isinstance(windows, dict) or len(windows) > 32:
-        return None
+        return None, 'quota_window_invalid'
     measured = []
     for window in windows.values():
         if not isinstance(window, dict):
-            return None
+            return None, 'quota_window_invalid'
         left = window.get('percent_remaining')
         if left is None:
             continue
         if type(left) not in (int, float) or not 0 <= left <= 100 or not math.isfinite(left):
-            return None
+            return None, 'quota_window_invalid'
         measured.append(window)
     if not measured and not exhausted:
-        return None
+        return None, 'quota_unmeasured'
     low = min(measured, key=lambda w: w['percent_remaining']) if measured else None
     reset = low.get('reset_at') if low else None
     try:
         reset_ms = _ms(reset) if isinstance(reset, str) else None
     except (ValueError, OverflowError, OSError):
-        return None
-    if (reset is not None and not isinstance(reset, str)) or (reset_ms is not None and reset_ms <= now_ms):
-        return None
+        return None, 'quota_reset_invalid'
+    if reset is not None and not isinstance(reset, str):
+        return None, 'quota_reset_invalid'
+    if reset_ms is not None and reset_ms <= now_ms:
+        return None, 'quota_reset_past'
     return {'remaining': 0.0 if exhausted else float(low['percent_remaining']), 'captured_at': now_ms,
             'valid_until': min(now_ms + VALID_MS, reset_ms) if reset_ms is not None else now_ms + VALID_MS,
-            'reset_at': reset_ms, 'source': 'quse'}
+            'reset_at': reset_ms, 'source': 'quse'}, None
+
+
+def evidence(entry, now_ms):
+    """Lowest measured remaining, or zero for an explicit current provider limit."""
+    return assess(entry, now_ms)[0]
 
 
 def _report_grokbot(body, request, result):
@@ -191,11 +247,9 @@ def publish(quse=None, request=intake.request, now_ms=None, enable=False):
         raise ValueError('invalid_quota_snapshot')
     result = {'published': [], 'skipped': {}}
     for key, (account, provider) in ACCOUNTS.items():
-        body = evidence(quse.get(key), now_ms)
+        body, reason = assess(quse.get(key), now_ms)
         if body is None:
-            entry = quse.get(key)
-            state = entry.get('status') if isinstance(entry, dict) else None
-            result['skipped'][account] = 'quota_' + (state if state in {'stale', 'error', 'unavailable'} else 'unmeasured')
+            result['skipped'][account] = reason
             continue
         base = f'/api/accounts/{account}/api/account'
         current = request('GET', base)

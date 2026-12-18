@@ -10,6 +10,21 @@ labels and a `skipped` mapping. It records an invocation timestamp only for
 published accounts. A skipped account keeps its previous timestamp. Failed,
 malformed or unknown-account receipts cannot refresh any account.
 
+The wrapper prints `status: published` only when every expected account
+(`--accounts`, default all known labels) is in the receipt. Otherwise it prints
+`status: partial` with a `skipped` map from account to a fixed slug: the CLI's
+`quota_*` reason (`quota_error`, `quota_unavailable`, `quota_stale`,
+`quota_missing`, `quota_unmeasured`, `quota_window_invalid`, `quota_reset_invalid`,
+`quota_reset_past`), `not_reported` when the receipt does not mention the account,
+or `unreported_reason` for any non-slug text. A partial run still exits 0 and
+refreshes only the published accounts; the independent monitor alerts on staleness.
+
+0% remaining (an exhausted window or `limit_reached`) is a real reading. The CLI
+publishes it as `remaining: 0` and never treats it as missing. A Go account
+(`shared-go`, `go-orin`) whose probe fails transiently (`quse` status `error` other
+than `no-credentials`, or `unavailable`) gets one re-probe after 3 seconds with a
+20-second timeout, so one upstream blip does not drop it from a five-minute publish.
+
 Each successful `grok` publication also mirrors the same measured remaining
 percentage (0 on an explicit provider limit) to `PUT /api/quota/grokbot` with
 source `hub-quota-publish:grok` and ten minutes of validity (bounded by the

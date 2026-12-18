@@ -232,6 +232,92 @@ class QuotaPublishTests(unittest.TestCase):
         self.assertNotIn('PRIVATE', str(out))
 
 
+
+# Live quse shape for an OpenCode Go account at 0% monthly quota (RMTHZ, 18 Dec 2026,
+# intake f88b1680): status ok, limit_reached, monthly window 0% with a future reset.
+def _go_zero_entry(now_ms):
+    iso = lambda ms: dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).isoformat()
+    return {'provider': 'go', 'status': 'ok', 'error': None,
+            'details': {'limit_reached': True, 'max_used_percent': 100.0},
+            'windows': {'5h': {'percent_remaining': 100.0, 'reset_at': iso(now_ms + 5 * 3600000), 'rolling': True},
+                        '7d': {'percent_remaining': 59.0, 'reset_at': iso(now_ms + 2 * 86400000)},
+                        'monthly': {'percent_remaining': 0.0, 'reset_at': iso(now_ms + 4 * 86400000)}}}
+
+
+class ZeroQuotaGoAccountTests(unittest.TestCase):
+    """t4492u: 0% remaining is a real reading, published as 0 and never omitted."""
+
+    def test_zero_percent_go_accounts_are_published_as_zero(self):
+        now = 1797625000000
+        puts = {}
+        def req(method, path, body=None):
+            if method == 'PUT':
+                puts[path] = body
+            return {'account': {'enabled': 1, 'capacity': 8, 'min_remaining': 25}}
+        quse = {'go': _go_zero_entry(now), 'go-orin': _go_zero_entry(now)}
+        # Plain 0% window without limit_reached is also a real reading, not falsy/missing.
+        plain = {'status': 'ok', 'windows': {'monthly': {'percent_remaining': 0, 'reset_at': None}}}
+        quse['zai'] = plain
+        out = qp.publish(quse=quse, request=req, now_ms=now)
+        for account in ('shared-go', 'go-orin', 'zai-central'):
+            self.assertIn(account, out['published'])
+            self.assertNotIn(account, out['skipped'])
+            body = puts['/api/accounts/%s/api/account/quota' % account]
+            self.assertEqual(body['remaining'], 0.0)
+            self.assertEqual(body['captured_at'], now)
+            self.assertGreater(body['valid_until'], now)
+
+    def test_skip_reasons_are_specific_fixed_slugs(self):
+        now = 1797625000000
+        past = dt.datetime.fromtimestamp((now - 1000) / 1000, dt.timezone.utc).isoformat()
+        for entry, reason in ((None, 'quota_missing'), ({'status': 'error', 'error': 'HTTP 500 PRIVATE'}, 'quota_error'),
+                              ({'status': 'stale'}, 'quota_stale'), ({'status': 'weird'}, 'quota_unmeasured'),
+                              ({'status': 'ok', 'error': 'PRIVATE'}, 'quota_error'),
+                              ({'status': 'ok', 'windows': {'7d': {'percent_remaining': -1}}}, 'quota_window_invalid'),
+                              ({'status': 'ok', 'windows': {'7d': {'percent_remaining': None}}}, 'quota_unmeasured'),
+                              ({'status': 'ok', 'windows': {'7d': {'percent_remaining': 0, 'reset_at': past}}}, 'quota_reset_past'),
+                              ({'status': 'ok', 'windows': {'7d': {'percent_remaining': 0, 'reset_at': 'bad'}}}, 'quota_reset_invalid')):
+            with self.subTest(entry=entry):
+                self.assertEqual(qp.assess(entry, now), (None, reason))
+        out = qp.publish(quse={'go': {'status': 'error', 'error': 'PRIVATE upstream'},
+                               'gemini': {'status': 'ok', 'windows': {'5h': {'percent_remaining': 5}}}},
+                         request=lambda *a: {'account': {'enabled': 1, 'capacity': 8}}, now_ms=now)
+        self.assertEqual(out['skipped']['shared-go'], 'quota_error')
+        self.assertEqual(out['skipped']['go-orin'], 'quota_missing')
+        self.assertNotIn('PRIVATE', str(out))
+
+    def test_transient_go_probe_error_is_reprobed_once(self):
+        import json
+        now = int(__import__('time').time() * 1000)
+        seen, sleeps = [], []
+        def runner(argv, **kwargs):
+            seen.append(argv)
+            if argv == ['quse', '--json']:
+                payload = {'go': _go_zero_entry(now),
+                           'go-orin': {'status': 'error', 'error': 'HTTP Error 502: Bad Gateway', 'windows': {}}}
+            elif argv == ['quse', 'go-orin', '--json']:
+                self.assertLessEqual(kwargs['timeout'], qp.GO_RETRY_TIMEOUT)
+                payload = {'go-orin': _go_zero_entry(now)}
+            else:
+                self.fail(argv)
+            return type('R', (), {'returncode': 0, 'stdout': json.dumps(payload)})()
+        data = qp.read_quse(opencode_accounts={}, runner=runner, sleep=sleeps.append)
+        self.assertEqual(seen, [['quse', '--json'], ['quse', 'go-orin', '--json']])
+        self.assertEqual(sleeps, [qp.GO_RETRY_DELAY])
+        self.assertIsNotNone(qp.evidence(data['go-orin'], now))
+        self.assertEqual(qp.evidence(data['go-orin'], now)['remaining'], 0.0)
+
+    def test_missing_credentials_are_not_reprobed(self):
+        import json
+        seen = []
+        def runner(argv, **kwargs):
+            seen.append(argv)
+            return type('R', (), {'returncode': 0, 'stdout': json.dumps(
+                {'go': {'status': 'error', 'error': 'no-credentials'}, 'go-orin': {'status': 'error', 'error': 'no-credentials'}})})()
+        qp.read_quse(opencode_accounts={}, runner=runner, sleep=lambda s: self.fail('no retry sleep'))
+        self.assertEqual(seen, [['quse', '--json']])
+
+
 def test_managed_claude_fallback_is_scoped_and_preserves_exhaustion(tmp_path, monkeypatch):
     import json
     import subprocess

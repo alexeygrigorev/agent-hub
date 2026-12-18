@@ -69,9 +69,9 @@ sys.exit(1 if cfg.get('sink_failure') else 0)
         value.update(kw)
         self.cfg.write_text(json.dumps(value))
 
-    def invoke(self, check=False, **env):
+    def invoke(self, check=False, accounts='gemini,zai-central', **env):
         args = [sys.executable, str(SCRIPT), '--state', str(self.state), '--hub', str(self.hub),
-                '--alert-command', str(self.sink), '--accounts', 'gemini,zai-central']
+                '--alert-command', str(self.sink), '--accounts', accounts]
         if check: args.append('--check')
         done = subprocess.run(args, capture_output=True, text=True, timeout=60,
                               env={**os.environ, 'HOME': str(self.home), **env})
@@ -111,6 +111,39 @@ sys.exit(1 if cfg.get('sink_failure') else 0)
         self.assertEqual(rc, 2)
         self.assertEqual(result['accounts'], ['zai-central'])
         self.assertNotIn('SECRET', json.dumps(self.alerts()))
+
+    def test_partial_publish_is_not_reported_as_published(self):
+        self.config(receipt={'published': ['gemini'], 'skipped': {'zai-central': 'quota_error'}})
+        rc, result = self.invoke()
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(result, {'status': 'partial', 'accounts': ['gemini'], 'skipped': {'zai-central': 'quota_error'}})
+        # Unknown reason text never leaks; an expected account absent from the receipt is named.
+        self.config(receipt={'published': ['gemini'], 'skipped': {}})
+        rc, result = self.invoke(accounts='gemini,zai-central,shared-go')
+        self.assertEqual(result['skipped'], {'shared-go': 'not_reported', 'zai-central': 'not_reported'})
+        self.assertEqual(result['status'], 'partial')
+
+    def test_zero_percent_go_accounts_are_published_and_not_flagged_stale(self):
+        # t4492u: real `hub quota publish` on the live 0%-monthly Go shape feeds the wrapper.
+        sys.path.insert(0, str(ROOT / 'host'))
+        from agent_hub_host import quota_publish
+        from test_cli_quota_publish import _go_zero_entry
+        now = int(time.time() * 1000)
+        cli_receipt = quota_publish.publish(
+            quse={'go': _go_zero_entry(now), 'go-orin': _go_zero_entry(now)},
+            request=lambda *a: {'account': {'enabled': 1, 'capacity': 8, 'min_remaining': 25}}, now_ms=now)
+        self.assertEqual(sorted(cli_receipt['published']), ['go-orin', 'shared-go'])
+        old = now - 900000
+        self.seed(**{'shared-go': old, 'go-orin': old})
+        self.config(receipt=cli_receipt)
+        rc, result = self.invoke(accounts='go-orin,shared-go')
+        self.assertEqual((rc, result), (0, {'status': 'published', 'accounts': ['go-orin', 'shared-go']}))
+        self.assertTrue(all(at >= now for at in self.read()['accounts'].values()))
+        rc, result = self.invoke(check=True, accounts='go-orin,shared-go')
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(result['status'], 'fresh')
+        self.assertEqual(result['accounts'], [])
+        self.assertEqual(self.alerts(), [])
 
     def test_invalid_or_failed_result_cannot_refresh_state(self):
         old = int(time.time() * 1000) - 900000

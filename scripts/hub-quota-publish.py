@@ -254,7 +254,28 @@ def receipt(raw):
             or any(a not in ACCOUNTS or not isinstance(reason, str) for a, reason in skipped.items())
             or set(published).intersection(skipped)):
         raise Failure('result_invalid')
-    return published
+    return published, skipped
+
+
+SKIP_REASON = re.compile(r'quota_[a-z_]{1,40}')
+
+
+def skipped_reasons(expected, published, skipped):
+    """Fixed slugs for every expected account the receipt did not publish.
+
+    Only `quota_*` slugs from the CLI pass through; anything else (provider or
+    credential text) is replaced, and an account absent from both lists is
+    reported as `not_reported`."""
+    reasons = {}
+    for account in sorted(set(expected).difference(published)):
+        reason = skipped.get(account)
+        if reason is None:
+            reasons[account] = 'not_reported'
+        elif isinstance(reason, str) and SKIP_REASON.fullmatch(reason):
+            reasons[account] = reason
+        else:
+            reasons[account] = 'unreported_reason'
+    return reasons
 
 
 def publish(args, observer=None):
@@ -273,7 +294,7 @@ def publish(args, observer=None):
         raise Failure('cli_unavailable') from None
     if result.returncode:
         raise Failure('cli_failed')
-    published = receipt(result.stdout)
+    published, skipped = receipt(result.stdout)
     with locked(args.state):
         current = now_ms()
         if current < started:
@@ -290,6 +311,11 @@ def publish(args, observer=None):
             observe(observer, 'recovery', 'quota_stale')
         data['alerted'] = retained_alerted
         write_state(args.state, data)
+    # "published" means every expected account was published; otherwise name
+    # each skipped account and the CLI's fixed reason slug.
+    missing = skipped_reasons(args.accounts, published, skipped)
+    if missing:
+        return {'status': 'partial', 'accounts': sorted(published), 'skipped': missing}
     return {'status': 'published', 'accounts': sorted(published)}
 
 
@@ -595,7 +621,7 @@ def main(argv=None, *, _managed_observer=None):
         print(json.dumps(result, sort_keys=True))
         if health is not None and (not health['healthy'] or health['sink_failed']):
             return 3 if result.get('sink_failed') else 2
-        if result['status'] in ('fresh', 'published'):
+        if result['status'] in ('fresh', 'published', 'partial'):
             return 0
         return 3 if result.get('sink_failed') else 2 if result['status'] == 'quota_stale' else 1
     except BaseException:
