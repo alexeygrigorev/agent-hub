@@ -278,6 +278,24 @@ def skipped_reasons(expected, published, skipped):
     return reasons
 
 
+NO_PUBLISH_MARKER = 'quse reported no measured quota window for any account: '
+
+
+def failed_skips(expected, text):
+    """Safe per-account reasons when the CLI published nothing; {} if unparseable."""
+    index = text.find(NO_PUBLISH_MARKER)
+    if index < 0 or len(text) > MAX_STATE_BYTES:
+        return {}
+    try:
+        skipped, _ = json.JSONDecoder().raw_decode(text[index + len(NO_PUBLISH_MARKER):])
+    except ValueError:
+        return {}
+    if not isinstance(skipped, dict):
+        return {}
+    skipped = {a: r for a, r in skipped.items() if a in ACCOUNTS}
+    return skipped_reasons(expected, [], skipped)
+
+
 def publish(args, observer=None):
     # The subprocess does not own the state lock: an independent monitor remains
     # runnable if the publisher is blocked, killed or otherwise stopped.
@@ -293,7 +311,9 @@ def publish(args, observer=None):
     except OSError:
         raise Failure('cli_unavailable') from None
     if result.returncode:
-        raise Failure('cli_failed')
+        failure = Failure('cli_failed')
+        failure.skipped = failed_skips(args.accounts, result.stdout + '\n' + result.stderr)
+        raise failure
     published, skipped = receipt(result.stdout)
     with locked(args.state):
         current = now_ms()
@@ -614,6 +634,8 @@ def main(argv=None, *, _managed_observer=None):
                 result = {'status': 'publish_failed', 'reason': slug if slug in {
                     'clock_invalid', 'clock_regressed', 'state_invalid', 'state_directory_untrusted',
                     'state_lock_untrusted', 'result_invalid', 'cli_timeout', 'cli_unavailable', 'cli_failed'} else 'operation_failed'}
+                if getattr(error, 'skipped', None):
+                    result['skipped'] = error.skipped
         if health is not None:
             result['health'] = health
             if health['sink_failed']:

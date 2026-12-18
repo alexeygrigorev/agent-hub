@@ -49,7 +49,7 @@ if cfg.get('gate'):
  deadline=time.monotonic()+120
  while not Path(cfg['gate']).exists() and time.monotonic()<deadline:time.sleep(0.01)
 if cfg.get('failure'):
- print('SECRET provider/token/quse details',file=sys.stderr);sys.exit(1)
+ print('SECRET provider/token/quse details '+cfg.get('failure_detail',''),file=sys.stderr);sys.exit(1)
 print(cfg.get('raw',json.dumps(cfg['receipt'])))
 ''' % (str(self.cfg), str(self.argvlog)))
         self.sink.write_text('''#!/usr/bin/env python3
@@ -99,6 +99,21 @@ sys.exit(1 if cfg.get('sink_failure') else 0)
         self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o600)
         self.assertEqual(self.invoke(check=True)[0], 0)
         self.assertEqual(self.alerts(), [])
+
+    def test_no_publish_failure_reports_skipped_accounts(self):
+        detail = 'quse reported no measured quota window for any account: ' + json.dumps(
+            {'gemini': 'quota_error', 'zai-central': 'quota_unavailable'})
+        self.config(failure=True, failure_detail=detail.replace('SECRET', ''))
+        self.state_before = None
+        args = [sys.executable, str(SCRIPT), '--state', str(self.state), '--hub', str(self.hub),
+                '--alert-command', str(self.sink), '--accounts', 'gemini,zai-central']
+        done = subprocess.run(args, capture_output=True, text=True, timeout=60, env={**os.environ, 'HOME': str(self.home)})
+        self.assertNotEqual(done.returncode, 0)
+        result = json.loads(done.stdout)
+        self.assertEqual(result['status'], 'publish_failed')
+        self.assertEqual(result['reason'], 'cli_failed')
+        self.assertEqual(result['skipped'], {'gemini': 'quota_error', 'zai-central': 'quota_unavailable'})
+        self.assertNotIn('SECRET', done.stdout)
 
     def test_partial_success_preserves_skipped_times(self):
         old = int(time.time() * 1000) - 900000
