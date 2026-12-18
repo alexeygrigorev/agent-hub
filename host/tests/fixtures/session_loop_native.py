@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 
-PHASE_SHA = '0b01cbb95841ba638b2bc6028b2a318019bef54814ffc28f0e2fac5cb862aa15'
+PHASE_SHA = 'f421ba9955ac8e00a5edf08c7e0d0ea7416cdd22c4555a89ec097a1e511c6f44'
 PHASE = Path(__file__).with_name('phase24_native_barrier.py')
 
 
