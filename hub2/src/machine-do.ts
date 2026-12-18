@@ -319,6 +319,28 @@ const RECOVERY_TURN = `CASE WHEN json_valid(launch_json) THEN CASE
   THEN json_extract(launch_json,'$.${WORKSPACE_RECOVERY_TURN_FIELD}') ELSE 0 END ELSE 0 END`;
 
 const LIVE_SESSION_STATES = ['staged', 'offered', 'claimed', 'running'];
+const FIRST_ACTIVITY_GRACE_MS = 120_000;
+const FIRST_ACTIVITY_SOURCE = new Set(['agent_output', 'pty_output']);
+type StartupView = {
+  state:string;
+  dispatch_state?:string;
+  first_activity?:JsonRecord;
+  startup_warning?:{reason:string;observed_at:number};
+};
+
+function startupView(state: string, launch: JsonRecord, now: number): StartupView {
+  if (state !== 'running') return LIVE_SESSION_STATES.includes(state)
+    ? {state:'pending', dispatch_state:state} : {state};
+  const activity = launch._hub_first_activity;
+  if (isJsonRecord(activity)) return {state, first_activity:activity};
+  const boundAt = launch._hub_native_bound_at;
+  if (typeof boundAt !== 'number') return {state}; // existing native bindings
+  const warning=launch._hub_activity_reporting===false
+    ? {reason:'first_activity_unavailable', observed_at:boundAt}
+    : now >= boundAt + FIRST_ACTIVITY_GRACE_MS
+      ? {reason:'no_first_activity', observed_at:boundAt + FIRST_ACTIVITY_GRACE_MS} : undefined;
+  return {state:'pending',dispatch_state:'native_bound',...(warning?{startup_warning:warning}:{})};
+}
 const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS machine_capabilities(machine_id TEXT PRIMARY KEY,engines_json TEXT NOT NULL,capabilities_json TEXT NOT NULL,resources_json TEXT) WITHOUT ROWID',
   'CREATE TABLE IF NOT EXISTS machine_liveness(singleton INTEGER PRIMARY KEY CHECK(singleton=1),observed_at INTEGER NOT NULL)',
@@ -528,6 +550,11 @@ export class MachineDO {
     try {
       await this.ready;
       if (url.pathname === '/_internal/reserve' && request.method === 'POST') return await this.reserveInternal(request);
+      if (url.pathname === '/_internal/session-startup' && request.method === 'GET') {
+        const row=this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=? AND operation_id=? AND epoch=?',
+          url.searchParams.get('id'),url.searchParams.get('operation_id'),Number(url.searchParams.get('epoch')));
+        return row?json(startupView(row.state,this.parse(row.launch_json) as JsonRecord,Date.now())):error('session_not_found',404);
+      }
       if (url.pathname === '/_internal/activate' && request.method === 'POST') return await this.activateInternal(request);
       if (url.pathname === '/_internal/mail' && request.method === 'POST') return await this.queueMail(request);
       if (url.pathname === '/_internal/mail-ack' && request.method === 'POST') return await this.settleMail(request, false);
@@ -741,7 +768,9 @@ export class MachineDO {
       return !boundedString(row.session_id,180)||(row.native_id!==null&&!boundedString(row.native_id,180))
         ||!boundedString(row.phase,40)||(row.last_activity_at!==null&&!Number.isSafeInteger(row.last_activity_at))
         ||(row.exit_code!==null&&(!Number.isInteger(row.exit_code)||Number(row.exit_code)<-2147483648||Number(row.exit_code)>2147483647))
-        ||typeof row.containment_empty!=='boolean';
+        ||typeof row.containment_empty!=='boolean'
+        ||(row.first_activity_source!==undefined&&((typeof row.first_activity_source!=='string'||!FIRST_ACTIVITY_SOURCE.has(row.first_activity_source))
+          ||!boundedString(row.operation_id,512)||!Number.isSafeInteger(row.epoch)));
     })))return error('invalid_native_session_snapshot',400);
     if(Array.isArray(nativeSessions))this.db.transaction(this.ctx,()=>{
       this.db.run('DELETE FROM native_sessions');
@@ -754,6 +783,14 @@ export class MachineDO {
           this.nativeProgress.set(String(value.session_id),{native_id:value.native_id as string|null,progress_at:now-Number(value.progress_age_ms),observed_at:now});
         this.db.run('INSERT INTO native_sessions(session_id,native_id,phase,last_activity_at,exit_code,containment_empty,observed_at) VALUES(?,?,?,?,?,?,?)',
           value.session_id,value.native_id,value.phase,value.last_activity_at,value.exit_code,Number(value.containment_empty),now);
+        if(value.first_activity_source&&value.native_id&&!value.containment_empty&&value.phase==='running'){
+          this.db.run(`UPDATE sessions SET launch_json=json_set(launch_json,'$._hub_first_activity',
+            json_object('source',?,'observed_at',?))
+            WHERE id=? AND machine_id=? AND operation_id=? AND epoch=? AND native_id=? AND state='running'
+              AND json_type(launch_json,'$._hub_native_bound_at') IN ('integer','real')
+              AND json_type(launch_json,'$._hub_first_activity') IS NULL`,
+            value.first_activity_source,now,value.session_id,machineId,value.operation_id,value.epoch,value.native_id);
+        }
       }
       this.db.run('INSERT INTO machine_liveness(singleton,observed_at) VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET observed_at=excluded.observed_at',now);
     });
@@ -1007,6 +1044,7 @@ export class MachineDO {
       || typeof (launch as JsonRecord).prompt !== 'string' || typeof (launch as JsonRecord).interactive !== 'boolean') return error('invalid_launch_spec', 400);
     if (new TextEncoder().encode(JSON.stringify(launch)).byteLength > 12_000) return error('launch_spec_too_large', 413);
     if (Object.hasOwn(launch, '_hub_picker') || Object.hasOwn(launch,WORKSPACE_BINDING_FIELD)
+      ||Object.hasOwn(launch,'_hub_native_bound_at')||Object.hasOwn(launch,'_hub_first_activity')||Object.hasOwn(launch,'_hub_activity_reporting')
       ||Object.hasOwn(launch,WORKSPACE_REPAIR_FIELD)||Object.hasOwn(launch,WORKSPACE_RECOVERY_TURN_FIELD)) return error('reserved_launch_field', 400);
     const managed=(launch as JsonRecord).managed_credential_label;
     if(managed!==undefined){
@@ -1450,7 +1488,9 @@ export class MachineDO {
     const machineId = this.machineActor(actor, 'session:report');
     if (!machineId) return error('forbidden', 403);
     const body = await bodyObject(request, 4096);
-    if (typeof body.operation_id !== 'string' || typeof body.native_id !== 'string' || body.native_id.length < 8 || body.native_id.length > 128 || !Number.isSafeInteger(body.epoch)) return error('invalid_native_receipt', 400);
+    if (typeof body.operation_id !== 'string' || typeof body.native_id !== 'string' || body.native_id.length < 8 || body.native_id.length > 128 || !Number.isSafeInteger(body.epoch)
+      || (body.first_activity_supported!==undefined&&typeof body.first_activity_supported!=='boolean')
+      || (body.first_activity_source!==undefined&&(typeof body.first_activity_source!=='string'||!FIRST_ACTIVITY_SOURCE.has(body.first_activity_source)))) return error('invalid_native_receipt', 400);
     const row = this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=? AND machine_id=?', sessionId, machineId);
     if (!row) return error('session_not_found', 404);
     if (row.state==='lost' && row.operation_id===body.operation_id && row.native_id===body.native_id && row.epoch===body.epoch) {
@@ -1468,13 +1508,15 @@ export class MachineDO {
     const binding=mergeWorkspaceBinding(launch.workspace,launch[WORKSPACE_BINDING_FIELD]);
     const now=Date.now();
     this.db.transaction(this.ctx,()=>{
-      this.db.run("UPDATE sessions SET state='running', native_id=?, offer_expires_at=NULL, updated_at=? WHERE id=? AND state='claimed'",
-        body.native_id,now,sessionId);
+      const activity = typeof body.first_activity_source==='string' ? {source:body.first_activity_source, observed_at:now} : null;
+      this.db.run("UPDATE sessions SET state='running', native_id=?, offer_expires_at=NULL, updated_at=?, launch_json=? WHERE id=? AND state='claimed'",
+        body.native_id,now,JSON.stringify({...launch,_hub_native_bound_at:now,
+          _hub_activity_reporting:body.first_activity_supported===true,...(activity?{_hub_first_activity:activity}:{})}),sessionId);
       this.db.run('DELETE FROM attention WHERE session_id=? AND reason=?',sessionId,HOST_LAUNCH_QUEUED_REASON);
       this.db.run(`INSERT INTO native_sessions(session_id,native_id,phase,last_activity_at,exit_code,containment_empty,observed_at)
         VALUES(?,?,'running',?,NULL,0,?) ON CONFLICT(session_id) DO UPDATE SET native_id=excluded.native_id,
         phase='running',last_activity_at=excluded.last_activity_at,exit_code=NULL,containment_empty=0,observed_at=excluded.observed_at`,
-        sessionId,body.native_id,now,now);
+        sessionId,body.native_id,activity?now:null,now);
       this.insertOutbox(`started:${row.operation_id}`,'started',row.operation_id,row.project_id,
         {operation_id:row.dispatch_id,attempt_operation_id:row.operation_id,session_id:row.id,machine_id:row.machine_id,epoch:row.epoch,native_id:body.native_id,
           ...(binding?{workspace_binding:binding}:{})},now);
@@ -1483,7 +1525,7 @@ export class MachineDO {
     await this.ensureDeadline(now+30_000);
     const forwarded=await this.flushOne(`started:${row.operation_id}`);
     await this.scheduleNext();
-    return json({ ok: true, session_id: sessionId, state: 'running',forwarded }, forwarded?201:202);
+    return json({ ok: true, session_id: sessionId, state: body.first_activity_source?'running':'pending',forwarded }, forwarded?201:202);
   }
 
   private isCanary(session:SessionRow):boolean{
@@ -2691,11 +2733,16 @@ export class MachineDO {
 
   private machineView(): Response {
     const machine=this.db.one<MachineRow>('SELECT * FROM machines LIMIT 1');
-    const sessions=machine?this.db.all("SELECT id,state,project_id,intake_id,native_id,updated_at FROM sessions WHERE machine_id=? AND state IN ('staged','offered','claimed','running') LIMIT 101",machine.machine_id):[];
+    const now=Date.now();
+    const sessions=machine?this.db.all<Pick<SessionRow,'id'|'state'|'project_id'|'intake_id'|'native_id'|'updated_at'|'launch_json'>>(
+      "SELECT id,state,project_id,intake_id,native_id,updated_at,launch_json FROM sessions WHERE machine_id=? AND state IN ('staged','offered','claimed','running') LIMIT 101",machine.machine_id)
+      .map(({launch_json,state,...row})=>({...row,...startupView(state,this.parse(launch_json) as JsonRecord,now)})):[];
+    const startupWarnings=sessions.flatMap(row=>row.startup_warning
+      ? [{session_id:row.id,...row.startup_warning}] : []);
     return json({machine:machine?{id:machine.machine_id,alias:machine.alias,os:machine.os,arch:machine.arch,
       labels:this.parse(machine.labels_json),last_seen:machine.last_seen,connected:this.machineSockets(`${machine.machine_id}`).length>0}:null,
       sessions,live_active_count:this.liveSessions().filter(row=>isLiveActiveSession(row)).length,
-      attention:this.db.all<JsonRecord>('SELECT * FROM attention ORDER BY observed_at DESC,session_id LIMIT 20').map(row=>({...row,reason:projectedAttentionReason(row.reason)})),
+      attention:[...startupWarnings,...this.db.all<JsonRecord>('SELECT * FROM attention ORDER BY observed_at DESC,session_id LIMIT 20').map(row=>({...row,reason:projectedAttentionReason(row.reason)}))],
       pending_notifications:this.db.all("SELECT id,kind,attempt,next_action_at FROM machine_outbox WHERE (state='pending' OR (kind='wake' AND state='wake_pending')) ORDER BY next_action_at,id LIMIT 21")});
   }
 
@@ -3455,7 +3502,7 @@ export class MachineDO {
         }),
       });
     }
-    return json({ session_id: row.id, state: row.state, events });
+    return json({session_id:row.id,...startupView(row.state,this.parse(row.launch_json) as JsonRecord,Date.now()),events});
   }
 
   private sessionView(row: SessionRow): JsonRecord {
@@ -3465,7 +3512,8 @@ export class MachineDO {
     const attention=attentionRow?{reason:attentionRow.reason,observed_at:attentionRow.observed_at}:undefined;
     const diagnostic=attention?this.hostStartDiagnostic(row,attention.reason):null;
     const queuedAdmission=attentionRow?.reason===HOST_LAUNCH_QUEUED_REASON?parseQueuedAdmission(attentionRow.message_id):null;
-    return {id:row.id,state:row.state,intake_id:row.intake_id,project_id:row.project_id,machine_id:row.machine_id,
+    const startup=startupView(row.state,launch,Date.now());
+    return {id:row.id,...startup,intake_id:row.intake_id,project_id:row.project_id,machine_id:row.machine_id,
       epoch:row.epoch,operation_id:row.operation_id,native_id:row.native_id,engine:launch.engine,model:launch.model,
       managed:true,host:row.machine_id,machine:row.machine_id,workspace:boundWorkspace(launch),requested_workspace:launch.workspace,
       start_deadline_at:launch.start_deadline_at??null,
@@ -3476,12 +3524,12 @@ export class MachineDO {
       mode:launch.interactive===true?'interactive':'headless',
       ...(['running','claimed','offered'].includes(row.state)?this.wakes.waiting(row.id):{}),
       created_at:new Date(row.created_at).toISOString(),updated_at:new Date(row.updated_at).toISOString(),
-      last_activity_at:this.db.one<{last_activity_at:number|null}>('SELECT last_activity_at FROM native_sessions WHERE session_id=?',row.id)?.last_activity_at??null,
+      last_activity_at:startup.state==='pending'?null:this.db.one<{last_activity_at:number|null}>('SELECT last_activity_at FROM native_sessions WHERE session_id=?',row.id)?.last_activity_at??null,
       start_reason:launch.start_reason??null,
       ...stopView(launch._hub_stop),
       interactive:launch.interactive,evidence:this.sessionEvidence(row),
       ...this.hostQueueView(row,attentionRow),
-      attention:attention?{...attention,reason:projectedAttentionReason(attention.reason),...(diagnostic??{}),...refusedAdmissionView(attention.reason,diagnostic),...(queuedAdmission?{admission:queuedAdmission,detail:formatQueuedAdmissionDetail(queuedAdmission)}:{})}:null};
+      attention:attention?{...attention,reason:projectedAttentionReason(attention.reason),...(diagnostic??{}),...refusedAdmissionView(attention.reason,diagnostic),...(queuedAdmission?{admission:queuedAdmission,detail:formatQueuedAdmissionDetail(queuedAdmission)}:{})}:startup.startup_warning??null};
   }
 
   /** A start waiting behind the host launch cap reads as queued on the host, not failed. */

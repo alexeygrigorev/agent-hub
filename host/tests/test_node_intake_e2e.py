@@ -225,7 +225,8 @@ def _pending_evidence(hub, session_id, marker):
     tag = "task-hub2-" + session_id
     row = hub.show(session_id)
     return {
-        "state": row.get("state"), "native_id": row.get("native_id"), "attention": row.get("attention"),
+        "state": row.get("state"), "dispatch_state": row.get("dispatch_state"),
+        "native_id": row.get("native_id"), "attention": row.get("attention"),
         "marker": marker.read_text().strip() if marker.exists() else None,
         "native_listed": tag in hub.native_by_tag(),
         "handshake_alive": bool(_native_start_pids(tag)),
@@ -241,7 +242,8 @@ def _assert_genuinely_pending(hub, session_id, marker):
     offer/result counts (1, 0)."""
     evidence = _pending_evidence(hub, session_id, marker)
     assert evidence == {
-        "state": PENDING_DISPATCH_STATE, "native_id": None, "attention": None, "marker": "task-hub2-" + session_id,
+        "state": "pending", "dispatch_state": PENDING_DISPATCH_STATE,
+        "native_id": None, "attention": None, "marker": "task-hub2-" + session_id,
         "native_listed": False, "handshake_alive": True, "offer_result": (1, 0),
     }, "launch is not genuinely pending: %s\n%s" % (evidence, hub.host.tail(100))
     return evidence
@@ -1112,10 +1114,11 @@ def test_real_worker_session_loop_via_cli_and_receiver():
         created = hub.cli.json(*args)
         sid = created['id']
         assert created['intake_id'] == intake['id']
-        def running():
+        def bound():
             view = hub.cli.json('sessions', 'show', sid, '--json')['session']
-            return view if view['state'] == 'running' and view.get('native_id') else None
-        view = hub.h.wait_for(running, CONDITION_WAIT_S, label='actual host starts and binds input workload')
+            return view if view.get('native_id') else None
+        view = hub.h.wait_for(bound, CONDITION_WAIT_S, label='actual host starts and binds input workload')
+        assert view['state'] == 'pending' and view['dispatch_state'] == 'native_bound', view
         native = view['native_id']
         saved = json.loads((hub.host.state / ('phase24-native-' + native + '.json')).read_text())
         row = hub.journal(sid)
@@ -1165,6 +1168,12 @@ def test_real_worker_session_loop_via_cli_and_receiver():
         wait = captured['command_wait']
         assert wait['state'] == 'acked'
         assert 'SESSION-LOOP-READ:' + receipt['body_sha256'] in wait['ack']['capture']
+
+        def observed_work():
+            view = hub.cli.json('sessions', 'show', sid, '--json')['session']
+            return view if view['state'] == 'running' else None
+        active = hub.h.wait_for(observed_work, CONDITION_WAIT_S, label='Hub observes worker output after input')
+        assert active['native_id'] == native and active['first_activity']['source'] == 'pty_output', active
         # Default stop wait is 30 s; a loaded runner's real host can confirm later (stop_pending, b7a427ac).
         stopped = hub.cli.json('sessions', 'stop', sid, '--key', 'session-input-stop', '--timeout', str(CLI_WAIT_S),
                                '--reason', 'e2e test verifying worker session stop',

@@ -4657,8 +4657,23 @@ if (url.pathname === '/api/intakes/funnel') {
     };
   }
 
-  private startResponse(saga:SagaRow,status:number):Response{
+  private async startResponse(saga:SagaRow,status:number):Promise<Response>{
     const session=this.sagaView(saga);
+    if (['pending_machine','staged','offered','claimed','admitted','running'].includes(saga.state)) {
+      session.state='pending';
+      session.dispatch_state=saga.state;
+    }
+    if (saga.state==='running') {
+      // The project receipt tracks native binding. MachineDO owns activity proof.
+      const query=new URLSearchParams({id:saga.session_id,operation_id:saga.attempt_operation_id,epoch:String(saga.epoch)});
+      const machine=this.env.MACHINES.get(this.env.MACHINES.idFromName(saga.machine_id));
+      const response=await machine.fetch('https://machine.internal/_internal/session-startup?'+query).catch(()=>null);
+      if (response?.ok) {
+        const startup=await response.json() as JsonRecord;
+        delete session.dispatch_state;
+        Object.assign(session,startup);
+      }
+    }
     return json({session,picker:session.picker},status);
   }
 

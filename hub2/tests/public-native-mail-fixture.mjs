@@ -338,7 +338,18 @@ export async function openBackend(input, {signal} = {}) {
       bs.socket.send(JSON.stringify({type: 'offer_ack', session_id: started.id, epoch: offer.epoch}));
       await bs.wait(v => v.type === 'ack' && v.session_id === started.id && v.epoch === offer.epoch);
       await api('/api/sessions/' + started.id + '/admission', 'POST', {operation_id: offer.operation_id, epoch: offer.epoch}, hostToken);
-      await api('/api/sessions/' + started.id + '/started', 'POST', {operation_id: offer.operation_id, epoch: offer.epoch, native_id: '61ee2e26-87f1-4753-9a0e-83f7ead5e5c5'}, hostToken, 201);
+      const nativeId = '61ee2e26-87f1-4753-9a0e-83f7ead5e5c5';
+      const identity = {session_id: started.id, operation_id: offer.operation_id, epoch: offer.epoch, native_id: nativeId};
+      const bound = await api('/api/sessions/' + started.id + '/started', 'POST', {
+        operation_id: identity.operation_id, epoch: identity.epoch, native_id: nativeId, first_activity_supported: true,
+      }, hostToken, 201);
+      need(bound.state === 'pending', 'binding_without_activity_required');
+      await api('/api/heartbeat', 'POST', {os: 'synthetic', arch: 'synthetic', labels: ['fixture'],
+        engines: ['opencode'], capabilities: ['headless'], native_sessions: [{
+          ...identity, phase: 'running', last_activity_at: Date.now(), exit_code: null,
+          containment_empty: false, first_activity_source: 'agent_output',
+        }],
+      }, hostToken);
       const session = (await api('/api/sessions/' + started.id)).session, offers = (await api('/api/offers', 'GET', undefined, hostToken)).offers;
       need(session.state === 'running' && session.operation_id === offer.operation_id && session.epoch === offer.epoch && session.workspace === workspace && offers.length === 0, 'started_binding_not_settled');
       bs.socket.terminate();

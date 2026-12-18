@@ -47,6 +47,32 @@ class TaskOutputTest(unittest.TestCase):
         self.assertFalse((self.directory/'RESULT.json').exists())
         self.assertEqual(self.capture(), 'actual child output\n')
 
+    def test_first_activity_ignores_the_supervisor_scope_banner(self):
+        banner = ('Running as unit: aplexer-workload-11111111-1111-4111-8111-111111111111.scope; '
+                  'invocation ID: 12345123451234512345123451234512')
+        self.assertFalse(output.has_pty_work_output(banner + '\r\n'))
+        self.assertTrue(output.has_pty_work_output(banner + '\r\nworker output\n'))
+
+    def test_first_activity_ignores_startup_metadata_and_errors(self):
+        startup = [
+            {'type': 'thread.started', 'thread_id': 'example'},
+            {'type': 'turn.started'},
+            {'type': 'system', 'subtype': 'init'},
+            {'type': 'error', 'message': 'unavailable'},
+            {'type': 'assistant', 'error': 'authentication_failed', 'message': {'content': 'error'}},
+            {'type': 'step_start', 'part': {'type': 'step-start'}},
+        ]
+        self.assertFalse(output.has_agent_stream_activity('\n'.join(map(json.dumps, startup))))
+        for event in (
+            {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'hello'}},
+            {'type': 'item.started', 'item': {'type': 'command_execution', 'command': 'pwd'}},
+            {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'hello'}]}},
+            {'type': 'text', 'part': {'type': 'text', 'text': 'hello'}},
+            {'type': 'message', 'role': 'assistant', 'content': 'hello'},
+        ):
+            with self.subTest(event=event):
+                self.assertTrue(output.has_agent_stream_activity(json.dumps(event)))
+
     def test_partial_task_start_is_empty_and_old_nonprofile_launch_uses_pty(self):
         (self.directory/'START.json').unlink()
         self.assertEqual(self.capture(), '')

@@ -60,7 +60,9 @@ def live_view(row):
     if row["phase"] == "running":
         stamp = now_ms()
         row["updated_at_ms"] = stamp
-        row["last_activity_ms"] = stamp
+        log = Path(row["history_path"])
+        if log.exists() and log.stat().st_size:
+            row["last_activity_ms"] = max(row["created_at_ms"] + 1, log.stat().st_mtime_ns // 1_000_000)
     return row
 
 
