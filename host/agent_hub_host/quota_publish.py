@@ -31,8 +31,10 @@ DEFAULT_CAPACITY = 8
 QUSE_TIMEOUT = 90
 # Transient Go probe failures get one re-probe after a short pause. Bounded so the
 # whole `hub quota publish` stays well inside the wrapper's 120 s CLI timeout.
-# Missing credentials are permanent for this run and never re-probed.
-GO_PERMANENT_ERRORS = frozenset(('no-credentials', 'unsupported'))
+# quse reports `no-credentials` whenever `opencode auth export` fails open (10 s
+# timeout or nonzero exit under host load), so it is re-probed too; only an
+# unsupported provider is permanent.
+GO_PERMANENT_ERRORS = frozenset(('unsupported',))
 GO_RETRY_DELAY = 3
 GO_RETRY_TIMEOUT = 20
 # GrokBot's <1% export (GET /api/quota/grokbot, read by Dapier) mirrors the measured `grok`

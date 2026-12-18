@@ -21,9 +21,10 @@ refreshes only the published accounts; the independent monitor alerts on stalene
 
 0% remaining (an exhausted window or `limit_reached`) is a real reading. The CLI
 publishes it as `remaining: 0` and never treats it as missing. A Go account
-(`shared-go`, `go-orin`) whose probe fails transiently (`quse` status `error` other
-than `no-credentials`, or `unavailable`) gets one re-probe after 3 seconds with a
-20-second timeout, so one upstream blip does not drop it from a five-minute publish.
+(`shared-go`, `go-orin`) whose probe fails (`quse` status `error`, including
+`no-credentials` from a failed `opencode auth export`, or `unavailable`) gets one
+re-probe after 3 seconds with a 20-second timeout, so one transient failure does not
+drop it from a five-minute publish.
 
 Each successful `grok` publication also mirrors the same measured remaining
 percentage (0 on an explicit provider limit) to `PUT /api/quota/grokbot` with

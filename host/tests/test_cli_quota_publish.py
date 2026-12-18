@@ -307,15 +307,23 @@ class ZeroQuotaGoAccountTests(unittest.TestCase):
         self.assertIsNotNone(qp.evidence(data['go-orin'], now))
         self.assertEqual(qp.evidence(data['go-orin'], now)['remaining'], 0.0)
 
-    def test_missing_credentials_are_not_reprobed(self):
+    def test_failed_credential_export_is_reprobed_once_then_skipped(self):
+        # quse fails open to no-credentials when `opencode auth export` times out.
         import json
-        seen = []
+        seen, sleeps = [], []
         def runner(argv, **kwargs):
             seen.append(argv)
+            bad = {'status': 'error', 'error': 'no-credentials'}
             return type('R', (), {'returncode': 0, 'stdout': json.dumps(
-                {'go': {'status': 'error', 'error': 'no-credentials'}, 'go-orin': {'status': 'error', 'error': 'no-credentials'}})})()
-        qp.read_quse(opencode_accounts={}, runner=runner, sleep=lambda s: self.fail('no retry sleep'))
-        self.assertEqual(seen, [['quse', '--json']])
+                {'go': bad, 'go-orin': bad} if argv == ['quse', '--json'] else {argv[1]: bad})})()
+        data = qp.read_quse(opencode_accounts={}, runner=runner, sleep=sleeps.append)
+        self.assertEqual(seen, [['quse', '--json'], ['quse', 'go', '--json'], ['quse', 'go-orin', '--json']])
+        self.assertEqual(len(sleeps), 1)
+        self.assertEqual(qp.assess(data['go'], 1), (None, 'quota_error'))
+        unsupported = []
+        qp.read_quse(opencode_accounts={}, sleep=lambda s: self.fail('no retry'), runner=lambda argv, **k: unsupported.append(argv) or type(
+            'R', (), {'returncode': 0, 'stdout': json.dumps({'go': {'status': 'unsupported', 'error': 'unsupported'}})})())
+        self.assertEqual(unsupported, [['quse', '--json']])
 
 
 def test_managed_claude_fallback_is_scoped_and_preserves_exhaustion(tmp_path, monkeypatch):

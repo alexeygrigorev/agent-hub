@@ -269,10 +269,10 @@ class Tests(unittest.TestCase):
         self.assertIs(caught.exception,error);self.assertEqual(len(calls),1)
     def test_publisher_four_frame_bound_comes_from_real_publish_recovery(self):
         events=[];observer=SimpleNamespace(emit=lambda phase,**kw:events.append((phase,kw)))
-        args=SimpleNamespace(hub='/fake/hub',publish_timeout=120,state='/fake/state',stale_seconds=840)
+        args=SimpleNamespace(hub='/fake/hub',publish_timeout=120,state='/fake/state',stale_seconds=840,accounts=['codex'])
         state={'accounts':{'codex':0},'alerted':['codex']}
         with patch.object(quota.subprocess,'run',return_value=SimpleNamespace(returncode=0,stdout='fake')),\
-             patch.dict(quota.publish.__globals__,{'receipt':lambda raw:['codex'],'now_ms':lambda:100,
+             patch.dict(quota.publish.__globals__,{'receipt':lambda raw:(['codex'],{}),'now_ms':lambda:100,
                 'locked':lambda *a:nullcontext(),'read_state':lambda *a:state,'write_state':lambda *a:None}):
             quota.publish(args,observer)
         self.assertEqual(events,[('decision',{'decision':'observation','condition':'quota_publication','recipient_class':'none'}),
@@ -356,7 +356,7 @@ class Tests(unittest.TestCase):
     def test_valid_original_business_runs_once_with_bad_or_missing_client(self):
         # Genuine committed quota bytes: execute its actual main AND publish.
         raw=(ROOT/'scripts/hub-quota-publish.py').read_bytes()
-        self.assertEqual(hashlib.sha256(raw).hexdigest(),'737eb2e9ddf290b97e03340671973b2813d290eb14725be02b32a08e166380f1')
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),'1b92aaaf4b0637d65fd4314a722c029c03c26aa2f3c4d3fec452fc8a1b2c557d')
         for client,digest in [(b'changed','0'*64),(None,'0'*64),(b'',hashlib.sha256(b'').hexdigest()),
                 ('not-bytes','0'*64),(b'x'*262145,'0'*64)]:
             selected=prelude.SelectedQuota('quota_publish',raw,hashlib.sha256(raw).hexdigest(),client,digest,())
