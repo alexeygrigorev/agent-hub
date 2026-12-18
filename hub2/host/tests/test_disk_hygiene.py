@@ -67,6 +67,39 @@ class DiskHygieneTests(unittest.TestCase):
             [images] = disk_hygiene.plan_and_clean_docker(apply=True)
         self.assertEqual((images['status'], images['bytes']), ('RECLAIM_UNKNOWN', 0))
 
+    def test_nested_hub_worktree_uses_finished_session_artifact_retention_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            checkout = home / 'work' / 'bundle' / 'checkout'
+            _init_git_worktree(checkout)
+            workspace = checkout / '.local' / 'hub-worktrees' / 'nested'
+            subprocess.run(['git', 'worktree', 'add', '-q', '--detach', str(workspace)],
+                           cwd=checkout, check=True)
+            environment = workspace / '.venv'
+            environment.mkdir()
+            (environment / 'pyvenv.cfg').write_text('home = /usr/bin\n', encoding='utf-8')
+            now = time.time()
+            finished = {'workspace': str(workspace), 'state': 'completed', 'updated_at': now - 90000}
+            active = {**finished, 'state': 'running'}
+            cases = (
+                ([finished], set(), [str(environment)]),
+                ([active], set(), []),
+                (None, set(), []),
+                ([finished], {workspace}, []),
+            )
+            for sessions, opened, expected in cases:
+                with (
+                    self.subTest(sessions=sessions, opened=opened),
+                    mock.patch.object(disk_hygiene, 'load_hub_sessions', return_value=sessions),
+                    mock.patch.object(disk_hygiene, 'scan_open_paths', return_value=(opened, True)),
+                    mock.patch.object(disk_hygiene, 'is_worktree_safe_to_prune') as whole_tree_check,
+                ):
+                    result = disk_hygiene.run_hygiene(
+                        home=home, mount_path=home, include_docker=False, now_s=now,
+                    )
+                    self.assertEqual([action['path'] for action in result['actions']], expected)
+                    whole_tree_check.assert_not_called()
+
     def test_data_artifacts_require_dedicated_finished_native_tmpdir(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp).resolve()

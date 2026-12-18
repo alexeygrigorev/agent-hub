@@ -508,6 +508,27 @@ def discover_worktrees(home: Path, extra_roots: Iterable[Path] = ()) -> list[Pat
     return sorted(found.values())
 
 
+def discover_nested_hub_worktrees(home: Path, mount: Path) -> set[Path]:
+    """Find artifact-retention candidates in Hub worktrees under nested checkouts."""
+    device = mount.stat().st_dev
+    result: set[Path] = set()
+    for base in (home / 'work', home / 'git'):
+        for path in base.glob('*/*/.local/hub-worktrees/*'):
+            try:
+                git_link = path / '.git'
+                if (
+                    path.resolve() == path.absolute()
+                    and path.is_dir()
+                    and path.stat().st_dev == device
+                    and git_link.is_file()
+                    and not git_link.is_symlink()
+                ):
+                    result.add(path)
+            except (OSError, RuntimeError):
+                continue
+    return result
+
+
 def _is_git_repo(path: Path) -> bool:
     try:
         proc = subprocess.run(
@@ -689,6 +710,12 @@ def run_hygiene(
 
     sessions = load_hub_sessions(sessions_json)
     worktrees = discover_worktrees(home, extra_worktrees)
+    nested_worktrees = (
+        discover_nested_hub_worktrees(home, mount_path).difference(worktrees)
+        if artifacts_allowed and sessions is not None
+        else set()
+    )
+    worktrees = sorted([*worktrees, *nested_worktrees])
     wt_resolved_set = {w.resolve(strict=False) for w in worktrees}
     project_dirs = [p for p in discover_project_dirs(home) if p.resolve(strict=False) not in wt_resolved_set] if artifacts_allowed else []
 
@@ -721,7 +748,7 @@ def run_hygiene(
                         if _session_state(s) in ACTIVE_SESSION_STATES:
                             has_active = True
                             break
-            if not has_active:
+            if wt not in nested_worktrees and not has_active:
                 prune_ok, prune_reason = is_worktree_safe_to_prune(wt)
                 if prune_ok:
                     size = dir_size_bytes(wt)
@@ -749,6 +776,9 @@ def run_hygiene(
                 ok, reason = _dir_newest_mtime_idle_ok(wt, now_s=now_s, min_idle_hours=min_idle_hours)
             if not ok:
                 skipped.append({'path': str(wt), 'reason': reason})
+                continue
+            if wt in nested_worktrees and not _is_git_repo(wt):
+                skipped.append({'path': str(wt), 'reason': 'nested_worktree_git_check_failed'})
                 continue
 
             for art_path, cat in find_rebuildable_artifacts(wt, deny):
