@@ -304,6 +304,41 @@ def same_path(value, expected):
         return False
 
 
+def has_pty_work_output(output):
+    # systemd-run writes this banner to the PTY before the command executes.
+    scope_banner = r'Running as unit: aplexer-workload-[0-9a-f-]+\.scope(?:; invocation ID: [0-9a-f]+)?'
+    return any(line and not re.fullmatch(scope_banner, line) for line in map(str.strip, output.splitlines()))
+
+
+def has_agent_stream_activity(output):
+    """Recognize work events in the stdout of a fenced headless attempt."""
+    for line in output.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get('type')
+        item = event.get('item')
+        # Codex/ZCodex: ignore thread/turn setup, error and status items.
+        if kind in ('item.started', 'item.updated', 'item.completed') and isinstance(item, dict):
+            if item.get('type') in ('agent_message', 'reasoning', 'command_execution',
+                                    'mcp_tool_call', 'web_search', 'file_change'):
+                return True
+        # Claude: ignore system/init, user input, and error/result messages.
+        message = event.get('message')
+        if kind == 'assistant' and isinstance(message, dict) and not event.get('error'):
+            if message.get('content') and not message.get('error'):
+                return True
+        # OpenCode and Antigravity: model text and tool events, not step start.
+        if kind in ('text', 'reasoning', 'tool_use', 'tool_call') and (event.get('part') or event.get('content') or event.get('tool_name')):
+            return True
+        if kind == 'message' and event.get('role') == 'assistant' and event.get('content'):
+            return True
+    return False
+
+
 def capture_task_output(task_id, expected, native_id, limit=CAPTURE_OUTPUT_BYTES, *, retained_only=False):
     """None selects legacy/interactive PTY capture; empty means task not ready yet."""
     workspace = expected['workspace']

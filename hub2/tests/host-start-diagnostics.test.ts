@@ -192,7 +192,7 @@ test('host.error refuses stale attempts and epochs without changing current atte
  await f.machine.webSocketMessage(socket as any,JSON.stringify({...common,operation_id:'old-operation',epoch}));
  await f.machine.webSocketMessage(socket as any,JSON.stringify({...common,operation_id:'op-'+sessionId,epoch:epoch+1}));
  let session=await view(f,sessionId);
- assert.equal(session.state,'offered');assert.equal(session.attention,null);assert.equal(session.evidence,null);
+ assert.equal(session.state,'pending');assert.equal(session.dispatch_state,'offered');assert.equal(session.attention,null);assert.equal(session.evidence,null);
  await f.machine.webSocketMessage(socket as any,JSON.stringify({...common,operation_id:'op-'+sessionId,epoch}));
  session=await view(f,sessionId);
  assert.equal(session.state,'failed');assert.equal(session.attention.reason,'workspace_unavailable');
@@ -215,7 +215,7 @@ test('malformed host launch stage remains diagnostic-only and cannot fail an off
  await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'host.error',session_id:sessionId,
   operation_id:'op-'+sessionId,stage:'host_launch\u001b[31m',reason:'workspace_unavailable',detail:{raw:'not text'}}));
  const session=await view(f,sessionId);
- assert.equal(session.state,'offered');assert.equal(session.attention.reason,'workspace_unavailable');
+ assert.equal(session.state,'pending');assert.equal(session.dispatch_state,'offered');assert.equal(session.attention.reason,'workspace_unavailable');
  assert.equal('stage' in session.attention,false);assert.equal('detail' in session.attention,false);
 });
 
