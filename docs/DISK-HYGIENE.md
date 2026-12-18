@@ -5,11 +5,11 @@
 To prevent Hub hosts (starting with RMTHZ) from silently filling `/` to 100% and losing alerts or failing intakes:
 
 1. **Automatic Disk Hygiene (`hub2/host/agent_hub_host/disk_hygiene.py`, `hub-disk-hygiene.timer`)**
-   - Runs every 6 hours via `systemctl --user` on Linux Hub hosts (and can be triggered on-demand by Hub admission).
+   - Runs every 30 minutes via the Linux user timer and begins artifact cleanup at 80% root usage, before the 85% warning. Hub admission can also trigger it on demand.
    - Inspects worktrees whose Hub sessions are finished (`completed`, `complete`, `stopped`, `failed`, `archived`, `retired-finished`, `expired`) and idle `> 24h`.
    - Deletes **only** untracked/ignored rebuildable artifacts: `.venv`, `node_modules`, `target`, `dist`, `build`, `.next`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`.
    - **Never deletes**: the worktree itself, unpushed commits, dirty tracked files, git-tracked files, `~/tmp/agent-reports`, `~/git/relay`, recordings, DB files (`*.db`, `*.sqlite*`, `*-wal`, `*-shm`), credentials, or any worktree with a live process `cwd`/open file/mapped file in `/proc`.
-   - Dry-run is the default (`--apply` enables deletion). Logs every action and emits a `DAILY_HYGIENE_SUMMARY` line with GB reclaimed by category (`venv`, `node_modules`, `rust_target`, `build_dist`, `python_cache`, `managed_engines`).
+   - Dry-run is the default (`--apply` enables deletion). The `DAILY_HYGIENE_SUMMARY` reports estimated artifact sizes and, in apply mode, Docker's reported reclaim after its age-filtered prune. Use the root filesystem's before/after free-space readings to measure overall root recovery. Docker storage can live on a separate filesystem.
 
 2. **Managed-Engines Retention Policy (`~/.config/agent-hub/managed-engines`)**
    - **Keep current**: any directory matching `<label>-<revision>` in `managed-engines/state.json` or referenced by any running Hub session.

@@ -442,35 +442,39 @@ def plan_and_clean_docker(*, apply: bool, min_age_hours: float = 24.0) -> list[d
 
     results: list[dict[str, Any]] = []
     until = f'{int(max(1, min_age_hours))}h'
-    if reclaimable_images > 0:
+    for path, estimate, command, reason in (
+        ('docker:unused-images', reclaimable_images, ['image', 'prune', '-a'], 'unused_docker_images'),
+        ('docker:build-cache', reclaimable_build, ['builder', 'prune'], 'docker_build_cache'),
+    ):
+        if estimate <= 0:
+            continue
         status = 'WOULD_REMOVE'
+        size = estimate
         if apply:
-            pr = subprocess.run(
-                ['docker', 'image', 'prune', '-a', '-f', '--filter', f'until={until}'],
-                capture_output=True, text=True, timeout=60, check=False,
-            )
-            status = 'REMOVED' if pr.returncode == 0 else 'REMOVE_FAILED'
+            size = 0
+            status = 'REMOVE_FAILED'
+            try:
+                pr = subprocess.run(
+                    ['docker', *command, '-f', '--filter', f'until={until}'],
+                    capture_output=True, text=True, timeout=60, check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            else:
+                if pr.returncode == 0:
+                    status = 'RECLAIM_UNKNOWN'
+                    for line in reversed(pr.stdout.splitlines()):
+                        label, _, amount = line.partition(':')
+                        if label.strip() in ('Total reclaimed space', 'Total'):
+                            size = _parse_docker_size(amount)
+                            status = 'REMOVED' if size > 0 else 'NO_CHANGE'
+                            break
         results.append({
-            'path': 'docker:unused-images',
+            'path': path,
             'category': 'docker_images',
-            'bytes': reclaimable_images,
+            'bytes': size,
             'status': status,
-            'reason': f'unused_docker_images_until_{until}',
-        })
-    if reclaimable_build > 0:
-        status = 'WOULD_REMOVE'
-        if apply:
-            pr = subprocess.run(
-                ['docker', 'builder', 'prune', '-f', '--filter', f'until={until}'],
-                capture_output=True, text=True, timeout=60, check=False,
-            )
-            status = 'REMOVED' if pr.returncode == 0 else 'REMOVE_FAILED'
-        results.append({
-            'path': 'docker:build-cache',
-            'category': 'docker_images',
-            'bytes': reclaimable_build,
-            'status': status,
-            'reason': f'docker_build_cache_until_{until}',
+            'reason': f'{reason}_until_{until}',
         })
     return results
 

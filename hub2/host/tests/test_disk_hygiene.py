@@ -21,6 +21,40 @@ def _init_git_worktree(path: Path) -> None:
 
 
 class DiskHygieneTests(unittest.TestCase):
+    def test_docker_apply_uses_reported_reclaim_after_age_filter(self):
+        def result(stdout):
+            return subprocess.CompletedProcess([], 0, stdout=stdout)
+
+        with (
+            mock.patch.object(disk_hygiene.shutil, 'which', return_value='/usr/bin/docker'),
+            mock.patch.object(disk_hygiene.subprocess, 'run', side_effect=[
+                result(''), result('Images|15.1GB\nBuild Cache|1GB\n'),
+                result('Total reclaimed space: 0B\n'), result('ID RECLAIMABLE SIZE\n\nTotal:\t32kB\n'),
+            ]) as docker,
+        ):
+            images, build = disk_hygiene.plan_and_clean_docker(apply=True)
+        self.assertEqual((images['status'], images['bytes']), ('NO_CHANGE', 0))
+        self.assertEqual((build['status'], build['bytes']), ('REMOVED', 32_000))
+        self.assertEqual(
+            [call.args[0] for call in docker.call_args_list[-2:]],
+            [
+                ['docker', 'image', 'prune', '-a', '-f', '--filter', 'until=24h'],
+                ['docker', 'builder', 'prune', '-f', '--filter', 'until=24h'],
+            ],
+        )
+
+    def test_docker_dry_run_reports_estimate_without_pruning(self):
+        with (
+            mock.patch.object(disk_hygiene.shutil, 'which', return_value='/usr/bin/docker'),
+            mock.patch.object(disk_hygiene.subprocess, 'run', side_effect=[
+                subprocess.CompletedProcess([], 0, stdout=''),
+                subprocess.CompletedProcess([], 0, stdout='Images|15.1GB\n'),
+            ]) as docker,
+        ):
+            [images] = disk_hygiene.plan_and_clean_docker(apply=False)
+        self.assertEqual((images['status'], images['bytes']), ('WOULD_REMOVE', 15_100_000_000))
+        self.assertEqual(docker.call_count, 2)
+
     def test_data_artifacts_require_dedicated_finished_native_tmpdir(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp).resolve()
