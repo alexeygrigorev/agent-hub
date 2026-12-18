@@ -6,6 +6,7 @@ import { HttpError } from './http';
 import { explicitLunaIntent, filterLatestModelGenerations, isLunaModel, matchesModelIntent, isDeepWorkModel, isElevatedEffort, isExplicitOnlyModel, isModelPolicyCandidateAllowed, isNeonPinnedOnlyModel, isNonDefaultEffort, isOrdinaryWorkModel, isStrongModel, isThinkOnlyModel } from './model-policy';
 import { allowsAstra, sessionPurpose, type SessionPurpose } from './session-purpose';
 import {modelConstraintsAllow,normalizeModelConstraint,type ModelConstraint} from './intake-model-constraints';
+import { resolveModelFamily, routeLaunchesFamily, staleModelHint, type ModelMap, type ModelResolution } from './model-map';
 
 export type Candidate = { id: string; engine: string; model: string; effort?: string; account_id: string; weight: number; capabilities: string[]; enabled: boolean };
 export type AccountView = { read_failed?: boolean; quota_refusal?: {reset_at: number | null}; credential_status?: string; account?: { min_remaining?: number; enabled?: boolean | number } | null; quota?: { remaining?: number; captured_at?: number; valid_until?: number } | null; fresh?: boolean; hosts?: string[]; credential_usable?: boolean };
@@ -23,6 +24,8 @@ export type PickDiagnostics = {
   warnings?: Array<{ account_id: string; reason: 'quota_stale'; captured_at: number | null }>;
   advisories?: Array<{policy_id: string; account_id: string; reason: string}>;
   pool_degraded?: boolean;
+  /** Present when the request named a model family that the model map resolved. */
+  model_resolution?: ModelResolution;
   share_floor?: { minimum_share: number; applied: boolean; reason: 'pool_too_large' | null };
 };
 // Base headroom knobs follow model-roulette; Hub adds exploration after Luna clipping.
@@ -127,7 +130,7 @@ export function hostSupportsEngineMode(machine: { capabilities?: string[]; engin
   return capabilities.includes(mode) || capabilities.includes(`${mode}:${engine}`);
 }
 
-export type RoutingPolicy = {version: unknown; candidates: Candidate[]};
+export type RoutingPolicy = {version: unknown; candidates: Candidate[]; model_map?: ModelMap};
 export type RoutingSnapshot = {policy: RoutingPolicy; accounts: Map<string, AccountView>; machines: Map<string, MachineView>; observed_at: number};
 
 /** Expired, invalidated or unproved observations never become current headroom. */
@@ -197,12 +200,20 @@ export function eligibleCandidates(policy: RoutingPolicy, input: PickInput): Can
 
   if (!Array.isArray(policy.candidates) || !policy.candidates.length || policy.candidates.length > 32)
     throw new HttpError('model_policy_unconfigured', 503);
+  // A family name (sol, astra, fable) means that family's current latest model
+  // and nothing else: routes pinned to another generation never match it.
+  const resolution = resolveModelFamily(policy.model_map, input.model);
+  if (resolution && resolution.status !== 'active')
+    throw new HttpError('model_family_not_active', 400,
+      `${resolution.family} is ${resolution.status} in the model map (latest ${resolution.latest_model})`);
+  const named = (candidate: Candidate) => resolution ? routeLaunchesFamily(resolution, candidate)
+    : input.model === candidate.id || input.model === candidate.model;
   const requestedThinkOnly = input.model && policy.candidates.find(candidate =>
-    (input.model === candidate.id || input.model === candidate.model) && isThinkOnlyModel(candidate));
+    named(candidate) && isThinkOnlyModel(candidate));
   if (requestedThinkOnly && purpose !== 'think')
     throw new HttpError('think_only_model_requires_think_purpose', 400);
   if (input.model && !allowsAstra(purpose) && policy.candidates.some(candidate =>
-    (input.model === candidate.id || input.model === candidate.model) && isExplicitOnlyModel(candidate)))
+    named(candidate) && isExplicitOnlyModel(candidate)))
     throw new HttpError('astra_not_for_implementation', 400);
   const lunaRequested = explicitLunaIntent(policy.candidates, input.model);
   const excluded=new Set(input.exclude_policy_ids||[]);
@@ -217,24 +228,29 @@ export function eligibleCandidates(policy: RoutingPolicy, input: PickInput): Can
     && (!isElevatedEffort(candidate) || input.effort === candidate.effort || input.model === candidate.id || deep || exactUniqueModel(policy, candidate, input.model))
     // Every model defaults to medium (Haiku/Luna max); any other effort only when requested by effort, id or exact model.
     && (!isNonDefaultEffort(candidate) || input.effort === candidate.effort || input.model === candidate.id || exactUniqueModel(policy, candidate, input.model) || deep)
-    && (!isThinkOnlyModel(candidate) || purpose === 'think' && !!input.model
-      && (input.model === candidate.model || input.model === candidate.id))
+    && (!isThinkOnlyModel(candidate) || purpose === 'think' && !!input.model && named(candidate))
     && (!isExplicitOnlyModel(candidate) || allowsAstra(purpose))
     && (!isNeonPinnedOnlyModel(candidate) || !!input.model && (input.model === candidate.id || input.model === candidate.model))
-    && (candidate.id !== 'claude-fable-5-2' || input.model === candidate.id || input.model === candidate.model)
-    && (!isExplicitOnlyModel(candidate) || (override && !!input.model && (input.model === candidate.model || input.model === candidate.id)))
+    && (candidate.id !== 'claude-fable-5-2' || named(candidate))
+    && (!isExplicitOnlyModel(candidate) || (override && !!input.model && named(candidate)))
     && isModelPolicyCandidateAllowed(candidate)
     && (input.managed_credential_label===undefined||candidate.account_id==='claude')
     && (!input.engine || input.engine === candidate.engine)
-    && (!input.model || matchesModelIntent(candidate, input.model))
+    && (!input.model || (resolution ? routeLaunchesFamily(resolution, candidate) : matchesModelIntent(candidate, input.model)))
     && (!input.effort || input.effort === candidate.effort));
-  if (!candidates.length) throw new HttpError('model_policy_unavailable', 503);
+  if (!candidates.length) {
+    const stale = resolution ? null : staleModelHint(policy.model_map, input.model);
+    throw new HttpError('model_policy_unavailable', 503, resolution
+      ? `${resolution.requested} resolves to ${resolution.latest_model} (${resolution.engine}); no enabled policy route launches it for this request`
+      : stale ? `${stale.requested} is not the current ${stale.family} model; the latest is ${stale.latest_model}` : undefined);
+  }
 
   return input.model ? candidates : filterLatestModelGenerations(candidates);
 }
 
 export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   const policy = snapshot.policy, candidates = eligibleCandidates(policy, input);
+  const resolution = resolveModelFamily(policy.model_map, input.model);
   const accounts = snapshot.accounts, machines = snapshot.machines;
   const accountIds = [...new Set(candidates.map(candidate => candidate.account_id))];
   const ids = new Set([...machines.keys()].sort());
@@ -665,5 +681,6 @@ export function buildRoutingPool(snapshot: RoutingSnapshot, input: PickInput) {
   }
   return { options, diagnostics: { pool: [...byPolicy.values()], excluded: dropped, warnings, advisories,
     share_floor: { minimum_share: MIN_SHARE, applied: shareFloorApplied, reason: shareFloorApplied ? null : 'pool_too_large' as const },
-    pool_degraded:new Set([...byPolicy.values()].map(row=>row.model)).size < 3 } };
+    pool_degraded:new Set([...byPolicy.values()].map(row=>row.model)).size < 3,
+    ...(resolution ? { model_resolution: resolution } : {}) } };
 }

@@ -549,6 +549,8 @@ def main():
     worktree_cli.add_commands(sub)
     from . import repos
     repos.add_commands(sub)
+    from . import models_cli
+    models_cli.add_commands(sub)
     from . import session_control
     session_control.add_commands(sub)
     from . import driver as driver_cli
@@ -802,6 +804,14 @@ def main():
             print('Bridge recovery HOLD: check native opt-in, acknowledgement, current authority, '
                   'existing journal and empty retained range. Preserve uncertain intents. '
                   'After an uncertain result inspect the journal; equal-target replays are refused.', file=sys.stderr)
+            sys.exit(1)
+        return
+    if args.cmd == 'models':
+        from . import intake, models_cli
+        try:
+            models_cli.main(args)
+        except Exception as exc:
+            print(intake.diagnostic(exc), file=sys.stderr)
             sys.exit(1)
         return
     if args.cmd == 'repos':

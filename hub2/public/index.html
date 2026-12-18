@@ -19,7 +19,7 @@
 <label for="machine">Machine ID<input id="machine" autocomplete="off"><small>Choose a machine from Fleet to view sessions.</small></label>
 <label for="account">Account ID<input id="account" autocomplete="off"><small>Leave empty for the default account.</small></label>
 <label for="mailbox">Mailbox identity<input id="mailbox" autocomplete="off"><small>Leave empty for your own mailbox.</small></label></div><button id="moreProjects" type="button" hidden>Load more projects</button></details>
-<nav aria-label="Views"><button data-view="intakes" type="button" aria-pressed="true">Intakes</button><button data-view="sessions" type="button" aria-pressed="false">Sessions</button><button data-view="fleet" type="button" aria-pressed="false">Fleet</button><button data-view="quota" type="button" aria-pressed="false">Quota</button><button data-view="inbox" type="button" aria-pressed="false">Inbox</button></nav>
+<nav aria-label="Views"><button data-view="intakes" type="button" aria-pressed="true">Intakes</button><button data-view="sessions" type="button" aria-pressed="false">Sessions</button><button data-view="fleet" type="button" aria-pressed="false">Fleet</button><button data-view="quota" type="button" aria-pressed="false">Quota</button><button data-view="models" type="button" aria-pressed="false">Models</button><button data-view="inbox" type="button" aria-pressed="false">Inbox</button></nav>
 <section id="content" aria-labelledby="title" tabindex="-1"><h2 id="title">Intakes</h2>
 <details id="createIntake"><summary>Create intake</summary><form id="intakeForm"><label>Title<input name="title" maxlength="240" required></label><label>Request<textarea name="text" required></textarea></label><label>Acceptance criteria<small>One requirement per line.</small><textarea name="criteria" required></textarea></label><button class="primary" type="submit">Create intake</button></form></details>
 <details id="compose" hidden><summary>New message</summary><form id="messageForm"><label>Recipient identity<input name="recipient" required maxlength="180"></label><label>Message<textarea name="body" required></textarea></label><button class="primary" type="submit">Send message</button></form></details>
@@ -29,7 +29,7 @@
 </main><script type="module">
 const $=id=>document.getElementById(id);
 let token='',cookieAuth=false,csrf='',tab='intakes',page=null,revision=0,projectsNext=null;
-const names={intakes:'Intakes',sessions:'Sessions',fleet:'Fleet',quota:'Quota',inbox:'Inbox'};
+const names={intakes:'Intakes',sessions:'Sessions',fleet:'Fleet',quota:'Quota',models:'Models',inbox:'Inbox'};
 class ApiError extends Error{constructor(code,status=0){super(code);this.code=code;this.status=status;}}
 function say(text,bad=false){$('notice').textContent=text;$('notice').dataset.error=String(bad);}
 function report(e){say(`${e instanceof ApiError?`${e.status||'Local'} · ${e.code}`:'Unexpected error'}. ${e.status===401?'Connect again with a valid token.':'Try again or check the selected context.'}`,true);}
@@ -64,7 +64,7 @@ function draw(items){
  }
 }
 async function load(){
- const request=++revision,view=tab,ctx=context();$('first').hidden=view==='quota';$('next').hidden=true;$('results').replaceChildren();$('details').hidden=true;
+ const request=++revision,view=tab,ctx=context();$('first').hidden=view==='quota'||view==='models';$('next').hidden=true;$('results').replaceChildren();$('details').hidden=true;
  if(view==='intakes'&&!ctx.project){say('Choose a project to view its intakes.');return;}
  if(view==='sessions'&&!ctx.machine){say('Choose a machine, or open one from Fleet.');return;}
  say('Loading '+names[view].toLowerCase()+'...');$('results').setAttribute('aria-busy','true');
@@ -74,6 +74,12 @@ async function load(){
    if(!Array.isArray(data.pools))throw new ApiError('invalid_quota_response');
    for(const q of data.pools)$('results').append(card(q.provider+' · '+q.account,q.state,q.remaining_percent===null?'Quota unavailable':`${q.remaining_percent}% remaining · observed ${stamp(q.observed_at)} · reset ${stamp(q.reset_at)}`));
    say('Loaded quota.');return true;
+  }
+  if(view==='models'){
+   const data=await api('/api/model-map');if(request!==revision)return;
+   if(!Array.isArray(data.families))throw new ApiError('invalid_model_map_response');
+   for(const f of data.families)$('results').append(card(f.family+' → '+f.latest_model,`${f.engine} · ${f.status}${f.routable?'':' · no enabled policy route'}`,[f.aliases.length?'Also: '+f.aliases.join(', '):'',f.policy_routes.length?'Routes: '+f.policy_routes.join(', '):'',f.note,f.updated_at?'Updated '+stamp(f.updated_at)+' by '+f.updated_by:'Seed value'].filter(Boolean).join(' · ')));
+   say('Loaded model map version '+data.version+'. Update with: hub models set-latest <family> <model-id>');return true;
   }
   const paths={intakes:'/api/intakes?'+params({project:ctx.project,limit:25,cursor:page}),sessions:'/api/sessions?'+params({machine_id:ctx.machine,limit:25,after:page}),fleet:'/api/fleet?'+params({limit:25,after:page}),inbox:'/api/messages?'+params({mailbox:ctx.mailbox,limit:25,cursor:page})};
   const data=await api(paths[view]);if(request!==revision)return;if(!Array.isArray(data.items))throw new ApiError('invalid_list_response');draw(data.items);if(view==='fleet')$('results').append(button('Routing machines',async()=>detail('Routing machines',await api('/api/fleet/routing/machines'))));$('next').hidden=!data.next;$('next').dataset.cursor=data.next??'';say(`${data.items.length} ${names[view].toLowerCase()} loaded${data.next?' · more available':''}.`);return true;
