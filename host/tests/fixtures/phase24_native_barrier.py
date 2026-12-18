@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-STUB_SHA = '78916de3ce7fc058e33db7b2c30b94d3f6c25125385cb8e16fef1da943081361'
+STUB_SHA = 'cadc61d6cc8639e80fb871e1a6e19534657267730c6e832718a2b29c2f9cf43a'
 STUB = Path(__file__).resolve().parents[3] / 'hub2/tests/e2e/bin/a'
 
 
