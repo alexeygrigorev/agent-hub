@@ -356,7 +356,7 @@ class Tests(unittest.TestCase):
     def test_valid_original_business_runs_once_with_bad_or_missing_client(self):
         # Genuine committed quota bytes: execute its actual main AND publish.
         raw=(ROOT/'scripts/hub-quota-publish.py').read_bytes()
-        self.assertEqual(hashlib.sha256(raw).hexdigest(),'1b92aaaf4b0637d65fd4314a722c029c03c26aa2f3c4d3fec452fc8a1b2c557d')
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),'044d535d14e3058aa8a9062477fc9fd1de4a7dfe63112efddc39a0b848304dc4')
         for client,digest in [(b'changed','0'*64),(None,'0'*64),(b'',hashlib.sha256(b'').hexdigest()),
                 ('not-bytes','0'*64),(b'x'*262145,'0'*64)]:
             selected=prelude.SelectedQuota('quota_publish',raw,hashlib.sha256(raw).hexdigest(),client,digest,())
