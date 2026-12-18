@@ -90,9 +90,9 @@ async function openIntake(id){
  const close=node('form');const reason=field(close,'Close reason','reason');reason.required=true;submit(close,'Close intake',async key=>{await api(intakePath(id),'POST',{key,expected_version:item.updated_at,status:'done',reason:reason.value});await openIntake(id);say('Intake closed.');});$('detail').append(edit,note,close);
 }
 function sessionPath(id,suffix=''){return `/api/sessions/${encodeURIComponent(id)}${suffix}?`+params({machine_id:context().machine});}
-async function waitForSession(id){
+async function waitForSession(id,bindOnly){
  const until=Date.now()+150000;
- while(Date.now()<until){const data=await api(sessionPath(id)),session=data.session??data;if(session.state==='running'&&session.native_id){say('Session running: '+id);await openSession(id);return;}if(['failed','stopped','cancelled','completed','complete'].includes(session.state))throw new ApiError('session_start_'+session.state);say('Session '+session.state+': '+id);await new Promise(resolve=>setTimeout(resolve,1000));}
+ while(Date.now()<until){const data=await api(sessionPath(id)),session=data.session??data;if(session.native_id&&(session.state==='running'||(bindOnly&&session.state==='pending'))){say('Session '+session.state+': '+id);await openSession(id);return;}if(['failed','stopped','cancelled','completed','complete'].includes(session.state))throw new ApiError('session_start_'+session.state);say('Session '+session.state+': '+id);await new Promise(resolve=>setTimeout(resolve,1000));}
  throw new ApiError('session_start_timeout');
 }
 async function sessionCommand(id,kind,body,key){
@@ -119,7 +119,7 @@ $('sessionForm').addEventListener('input',()=>delete $('sessionForm').dataset.ke
 $('sessionForm').addEventListener('submit',event=>{event.preventDefault();const form=event.currentTarget;run(form.querySelector('button'),async()=>{
  const ctx=context();if(!ctx.project)throw new ApiError('project_required');const goal=form.elements.mode.value==='goal',brief=form.elements.brief.value.trim();if(goal&&!brief)throw new ApiError('goal_required');
  const key=form.dataset.key||(form.dataset.key=crypto.randomUUID()),body={key,repo:ctx.project,mode:'interactive',...(ctx.machine?{machine_id:ctx.machine}:{}),...(goal?{with_goal:true,brief}:{})};
- const data=await api('/api/sessions','POST',body);if(!data.id)throw new ApiError('invalid_session_receipt');detail('Session queued',data);await waitForSession(data.id);delete form.dataset.key;
+ const data=await api('/api/sessions','POST',body);if(!data.id)throw new ApiError('invalid_session_receipt');detail('Session queued',data);await waitForSession(data.id,!goal);delete form.dataset.key;
 });});
 $('connect').addEventListener('submit',async event=>{
  event.preventDefault();const candidate=$('token').value.trim();if(!/^[^\s]{32,256}$/.test(candidate)){say('Enter a valid access token (32-256 characters).',true);return;}

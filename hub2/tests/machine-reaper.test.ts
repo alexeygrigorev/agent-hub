@@ -2860,3 +2860,74 @@ test('intake 5d958e2d: an interactive no-native reap gates that engine interacti
  assert.equal((await f.call('/api/sessions/'+canary+'/started','POST',{operation_id:'op-'+canary,epoch:canaryEpoch,native_id:'11111111-2222-4333-8444-555555555592'})).status,201);
  assert.equal((await (await f.call('/_internal/routing')).json() as any).unhealthy_engines,undefined);
 });
+
+test('a live silent worker stays pending and raises a startup warning until fenced activity arrives',async()=>{
+ const f=fixture(),session='silent-start',native='11111111-2222-4333-8444-555555555555';
+ const operation='op-'+session,epoch=await startClaimed(f,session,null);
+ const actor={'x-hub2-actor':JSON.stringify({id:'human:operator',kind:'operator',scopes:['operator:admin']})};
+ const show=async()=>((await (await f.call('/api/sessions/'+session,'GET',undefined,actor)).json()) as any).session;
+ const list=async()=>((await (await f.call('/api/sessions?live=1','GET',undefined,actor)).json()) as any).items;
+ const status=async()=>await (await f.call('/_internal/status')).json() as any;
+ const beat=async(observation:Record<string,unknown>)=>assert.equal((await f.call('/api/heartbeat','POST',{
+  labels:[],engines:['codex'],capabilities:['headless'],native_sessions:[{
+   session_id:session,native_id:native,phase:'running',last_activity_at:Date.now(),exit_code:null,
+   containment_empty:false,progress_age_ms:0,...observation,
+  }],
+ })).status,200);
+
+ assert.equal((await show()).state,'pending');
+ f.database.prepare('INSERT INTO launch_admissions VALUES(?,?,?,?)').run(operation,session,epoch,Date.now());
+ const started=await f.call('/api/sessions/'+session+'/started','POST',{
+  operation_id:operation,epoch,native_id:native,first_activity_supported:true});
+ assert.equal(started.status,201);
+ assert.equal((await started.json() as any).state,'pending');
+ assert.equal((await show()).attention,null);
+ assert.equal((await show()).last_activity_at,null);
+
+ // Transport and liveness updates carry no proof of a first action.
+ await beat({});
+ f.database.prepare("UPDATE sessions SET launch_json=json_set(launch_json,'$._hub_native_bound_at',?) WHERE id=?")
+  .run(Date.now()-120_001,session);
+ f.restart();
+ assert.equal((await show()).state,'pending');
+ assert.equal((await show()).attention.reason,'no_first_activity');
+ assert.equal((await list())[0].startup_warning.reason,'no_first_activity');
+ assert.equal((await status()).sessions[0].state,'pending');
+ assert.ok((await status()).attention.some((row:any)=>row.session_id===session&&row.reason==='no_first_activity'));
+
+ const activity={operation_id:operation,epoch,first_activity_source:'agent_output'};
+ await beat({...activity,epoch:epoch+1});
+ await beat({...activity,native_id:'different-native'});
+ await beat({...activity,operation_id:'different-operation'});
+ assert.equal((await show()).state,'pending');
+ await beat(activity);
+ const running=await show();
+ assert.equal(running.state,'running');
+ assert.equal(running.first_activity.source,'agent_output');
+ assert.equal(running.attention,null);
+ assert.equal((await status()).sessions[0].state,'running');
+ assert.ok(!(await status()).attention.some((row:any)=>row.reason==='no_first_activity'));
+ await beat({});
+ f.restart();
+ assert.deepEqual((await show()).first_activity,running.first_activity);
+ assert.equal((await list())[0].state,'running');
+});
+
+test('an older host binding stays pending with an explicit missing-telemetry warning',async()=>{
+ const f=fixture(),session='older-host',native='11111111-2222-4333-8444-555555555555';
+ const operation='op-'+session,epoch=await startClaimed(f,session,null);
+ f.database.prepare('INSERT INTO launch_admissions VALUES(?,?,?,?)').run(operation,session,epoch,Date.now());
+ assert.equal((await f.call('/api/sessions/'+session+'/started','POST',{operation_id:operation,epoch,native_id:native})).status,201);
+ const status=async()=>await (await f.call('/_internal/status')).json() as any;
+ const pending=await status();
+ assert.equal(pending.sessions[0].state,'pending');
+ assert.equal(pending.sessions[0].startup_warning.reason,'first_activity_unavailable');
+ assert.ok(pending.attention.some((row:any)=>row.session_id===session&&row.reason==='first_activity_unavailable'));
+
+ // An upgraded host can qualify a native it already bound before upgrading.
+ assert.equal((await f.call('/api/heartbeat','POST',{labels:[],engines:['codex'],capabilities:['headless'],
+  native_sessions:[{session_id:session,native_id:native,phase:'running',last_activity_at:null,exit_code:null,
+    containment_empty:false,operation_id:operation,epoch,first_activity_source:'agent_output'}]})).status,200);
+ assert.equal((await status()).sessions[0].state,'running');
+ assert.equal((await status()).sessions[0].startup_warning,undefined);
+});

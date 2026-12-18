@@ -1153,8 +1153,11 @@ class Bridge:
             raise RuntimeError("prompt_delivery_uncertain")
         if row["state"] == "exited":
             return native["id"]
+        activity = self._first_activity_source(row, native['id'], native)
         self.journal.emit(f"started:{operation}:{epoch}", f"/api/sessions/{session}/started",
-                          {"operation_id": operation, "epoch": epoch, "native_id": native["id"]})
+                          {"operation_id": operation, "epoch": epoch, "native_id": native["id"],
+                           "first_activity_supported": True,
+                           **({'first_activity_source': activity} if activity else {})})
         return native["id"]
 
     def repair_label_finish(self, row, binding, acknowledge, timeout_seconds):
@@ -2679,9 +2682,36 @@ class Bridge:
         busy=int(time.time()*1000) if tool_open or spawned else None
         values=[value for value in (activity,(status or {}).get('reported_state_event_ms'),output,busy) if type(value) is int and value>0]
         return max(values,default=None)
+    def _first_activity_source(self, row, native_id, status):
+        """Use work observations for this exact native attempt."""
+        if not native_id or not isinstance(status, dict):
+            return None
+        created = status.get('created_at_ms')
+        if type(created) is not int:
+            return None
+        from .task_output import capture_task_output, has_agent_stream_activity, has_pty_work_output
+        try:
+            output = capture_task_output('hub2-' + row['session_id'], row, native_id)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if output is not None:
+            return 'agent_output' if has_agent_stream_activity(output) else None
+        activity_at = status.get('last_activity_ms')
+        if type(activity_at) is not int or not created < activity_at <= int(time.time() * 1000) + 5000:
+            return None
+        try:
+            captured = self.native('capture', native_id, '--bytes', '8192', timeout=2, allow_failure=True)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            return None
+        if captured.returncode == 0 and has_pty_work_output(captured.stdout):
+            return 'pty_output'
+        return None
+
     def live_sessions(self):
         rows=self.journal.db.execute("SELECT session_id,operation_id,epoch,native_id,tag,workspace,state,native_dispatch_started FROM launches WHERE state IN ('launching','running','aborting','deadline_stopping') ORDER BY session_id LIMIT 100").fetchall()
         result=[]
+        prior_activity = getattr(self, '_first_activity_sources', {})
+        current_activity = {}
         for row in rows:
             if row['session_id'] in self._inflight and row['state']=='launching':
                 native_id,status,phase=None,None,'launching'
@@ -2744,7 +2774,14 @@ class Bridge:
             progress=self._native_progress(row,status,activity)
             # Relative age on the host clock: Hub never compares host and hub clocks.
             if progress is not None:entry['progress_age_ms']=max(0,int(time.time()*1000)-progress)
+            if phase == 'running':
+                key = (row['session_id'], row['operation_id'], row['epoch'], native_id)
+                first_activity = prior_activity.get(key) or self._first_activity_source(row, native_id, status)
+                if first_activity:
+                    current_activity[key] = first_activity
+                    entry.update(first_activity_source=first_activity, operation_id=row['operation_id'], epoch=row['epoch'])
             result.append(entry)
+        self._first_activity_sources = current_activity
         return result
 
     def resolve_launch_native(self,row, *, timeout=None):

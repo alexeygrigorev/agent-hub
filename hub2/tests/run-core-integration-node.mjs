@@ -96,7 +96,7 @@ try{
   assert(hostToken,'enrollment prerequisite failed');const before=await snapshots();
   const created=expect((await intake('intake-main')).response,201,'lifecycle intake').intake;
   liveSocket=await socket();
-  const started=expect(await start(created.id,'start-main'),201,'start lifecycle').session;assert.equal(typeof started.id,'string');assert.equal(started.state,'offered');
+  const started=expect(await start(created.id,'start-main'),201,'start lifecycle').session;assert.equal(typeof started.id,'string');assert.equal(started.state,'pending');assert.equal(started.dispatch_state,'offered');
   const offered=await liveSocket.wait(v=>v.type==='session.offer'&&v.offer.session_id===started.id);const offer=offered.offer;
   assert.equal(offer.operation_id,started.attempt_operation_id);assert.equal(offer.epoch,started.epoch);assert(offer.acceptance_criteria.length);
   const again=expect(await start(created.id,'start-main'),200,'start retry');assert.equal(again.session.id,started.id);

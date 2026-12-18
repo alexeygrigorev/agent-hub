@@ -615,15 +615,19 @@ def _observe_cleanup_trees(args, applied):
     return {**applied, 'remote_trees': results, 'tree_observed': complete}
 
 
-def wait_for_session(session_id, timeout, interval, *, stopping=False):
-    def session_state(view):
-        session = view.get('session') if isinstance(view, dict) else None
-        return (session if isinstance(session, dict) else view).get('state') if isinstance(view, dict) else None
-    deadline = time.monotonic() + timeout
-    return wait_until(deadline, interval,
-                     lambda: request('GET', '/api/sessions/' + session_id),
-                     lambda view: session_state(view) in (('stopped', 'lost', 'failed', 'refused', 'uncertain') if stopping else TERMINAL_SESSION),
-                     'Session wait')
+def _native_bound(session):
+    return session.get('state') == 'running' or (
+        session.get('state') == 'pending' and bool(session.get('native_id')))
+
+
+def wait_for_session(session_id, timeout, interval, *, stopping=False, bind_only=False):
+    def ready(view):
+        session = _session_row(view) or {}
+        terminal = ('stopped', 'lost', 'failed', 'refused', 'uncertain') if stopping else TERMINAL_SESSION
+        return session.get('state') in terminal or (bind_only and _native_bound(session))
+
+    return wait_until(time.monotonic() + timeout, interval,
+                      lambda: request('GET', '/api/sessions/' + session_id), ready, 'Session wait')
 
 
 def wait_for_command(session_id, command_id, timeout, interval):
@@ -987,7 +991,7 @@ def match_session_state(entry: dict, wanted: str) -> bool:
     return entry_state == wanted
 
 
-TRANSIENT_BIND_STATES = ('queued', 'offered', 'claimed', 'starting', 'uncertain')
+TRANSIENT_BIND_STATES = ('pending', 'queued', 'offered', 'claimed', 'starting', 'uncertain')
 # Hub2 session views name a start held behind the host launch cap (t4016u).
 HOST_QUEUED_START_STATES = ('queued_on_host', 'launching_after_host_queue')
 
@@ -1009,7 +1013,7 @@ def wait_until_bound(session_id, interval, timeout=None):
         row = _session_row(request('GET', '/api/sessions/' + quote(session_id, safe='')))
         if isinstance(row, dict):
             state = row.get('state')
-            if state == 'running':
+            if _native_bound(row):
                 return True
             if state not in TRANSIENT_BIND_STATES:
                 return False  # terminal or unknown: no bind is coming
@@ -1488,8 +1492,10 @@ def _execute(args):
         created = dict(created, client_key=key)
         timeout, interval = check_wait_args(args)
         if timeout is not None:
+            bind_only = payload['mode'] == 'interactive' and not with_goal
             try:
-                binding = wait_for_session(created['id'], timeout, interval)
+                binding = (wait_for_session(created['id'], timeout, interval, bind_only=True) if bind_only
+                           else wait_for_session(created['id'], timeout, interval))
             except ValueError:
                 # t4016u: a start held behind the host launch cap is queued
                 # (backpressure), not failed; report that instead of a timeout.
@@ -1504,7 +1510,7 @@ def _execute(args):
             created['binding_wait'] = binding
             bound = binding.get('session') if isinstance(binding, dict) else None
             bound = bound if isinstance(bound, dict) else binding
-            if not isinstance(bound, dict) or bound.get('state') != 'running':
+            if not isinstance(bound, dict) or not (bound.get('state') == 'running' or bind_only and _native_bound(bound)):
                 state = bound.get('state') if isinstance(bound, dict) else None
                 attention = bound.get('attention') if isinstance(bound, dict) else None
                 reason = attention.get('reason') if isinstance(attention, dict) else None
@@ -1647,7 +1653,7 @@ def _execute(args):
                         if bare_not_running:
                             row = _session_row(request('GET', '/api/sessions/' + quote(args.id, safe='')))
                             state = row.get('state') if isinstance(row, dict) else None
-                            if state == 'running':
+                            if row and _native_bound(row):
                                 bound = True
                             elif state in TRANSIENT_BIND_STATES:
                                 print(f'Session {args.id} is {state}: waiting up to {BIND_WAIT_TIMEOUT:g}s for its native binding',
@@ -1847,7 +1853,13 @@ def render_table(sessions):
         name = s.get('qualified_alias') or s.get('name') or s.get('id') or '-'
         engine = s.get('engine') or '-'
         state = s.get('state') or '-'
-        if s.get('waiting_until'):
+        if state == 'pending':
+            warning = (s.get('startup_warning') or {}).get('reason')
+            if warning == 'no_first_activity':
+                state = 'pending (no first activity)'
+            elif warning == 'first_activity_unavailable':
+                state = 'pending (activity unavailable)'
+        elif s.get('waiting_until'):
             state = 'waiting_until ' + str(s['waiting_until'])
         elif s.get('waiting_confirmation') or s.get('agent_state') == 'waiting':
             state = 'waiting-conf'

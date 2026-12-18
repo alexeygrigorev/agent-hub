@@ -308,7 +308,8 @@ def test_host_killed_mid_launch_fails_typed(hub):
     created = hub.start_ok(wait=False)
     session_id = created["id"]
     wait_for(lambda: (hub.host.state / "start-pending").exists(), START_DEADLINE_S, label="host inside `a start`")
-    assert hub.show(session_id)["state"] in ("claimed", "admitted"), hub.show(session_id)
+    pending = hub.show(session_id)
+    assert pending["state"] == "pending" and pending["dispatch_state"] == "claimed", pending
     hub.host.kill()
     assert_failed_within_start_deadline(hub, created, "launch_timeout_no_native")
     assert hub.native_row(session_id) is None, hub.host.native_rows()
@@ -466,7 +467,7 @@ def test_interactive_shell_e2e_grant_start_send_capture_retain_var_revoke_stop(h
     started = hub.cli.json("sessions", "start", "--workspace", str(hub.host.workspace), "--machine", MACHINE,
                            "--engine", "shell", "--interactive", "--key", new_key())
     session_id = started["id"]
-    assert started.get("state") == "running", started
+    assert started.get("state") == "pending" and started.get("native_id"), started
 
     # 4. Send harmless session-local command setting a shell variable, then disconnect/reconnect by session_id and read it back.
     sent1 = hub.cli.json("sessions", "send", session_id, "--prompt", "E2E_SHELL_VAR=retained_42; echo VAR_SET_OK",
@@ -491,7 +492,7 @@ def test_interactive_shell_e2e_grant_start_send_capture_retain_var_revoke_stop(h
     started2 = hub.cli.json("sessions", "start", "--workspace", str(hub.host.workspace), "--machine", MACHINE,
                             "--engine", "shell", "--interactive", "--key", new_key())
     session_id2 = started2["id"]
-    assert started2.get("state") == "running", started2
+    assert started2.get("state") == "pending" and started2.get("native_id"), started2
     stopped2 = hub.cli.json("sessions", "stop", session_id2, "--reason", "e2e cleanup", "--timeout", str(STOP_DEADLINE_S))
     assert stopped2["stop_wait"].get("state") == "stopped" or stopped2["stop_wait"].get("stop_confirmed") is True, stopped2
     assert hub.native_row(session_id2) is None, hub.host.native_rows()

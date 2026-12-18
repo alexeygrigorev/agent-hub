@@ -176,6 +176,17 @@ def render_human(data):
                 escape_display(item.get('severity')),
                 escape_display(item.get('subject')),
                 escape_display(item.get('detail'))))
+    fleet = data.get('fleet')
+    if isinstance(fleet, dict):
+        sessions = [(machine.get('id'), row) for machine in fleet.get('items', [])
+                    for row in machine.get('sessions') or []]
+        pending = [(host, row) for host, row in sessions if row.get('state') == 'pending']
+        lines.append('sessions in view: %d pending, %d running' % (
+            len(pending), sum(row.get('state') == 'running' for _, row in sessions)))
+        for host, session in pending:
+            lines.append('session %s [pending] host=%s phase=%s' % (
+                escape_display(session.get('id')), escape_display(host),
+                escape_display(session.get('dispatch_state') or 'dispatch')))
     history_warnings = data.get('history_warnings') or []
     if history_warnings:
         lines.append('history (not live): %d' % len(history_warnings))
