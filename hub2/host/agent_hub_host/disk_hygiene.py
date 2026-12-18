@@ -401,11 +401,11 @@ def _prune_worktree(wt: Path) -> bool:
         return False
 
 
-def _parse_docker_size(raw: str) -> int:
+def _parse_docker_size(raw: str) -> int | None:
     import re
     m = re.search(r'([0-9]+(?:\.[0-9]+)?)\s*(B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)', raw, re.I)
     if not m:
-        return 0
+        return None
     unit = m.group(2).upper()
     base = 1024 if unit.endswith('IB') else 1000
     power = {'B': 0, 'KB': 1, 'KIB': 1, 'MB': 2, 'MIB': 2, 'GB': 3, 'GIB': 3, 'TB': 4, 'TIB': 4}[unit]
@@ -436,9 +436,9 @@ def plan_and_clean_docker(*, apply: bool, min_age_hours: float = 24.0) -> list[d
             continue
         kind, val = parts[0].strip(), parts[1].strip()
         if kind == 'Images':
-            reclaimable_images = _parse_docker_size(val)
+            reclaimable_images = _parse_docker_size(val) or 0
         elif kind == 'Build Cache':
-            reclaimable_build = _parse_docker_size(val)
+            reclaimable_build = _parse_docker_size(val) or 0
 
     results: list[dict[str, Any]] = []
     until = f'{int(max(1, min_age_hours))}h'
@@ -466,8 +466,10 @@ def plan_and_clean_docker(*, apply: bool, min_age_hours: float = 24.0) -> list[d
                     for line in reversed(pr.stdout.splitlines()):
                         label, _, amount = line.partition(':')
                         if label.strip() in ('Total reclaimed space', 'Total'):
-                            size = _parse_docker_size(amount)
-                            status = 'REMOVED' if size > 0 else 'NO_CHANGE'
+                            reported_size = _parse_docker_size(amount)
+                            if reported_size is not None:
+                                size = reported_size
+                                status = 'REMOVED' if size > 0 else 'NO_CHANGE'
                             break
         results.append({
             'path': path,
@@ -826,6 +828,7 @@ def run_hygiene(
     cat_gb = {k: round(v / (1024 ** 3), 4) for k, v in categories.items()}
     daily_line = (
         f"DAILY_HYGIENE_SUMMARY date={date_str} mode={mode_str} "
+        f"mount_free_delta_gib={(df_after.free - df_before.free) / (1024 ** 3):+.4f} "
         f"reclaimed_gb={total_bytes / (1024 ** 3):.4f} "
         f"categories={json.dumps(cat_gb, sort_keys=True)}"
     )

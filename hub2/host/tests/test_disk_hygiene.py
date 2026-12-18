@@ -55,6 +55,18 @@ class DiskHygieneTests(unittest.TestCase):
         self.assertEqual((images['status'], images['bytes']), ('WOULD_REMOVE', 15_100_000_000))
         self.assertEqual(docker.call_count, 2)
 
+    def test_docker_apply_keeps_unavailable_reclaim_unknown(self):
+        with (
+            mock.patch.object(disk_hygiene.shutil, 'which', return_value='/usr/bin/docker'),
+            mock.patch.object(disk_hygiene.subprocess, 'run', side_effect=[
+                subprocess.CompletedProcess([], 0, stdout=''),
+                subprocess.CompletedProcess([], 0, stdout='Images|15.1GB\n'),
+                subprocess.CompletedProcess([], 0, stdout='Total reclaimed space: unknown\n'),
+            ]),
+        ):
+            [images] = disk_hygiene.plan_and_clean_docker(apply=True)
+        self.assertEqual((images['status'], images['bytes']), ('RECLAIM_UNKNOWN', 0))
+
     def test_data_artifacts_require_dedicated_finished_native_tmpdir(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp).resolve()
