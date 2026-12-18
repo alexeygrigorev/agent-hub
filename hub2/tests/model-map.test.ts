@@ -40,8 +40,19 @@ test('a family name resolves to the current latest model and is case-insensitive
   assert.equal(resolveModelFamily(map, 'Astra')?.latest_model, 'gpt-6.3-astra');
   assert.equal(resolveModelFamily(map, 'SOL')?.latest_model, 'gpt-6.2-sol');
   assert.equal(resolveModelFamily(map, 'flash')?.family, 'glm-flash');
-  assert.equal(resolveModelFamily(map, 'gpt-6.2-sol'), null);
+  assert.equal(resolveModelFamily(map, 'gpt-6.1-sol'), null);
   assert.equal(resolveModelFamily(undefined, 'sol'), null);
+});
+
+test('the latest id the map shows is itself startable', () => {
+  assert.equal(resolveModelFamily(map, 'gpt-6.2-sol')?.family, 'sol');
+  assert.equal(resolveModelFamily(map, 'claude-sonnet-5.5')?.family, 'copilot-sonnet');
+  assert.deepEqual(pick({ model: 'claude-opus-5-5' }), ['claude-opus-medium']);
+  assert.deepEqual(pick({ model: 'claude-sonnet-5-5' }), ['claude-sonnet-medium']);
+  assert.deepEqual(pick({ model: 'claude-sonnet-5.5' }), ['copilot-sonnet-medium']);
+  assert.deepEqual(pick({ model: 'claude-fable-5-2' }), ['claude-fable-5-2']);
+  assert.deepEqual(pick({ model: 'gpt-6.2-sol' }), ['codex-sol-medium']);
+  assert.equal(staleModelHint(map, 'claude-sonnet-5.5'), null);
 });
 
 test('a start that names a family gets only routes for the latest model', () => {

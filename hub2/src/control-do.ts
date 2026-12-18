@@ -2025,7 +2025,9 @@ export class ControlDO {
       const stale=staleModelHint(map,name);
       return json({name,resolved:false,model:name,...(stale?{warning:'not_latest_model',family:stale.family,latest_model:stale.latest_model}:{})});
     }
-    const family=decodeURIComponent(url.pathname.slice('/api/model-map/'.length)).toLowerCase();
+    let family:string;
+    try{family=decodeURIComponent(url.pathname.slice('/api/model-map/'.length)).toLowerCase();}
+    catch{return error('invalid_model_family',400);}
     if(request.method==='GET'){
       const row=map.families.find(entry=>entry.family===family);
       return row?json({version:map.version,family:view(row)}):error('model_family_not_found',404);
@@ -2034,8 +2036,10 @@ export class ControlDO {
     if(!isAdmin)return error('forbidden',403);
     const body=await bodyObject(request,4096);
     const {expected_version,...patch}=body as JsonRecord;
-    if(expected_version!==undefined&&expected_version!==map.version)return error('model_map_version_conflict',409);
-    const next=applyModelFamilyPatch(map,family,patch as ModelFamilyPatch,actor.id,Date.now());
+    // Read again after the body: nothing may run between this read and the write below.
+    const current=await this.readModelMap();
+    if(expected_version!==undefined&&expected_version!==current.version)return error('model_map_version_conflict',409);
+    const next=applyModelFamilyPatch(current,family,patch as ModelFamilyPatch,actor.id,Date.now());
     if(typeof next==='string')return error(next,400);
     // Store only operator-set rows, so a later seed correction still reaches untouched families.
     await this.ctx.storage.put(MODEL_MAP_KEY,{version:next.version,families:next.families.filter(row=>row.updated_by!=='seed')});

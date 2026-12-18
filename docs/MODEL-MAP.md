@@ -53,10 +53,15 @@ picker looks the name up in the map, ignoring case.
   `sol resolves to gpt-6.2-sol (codex); no enabled policy route launches it for this request`.
   It does not fall back to an older model.
 - A family whose status is not `active` is refused with `model_family_not_active`.
-- An exact model id is not a family name and is matched against the policy as
-  before. If it belongs to a family but is not that family's latest model, the
+- The exact latest id of a family (`claude-opus-5-5`) resolves like the family
+  name, so the id the map shows always starts.
+- Any other exact model id is matched against the policy as before; a policy
+  route pinned to that id can still be chosen by naming the id. If no route
+  matches and the id belongs to a family but is not its latest model, the
   refusal names the current one:
   `gpt-6.3-sol is not the current sol model; the latest is gpt-6.2-sol`.
+- A start that re-uses a family name after an operator disabled that family is
+  refused too; re-enable the family or change the route before continuing it.
 - Existing rules still apply after resolution: Astra stays review-only, Luna
   runs at max effort, and Neon variants other than medium stay pinned-only.
 

@@ -124,12 +124,18 @@ export function applyModelFamilyPatch(map: ModelMap, family: string, patch: Mode
   return mergeModelMap({ version: map.version + 1, families: [...others, next] });
 }
 
-/** Resolve a family name or alias; an exact model id is not a family name and returns null. */
+/**
+ * Resolve a family name or alias. The exact latest id of one family resolves to
+ * that family too, so the id the map shows is always one a start accepts. Any
+ * other model id is not a family name and returns null.
+ */
 export function resolveModelFamily(map: ModelMap | undefined, name: string | undefined): ModelResolution | null {
   if (!map || typeof name !== 'string') return null;
   const key = name.trim().toLowerCase();
   if (!key) return null;
-  const row = map.families.find(entry => entry.family === key || entry.aliases.includes(key));
+  const exact = map.families.filter(entry => entry.latest_model.toLowerCase() === key);
+  const row = map.families.find(entry => entry.family === key || entry.aliases.includes(key))
+    ?? (exact.length === 1 ? exact[0] : undefined);
   return row ? { requested: name, family: row.family, latest_model: row.latest_model, engine: row.engine, status: row.status } : null;
 }
 
@@ -158,8 +164,10 @@ export function routeLaunchesFamily(entry: Pick<ModelFamily, 'family' | 'latest_
 export function staleModelHint(map: ModelMap | undefined, model: string | undefined): ModelResolution | null {
   if (!map || typeof model !== 'string' || !/\d/.test(model)) return null;
   const parts = tokens(model), lower = model.trim().toLowerCase();
+  // An id that is some family's latest (the Copilot spelling of Sonnet) is current, not stale.
+  if (map.families.some(row => row.latest_model.toLowerCase() === lower)) return null;
   for (const row of map.families) {
-    if (!/\d/.test(row.latest_model) || row.latest_model.toLowerCase() === lower) continue;
+    if (!/\d/.test(row.latest_model)) continue;
     if (parts.includes(row.family) && tokens(row.latest_model).includes(row.family))
       return { requested: model, family: row.family, latest_model: row.latest_model, engine: row.engine, status: row.status };
   }
