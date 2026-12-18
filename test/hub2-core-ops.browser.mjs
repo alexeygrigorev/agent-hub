@@ -21,6 +21,7 @@ try{
   else if(url.pathname==='/api/intakes/intake-smoke')data={intake:item};
   else if(url.pathname.endsWith('/append'))data={appended:true};
   else if(url.pathname==='/api/quota')data={pools:[{provider:'codex',account:'test',state:'fresh',remaining_percent:80,observed_at:1,reset_at:null}]};
+  else if(url.pathname==='/api/model-map')data={version:2,families:[{family:'sol',latest_model:'gpt-6.2-sol',engine:'codex',status:'active',aliases:[],note:'',updated_at:0,updated_by:'seed',policy_routes:['codex-sol-medium'],routable:true}]};
   else if(url.pathname==='/api/fleet')data={items:[{id:'host',connected:true}],next:null};
   else if(url.pathname==='/api/fleet/routing/machines')data={machines:[{machine_id:'host',capabilities:['goal:codex']}]};
   else if(url.pathname==='/api/sessions'&&r.method()==='POST')data={id:'session-smoke',state:'pending'};
@@ -39,6 +40,7 @@ try{
  await page.locator('#detail input[name=reason]').fill('Disposable smoke complete');await page.getByRole('button',{name:'Close intake'}).click();await page.getByText('Intake closed.',{exact:true}).waitFor();
  await page.getByRole('button',{name:'Fleet',exact:true}).click();await page.getByRole('button',{name:'Routing machines'}).click();await page.locator('#detail').getByText(/goal:codex/).waitFor();
  await page.getByRole('button',{name:'Quota',exact:true}).click();await page.getByText(/80% remaining/).waitFor();
+ await page.getByRole('button',{name:'Models',exact:true}).click();await page.getByText('sol → gpt-6.2-sol',{exact:true}).waitFor();await page.getByText(/Loaded model map version 2/).waitFor();
  await page.getByRole('button',{name:'Sessions',exact:true}).click();await page.locator('#startSession summary').click();await page.locator('#sessionForm select').selectOption('goal');await page.locator('#sessionForm textarea').fill('Disposable goal smoke');await page.getByRole('button',{name:'Start session',exact:true}).click();
  await page.getByText('Session pending: session-smoke',{exact:true}).waitFor();
  sessionActive=true;await page.getByRole('button',{name:'Capture session'}).waitFor();

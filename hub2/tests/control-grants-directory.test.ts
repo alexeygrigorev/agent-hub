@@ -5,7 +5,7 @@ import {setImmediate as nextTurn} from 'node:timers/promises';
 import {spawnSync as pickerAdapterSpawn} from 'node:child_process';
 import {fileURLToPath as pickerAdapterFilePath} from 'node:url';
 const admin={id:'human:admin',kind:'operator',scopes:['operator:admin'],family_id:'operator-family',client_id:'phone'};
-function fixture(options:{beforeAccount?:()=>Promise<void>;schemaMode?:string}={}){const database=new DatabaseSync(':memory:'),snapshots=new Map<string,unknown[]>();const state:any={storage:{async setAlarm(){},async deleteAlarm(){},sql:{exec(q:string,...a:any[]){const s=database.prepare(q);const rows=s.columns().length?s.all(...a):(s.run(...a),[]);return{toArray:()=>rows};}},transactionSync(fn:()=>unknown){database.exec('BEGIN');try{const v=fn();database.exec('COMMIT');return v;}catch(e){database.exec('ROLLBACK');throw e;}}},blockConcurrencyWhile:(fn:()=>unknown)=>Promise.resolve(fn())};
+function fixture(options:{beforeAccount?:()=>Promise<void>;schemaMode?:string}={}){const database=new DatabaseSync(':memory:'),snapshots=new Map<string,unknown[]>();const kv=new Map<string,unknown>();const state:any={storage:{async get(k:string){return kv.get(k);},async put(k:string,v:unknown){kv.set(k,structuredClone(v));},async setAlarm(){},async deleteAlarm(){},sql:{exec(q:string,...a:any[]){const s=database.prepare(q);const rows=s.columns().length?s.all(...a):(s.run(...a),[]);return{toArray:()=>rows};}},transactionSync(fn:()=>unknown){database.exec('BEGIN');try{const v=fn();database.exec('COMMIT');return v;}catch(e){database.exec('ROLLBACK');throw e;}}},blockConcurrencyWhile:(fn:()=>unknown)=>Promise.resolve(fn())};
  let control:ControlDO;
  const env:any={HUB2_SCHEMA_MIGRATIONS:options.schemaMode,
  CONTROL:{idFromName:(id:string)=>id,get:()=>({fetch:(input:string|Request,init?:RequestInit)=>control.fetch(input instanceof Request?input:new Request(input,init))})},
@@ -529,4 +529,38 @@ test('push holds (intake 925137a1): set via repo metadata, listed for machine ac
  assert.equal((await call('/api/push-holds','GET',undefined,{scopes:[]} as any)).status,403);
  assert.equal((await call(path,'PATCH',{metadata:{}})).status,200);
  assert.deepEqual((await data(await call('/api/push-holds','GET',undefined,machine))).items,[]);
+});
+
+test('model map lists families, resolves names and lets only an operator set the latest model',async()=>{
+ const {call,restart}=fixture(),worker={id:'worker',kind:'agent',scopes:[]};
+ const listed=await data(await call('/api/model-map','GET',undefined,worker));
+ assert.equal(listed.version,0);
+ const by=(rows:any[])=>Object.fromEntries(rows.map(row=>[row.family,row.latest_model]));
+ assert.deepEqual({sol:by(listed.families).sol,astra:by(listed.families).astra,fable:by(listed.families).fable},{sol:'gpt-6.2-sol',astra:'gpt-6.3-astra',fable:'claude-fable-5-2'});
+ assert.equal((await data(await call('/api/model-map/resolve?name=Fable','GET',undefined,worker))).model,'claude-fable-5-2');
+ assert.equal((await data(await call('/api/model-map/resolve?name=astra'))).model,'gpt-6.3-astra');
+ const stale=await data(await call('/api/model-map/resolve?name=gpt-6.3-sol'));
+ assert.deepEqual([stale.resolved,stale.warning,stale.latest_model],[false,'not_latest_model','gpt-6.2-sol']);
+ assert.equal((await call('/api/model-map/sol','PUT',{latest_model:'gpt-6.3-sol'},worker)).status,403);
+ assert.equal((await call('/api/model-map/sol','PUT',{latest_model:'bad id'})).status,400);
+ assert.equal((await call('/api/model-map/nova','PUT',{latest_model:'gpt-7-nova'})).status,400);
+ assert.equal((await call('/api/model-map/sol','PUT',{latest_model:'gpt-6.3-sol',expected_version:7})).status,409);
+ const set=await data(await call('/api/model-map/sol','PUT',{latest_model:'gpt-6.3-sol'}));
+ assert.deepEqual([set.version,set.family.latest_model,set.family.updated_by],[1,'gpt-6.3-sol','human:admin']);
+ assert.equal((await call('/api/model-map/nova','PUT',{latest_model:'gpt-7-nova',engine:'codex',aliases:['sol']})).status,400);
+ assert.equal((await call('/api/model-map/nova','PUT',{latest_model:'gpt-7-nova',engine:'codex'})).status,200);
+ restart();
+ const after=await data(await call('/api/model-map'));
+ assert.equal(after.version,2);assert.equal(by(after.families).sol,'gpt-6.3-sol');assert.equal(by(after.families).nova,'gpt-7-nova');assert.equal(by(after.families).fable,'claude-fable-5-2');
+ assert.equal((await data(await call('/api/model-map/sol'))).family.latest_model,'gpt-6.3-sol');
+ assert.equal((await call('/api/model-map/unknown')).status,404);
+});
+test('the internal picker policy carries the model map and the public policy document does not',async()=>{
+ const {call}=fixture(),c={id:'codex-sol-medium',engine:'codex',model:'gpt-6.2-sol',effort:'medium',account_id:'codex',weight:1,capabilities:[],enabled:true};
+ assert.equal((await call('/api/model-policy','PUT',{candidates:[c]})).status,200);
+ const internal=await data(await call('/_routing-policy')),external=await data(await call('/api/model-policy'));
+ assert.equal(internal.model_map.families.find((row:any)=>row.family==='sol').latest_model,'gpt-6.2-sol');
+ assert.equal('model_map' in external,false);
+ const sol=(await data(await call('/api/model-map/sol'))).family;
+ assert.deepEqual([sol.policy_routes,sol.routable],[['codex-sol-medium'],true]);
 });

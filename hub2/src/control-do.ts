@@ -39,6 +39,7 @@ const SHELL_GRANTS_SCHEMA = [
 ];
 import { CLAUDE_OAUTH, claudeAuthorization, claudeExchange } from './claude-oauth';
 import type { Actor, Hub2Env, JsonRecord } from './types';
+import { MODEL_MAP_KEY, applyModelFamilyPatch, mergeModelMap, resolveModelFamily, routeLaunchesFamily, staleModelHint, type ModelFamilyPatch, type ModelMap } from './model-map';
 
 type CredentialActor=Actor&{family_id?:string;client_id?:string};
 const PICKER_COVERAGE_EPOCH = crypto.randomUUID();
@@ -209,6 +210,7 @@ export class ControlDO {
         return await this.finishOncallDelivery(request, oncallDelivery[1], oncallDelivery[2] as 'ack' | 'nack');
       if (url.pathname === '/_actors/register' && request.method === 'POST') return await this.registerActor(request);
       if(url.pathname==='/api/model-policy'||url.pathname==='/_routing-policy')return await this.modelPolicy(request);
+      if(url.pathname==='/api/model-map'||url.pathname.startsWith('/api/model-map/'))return await this.modelMap(request,url);
       if(url.pathname==='/api/engines'||url.pathname.startsWith('/api/engines/'))return await this.engines(request,url.pathname);
       if (url.pathname === '/_routes/register' && request.method === 'POST') return await this.registerRoute(request);
       if (url.pathname === '/_delegate' && request.method === 'POST') return await this.delegate(request);
@@ -1991,13 +1993,69 @@ export class ControlDO {
     return {version,candidates,changed};
   }
 
+  private async readModelMap():Promise<ModelMap>{
+    return mergeModelMap(await this.ctx.storage.get(MODEL_MAP_KEY));
+  }
+
+  /**
+   * Model map (docs/MODEL-MAP.md): `GET /api/model-map` lists every family with
+   * the policy routes that launch its latest model, `GET /api/model-map/resolve?name=`
+   * answers what a name means right now, `PUT /api/model-map/:family` sets a family.
+   */
+  private async modelMap(request:Request,url:URL):Promise<Response>{
+    const actor=actorFrom(request),isAdmin=hasScope(actor,'operator:admin');
+    if(!actor)return error('forbidden',403);
+    const map=await this.readModelMap();
+    const policy=this.db.one<{candidates_json:string}>('SELECT candidates_json FROM model_policy WHERE id=1');
+    const candidates:Array<{id:string;engine:string;model:string;enabled?:boolean}>=policy?JSON.parse(policy.candidates_json):[];
+    const view=(row:ModelMap['families'][number])=>{
+      const routes=candidates.filter(candidate=>routeLaunchesFamily(row,candidate));
+      return {...row,policy_routes:routes.map(route=>route.id),routable:row.status==='active'&&routes.some(route=>route.enabled!==false)};
+    };
+    if(url.pathname==='/api/model-map'){
+      if(request.method!=='GET')return error('method_not_allowed',405);
+      return json({version:map.version,families:map.families.map(view)});
+    }
+    if(url.pathname==='/api/model-map/resolve'){
+      if(request.method!=='GET')return error('method_not_allowed',405);
+      const name=url.searchParams.get('name')??'';
+      if(!name.trim()||name.length>120)return error('invalid_model_name',400);
+      const resolution=resolveModelFamily(map,name);
+      if(resolution)return json({name,resolved:true,model:resolution.latest_model,...view(map.families.find(row=>row.family===resolution.family)!)});
+      const stale=staleModelHint(map,name);
+      return json({name,resolved:false,model:name,...(stale?{warning:'not_latest_model',family:stale.family,latest_model:stale.latest_model}:{})});
+    }
+    let family:string;
+    try{family=decodeURIComponent(url.pathname.slice('/api/model-map/'.length)).toLowerCase();}
+    catch{return error('invalid_model_family',400);}
+    if(request.method==='GET'){
+      const row=map.families.find(entry=>entry.family===family);
+      return row?json({version:map.version,family:view(row)}):error('model_family_not_found',404);
+    }
+    if(request.method!=='PUT'&&request.method!=='PATCH')return error('method_not_allowed',405);
+    if(!isAdmin)return error('forbidden',403);
+    const body=await bodyObject(request,4096);
+    const {expected_version,...patch}=body as JsonRecord;
+    // Read again after the body: nothing may run between this read and the write below.
+    const current=await this.readModelMap();
+    if(expected_version!==undefined&&expected_version!==current.version)return error('model_map_version_conflict',409);
+    const next=applyModelFamilyPatch(current,family,patch as ModelFamilyPatch,actor.id,Date.now());
+    if(typeof next==='string')return error(next,400);
+    // Store only operator-set rows, so a later seed correction still reaches untouched families.
+    await this.ctx.storage.put(MODEL_MAP_KEY,{version:next.version,families:next.families.filter(row=>row.updated_by!=='seed')});
+    return json({version:next.version,family:view(next.families.find(row=>row.family===family)!)});
+  }
+
   private async modelPolicy(request:Request):Promise<Response>{
     const path=new URL(request.url).pathname,actor=actorFrom(request);
     if(path!=='/_routing-policy'&&!hasScope(actor,'operator:admin')&&!hasScope(actor,'model-policy:read')&&!hasScope(actor,'routing:read'))return error('forbidden',403);
     const readPolicy=()=>this.db.one<{version:number;candidates_json:string;digest:string}>('SELECT version,candidates_json,digest FROM model_policy WHERE id=1');
     if(request.method==='GET'){
       const current=readPolicy(),candidates=current?JSON.parse(current.candidates_json):[];
-      return candidates.length?json({version:current!.version,candidates}):json({error:'model_policy_unconfigured',version:current?.version??0},404);
+      // Only the internal picker read carries the model map; the public policy document keeps its shape.
+      // A failed map read must not stop the picker: it then resolves names through the seed.
+      const modelMap=path==='/_routing-policy'?{model_map:await this.readModelMap().catch(()=>{console.error('[hub2] MODEL_MAP_READ_FAILED using seed');return mergeModelMap(undefined);})}:{};
+      return candidates.length?json({version:current!.version,candidates,...modelMap}):json({error:'model_policy_unconfigured',version:current?.version??0},404);
     }
     if(path==='/_routing-policy'||!['PUT','POST'].includes(request.method)||!(hasScope(actor,'operator:admin')||isDeploymentActor(actor)))return error('forbidden',403);
     const b=await bodyObject(request,128000);

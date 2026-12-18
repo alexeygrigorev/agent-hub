@@ -113,6 +113,8 @@ const router = {
       if (path === '/mcp') return mcp(request, env, (r, e) => router.fetch(r, e), actor);
       if (
         path === '/api/model-policy' ||
+        path === '/api/model-map' ||
+        /^\/api\/model-map\/[^/]+$/.test(path) ||
         path === '/api/deployment-credentials' ||
         /^\/api\/deployment-credentials\/deployment:[0-9a-f-]+\/revoke$/.test(path) ||
         path === '/api/named-agents' ||
