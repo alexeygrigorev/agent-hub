@@ -6,7 +6,7 @@ import {performance} from 'node:perf_hooks';
 
 export const PINS = Object.freeze({
   supervisor:'bae18a769104e6358e87bece0e80789c02d09721934a7ed238d6c13211649369',
-  backend:'6eafb410b9ff4426b4aca4126969f3c120c87960c1ce43307252f237ba58e4fb',
+  backend:'d30135bbb69e5a510f5e2abc5b4c19299556d5f56d69a5b27c28d0855a335b67',
   driver:'c4255e1c6f6558a4cfa6b6b387105585c444d932cd2540f0b141adcfb7ec1ddc',
   adapter:'e56b2c5bb41b46c69caac7d1553082ad461683f02de991fea704ec25a80bede1',
   factory:'54f844e6254ef31e72d9d2eabee931ef6a0be997cd283afb4ebdfc773cb1cd68',
