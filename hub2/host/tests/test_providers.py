@@ -77,6 +77,33 @@ class ProvisionTests(unittest.TestCase):
                 provider_home.install_managed_claude('2.1.304')
         npm.assert_not_called()
 
+    def test_windows_managed_claude_retries_a_timed_out_version_probe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory).resolve() / 'claude.exe'
+            binary.touch()
+            timeout = provider_home.subprocess.TimeoutExpired([str(binary), '--version'], 10)
+            version = mock.Mock(returncode=0, stdout='2.1.322 (Claude Code)', stderr='')
+            with mock.patch.object(provider_home.os, 'name', 'nt'), \
+                 mock.patch.object(provider_home, 'Path', return_value=binary), \
+                 mock.patch.object(provider_home.subprocess, 'run', side_effect=[timeout, version]) as run:
+                self.assertEqual(provider_home._verify_claude_binary(binary, '2.1.322'), '2.1.322')
+            self.assertEqual(run.call_count, 2)
+
+    def test_isolated_claude_home_starts_after_onboarding_without_trusting_any_workspace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            bundle = {provider_home.PATHS['claude']: self.claude_access_bundle}
+            binary = str(root / 'claude')
+            with mock.patch.object(provider_home, 'verify_managed_claude_binary', return_value='2.1.322'):
+                manifest = provider_home.materialize(root, 'claude', 'claude', 1, bundle, 'sonnet', engine_binary=binary)
+                config = Path(provider_home.native_environment(manifest)['CLAUDE_CONFIG_DIR']) / '.claude.json'
+                self.assertEqual(json.loads(config.read_text(encoding='utf8')),
+                                 {'hasCompletedOnboarding': True, 'theme': 'dark'})
+                config.write_text('{"theme":"light","hasCompletedOnboarding":true}', encoding='utf8')
+                self.assertEqual(provider_home.materialize(root, 'claude', 'claude', 1, bundle, 'sonnet', engine_binary=binary),
+                                 manifest)
+                self.assertEqual(json.loads(config.read_text(encoding='utf8'))['theme'], 'light')
+
     def test_fable_smoke_uses_the_versioned_binary_and_exact_model(self):
         manifest = '/private/provider/manifest.json'
         data = {'provider': 'claude', 'engine_version': '2.1.322',

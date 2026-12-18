@@ -9,6 +9,18 @@ from . import provider_home
 CLAUDE_ENGINE_LABEL = 'hub-claude'
 CLAUDE_VERSION = re.compile(r'\d+\.\d+\.\d+\Z')
 CLAUDE_REVISION = re.compile(r'[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\Z')
+CLAUDE_INSTALL_FAILURES = {
+    'provider_npm_unavailable': 'npm_unavailable',
+    'provider_sdk_install_failed': 'install_failed',
+    'provider_sdk_install_corrupt': 'package_metadata_invalid',
+    'provider_sdk_install_root_untrusted': 'install_root_untrusted',
+    'provider_sdk_native_binary_missing': 'native_binary_missing',
+    'provider_sdk_native_binary_not_executable': 'native_binary_not_executable',
+    'provider_sdk_native_binary_untrusted': 'native_binary_untrusted',
+    'provider_sdk_platform_unsupported': 'platform_unsupported',
+    'provider_sdk_refresh_policy_unverified': 'version_probe_unverified',
+    'provider_sdk_version_probe_timeout': 'version_probe_timeout',
+}
 
 
 def _claude_sync_bundle(client):
@@ -84,8 +96,10 @@ def provision(client, offer, launch, directory, routes, runner=None, *, smoke=Tr
         bundle = {'generation': claude_bundle['credential_generation'], 'files': claude_bundle['files']}
         try:
             engine_binary = provider_home.install_managed_claude(claude_bundle['version'])
-        except (OSError, ValueError):
-            raise RuntimeError('provider_sdk_install_refused') from None
+        except (OSError, ValueError) as error:
+            failure = ('filesystem_error' if isinstance(error, OSError)
+                       else CLAUDE_INSTALL_FAILURES.get(str(error), 'install_check_failed'))
+            raise RuntimeError(f'provider_sdk_install_refused step=claude_install failure={failure}') from None
     else:
         bundle = client.request('GET', prefix + '/credentials?min_validity_ms=' + str((launch['timeout_seconds'] + 360) * 1000))
         engine_binary = None

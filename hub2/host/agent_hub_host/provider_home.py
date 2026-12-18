@@ -361,11 +361,17 @@ def _verify_claude_binary(binary, expected_version):
         raise ValueError('provider_sdk_native_binary_missing')
     env = {key: value for key, value in os.environ.items()
            if key in {'PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR'}}
-    try:
-        result = subprocess.run([str(binary), '--version'], text=True, capture_output=True,
-                                timeout=10, check=False, env=env)
-    except (OSError, subprocess.SubprocessError):
-        raise ValueError('provider_sdk_refresh_policy_unverified') from None
+    attempts = 2 if os.name == 'nt' else 1
+    for attempt in range(attempts):
+        try:
+            result = subprocess.run([str(binary), '--version'], text=True, capture_output=True,
+                                    timeout=10, check=False, env=env)
+            break
+        except subprocess.TimeoutExpired:
+            if attempt + 1 == attempts:
+                raise ValueError('provider_sdk_version_probe_timeout') from None
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError('provider_sdk_refresh_policy_unverified') from None
     stdout = result.stdout if isinstance(result.stdout, str) else ''
     stderr = result.stderr if isinstance(result.stderr, str) else ''
     output = stdout + '\n' + stderr
@@ -553,7 +559,14 @@ def materialize(root, account, provider, generation, files, model, timeout_secon
         content = dict(files)
         if provider == 'zai':
             content.update(zcode_files(token, model))
-        for relative, value in content.items():
+        initial = dict(content)
+        if provider == 'claude':
+            # CLAUDE_CONFIG_DIR places the SDK's global config inside .claude.
+            # Seed the isolated home so the first task reaches the prompt.
+            # The SDK owns this mutable config after launch; only credentials
+            # and bound provider settings belong in the immutable manifest.
+            initial['.claude/.claude.json'] = json.dumps({'hasCompletedOnboarding': True, 'theme': 'dark'})
+        for relative, value in initial.items():
             path = staging / 'home' / relative
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             for directory in [path.parent, *path.parent.parents]:

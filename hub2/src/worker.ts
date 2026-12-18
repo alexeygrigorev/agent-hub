@@ -254,10 +254,10 @@ const router = {
         path === '/api/schedules' ||
         /^\/api\/schedules\/[^/]+(?:\/(?:pause|resume|cancel|occurrences))?$/.test(path) ||
         path === '/api/intakes' ||
-        /^\/api\/intakes\/[^/]+(?:\/(?:start|history|append|amend|events|context|audit|depend|links|artifacts|finished|merge-evidence|merge-state|reevaluate|rearm|stats|promote))?$/.test(path) ||
+        /^\/api\/intakes\/[^/]+(?:\/(?:start|assign|continue|history|append|amend|events|context|audit|depend|links|artifacts|finished|merge-evidence|merge-state|reevaluate|rearm|stats|promote))?$/.test(path) ||
         /^\/api\/intakes\/[^/]+\/artifacts\/[^/]+$/.test(path) ||
         path === '/api/intake/tasks' ||
-        /^\/api\/intake\/tasks\/[^/]+(?:\/(?:start|history|append|amend|events|context|audit|depend|links|artifacts|finished|merge-evidence|merge-state|reevaluate|rearm|stats|promote))?$/.test(path) ||
+        /^\/api\/intake\/tasks\/[^/]+(?:\/(?:start|assign|continue|history|append|amend|events|context|audit|depend|links|artifacts|finished|merge-evidence|merge-state|reevaluate|rearm|stats|promote))?$/.test(path) ||
         /^\/api\/intake\/tasks\/[^/]+\/artifacts\/[^/]+$/.test(path);
       if (projectPath) {
         const url = requestUrl(request);

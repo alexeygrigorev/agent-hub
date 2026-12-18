@@ -163,6 +163,13 @@ type SagaRow = {
   routing_json: string | null;route_registered:number;created_at:number;
 };
 const INTAKE_CONTEXT_FIELDS = ['current_state', 'next_step', 'owner', 'uncertainty'] as const;
+type IntakeAssignment = {
+  expected_version: number;
+  force: boolean;
+  provenance?: JsonRecord;
+  context?: JsonRecord;
+  launch: JsonRecord;
+};
 
 type IntakeEventRow = { seq: number; actor_id: string; kind: string; body_json: string; at: number };
 
@@ -256,10 +263,14 @@ export class ProjectDO {
 if (url.pathname === '/api/intakes/funnel') {
         return request.method === 'GET' ? this.funnelIntake(request) : error('method_not_allowed', 405);
       }
-      const match = url.pathname.match(/^\/api\/intakes\/([^/]+)(?:\/(start|history|append|amend|events|context|audit|discard|finished|merge-evidence|merge-state|reevaluate|rearm|stats|promote|operator-step))?$/);
+      const match = url.pathname.match(/^\/api\/intakes\/([^/]+)(?:\/(start|assign|continue|history|append|amend|events|context|audit|discard|finished|merge-evidence|merge-state|reevaluate|rearm|stats|promote|operator-step))?$/);
       if (!match) return error('not_found', 404);
       const intakeId = this.resolveIntakeRef(actorFrom(request), decodeURIComponent(match[1]));
       if (match[2] === 'start' && request.method === 'POST') return await this.startIntake(request, intakeId);
+      if (match[2] === 'assign' || match[2] === 'continue') {
+        if (request.method !== 'POST') return error('method_not_allowed', 405);
+        return match[2] === 'assign' ? await this.assignCompat(request, intakeId) : await this.continueCompat(request, intakeId);
+      }
       if (match[2] === 'discard' && request.method === 'POST') return await this.discardUnused(request, intakeId);
       if (match[2] === 'history' && request.method === 'GET') return this.history(request, intakeId);
       if(match[2]==='append'&&request.method==='POST')return await this.appendIntake(request,intakeId);
@@ -706,6 +717,106 @@ if (url.pathname === '/api/intakes/funnel') {
       else { mapped.evidence = event; }
     }
     return await this.appendIntake(new Request(request.url, { method: 'POST', headers: request.headers, body: JSON.stringify(mapped) }), intakeId);
+  }
+
+  private async assignmentBlockers(request: Request, intake: IntakeRow): Promise<string[]> {
+    const checks = await Promise.all(this.relations.prerequisites(intake.id).map(async dependency => {
+      if (dependency.project === intake.project) {
+        const row = this.db.one<IntakeRow>('SELECT status FROM intakes WHERE id=?', dependency.intake_id);
+        return row?.status === 'accepted' ? null : dependency.intake_id;
+      }
+      const peer = this.env.PROJECTS.get(this.env.PROJECTS.idFromName(dependency.project));
+      const response = await peer.fetch(new Request('https://project.internal/api/intakes/' + encodeURIComponent(dependency.intake_id),
+        { headers: request.headers }));
+      if (response.status >= 500) throw new HttpError('dependency_check_unavailable', 503);
+      if (!response.ok) return dependency.intake_id;
+      const view = await response.json() as { intake?: { status?: string } };
+      return view.intake?.status === 'accepted' ? null : dependency.intake_id;
+    }));
+    return checks.filter((id): id is string => id !== null);
+  }
+
+  private async continueCompat(request: Request, intakeId: string): Promise<Response> {
+    const actor = actorFrom(request), body = await bodyObject(request, 4096);
+    const key = this.idempotencyKey(request, body);
+    if (!key) return error('idempotency_key_required', 400);
+    if (Object.keys(body).some(field => field !== 'key' && field !== 'expected_version')) return error('unknown_intake_field', 400);
+    if (!Number.isSafeInteger(body.expected_version)) return error('invalid_expected_version', 400);
+    const row = this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?', intakeId);
+    if (!row) return error('intake_not_found', 404);
+    if (!this.canProject(actor, row.project, 'intake:write')) return forbiddenScope('intake:write');
+    const scope = 'intake:continue:' + intakeId;
+    const digest = await sha256Hex(JSON.stringify(body.expected_version));
+    const blockers = row.updated_at === body.expected_version && (row.status === 'open' || this.retryableFailure(row))
+      ? await this.assignmentBlockers(request, row) : [];
+    return this.transaction(() => {
+      const current = this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?', intakeId);
+      if (!current) return error('intake_not_found', 404);
+      const replay = this.idempotent(scope, key, digest);
+      if (replay instanceof Response) return replay;
+      if (replay) return json({ ...replay, duplicate: true });
+      if (current.updated_at !== body.expected_version) return error('intake_version_conflict', 409);
+      if (current.status !== 'open' && !this.retryableFailure(current)) return error('continuation_not_ready', 409);
+      if (blockers.length) return json({ error: 'intake_dependencies_unresolved', blocked_by: blockers }, 409);
+      const at = Math.max(Date.now(), current.updated_at + 1);
+      this.db.run('UPDATE intakes SET updated_at=? WHERE id=?', at, intakeId);
+      this.appendEvent(intakeId, 'continue:' + intakeId + ':' + key, actor!.id, 'continuation', { evidence: 'recorded_active_not_started' }, at);
+      const updated = { ...current, updated_at: at };
+      const result = { task: this.taskCompat(updated), continuation: 'active', session_started: false };
+      this.db.run('INSERT INTO idempotency(scope,request_key,request_digest,response_json,created_at,expires_at) VALUES (?,?,?,?,?,?)',
+        scope, key, digest, JSON.stringify(result), at, at + 180 * 86400000);
+      return json(result);
+    });
+  }
+
+  private async assignCompat(request: Request, intakeId: string): Promise<Response> {
+    const body = await bodyObject(request, 65_536);
+    if (typeof body.expected_version !== 'number' || !Number.isSafeInteger(body.expected_version) || body.expected_version < 0)
+      return error('invalid_expected_version', 400);
+    if (!body.session || typeof body.session !== 'object' || Array.isArray(body.session)) return error('invalid_assignment_session', 400);
+    const session = body.session as JsonRecord;
+    if (session.mode !== 'headless' && session.mode !== 'interactive') return error('invalid_assignment_mode', 400);
+    if (session.force !== undefined && typeof session.force !== 'boolean') return error('invalid_force', 400);
+    if (session.force === true && !hasScope(actorFrom(request), 'operator:admin')) return forbiddenScope('operator:admin');
+    if (session.parent_id !== undefined) return error('assignment_parent_unsupported', 400);
+    if (session.mode === 'interactive' && session.brief !== undefined) return error('interactive_brief_unsupported', 400);
+    if (session.brief !== undefined && typeof session.brief !== 'string') return error('invalid_prompt', 400);
+    let provenance: JsonRecord | undefined;
+    if (body.provenance !== undefined) {
+      if (!body.provenance || typeof body.provenance !== 'object' || Array.isArray(body.provenance))
+        return error('invalid_assignment_provenance', 400);
+      const { type, reference, timestamp } = body.provenance as JsonRecord;
+      if (typeof type !== 'string' || !['chat', 'voice', 'forwarded', 'unknown'].includes(type)
+        || [reference, timestamp].some(value => value != null && (typeof value !== 'string' || value.length > 1024)))
+        return error('invalid_assignment_provenance', 400);
+      provenance = { type, reference, timestamp };
+    }
+    const context: JsonRecord = {};
+    for (const field of ['current_state', 'next_step', 'owner']) {
+      if (body[field] === undefined) continue;
+      if (body[field] !== null && (typeof body[field] !== 'string' || new TextEncoder().encode(body[field] as string).length > 8192))
+        return error('invalid_intake_context', 400);
+      context[field] = body[field];
+    }
+    let workspace = session.workspace;
+    if (session.cwd !== undefined) {
+      if (typeof workspace !== 'string' || !/^(?:\/|[A-Za-z]:[\\/])/.test(workspace)
+        || typeof session.cwd !== 'string' || !session.cwd.split(/[\\/]/).every(part => part && part !== '..' && !part.includes(':')))
+        return error('invalid_assignment_cwd', 400, 'use an absolute target-host --workspace when passing a relative --cwd');
+      workspace = workspace.replace(/[\\/]$/, '') + '/' + session.cwd;
+    }
+    const launch = { key: body.key, workspace, interactive: session.mode === 'interactive', prompt: session.brief,
+      tier: session.tier, engine: session.engine, machine_id: session.machine, override_reason: session.engine_override_reason,
+      ...(session.cwd !== undefined ? { exact_cwd: true } : {}) };
+    const result = await this.startIntake(new Request(request.url, { method: 'POST', headers: request.headers, body: JSON.stringify(launch) }),
+      intakeId, undefined, { expected_version: body.expected_version, force: session.force === true,
+        provenance,
+        ...(Object.keys(context).length ? { context } : {}), launch });
+    if (!result.ok) return result;
+    const start = await result.json() as { session: JsonRecord };
+    const row = this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?', intakeId)!;
+    return json({ ...start, task: this.taskCompat(row),
+      assigned_session: { hub_session_id: start.session.id, linkage: 'hub_session' } }, result.status);
   }
 
   /** Hub1-shaped `POST /tasks/:id` ({key,status,expected_version,reason,...}) mapped onto Hub2 edit; `done` closes. */
@@ -1703,8 +1814,8 @@ if (url.pathname === '/api/intakes/funnel') {
     return result;
   }
 
-  private async startIntake(request: Request, intakeId: string, recoveryLaunch?: JsonRecord): Promise<Response> {
-    const accepted=await this.serializeRouting(()=>this.prepareStartIntake(request,intakeId,recoveryLaunch));
+  private async startIntake(request: Request, intakeId: string, recoveryLaunch?: JsonRecord, assignment?: IntakeAssignment): Promise<Response> {
+    const accepted=await this.serializeRouting(()=>this.prepareStartIntake(request,intakeId,recoveryLaunch,assignment));
     if(accepted instanceof Response)return accepted;
     // Routing decisions are serialized only until their durable receipt exists;
     // dispatch and host launch do not hold the picker queue.
@@ -1746,7 +1857,7 @@ if (url.pathname === '/api/intakes/funnel') {
     try{return await action();}finally{release();}
   }
 
-  private async prepareStartIntake(request: Request, intakeId: string, recoveryLaunch?: JsonRecord): Promise<Response|string> {
+  private async prepareStartIntake(request: Request, intakeId: string, recoveryLaunch?: JsonRecord, assignment?: IntakeAssignment): Promise<Response|string> {
     const actor = actorFrom(request);
     const body = await bodyObject(request, 65_536);
     if(body.model_constraints!==undefined)return error('model_constraints_start_forbidden',403,'model constraints belong to operator-owned intake metadata');
@@ -1754,6 +1865,7 @@ if (url.pathname === '/api/intakes/funnel') {
     if (!key) return error('idempotency_key_required', 400);
     const intake = this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id = ?', intakeId);
     if (!intake) return error('intake_not_found', 404);
+    if (assignment && !this.canProject(actor, intake.project, 'intake:write')) return forbiddenScope('intake:write');
     if (!this.canStartIntake(actor, intake)
       && !(typeof body.engine === 'string' && body.engine.toLowerCase() === 'shell' && body.interactive === true
         && actor?.kind === 'operator' && this.canProject(actor, intake.project, 'shell:start'))) {
@@ -1922,7 +2034,7 @@ if (url.pathname === '/api/intakes/funnel') {
     };
     // Workshop fallback changes only placement. The original start digest must
     // still recover a saga committed by the webhook before the fallback shipped.
-    const digest = await sha256Hex(JSON.stringify({
+    const digest = await sha256Hex(JSON.stringify(assignment ?? {
       intake_id: intakeId, criteria, workspace, prompt, interactive,with_goal:withGoal, timeout_seconds: Number(timeoutSeconds), route: requestedRoute,
       ...(body.memory_mb !== undefined ? { memory_mb: body.memory_mb } : {}),
       ...(typeof cloneUrl === 'string' ? { repository_clone_url: cloneUrl } : {}),
@@ -1933,6 +2045,13 @@ if (url.pathname === '/api/intakes/funnel') {
     if (prior) {
       const saga = this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE operation_id = ?', prior.operation_id as string);
       return saga ? this.startResponse(saga,200) : error('dispatch_state_unavailable', 503);
+    }
+    if (assignment) {
+      if (assignment.expected_version !== intake.updated_at) return error('intake_version_conflict', 409);
+      if (assignment.force !== true) {
+        const blocked = await this.assignmentBlockers(request, intake);
+        if (blocked.length) return json({error: 'intake_dependencies_unresolved', blocked_by: blocked}, 409);
+      }
     }
 
     const operationHash = await sha256Hex(JSON.stringify(['hub2-start-operation-v1',intake.project,intakeId,key]));
@@ -2193,6 +2312,8 @@ if (url.pathname === '/api/intakes/funnel') {
     try {
       this.transaction(() => {
         const current = this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?', intakeId);
+        if (assignment && current?.updated_at !== assignment.expected_version)
+          throw new HttpError('intake_version_conflict', 409);
         if(JSON.stringify(this.modelConstraintSnapshot(intakeId,constraintAncestors))!==JSON.stringify(modelConstraints))
           throw new HttpError('intake_model_constraints_changed',409);
         if (current && continuationOf !== undefined && current.session_id !== continuationOf)
@@ -2212,10 +2333,16 @@ if (url.pathname === '/api/intakes/funnel') {
         // A Hub continuation keeps the original requester as the assigned actor.
         const assignedActor=verificationOf!==undefined?current.assigned_actor_id??actor?.id??'operator'
           :continuationOf!==undefined?current.assigned_actor_id??actor?.id??'operator':actor?.id||'operator';
-        this.db.run("UPDATE intakes SET status = 'queued', assigned_machine_id = ?, assigned_actor_id = ?, session_id = ?, final_evidence_json=NULL, updated_at = ? WHERE id = ?", machineId, assignedActor, sessionId, now, intakeId);
+        const at = Math.max(now, current.updated_at + 1);
+        this.db.run("UPDATE intakes SET status = 'queued', assigned_machine_id = ?, assigned_actor_id = ?, session_id = ?, final_evidence_json=NULL, updated_at = ? WHERE id = ?", machineId, assignedActor, sessionId, at, intakeId);
         this.appendEvent(intakeId, `start:${operationId}:requested`, actor?.id || 'operator', 'session_start_requested', {
           operation_id: operationId, session_id: sessionId, machine_id: machineId, account_id: accountId, routing_decision: route,...(current.status==='failed'?{retry_of_session:current.session_id}:{}),
-        }, now);
+          ...(assignment?.provenance !== undefined ? { provenance: assignment.provenance } : {}),
+        }, at);
+        if (assignment?.context) {
+          this.appendEvent(intakeId, 'context:' + intakeId + ':' + key, assignedActor, 'intake_context_updated',
+            { ...this.intakeContext(intakeId), ...assignment.context }, at);
+        }
         // The repeated route was refused for confirmed exhausted quota and this
         // start switched route; name both so the switch is visible on the intake.
         if(quotaExhausted.length)this.appendEvent(intakeId,`quota-fallback:${operationId}`,actor?.id||'operator','model_route_quota_fallback',

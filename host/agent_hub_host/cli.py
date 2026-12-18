@@ -1062,11 +1062,14 @@ def main():
                     start['key'] = payload['idempotency_key']
                     result = session_control.request('POST', '/api/sessions', start)
                     if prompt is not None:
-                        bound = session_control.wait_for_session(result['id'], 300, 5)
-                        result['binding_wait'] = bound
-                        if bound.get('state') != 'running':
-                            raise ValueError('Interactive session did not become running; inspect sessions show before retrying')
-                        sent = session_control.request('POST', '/api/sessions/' + result['id'] + '/send',
+                        session_id = result['id']
+                        print(f'Session {session_id} accepted; waiting for its native prompt.', file=sys.stderr, flush=True)
+                        observation = session_control.wait_for_session(session_id, 150, 2, bind_only=True)
+                        bound = session_control._session_row(observation)
+                        result['binding_wait'] = observation
+                        if not bound or not session_control._native_bound(bound):
+                            raise ValueError(f'Interactive session {session_id} did not bind; inspect hub sessions show {session_id}')
+                        sent = session_control.request('POST', '/api/sessions/' + session_id + '/send',
                                                        {'key': payload['idempotency_key'], 'body': prompt})
                         result['prompt_command'] = sent
                 else:

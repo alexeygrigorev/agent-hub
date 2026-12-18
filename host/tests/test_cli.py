@@ -42,9 +42,11 @@ class TestCliIsolated(unittest.TestCase):
         with patch.object(sys, 'argv', ['hub', 'start-session', '--machine', 'machine', '--workspace', 'home', '--tier', 'deep', '--prompt-file', 'goal', '--key', 'same-key']), \
                 patch('pathlib.Path.open', mock_open(read_data='throwaway goal')), \
                 patch.object(session_control, 'request', side_effect=request), \
-                patch.object(session_control, 'wait_for_session', return_value={'state': 'running'}), \
+                patch.object(session_control, 'wait_for_session',
+                             return_value={'session': {'state': 'pending', 'native_id': 'native-id'}}) as wait, \
                 redirect_stdout(io.StringIO()):
             cli.main()
+        wait.assert_called_once_with('owned-session', 150, 2, bind_only=True)
         self.assertEqual(calls[0][2]['mode'], 'interactive')
         self.assertNotIn('prompt', calls[0][2])
         self.assertEqual(calls[1], ('POST', '/api/sessions/owned-session/send', {'key': 'same-key', 'body': 'throwaway goal'}))
