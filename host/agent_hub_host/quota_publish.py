@@ -242,6 +242,16 @@ def _report_grokbot(body, request, result):
     result['published'].append(GROKBOT_REPORT)
 
 
+def _remeasure_conflict(account, key):
+    cfg = _configured_go_accounts().get(account) if account in GO_QUSE_KEYS else None
+    if cfg is not None:
+        return read_go_account_quse(cfg, timeout=GO_RETRY_TIMEOUT)
+    entry = _read_single_quse(key, subprocess.run)
+    if key == 'claude' and entry.get('error') == 'no-credentials':
+        return _managed_claude_quse(subprocess.run)
+    return entry
+
+
 def publish(quse=None, request=intake.request, now_ms=None, enable=False):
     quse = read_quse() if quse is None else quse
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
@@ -271,7 +281,18 @@ def publish(quse=None, request=intake.request, now_ms=None, enable=False):
             request('PATCH', base, {'provider': provider, 'enabled': bool(existing.get('enabled')) if existing and not enable else True,
                                     'capacity': max((existing or {}).get('capacity') or 0, DEFAULT_CAPACITY),
                                     'min_remaining': max(current_min, reserve_floor)})
-        request('PUT', base + '/quota', body)
+        try:
+            request('PUT', base + '/quota', body)
+        except intake.IntakeHTTPError as exc:
+            if (exc.status, exc.code) != (409, 'stale_quota_evidence'):
+                raise
+            # GET can trigger a Hub-side probe that stores a newer capture.
+            # Measure again after the conflict and retry without another GET.
+            entry = _remeasure_conflict(account, key)
+            body = evidence(entry, int(time.time() * 1000))
+            if body is None:
+                raise
+            request('PUT', base + '/quota', body)
         result['published'].append(account)
         if account == 'grok':
             _report_grokbot(body, request, result)

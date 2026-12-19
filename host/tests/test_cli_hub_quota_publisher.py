@@ -49,7 +49,7 @@ if cfg.get('gate'):
  deadline=time.monotonic()+120
  while not Path(cfg['gate']).exists() and time.monotonic()<deadline:time.sleep(0.01)
 if cfg.get('failure'):
- print('SECRET provider/token/quse details '+cfg.get('failure_detail',''),file=sys.stderr);sys.exit(1)
+ print(cfg.get('stderr', 'SECRET provider/token/quse details '+cfg.get('failure_detail','')),file=sys.stderr);sys.exit(1)
 print(cfg.get('raw',json.dumps(cfg['receipt'])))
 ''' % (str(self.cfg), str(self.argvlog)))
         self.sink.write_text('''#!/usr/bin/env python3
@@ -69,14 +69,14 @@ sys.exit(1 if cfg.get('sink_failure') else 0)
         value.update(kw)
         self.cfg.write_text(json.dumps(value))
 
-    def invoke(self, check=False, accounts='gemini,zai-central', **env):
+    def invoke(self, check=False, accounts='gemini,zai-central', expected_stderr='', **env):
         args = [sys.executable, str(SCRIPT), '--state', str(self.state), '--hub', str(self.hub),
                 '--alert-command', str(self.sink), '--accounts', accounts]
         if check: args.append('--check')
         done = subprocess.run(args, capture_output=True, text=True, timeout=60,
                               env={**os.environ, 'HOME': str(self.home), **env})
         self.assertNotIn('SECRET', done.stdout + done.stderr)
-        self.assertEqual(done.stderr, '', done.stderr)
+        self.assertEqual(done.stderr, expected_stderr)
         return done.returncode, json.loads(done.stdout)
 
     def read(self):
@@ -114,6 +114,16 @@ sys.exit(1 if cfg.get('sink_failure') else 0)
         self.assertEqual(result['reason'], 'cli_failed')
         self.assertEqual(result['skipped'], {'gemini': 'quota_error', 'zai-central': 'quota_unavailable'})
         self.assertNotIn('SECRET', done.stdout)
+
+    def test_publish_failure_logs_only_safe_hub_stderr(self):
+        self.config(failure=True, stderr=(
+            'Hub quota operation failed: Intake HTTP 409: stale_quota_evidence; '
+            'detail: SECRET should never be logged.'))
+        rc, result = self.invoke(expected_stderr='hub quota publish exited 1: Intake HTTP 409: stale_quota_evidence\n')
+        self.assertEqual(rc, 1)
+        self.assertEqual(result, {'reason': 'cli_failed', 'status': 'publish_failed'})
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.alerts(), [])
 
     def test_partial_success_preserves_skipped_times(self):
         old = int(time.time() * 1000) - 900000
@@ -170,7 +180,8 @@ sys.exit(1 if cfg.get('sink_failure') else 0)
         for case in cases:
             with self.subTest(case=case):
                 self.seed(gemini=old, **{'zai-central': old}); self.config(**case)
-                self.assertEqual(self.invoke()[0], 1)
+                stderr = 'hub quota publish exited 1: unrecognized CLI stderr\n' if case.get('failure') else ''
+                self.assertEqual(self.invoke(expected_stderr=stderr)[0], 1)
                 self.assertEqual(self.read()['accounts'], {'gemini': old, 'zai-central': old})
 
     def test_monitor_detects_stopped_publisher_independently_and_dedupes(self):

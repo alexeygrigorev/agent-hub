@@ -1,5 +1,6 @@
 import unittest
 import datetime as dt
+from unittest import mock
 from agent_hub_host import quota_publish as qp
 
 
@@ -75,6 +76,42 @@ class QuotaPublishTests(unittest.TestCase):
         quse = {'zai': {'status': 'ok', 'windows': {'7d': {'percent_remaining': 76.0, 'reset_at': None}}}}
         self.assertEqual(qp.publish(quse=quse, request=req, now_ms=5)['published'], ['zai-central'])
         self.assertIn(('PUT', '/api/accounts/zai-central/api/account/quota'), calls)
+
+    def test_newer_hub_probe_triggers_one_fresh_measurement_and_no_second_get(self):
+        path = '/api/accounts/zai-central/api/account'
+        sample = {'status': 'ok', 'windows': {'weekly': {'percent_remaining': 60}}}
+        refreshed = {'status': 'ok', 'windows': {'weekly': {'percent_remaining': 55}}}
+        calls = []
+
+        def request(method, url, body=None):
+            calls.append((method, url, body))
+            if method == 'GET':
+                return {'account': {'enabled': 0, 'capacity': 8}}
+            if body['captured_at'] < 1050:
+                raise qp.intake.IntakeHTTPError(409, 'stale_quota_evidence')
+            return {'recorded': True}
+
+        with mock.patch.object(qp, '_read_single_quse', return_value=refreshed) as remeasure:
+            with mock.patch.object(qp.time, 'time', return_value=1.1):
+                result = qp.publish({'zai': sample}, request=request, now_ms=1000)
+
+        self.assertEqual(result['published'], ['zai-central'])
+        remeasure.assert_called_once_with('zai', qp.subprocess.run)
+        self.assertEqual([(method, url) for method, url, _ in calls],
+                         [('GET', path), ('PUT', path + '/quota'), ('PUT', path + '/quota')])
+        self.assertEqual(calls[-1][2], qp.evidence(refreshed, 1100))
+
+    def test_retry_is_bounded_and_only_for_stale_evidence(self):
+        sample = {'status': 'ok', 'windows': {'weekly': {'percent_remaining': 60}}}
+        for code, expected_writes in (('stale_quota_evidence', 2), ('invalid_quota_evidence', 1)):
+            with self.subTest(code=code):
+                request = mock.Mock(side_effect=[{'account': {'capacity': 8}}] +
+                                                 [qp.intake.IntakeHTTPError(409, code)] * 2)
+                with mock.patch.object(qp, '_remeasure_conflict', return_value=sample):
+                    with self.assertRaises(qp.intake.IntakeHTTPError) as context:
+                        qp.publish({'zai': sample}, request=request, now_ms=1000)
+                self.assertEqual(context.exception.code, code)
+                self.assertEqual(request.call_count, 1 + expected_writes)
 
     def test_unmeasured_is_skipped_and_all_unmeasured_fails_loud(self):
         self.assertIsNone(qp.evidence({'status': 'error', 'windows': {}}, 1))

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Maintain quota receipts and monitor staleness, with opt-in Hub/host health.
 
-No quota details or command stderr are emitted or included in alerts. Only a
-validated successful `hub quota publish` receipt advances publication times.
+Only recognized CLI stderr diagnostics go to the publisher journal. Alerts
+contain no command output or quota details. Only a validated successful
+`hub quota publish` receipt advances publication times.
 """
 import argparse
 import hashlib
@@ -296,6 +297,34 @@ def failed_skips(expected, text):
     return skipped_reasons(expected, [], skipped)
 
 
+# Intake errors can include arbitrary server detail after the slug. Keep only
+# statuses and error codes known to the quota publication path.
+QUOTA_HTTP_ERRORS = frozenset((
+    'forbidden', 'unauthorized', 'invalid_token', 'invalid_quota_evidence',
+    'stale_quota_evidence', 'invalid_account', 'zai_central_account_required',
+    'provider_change_requires_new_account', 'not_found', 'internal_error',
+    'request_failed',
+))
+
+
+def log_cli_failure(result, skipped):
+    prefix = 'Hub quota operation failed: '
+    stderr = result.stderr[:MAX_STATE_BYTES]
+    http = re.match(re.escape(prefix) + r'Intake HTTP ([45][0-9]{2}): ([a-z_]+);', stderr)
+    quse = re.match(re.escape(prefix) + r'(quse (?:exited [0-9]{1,3}|'
+                    r'failed: (?:FileNotFoundError|TimeoutExpired|PermissionError)|'
+                    r'returned (?:invalid JSON|an unexpected shape)));', stderr)
+    if http and http[2] in QUOTA_HTTP_ERRORS:
+        diagnostic = f'Intake HTTP {http[1]}: {http[2]}'
+    elif quse:
+        diagnostic = quse[1]
+    elif skipped:
+        diagnostic = 'quse reported no measured quota window for any account'
+    else:
+        diagnostic = 'unrecognized CLI stderr'
+    print(f'hub quota publish exited {result.returncode}: {diagnostic}', file=sys.stderr)
+
+
 def publish(args, observer=None):
     # The subprocess does not own the state lock: an independent monitor remains
     # runnable if the publisher is blocked, killed or otherwise stopped.
@@ -313,6 +342,7 @@ def publish(args, observer=None):
     if result.returncode:
         failure = Failure('cli_failed')
         failure.skipped = failed_skips(args.accounts, result.stdout + '\n' + result.stderr)
+        log_cli_failure(result, failure.skipped)
         raise failure
     published, skipped = receipt(result.stdout)
     with locked(args.state):
@@ -622,7 +652,7 @@ def main(argv=None, *, _managed_observer=None):
         try:
             result = check(args, observer) if args.check else publish(args, observer)
         except (Failure, OSError) as error:
-            # No raw CLI, provider, filesystem or credential errors reach logs/mail.
+            # Only the publisher logs allowlisted CLI diagnostics.
             observer.fail()
             if args.check:
                 observe(observer, 'alert', 'quota_stale', 'dev')

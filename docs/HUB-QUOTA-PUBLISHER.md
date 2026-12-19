@@ -35,9 +35,14 @@ stays `fresh=true` while the five-minute timer runs and goes stale, never
 `grokbot` as published, or as `skipped: quota_report_failed` when only the mirror
 PUT failed; an unmeasured `grok` pool is not mirrored.
 
-These local receipts prove successful CLI publication, not continued Hub quota
-validity, provider credential health, or available quota. No quota percentages,
-provider errors, quse details or tokens enter the helper's output or alert text.
+A Hub-side probe can update an account between local measurement and the
+quota write. On `409 stale_quota_evidence`, the CLI measures that account again
+and retries its write once. The retry uses the new measurement's timestamp.
+
+Local receipts record successful writes to Hub. When the CLI exits nonzero,
+the publisher logs recognized error codes and safe diagnostics to its journal.
+The journal and alerts omit raw server details, provider output, quota
+percentages, and credentials.
 
 ## Configuration and state
 
