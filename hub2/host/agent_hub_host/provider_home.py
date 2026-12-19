@@ -31,6 +31,11 @@ from pathlib import Path
 PATHS = {'codex': '.codex/auth.json', 'claude': '.claude/.credentials.json',
          'go': '.local/share/opencode-hub/device-auth.json', 'zai': '.config/goz/config.json'}
 SDK_VERSIONS = {'codex': '0.166.0', 'claude': '2.1.322', 'go': '2.0.32'}
+# Providers whose SDK refresh policy is verified from this release onward: any
+# installed stable release at or above the floor is accepted (Hub engine
+# updates move Codex forward independently of host releases). Others stay exact.
+SDK_MIN_VERSIONS = {'codex': (0, 166, 0)}
+_SDK_RELEASE = re.compile(r'(?<![0-9.])([0-9]{1,4})\.([0-9]{1,4})\.([0-9]{1,6})(?![0-9.A-Za-z-])')
 CLAUDE_PACKAGE = '@anthropic-ai/claude-code'
 CLAUDE_MIN_VERSION = (2, 1, 312)
 ZAI_BASE_URL = 'https://api.z.ai/api/anthropic'
@@ -103,7 +108,7 @@ def fingerprint(value):
 def access_only(provider, value):
     """Preserve actual expiry; ordinary SDKs never receive a rotatable token.
 
-    Installed Codex 0.166 refreshes at last_refresh + eight days. Claude
+    Installed Codex 0.166+ refreshes at last_refresh + eight days. Claude
     2.1.322 and Go 2.0.32 refresh within five minutes of access expiry.
     """
     value = json.loads(json.dumps(value))
@@ -502,8 +507,21 @@ def sdk_version(provider, binary=None, expected=None):
     stdout = result.stdout if isinstance(result.stdout, str) else ''
     stderr = result.stderr if isinstance(result.stderr, str) else ''
     output = stdout + '\n' + stderr
+    if result.returncode or len(output) > 4096:
+        raise ValueError('provider_sdk_refresh_policy_unverified')
+    floor = SDK_MIN_VERSIONS.get(provider) if expected == SDK_VERSIONS.get(provider) else None
+    if floor is not None:
+        # Exactly one stable release must be reported (e.g. "codex-cli 0.171.0");
+        # prereleases, ambiguous output and releases below the floor are refused.
+        releases = {match.group(0): tuple(map(int, match.groups())) for match in _SDK_RELEASE.finditer(output)}
+        if len(releases) != 1:
+            raise ValueError('provider_sdk_refresh_policy_unverified')
+        (observed, parsed), = releases.items()
+        if parsed < floor:
+            raise ValueError('provider_sdk_refresh_policy_unverified')
+        return observed
     observed = re.search(r'(?<![0-9.])' + re.escape(expected) + r'(?![0-9.])', output)
-    if result.returncode or len(output) > 4096 or not observed:
+    if not observed:
         raise ValueError('provider_sdk_refresh_policy_unverified')
     return expected
 

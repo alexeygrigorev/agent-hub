@@ -1,3 +1,5 @@
+import base64
+import datetime
 import json
 import os
 from pathlib import Path
@@ -31,6 +33,85 @@ class ProvisionTests(unittest.TestCase):
                  returncode=0, stdout='2.1.289\n')):
             with self.assertRaisesRegex(ValueError, 'provider_sdk_refresh_policy_unverified'):
                 provider_home.sdk_version('claude')
+
+    def test_codex_sdk_accepts_supported_releases_at_or_above_floor(self):
+        def probe(stdout):
+            with mock.patch.object(provider_home.shutil, 'which', return_value='/usr/bin/codex'), \
+                 mock.patch.object(provider_home.subprocess, 'run', return_value=mock.Mock(
+                     returncode=0, stdout=stdout, stderr='')):
+                return provider_home.sdk_version('codex')
+        self.assertEqual(probe('codex-cli 0.166.0\n'), '0.166.0')
+        # DESKTOP-FP4OP26 regression: Hub engine updates installed 0.171.0.
+        self.assertEqual(probe('codex-cli 0.171.0\n'), '0.171.0')
+        self.assertEqual(probe('codex-cli 1.0.2\n'), '1.0.2')
+        for refused in ('codex-cli 0.165.9\n', 'codex-cli 0.172.0-alpha.1\n', 'codex-cli\n',
+                        'codex-cli 0.171.0\nnode 22.1.0\n'):
+            with self.subTest(stdout=refused):
+                with self.assertRaisesRegex(ValueError, 'provider_sdk_refresh_policy_unverified'):
+                    probe(refused)
+        with mock.patch.object(provider_home.shutil, 'which', return_value='/usr/bin/codex'), \
+             mock.patch.object(provider_home.subprocess, 'run', return_value=mock.Mock(
+                 returncode=1, stdout='codex-cli 0.171.0\n', stderr='')):
+            with self.assertRaisesRegex(ValueError, 'provider_sdk_refresh_policy_unverified'):
+                provider_home.sdk_version('codex')
+
+    def _codex_bundle(self):
+        now = time.time()
+        claims = {'exp': int(now) + 12 * 3600}
+        segment = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=')
+        refreshed = datetime.datetime.fromtimestamp(now - 60, datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
+        return json.dumps({'tokens': {'access_token': 'eyJhbGciOiJub25lIn0.' + segment + '.c2ln',
+                                      'refresh_token': 'synthetic-codex-refresh-token'},
+                           'last_refresh': refreshed})
+
+    def _provision_codex(self, root, version_stdout):
+        bundle = self._codex_bundle()
+        calls = []
+
+        class Client:
+            def request(self, method, path, body=None):
+                calls.append((method, path, body))
+                if method == 'GET' and '/credentials?' in path:
+                    return {'generation': 4, 'files': {provider_home.PATHS['codex']: bundle}}
+                if method == 'GET':
+                    return {'account': {'provider': 'codex'}}
+                return {'acknowledged': True}
+
+        launch = {'engine': 'codex', 'model': 'gpt-6.2-sol', 'timeout_seconds': 3600,
+                  'worker_context': {'machine_id': 'DESKTOP-FP4OP26'}}
+        offer = {'account_id': 'codex-central', 'session_id': 'session-1', 'operation_id': 'operation-1', 'epoch': 1}
+        with mock.patch.object(provider_home.shutil, 'which', return_value='/usr/bin/codex'), \
+             mock.patch.object(provider_home.subprocess, 'run', return_value=mock.Mock(
+                 returncode=0, stdout=version_stdout, stderr='')):
+            manifest = provision(Client(), offer, launch, root, {'codex': {'provider': 'codex'}})
+            verified = provider_home.verify(manifest)
+        return manifest, verified, calls
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX private-file fixture')
+    def test_codex_0_171_0_materializes_central_generation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest, verified, calls = self._provision_codex(Path(directory), 'codex-cli 0.171.0\n')
+            self.assertEqual(verified['sdk_version'], '0.171.0')
+            self.assertEqual(verified['generation'], 4)
+            self.assertTrue(verified['access_only'])
+            home = Path(manifest).parent / 'home'
+            native = json.loads((home / provider_home.PATHS['codex']).read_text())
+            self.assertEqual(native['tokens']['refresh_token'], '')
+            self.assertEqual(calls[-1], ('POST', '/api/accounts/codex-central/api/account/credentials',
+                                         {'generation': 4}))
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX private-file fixture')
+    def test_materialization_refusal_names_underlying_slug(self):
+        from agent_hub_host.agent import closed_host_failure
+        with tempfile.TemporaryDirectory() as directory, self.assertLogs('agent_hub_host.providers', 'WARNING') as logs:
+            with self.assertRaises(RuntimeError) as raised:
+                self._provision_codex(Path(directory), 'codex-cli 0.165.0\n')
+        self.assertEqual(raised.exception.args[0],
+                         'provider_materialization_refused reason=provider_sdk_refresh_policy_unverified')
+        self.assertIn('reason=provider_sdk_refresh_policy_unverified', logs.output[0])
+        reason, detail = closed_host_failure(raised.exception)
+        self.assertEqual(reason, 'provider_materialization_refused')
+        self.assertIn('reason=provider_sdk_refresh_policy_unverified', detail)
 
     def test_managed_claude_installs_exact_native_version_without_lifecycle_scripts(self):
         with tempfile.TemporaryDirectory() as directory:

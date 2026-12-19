@@ -1,10 +1,30 @@
 """Provision approved central generations before native admission."""
 import hashlib
 import json
+import logging
 import re
 from pathlib import Path
 
 from . import provider_home
+
+LOG = logging.getLogger(__name__)
+_REFUSAL_SLUG = re.compile(r'[a-z][a-z_]{0,39}')
+
+
+def _materialization_refused(error, step):
+    """Typed refusal that names the underlying provider_home slug.
+
+    provider_home raises closed ValueError slugs only (never tokens), so the
+    slug is forwarded as the whitelisted ``reason=`` fact instead of being
+    collapsed into a bare provider_materialization_refused.
+    """
+    if isinstance(error, OSError):
+        slug = 'filesystem_error'
+    else:
+        text = error.args[0] if len(error.args) == 1 and isinstance(error.args[0], str) else ''
+        slug = text if _REFUSAL_SLUG.fullmatch(text) else 'unclassified'
+    LOG.warning('Provider materialization refused step=%s reason=%s', step, slug)
+    return RuntimeError(f'provider_materialization_refused reason={slug}')
 
 CLAUDE_ENGINE_LABEL = 'hub-claude'
 CLAUDE_VERSION = re.compile(r'\d+\.\d+\.\d+\Z')
@@ -63,8 +83,8 @@ def _report_claude_version(client, bundle, latest, result):
 def _prepare_claude(client, bundle, latest, manifest):
     try:
         binary = provider_home.verify(manifest).get('engine_binary_path')
-    except (OSError, ValueError):
-        raise RuntimeError('provider_materialization_refused') from None
+    except (OSError, ValueError) as error:
+        raise _materialization_refused(error, 'verify') from None
     if not isinstance(binary, str):
         raise RuntimeError('provider_sdk_native_binary_missing')
     current = _claude_report_is_green(client, bundle['version'])
@@ -113,8 +133,8 @@ def provision(client, offer, launch, directory, routes, runner=None, *, smoke=Tr
                                              bundle['files'], launch['model'],
                                              timeout_seconds=launch['timeout_seconds'],
                                              engine_binary=engine_binary)
-    except (OSError, ValueError):
-        raise RuntimeError('provider_materialization_refused') from None
+    except (OSError, ValueError) as error:
+        raise _materialization_refused(error, 'materialize') from None
     if claude_bundle is not None:
         if smoke:
             _prepare_claude(client, claude_bundle, latest, manifest)
