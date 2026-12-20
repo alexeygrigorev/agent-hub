@@ -38,8 +38,17 @@ def run_payload(repo, workflow_id, name, conclusion, event="push",
     }
 
 
+def workflow_payload(workflow_id, name, state="active", path=None):
+    return {
+        "id": workflow_id,
+        "name": name,
+        "path": path or f".github/workflows/{name}.yml",
+        "state": state,
+    }
+
+
 FAKE_GH = r'''
-import json, os, pathlib, sys
+import json, os, pathlib, sys, urllib.parse
 d = pathlib.Path(os.environ["FAKE_GH_DIR"])
 mode = os.environ.get("FAKE_GH_MODE", "ok")
 with open(d / "gh_argv.jsonl", "a") as fh:
@@ -47,6 +56,23 @@ with open(d / "gh_argv.jsonl", "a") as fh:
 if mode == "fail":
     sys.stderr.write("gh: network unreachable\n")
     sys.exit(1)
+path = sys.argv[2] if len(sys.argv) > 2 else ""
+if "/actions/workflows" in path:
+    if mode == "workflows_fail":
+        sys.stderr.write("gh: workflows endpoint error\n")
+        sys.exit(1)
+    if mode == "workflows_bad_shape":
+        print(json.dumps({"unexpected": True}))
+        sys.exit(0)
+    parsed = urllib.parse.urlsplit(path)
+    qs = urllib.parse.parse_qs(parsed.query)
+    page = qs.get("page", ["1"])[0]
+    page_file = d / f"workflows_page_{page}.json"
+    if page != "1" and page_file.exists():
+        print(page_file.read_text())
+    else:
+        print((d / "workflows.json").read_text())
+    sys.exit(0)
 payload = json.loads((d / "payload.json").read_text())
 print(json.dumps(payload))
 '''
@@ -73,6 +99,8 @@ class MonitorTest(unittest.TestCase):
         (self.fake_dir / "fake_gh.py").write_text(FAKE_GH)
         (self.fake_dir / "payload.json").write_text(
             json.dumps({"total_count": 0, "workflow_runs": []}))
+        (self.fake_dir / "workflows.json").write_text(
+            json.dumps({"total_count": 0, "workflows": []}))
         # msmtp/sendmail must never be reached: shadow PATH.
         bindir = self.tmp / "bin"
         bindir.mkdir()
@@ -82,11 +110,25 @@ class MonitorTest(unittest.TestCase):
                             % self.tmp)
             trap.chmod(0o755)
 
-    def run_monitor(self, *args, repos=("o/r",), payload_runs=(), gh_mode="ok",
-                    extra_env=None):
+    def run_monitor(self, *args, repos=("o/r",), payload_runs=(),
+                    payload_workflows=None, gh_mode="ok", extra_env=None):
         (self.fake_dir / "payload.json").write_text(
             json.dumps({"total_count": len(payload_runs),
                         "workflow_runs": list(payload_runs)}))
+        if payload_workflows is None:
+            seen_workflows = {}
+            for run in payload_runs:
+                wid = run.get("workflow_id")
+                if wid is not None and wid not in seen_workflows:
+                    seen_workflows[wid] = workflow_payload(
+                        wid, str(run.get("name") or wid), state="active"
+                    )
+            workflows_list = list(seen_workflows.values())
+        else:
+            workflows_list = list(payload_workflows)
+        (self.fake_dir / "workflows.json").write_text(
+            json.dumps({"total_count": len(workflows_list),
+                        "workflows": workflows_list}))
         env = dict(os.environ)
         env.update(
             PATH="%s:%s" % (self.fake_dir, self.tmp / "bin") + ":" + env["PATH"],
@@ -243,11 +285,146 @@ class MonitorTest(unittest.TestCase):
         (self.fake_dir / "payload.json").write_text(json.dumps(
             {"total_count": 1,
              "workflow_runs": [run_payload("o/r", 7, "ci", "failure")]}))
+        (self.fake_dir / "workflows.json").write_text(json.dumps(
+            {"total_count": 1,
+             "workflows": [workflow_payload(7, "ci", state="active")]}))
         proc = subprocess.run([sys.executable, str(SCRIPT)], env=env,
                               capture_output=True, text=True, timeout=120)
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertIn("test-path-guard", proc.stdout)
         self.assertFalse((self.tmp / "mta.called").exists())
+
+    def test_deleted_workflow_omitted_from_workflows_list_is_ignored(self):
+        # Reproduces DataTalksClub/course-management-platform incident:
+        # deleted workflow 83285591 ("Manual Production Deployment") still has
+        # historical failed run 42350443035 in actions/runs, while active
+        # workflow 392362676 ("Deploy CMP Coolify (Contabo)") is green.
+        repo = "DataTalksClub/course-management-platform"
+        proc = self.run_monitor(
+            repos=(repo,),
+            payload_runs=[
+                run_payload(repo, 392362676, "Deploy CMP Coolify (Contabo)",
+                            "success", run_id=42900000001),
+                run_payload(repo, 83285591, "Manual Production Deployment",
+                            "failure", event="workflow_dispatch",
+                            run_id=42350443035),
+            ],
+            payload_workflows=[
+                workflow_payload(392362676, "Deploy CMP Coolify (Contabo)",
+                                 state="active",
+                                 path=".github/workflows/deploy-coolify.yml"),
+            ],
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual(self.mails(), [])
+        saved = json.loads((self.state / "state.json").read_text())
+        self.assertNotIn("83285591", saved["repos"].get(repo, {}))
+
+    def test_disabled_and_deleted_workflow_states_are_excluded(self):
+        proc = self.run_monitor(
+            payload_runs=[
+                run_payload("o/r", 10, "deleted-wf", "failure", run_id=501),
+                run_payload("o/r", 11, "disabled-manual", "failure", run_id=502),
+                run_payload("o/r", 12, "disabled-idle", "timed_out", run_id=503),
+                run_payload("o/r", 13, "disabled-fork", "failure", run_id=504),
+                run_payload("o/r", 14, "active-ci", "success", run_id=505),
+            ],
+            payload_workflows=[
+                workflow_payload(10, "deleted-wf", state="deleted"),
+                workflow_payload(11, "disabled-manual", state="disabled_manually"),
+                workflow_payload(12, "disabled-idle", state="disabled_inactivity"),
+                workflow_payload(13, "disabled-fork", state="disabled_fork"),
+                workflow_payload(14, "active-ci", state="active"),
+            ],
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual(self.mails(), [])
+
+    def test_previously_red_deleted_workflow_clears_state_without_false_mail(self):
+        repo = "DataTalksClub/course-management-platform"
+        self.state.mkdir(parents=True, exist_ok=True)
+        stale_reminder = time.time() - 48 * 3600  # >24h ago: would remind if evaluated
+        (self.state / "state.json").write_text(json.dumps({
+            "version": 1,
+            "last_ok_poll": time.time() - 300,
+            "repos": {
+                repo: {
+                    "83285591": {
+                        "status": "red",
+                        "conclusion": "failure",
+                        "run_id": 42350443035,
+                        "red_since": "2026-12-20T18:07:11Z",
+                        "incident_id": f"{repo}/83285591/42350443035",
+                        "last_reminder": stale_reminder,
+                    }
+                }
+            },
+        }))
+        proc = self.run_monitor(
+            repos=(repo,),
+            payload_runs=[
+                run_payload(repo, 392362676, "Deploy CMP Coolify (Contabo)",
+                            "success", run_id=42900000001),
+                run_payload(repo, 83285591, "Manual Production Deployment",
+                            "failure", event="workflow_dispatch",
+                            run_id=42350443035),
+            ],
+            payload_workflows=[
+                workflow_payload(392362676, "Deploy CMP Coolify (Contabo)",
+                                 state="active"),
+            ],
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        # Neither a 24h FAIL reminder nor a false RECOVERED mail may be sent.
+        self.assertEqual(self.mails(), [])
+        saved = json.loads((self.state / "state.json").read_text())
+        self.assertNotIn("83285591", saved["repos"][repo])
+
+    def test_workflows_pagination_evaluates_active_workflow_on_second_page(self):
+        page1 = [workflow_payload(1000 + i, f"wf-{i}", state="active")
+                 for i in range(100)]
+        page2 = [workflow_payload(2001, "page2-deploy", state="active")]
+        (self.fake_dir / "workflows_page_2.json").write_text(
+            json.dumps({"total_count": 101, "workflows": page2}))
+        # Seed page 1 directly with total_count=101 so monitor fetches page=2.
+        (self.fake_dir / "payload.json").write_text(json.dumps({
+            "total_count": 1,
+            "workflow_runs": [run_payload("o/r", 2001, "page2-deploy", "failure",
+                                          run_id=901)],
+        }))
+        (self.fake_dir / "workflows.json").write_text(
+            json.dumps({"total_count": 101, "workflows": page1}))
+        env = dict(os.environ)
+        env.update(
+            PATH="%s:%s" % (self.fake_dir, self.tmp / "bin") + ":" + env["PATH"],
+            GH_ACTIONS_MONITOR_GH=str(self.fake_dir / "gh"),
+            GH_ACTIONS_MONITOR_STATE_DIR=str(self.state),
+            GH_ACTIONS_MONITOR_REPOS="o/r",
+            GH_ACTIONS_MONITOR_MAILER=(
+                "bash -c 'cat >> \"%s\"; printf \"\\n---MAIL---\\n\" >> \"%s\"' --"
+                % (self.sink, self.sink)),
+            FAKE_GH_DIR=str(self.fake_dir),
+            FAKE_GH_MODE="ok",
+        )
+        proc = subprocess.run([sys.executable, str(SCRIPT)], env=env,
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        mails = self.mails()
+        self.assertEqual(len(mails), 1)
+        self.assertIn("[github-actions] FAIL o/r page2-deploy (main)", mails[0])
+
+    def test_workflows_api_error_fails_closed_without_wiping_red_state(self):
+        self.run_monitor(payload_runs=[run_payload("o/r", 7, "ci", "failure")])
+        self.assertEqual(len(self.mails()), 1)
+        for bad_mode in ("workflows_fail", "workflows_bad_shape"):
+            proc = self.run_monitor(
+                payload_runs=[run_payload("o/r", 7, "ci", "failure")],
+                gh_mode=bad_mode,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            saved = json.loads((self.state / "state.json").read_text())
+            self.assertEqual(saved["repos"]["o/r"]["7"]["status"], "red")
+        self.assertEqual(len(self.mails()), 1)
 
     def test_covering_all_twelve_prod_repos_by_default(self):
         import importlib.util

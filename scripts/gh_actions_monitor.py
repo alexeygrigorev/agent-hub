@@ -10,6 +10,9 @@ scheduled runs, and mails ops-only alerts to dev@dtcdev.click:
   * 1 RECOVERED mail when the workflow turns green again,
   * PR-branch CI runs are ignored (only head_branch == main, or release
     events, are evaluated),
+  * non-active workflows (deleted/disabled; state != "active" in
+    repos/{repo}/actions/workflows) are excluded and pruned from state without
+    emitting false FAIL or RECOVERED mail,
   * >30m without a successful poll -> one [monitoring-gap] mail per episode
     (reminder at most 1/hour), plus 1 RECOVERED when polling resumes.
 
@@ -78,6 +81,7 @@ STALE_AFTER_S = 30 * 60  # >30m without a successful poll -> monitoring-gap
 GAP_REMINDER_S = 60 * 60  # gap reminder at most 1/hour while polling stays down
 RED_REMINDER_S = 24 * 60 * 60  # still-red reminder at most every 24h
 MAX_MAILS_PER_RUN = 20  # bound one poll sweep; remainder is summarized
+MAX_WORKFLOW_PAGES = 20  # bound workflow-list pagination (20 * 100 = 2000 workflows/repo)
 STATE_VERSION = 1
 
 
@@ -218,8 +222,11 @@ def covered_run(run: dict) -> bool:
     return True
 
 
-def latest_per_workflow(runs: list) -> dict[str, dict]:
-    """Newest completed covered run per workflow id (runs arrive newest-first)."""
+def latest_per_workflow(
+    runs: list,
+    active_workflow_ids: set[str] | frozenset[str] | None = None,
+) -> dict[str, dict]:
+    """Newest completed covered run per active workflow id (runs arrive newest-first)."""
     latest: dict[str, dict] = {}
     for run in runs:
         if not isinstance(run, dict) or run.get("status") != "completed":
@@ -230,9 +237,46 @@ def latest_per_workflow(runs: list) -> dict[str, dict]:
         if workflow_id is None:
             continue
         key = str(workflow_id)
+        if active_workflow_ids is not None and key not in active_workflow_ids:
+            continue
         if key not in latest:
             latest[key] = run
     return latest
+
+
+def fetch_active_workflow_ids(repo: str, token: str | None) -> set[str]:
+    """Return stringified IDs of workflows currently in `state == "active"`.
+
+    GitHub omits deleted workflows from `repos/{repo}/actions/workflows` (or
+    marks non-active workflows with states such as `deleted`,
+    `disabled_manually`, `disabled_inactivity`, `disabled_fork`), while their
+    historical runs still appear under `actions/runs`. Filtering to active
+    workflow IDs prevents stale runs of deleted/disabled workflows from firing
+    false FAIL alerts.
+    """
+    active: set[str] = set()
+    seen = 0
+    for page in range(1, MAX_WORKFLOW_PAGES + 1):
+        query = f"repos/{repo}/actions/workflows?per_page=100"
+        if page > 1:
+            query += f"&page={page}"
+        payload = gh_api(query, token)
+        if not isinstance(payload, dict) or not isinstance(payload.get("workflows"), list):
+            raise RuntimeError(f"github workflows api for {repo} returned an unexpected shape")
+        workflows = payload["workflows"]
+        for workflow in workflows:
+            if not isinstance(workflow, dict):
+                continue
+            workflow_id = workflow.get("id")
+            if workflow_id is not None and workflow.get("state") == "active":
+                active.add(str(workflow_id))
+        seen += len(workflows)
+        total_count = payload.get("total_count")
+        if len(workflows) < 100:
+            break
+        if isinstance(total_count, int) and seen >= total_count:
+            break
+    return active
 
 
 def fetch_repo_runs(repo: str, token: str | None) -> list:
@@ -358,13 +402,22 @@ def main(argv: list[str] | None = None) -> int:
 
     for repo in repos:
         try:
+            active_workflows = fetch_active_workflow_ids(repo, token)
             runs = fetch_repo_runs(repo, token)
         except RuntimeError as exc:
             fetch_errors.append(f"{repo}: {exc}")
             continue
         poll_ok = True
-        workflows = latest_per_workflow(runs if isinstance(runs, list) else [])
         repo_state = repos_state.setdefault(repo, {})
+        if not isinstance(repo_state, dict):
+            repo_state = {}
+            repos_state[repo] = repo_state
+        for stale_workflow_id in [wid for wid in repo_state if wid not in active_workflows]:
+            repo_state.pop(stale_workflow_id, None)
+        workflows = latest_per_workflow(
+            runs if isinstance(runs, list) else [],
+            active_workflow_ids=active_workflows,
+        )
         for workflow_id, run in sorted(workflows.items()):
             evaluated += 1
             name = str(run.get("name") or workflow_id)
