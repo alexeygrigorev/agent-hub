@@ -2764,11 +2764,15 @@ async function watchdogStop(progressAgoMs:number|null,staleLiveness=false,pendin
  try{r=await f.call('/_internal/progress-stop','POST',{session_id:session,epoch,attempt_operation_id:'op-'+session});}finally{Date.now=realNow;}
  assert.equal(r.status,200);
  const stops=f.database.prepare("SELECT request_key,result_json FROM session_commands WHERE session_id=? AND kind='stop'").all(session) as any[];
- return{result:await r.json() as any,stops};
+ const view=await f.call('/api/sessions/'+session,'GET',undefined,{'x-hub2-actor':JSON.stringify({id:'operator',kind:'operator',scopes:['operator:admin']})});
+ return{result:await r.json() as any,stops,shown:(await view.json() as any).session};
 }
 
 test('progress watchdog stops a natively silent running session',async()=>{
- const {result,stops}=await watchdogStop(31*60_000);
+ const {result,stops,shown}=await watchdogStop(31*60_000);
+ assert.equal(shown.progress_state,'stalled');
+ assert.equal(shown.progress_age_ms,31*60_000);
+ assert.equal(shown.attention.reason,'silent_no_progress');
  assert.equal(result.stopped,true);assert.equal(result.outcome,'stop_requested');
  assert.equal(stops.length,1);assert.match(stops[0].request_key,/^progress-watchdog:/);
  assert.equal(JSON.parse(stops[0].result_json).reason,'silent_no_progress');
