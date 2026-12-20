@@ -141,6 +141,49 @@ const sessionActor=(id:string,sessionId:string)=>({id:'session:'+sessionId,kind:
 const workerAppend=(f:F,id:string,body:object,sessionId=intakeRow(f,id).session_id)=>f.call('/api/intakes/'+id+'/events','POST',body,sessionActor(id,sessionId));
 const start=(f:F,id:string,key:string,extra:object={})=>f.call('/api/intakes/'+id+'/start','POST',{key,workspace:'/srv/work/feature',prompt:'Implement the requested feature end to end.',timeout_seconds:1800,...extra});
 
+async function rejectUnfinished(f:F,id:string){
+  const pending=completion(f,id);
+  assert.equal(pending.verification.state,'pending');
+  assert.equal(pending.continuation,undefined);
+  await f.project.alarm();
+  const reviewer=await run(f,id);
+  assert.notEqual(reviewer.session_id,pending.session_id);
+  assert.equal(JSON.parse(activeSaga(f,id).routing_json).acceptance_verification,true);
+  await verify(f,id,reviewer.session_id,'fail','Published artifact is absent');
+  await finish(f,reviewer,0);
+  assert.match(completion(f,id).cause,/Published artifact is absent/);
+}
+
+test('independent evidence closes unclaimed work or sends its specific gap to a fresh worker',async()=>{
+  for(const exit of [0,137]){
+    const f=fixture();
+    try{
+      const id=await createIntake(f,'end-review-'+exit);
+      await start(f,id,'worker');
+      const worker=await run(f,id);
+      const receipt={...worker,exit_code:exit,native_exit_confirmed:true,evidence:{source:'aplexer_status',containment_empty:true,native_exit:{code:exit}}};
+      assert.equal((await f.call('/_internal/finish','POST',receipt)).status,200);
+      f.reopen();
+      if(exit){
+        await rejectUnfinished(f,id);
+        await f.project.alarm();
+        assert.match(JSON.parse(activeSaga(f,id).launch_spec_json).prompt,/Published artifact is absent/);
+        const fix=await run(f,id);
+        await claim(f,id,fix.session_id);
+        await finishClaimed(f,id,fix);
+      }else{
+        await f.project.alarm();
+        const reviewer=await run(f,id);
+        assert.notEqual(reviewer.session_id,worker.session_id);
+        await verify(f,id,reviewer.session_id,'pass');
+        await finish(f,reviewer,0);
+      }
+      assert.equal(intakeRow(f,id).status,'accepted');
+      assert.equal(events(f,id).filter(e=>e.kind==='task_acceptance_verified').length,1);
+    }finally{f.close();}
+  }
+});
+
 test('full canary draws only from engines with native marker proof while ordinary reviews still allow Copilot',async()=>{
   const copilot={...candidates[3],id:'copilot-sonnet-medium',engine:'copilot',model:'claude-sonnet-5.5',account_id:'copilot'};
   const go={...candidates[0],id:'go-muse',engine:'go',model:'opencode-go/muse-spark-1.3-contributor',account_id:'shared-go'};
@@ -720,7 +763,17 @@ test('an operator stop and a launch failure are reported, not continued; a dead 
     assert.equal((await f.call('/_internal/reaped','POST',{operation_id:deadBinding.operation_id,attempt_operation_id:deadBinding.attempt_operation_id,session_id:deadBinding.session_id,
       machine_id:deadBinding.machine_id,epoch:deadBinding.epoch,native_id:deadBinding.native_id,observed_at:Date.now(),reason:'dead'})).status,200);
     await f.project.alarm();
-    assert.equal(sagas(f,dead).length,2,'an exited unclaimed session is continued');
+    assert.equal(sagas(f,dead).length,2);
+    assert.equal(JSON.parse(activeSaga(f,dead).routing_json).acceptance_verification,true);
+
+    const stalled=await createIntake(f,'stalled');
+    await start(f,stalled,'first',{interactive:true});
+    const silent=await run(f,stalled);
+    assert.equal((await f.call('/_internal/stopped','POST',{...silent,observed_at:Date.now(),reason:'stop_confirmed',watchdog_stop:true})).status,200);
+    assert.equal(completion(f,stalled).reason,'silent_no_progress');
+    await rejectUnfinished(f,stalled);
+    await f.project.alarm();
+    assert.match(JSON.parse(activeSaga(f,stalled).launch_spec_json).prompt,/Published artifact is absent/);
 
     const refused=await createIntake(f,'refused-launch');
     assert.equal((await start(f,refused,'first')).status,201);
@@ -1052,7 +1105,7 @@ test('Machine expired-unconfirmed then late verified exit continues only unfinis
       await f.project.alarm();
       assert.equal((await m.call(base+'/finish',late)).status,200);
       assert.equal(events(f,id).filter(e=>e.kind==='finish_evidence_received').length,1);
-      assert.equal(events(f,id).filter(e=>e.kind==='task_continuation_started').length,priorClaim?0:1);
+      assert.equal(events(f,id).filter(e=>e.kind==='task_verification_started').length,1);
       assert.equal(m.db().one('SELECT state FROM sessions WHERE id=?',peer.binding.session_id).state,'running');
       assert.equal(intakeRow(f,active).status,'running');assert.equal(sagas(f,active).length,1);
     }finally{m.close();f.close();}
@@ -1093,7 +1146,8 @@ test('late verified exit recovers only still-current unfinished native-inventory
       assert.equal((await m.call(base+'/finish',body)).status,200);
       const continuation=events(f,id).filter(e=>e.kind==='task_continuation_started');
       const finishes=events(f,id).filter(e=>e.kind==='finish_evidence_received');
-      assert.equal(continuation.length,scenario==='unfinished'?1:0);
+      assert.equal(continuation.length,0);
+      if(scenario==='unfinished')assert.equal(JSON.parse(activeSaga(f,id).routing_json).acceptance_verification,true);
       assert.equal(finishes.length,scenario==='unfinished'?1:0);
       assert.equal(sagas(f,id).length,scenario==='operator-stop'?1:2,scenario);
       if(scenario==='replacement')assert.equal(intakeRow(f,id).session_id,before);
@@ -1234,7 +1288,7 @@ test('aplexer_retirement timeout (exit 124) never marks intake or dispatch compl
     assert.notEqual(shownBefore.intake.dispatch.state,'complete','failed/timed-out dispatch view must not report complete');
     assert.equal(completion(f,id).outcome,'unfinished');
     assert.equal(completion(f,id).reason,'native_deadline_exceeded');
-    assert.equal(completion(f,id).continuation.state,'pending');
+    assert.equal(completion(f,id).verification.state,'pending');
     // Closing as done/closed or archiving without an explicit cancellation/supersede reason is refused.
     assert.equal((await f.call('/api/intakes/'+id,'POST',{key:'bad-close',status:'done'})).status,409);
     assert.equal((await f.call('/api/intakes/'+id,'PATCH',{key:'bad-archive',status:'archived'})).status,409);
@@ -1242,7 +1296,7 @@ test('aplexer_retirement timeout (exit 124) never marks intake or dispatch compl
     const shownAfter=await json(await f.call('/api/intakes/'+id));
     assert(['queued','running'].includes(shownAfter.intake.status),'recovery continuation started');
     assert.equal(sagas(f,id).length,2);
-    assert(events(f,id).some(e=>e.kind==='task_continuation_started'&&e.body.previous_session_id===binding.session_id&&e.body.reason==='native_deadline_exceeded'));
+    assert(events(f,id).some(e=>e.kind==='task_verification_started'&&e.body.original_session_id===binding.session_id));
 
     // G-REOPEN: DONE intakes are never reopened. A historical archived intake
     // stays archived (no reopen event, no recovery); only
@@ -2511,7 +2565,7 @@ test('Muse exit 127 restarts on a healthy route; further crashes exhaust the bud
       native_exit:{code:127,exited_at_ms:Date.now()}}});
     assert.equal(response.status,200);
     f.failEngine('go'); // Machine's existing fast-start health gate excludes Muse.
-    f.reopen(); // The recovery decision must survive a server restart.
+    f.reopen();await rejectUnfinished(f,id); // The recovery decision must survive a server restart.
     await f.project.alarm();
     const next=activeSaga(f,id);
     assert.notEqual(next.session_id,first.session_id);
@@ -2525,7 +2579,7 @@ test('Muse exit 127 restarts on a healthy route; further crashes exhaust the bud
       await finish(f,binding,1);
       await f.project.alarm();
     }
-    assert.equal(sagas(f,id).length,1+MAX_AUTO_CONTINUATIONS);
+    assert.equal(sagas(f,id).length,2+MAX_AUTO_CONTINUATIONS);
     assert.equal(new Set(sagas(f,id).map(s=>JSON.parse(s.routing_json).policy_id)).size,3,'failed routes are never selected again');
     const view=await json(await f.call('/api/intakes/'+id));
     assert.equal(view.intake.status,'failed');
@@ -2537,7 +2591,7 @@ test('Muse exit 127 restarts on a healthy route; further crashes exhaust the bud
     assert.equal(alerts[0].body.kind,'recovery_exhausted');
     assert.equal(alerts[0].body.reason,'native_exit_1');
     await f.project.alarm();
-    assert.equal(sagas(f,id).length,1+MAX_AUTO_CONTINUATIONS,'exhaustion never loops');
+    assert.equal(sagas(f,id).length,2+MAX_AUTO_CONTINUATIONS,'exhaustion never loops');
     assert.equal(events(f,id).filter(e=>e.kind==='developer_alert_raised').length,1);
   }finally{f.close();}
 });
@@ -2555,11 +2609,11 @@ test('21a07a26 path: repeated Muse exit 1 changes route before exhausting contro
       assert.equal((await f.call('/_internal/finish','POST',{...binding,exit_code:1,native_exit_confirmed:true,evidence:{
         source:'aplexer_retirement',containment_empty:true,native_identity:{id:binding.native_id,tag:'task-hub2-'+binding.session_id,workspace:'/srv/work/feature'},
         native_exit:{code:1,exited_at_ms:Date.now()}}})).status,200);
-      f.reopen();
+      f.reopen();await rejectUnfinished(f,id);
       await f.project.alarm();
     }
     assert.equal(JSON.parse(activeSaga(f,id).launch_spec_json).engine,'codex');
-    assert.equal(sagas(f,id).length,3,'the second recovery uses the last available attempt on a different route');
+    assert.equal(sagas(f,id).length,5,'the second recovery uses the last available attempt on a different route');
     const final=await run(f,id);
     await workerAppend(f,id,{key:'note-final',note:'final attempt progress'});
     await finish(f,final,1);
@@ -2574,7 +2628,7 @@ test('21a07a26 path: repeated Muse exit 1 changes route before exhausting contro
     assert.equal(view.task.owner,'dev@dtcdev.click');
     assert.match(view.task.current_state,/native_exit_1/);
     await f.project.alarm();
-    assert.equal(sagas(f,id).length,3);
+    assert.equal(sagas(f,id).length,5);
   }finally{f.close();}
 });
 
@@ -2631,15 +2685,17 @@ test('a SIGHUP exit at the 2 h deadline is native_deadline_exceeded, not host_op
       await hupFinish(f,current,{code:129,exited_at_ms:Date.now(),oom_killed:false,signal:null},{failure_reason:'host_operation_failed'});
       assert.equal(completion(f,id).reason,'native_deadline_exceeded');
       assert.match(completion(f,id).cause,/hard runtime deadline/);
+      await rejectUnfinished(f,id);
       assert.equal(completion(f,id).continuation?.state,'pending',`renewal ${n+1} is automatic`);
       await f.project.alarm();
-      assert.equal(sagas(f,id).length,n+2);
+      assert.equal(sagas(f,id).length,2*n+3);
       const launch=JSON.parse(sagas(f,id).at(-1).launch_spec_json);
       // The killed 2 h session renews at twice the timeout, within the 3 h start limit (Fable P1 10d768d9).
       assert.equal(launch.timeout_seconds,10800);assert.equal(launch.interactive,true);
       current=await run(f,id);
     }
     await hupFinish(f,current,{code:129,exited_at_ms:Date.now(),oom_killed:false,signal:null});
+    await rejectUnfinished(f,id);
     assert.equal(completion(f,id).continuation,undefined,'deadline renewals are bounded');
     const alert=events(f,id).find(e=>e.kind==='developer_alert_raised'&&e.body.kind==='recovery_exhausted');
     assert.equal(alert?.body.reason,'native_deadline_exceeded');assert.match(alert?.body.cause,/hard runtime deadline/);
@@ -2669,9 +2725,10 @@ test('an OOM exit reports the cap and the continuation preserves the requested m
       evidence:{source:'aplexer_retirement',containment_empty:true,native_exit:{code:null,exited_at_ms:Date.now(),oom_killed:true,signal:9,memory_limit_bytes:3221225472},native_deadline:{exceeded:false}}});
     assert.equal(r.status,200,JSON.stringify(await r.clone().json()));
     assert.equal(completion(f,id).reason,'oom_killed');assert.match(completion(f,id).cause,/cgroup memory limit was 3221225472 bytes/);
+    await rejectUnfinished(f,id);
     assert.equal(completion(f,id).continuation?.state,'pending');
     await f.project.alarm();
-    assert.equal(sagas(f,id).length,2);
+    assert.equal(sagas(f,id).length,3);
     assert.equal(f.reservations.at(-1).launch.memory_mb,3072);
   }finally{f.close();}
 });

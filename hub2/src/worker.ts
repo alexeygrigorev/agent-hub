@@ -968,7 +968,8 @@ export async function startSession(request: Request, env: Hub2Env, actor: Actor,
   const intake = existingIntake ? { response: new Response(null, { status: 200 }), data: { id: existingIntake } as JsonRecord } : await call('/api/intakes', {
     key: `${key}:intake`, title,
     text: brief ?? 'Interactive session started with `hub sessions start`; await operator input.',
-    acceptance_criteria: ['The session started on a host, did the requested work and ended cleanly.'],
+    acceptance_criteria: [brief && brief.length<=1000 ? 'Verify the requested outcome: '+brief
+      : 'Verify every requested deliverable against the full intake brief and operator instructions in session history.'],
     ...(isScratch || draftOnly ? { code_task: false } : {}),
     ...(typeof body.ui === 'boolean' ? { ui: body.ui } : {}),
     ...(Array.isArray(body.paths) ? { paths: body.paths } : {}),

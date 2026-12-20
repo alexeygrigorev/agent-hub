@@ -58,7 +58,7 @@ import { nativeOom, nativeReturncode } from './native-exit';
 import { HOST_INVENTORY_LOST_MS } from './session-liveness';
 import { PROJECT_WORK_SCHEMA, ProjectWork, type ProjectWorkHooks } from './project-work';
 import {
-  BLOCKED_WAIT_MS, COMPLETION_ACTOR, ENGINE_PREFLIGHT_FAILURES, ENGINE_AUTH_REJECTED_REASON, MAX_CREDENTIAL_RELAUNCHES, CREDENTIAL_RELAUNCH_OVERRIDE, credentialRelaunchDelay, engineAuthRejected, isFastStartRefusal, RETRY_ACTOR, VERIFICATION_ACTOR, DEVELOPER_ALERT_RECIPIENT, HARD_BLOCKERS, DEADLINE_REASON, OOM_REASON, MAX_START_TIMEOUT_SECONDS, MAX_DEADLINE_CONTINUATIONS, STANDING_ROLE_GRACE_MS, isStandingRoleLaunch, continuationLimit, urgentContinuationLimit, isUrgentPriority, parseIntakePriority, DEFAULT_INTAKE_PRIORITY, shouldSwitchRoute, shouldEarlyRecover, SILENT_NO_PROGRESS_MS, NO_PROGRESS_REASON, WATCHDOG_RECHECK_MS, LAUNCH_EXPIRED_UNCONFIRMED_REASON, NATIVE_EXIT_124_REASON, MAX_AUTO_CONTINUATIONS, MAX_AUTO_RETRIES, MAX_CONTINUATION_TRIES, MAX_DELIVERY_TRIES, MAX_RETRY_START_TRIES, MAX_VERIFICATION_ATTEMPTS, MAX_VERIFICATION_START_TRIES,
+  BLOCKED_WAIT_MS, COMPLETION_ACTOR, ENGINE_PREFLIGHT_FAILURES, ENGINE_AUTH_REJECTED_REASON, MAX_CREDENTIAL_RELAUNCHES, CREDENTIAL_RELAUNCH_OVERRIDE, credentialRelaunchDelay, engineAuthRejected, isFastStartRefusal, RETRY_ACTOR, VERIFICATION_ACTOR, DEVELOPER_ALERT_RECIPIENT, HARD_BLOCKERS, DEADLINE_REASON, OOM_REASON, MAX_START_TIMEOUT_SECONDS, MAX_DEADLINE_CONTINUATIONS, STANDING_ROLE_GRACE_MS, isStandingRoleLaunch, continuationLimit, urgentContinuationLimit, isUrgentPriority, parseIntakePriority, DEFAULT_INTAKE_PRIORITY, shouldSwitchRoute, shouldEarlyRecover, SILENT_NO_PROGRESS_MS, NO_PROGRESS_REASON, WATCHDOG_RECHECK_MS, LAUNCH_EXPIRED_UNCONFIRMED_REASON, NATIVE_EXIT_124_REASON, MAX_AUTO_RETRIES, MAX_CONTINUATION_TRIES, MAX_DELIVERY_TRIES, MAX_RETRY_START_TRIES, MAX_VERIFICATION_ATTEMPTS, MAX_VERIFICATION_START_TRIES,
   LAUNCH_SPEC_LIMIT, basePrompt, completionClaim, continuationBudget, continuationPrompt, deliveryBody, exitCause, fitPromptToLaunchBudget, promptWithContract, retryDelay, retryPrompt, stripCompletion, taskBlocker, unwrapEvidence, verificationPrompt, verificationVerdict, verdictProblem, verifierNoVerdictCause, verifierWaitsOnQuota,
   type CompletionClaim, type CompletionRecord, type ContinuationSnapshot, type TaskBlocker, type VerificationAction, type VerificationVerdict,
 } from './task-completion';
@@ -1883,7 +1883,7 @@ if (url.pathname === '/api/intakes/funnel') {
       &&actor?.id!==VERIFICATION_ACTOR)return error('verification_start_forbidden',403);
     if(body.verification_round!==undefined&&verificationRound===undefined)return error('verification_start_stale',409);
     let verificationPrevious:SagaRow|undefined,verificationOriginal:SagaRow|undefined;
-    let reevaluationStart=false;
+    let reevaluationStart=false,endReview=false;
     const retryStart=actor?.id===RETRY_ACTOR;
     // A Hub continuation excludes the route whose engine failed its preflight check.
     const fallbackStart=retryStart||actor?.id===COMPLETION_ACTOR;
@@ -1910,6 +1910,9 @@ if (url.pathname === '/api/intakes/funnel') {
       // The first verifier of an operator re-evaluation checks the intake's last
       // finished session itself, whatever that session claimed.
       const pending=((this.parse(intake.final_evidence_json??'{}') as JsonRecord|null)?.completion as CompletionRecord|undefined)?.verification;
+      endReview=verificationRound===undefined&&verificationAttempt===1&&verificationOf===verificationOrigin
+        &&previousRoute.acceptance_verification!==true&&pending?.state==='pending'&&pending.attempts===0
+        &&pending.original_session_id===verificationOrigin&&pending.key==='verify:'+verificationOriginal?.operation_id;
       reevaluationStart=verificationRound!==undefined&&verificationAttempt===1&&verificationOf===intake.session_id
         &&pending?.state==='pending'&&pending.round===verificationRound&&pending.original_session_id===verificationOrigin;
       if(verificationRound!==undefined&&!reevaluationStart&&previousRoute.verification_round!==verificationRound)return error('verification_start_stale',409);
@@ -1918,7 +1921,7 @@ if (url.pathname === '/api/intakes/funnel') {
       if(!verificationPrevious||!verificationOriginal||!this.completionControlled(verificationOriginal)
         ||!(reevaluationStart&&intake.status==='open')&&!['completed-awaiting-review','failed'].includes(intake.status)
         ||(intake.status==='completed-awaiting-review'&&verificationAttempt!==1)
-        ||(intake.status==='failed'&&!reevaluationStart&&(previousRoute.acceptance_verification!==true||Number(verificationAttempt)!==Number(previousRoute.verification_attempt)+1
+        ||(intake.status==='failed'&&!reevaluationStart&&!endReview&&(previousRoute.acceptance_verification!==true||Number(verificationAttempt)!==Number(previousRoute.verification_attempt)+1
           ||previousRoute.verification_origin_session_id!==verificationOrigin)))return error('verification_start_stale',409);
       if(intake.status==='completed-awaiting-review'&&!reevaluationStart&&(!this.findCompletionClaim(intake,verificationOriginal)
         ||verificationOf!==verificationOrigin))return error('verification_start_stale',409);
@@ -2320,7 +2323,7 @@ if (url.pathname === '/api/intakes/funnel') {
           throw new HttpError('intake_model_constraints_changed',409);
         if (current && continuationOf !== undefined && current.session_id !== continuationOf)
           throw new HttpError('intake_already_assigned', 409, 'continuation superseded');
-        if(reevaluationStart&&(!current||current.session_id!==verificationOf
+        if((reevaluationStart||endReview)&&(!current||current.session_id!==verificationOf
           ||current.final_evidence_json!==intake.final_evidence_json
           ||current.acceptance_criteria_json!==intake.acceptance_criteria_json))
           throw new HttpError('verification_start_stale',409);
@@ -2675,9 +2678,6 @@ if (url.pathname === '/api/intakes/funnel') {
       if(!['staged','offered','claimed','admitted','running'].includes(current.state)&&!pendingRetryStop)return false;
       this.db.run("UPDATE dispatch_sagas SET state='complete',native_id=COALESCE(native_id,?),next_action_at=NULL,last_reason=?,updated_at=? WHERE operation_id=? AND state=? AND attempt_operation_id=? AND epoch=?",
         typeof body.native_id==='string'?body.native_id:null,String(body.reason),now,saga.operation_id,saga.state,saga.attempt_operation_id,saga.epoch);
-      // A claimed task stays finished even if its process is reaped; an
-      // exited (dead/idle) unclaimed session is continued, a lost or
-      // operator-stopped one is only reported.
       // Intake 7051a7c4: a host release whose GitHub gate refuses every managed
       // start (host_gh_auth_unavailable) must not terminally fail controlled
       // intakes either: like finishInternal, leave them uncontrolled so the
@@ -2686,13 +2686,21 @@ if (url.pathname === '/api/intakes/funnel') {
       let status='failed',completion:CompletionRecord|undefined;
       const standingRole=this.isStandingRoleSaga(current);
       if(this.completionControlled(current)&&!hostGateRefusal){
-        const claim=launchFailed?undefined:this.findCompletionClaim(intake,saga);
-        if(claim)status='completed-awaiting-review';
-        const launchFailureDetail=launchRefused&&typeof body.failure_reason==='string'
-          ?`${body.failure_reason}${typeof body.detail==='string'&&body.detail.trim()?`: ${body.detail.trim()}`:''}`:undefined;
-        completion=this.completionOutcome(intake,saga,claim,launchFailed?'launch_failed':'session_'+String(body.reason),
-          !launchFailed&&!lost&&['dead','idle'].includes(String(body.reason)),true,now,
-          launchRefused&&typeof body.failure_reason==='string'?{failureReason:body.failure_reason,detail:launchFailureDetail}:timeoutCause);
+        const verifier=(this.parse(current.routing_json) as JsonRecord|null)?.acceptance_verification===true;
+        if(verifier){
+          completion=this.verificationOutcome(intake,current,launchFailed?undefined:this.findVerificationVerdict(intake,current),'session_'+String(body.reason),now);
+          status=completion.outcome==='claimed'?'accepted':'failed';
+        }else{
+          const claim=launchFailed?undefined:this.findCompletionClaim(intake,saga);
+          if(claim)status='completed-awaiting-review';
+          const launchFailureDetail=launchRefused&&typeof body.failure_reason==='string'
+            ?`${body.failure_reason}${typeof body.detail==='string'&&body.detail.trim()?`: ${body.detail.trim()}`:''}`:undefined;
+          const automated=body.reason==='stop_confirmed'&&body.watchdog_stop===true;
+          const ended=!launchFailed&&!lost&&current.state==='running'&&(automated||body.reason!=='stop_confirmed');
+          completion=this.completionOutcome(intake,saga,claim,launchFailed?'launch_failed':automated?NO_PROGRESS_REASON:'session_'+String(body.reason),
+            !launchFailed&&!lost&&['dead','idle'].includes(String(body.reason)),true,now,
+            launchRefused&&typeof body.failure_reason==='string'?{failureReason:body.failure_reason,detail:launchFailureDetail}:timeoutCause,undefined,ended);
+        }
       }
       this.db.run("UPDATE intakes SET status=?,final_evidence_json=?,updated_at=? WHERE id=?",status,
         JSON.stringify({...(launchFailed?{launch_failed:true,native_id_absent:true}:lost?{lost:true,inventory_observed_at:body.inventory_observed_at,...(nativeAbsent?{native_outcome:'unconfirmed',native_inventory_absence:body.native_inventory_absence}:{})}:{stopped:true}),...(launchRefused?{failure_reason:body.failure_reason}:timeoutCause?{host_report_reason:timeoutCause.failureReason}:{}),reaped:nativeAbsent?false:reaped,
@@ -3068,7 +3076,7 @@ if (url.pathname === '/api/intakes/funnel') {
         }else{
           const claim=launchFailed?undefined:this.findCompletionClaim(current,saga);
           status=claim?'completed-awaiting-review':'failed';
-          completion=this.completionOutcome(current,saga,claim,standingExitReason,(!launchFailed||typedExit!==undefined)&&(!stopRequested||watchdogStop),true,now,undefined,oom?.detail);
+          completion=this.completionOutcome(current,saga,claim,standingExitReason,(!launchFailed||typedExit!==undefined)&&(!stopRequested||watchdogStop),true,now,undefined,oom?.detail,retirementOrStatus&&!launchFailed&&(!stopRequested||watchdogStop||deadlineExceeded));
         }
       }
       // An uncontrolled failed exit is Hub's own retry candidate: schedule its
@@ -3264,13 +3272,23 @@ if (url.pathname === '/api/intakes/funnel') {
       reason:passed?'acceptance_verified':explicit?'acceptance_verification_failed':escalated?'verification_exhausted':'verification_incomplete',
       depth,...(typeof route.verification_summary==='string'&&route.verification_summary?{summary:route.verification_summary}:{}),verification,
       ...(!passed&&gaps.length?{cause:'Acceptance gaps: '+gaps.join(' | ')}:missing?{cause:missing}:{})};
+    // Keep the worker's failure policy across the intervening verifier, including
+    // urgent route changes, deadline renewals and the original diagnostic.
+    const ended=explicit&&!passed&&!mergeBlocked&&!round?this.db.one<{reason:string;cause:string|null}>(`
+      SELECT json_extract(e.body_json,'$.reason') reason,json_extract(e.body_json,'$.cause') cause
+      FROM dispatch_sagas s JOIN intake_events e ON e.task_id=s.intake_id AND e.event_key='completion:'||s.operation_id
+      WHERE s.intake_id=? AND s.session_id=? AND e.kind='task_unfinished'`,intake.id,origin):undefined;
+    if(ended){
+      record.reason=ended.reason;
+      if(ended.cause)record.cause=[record.cause,ended.cause].filter(Boolean).join(' | ');
+    }
     if(passed){
       record.delivery={state:'pending',key:'terminal:'+saga.operation_id,tries:0,next_action_at:now};
-    }else if(explicit&&!mergeBlocked&&depth<MAX_AUTO_CONTINUATIONS){
+    }else if(explicit&&!mergeBlocked&&depth<urgentContinuationLimit(record.reason,intake.priority)){
       record.continuation={state:'pending',key:'fix:'+saga.operation_id,tries:0,next_action_at:now};
     }else if(!retry){
       record.delivery={state:'pending',key:'terminal:'+saga.operation_id,tries:0,next_action_at:now};
-      this.raiseDeveloperAlert(intake.id,saga.session_id,mergeBlocked?'merge_gate_blocked':'verification_exhausted',record.reason,depth,
+      this.raiseDeveloperAlert(intake.id,saga.session_id,mergeBlocked?'merge_gate_blocked':ended?'recovery_exhausted':'verification_exhausted',record.reason,depth,
         now,{cause:record.cause??reason});
     }
     this.appendEvent(intake.id,'verification-result:'+saga.operation_id,VERIFICATION_ACTOR,
@@ -3334,11 +3352,11 @@ if (url.pathname === '/api/intakes/funnel') {
     return {cause:exitCause(reason,blocker,note,hostReport),...(blocker?{blocker}:{}),...(blockerEvent?{blockerEvent}:{})};
   }
 
-  /** Hub's own starts, newest first, flagged when they relaunched an attempt the
+  /** Verifier starts never reset worker recovery budgets. Worker starts, newest first, flagged when they relaunched an attempt the
    * engine refused with authentication_failed (intake 1b3372a2). */
   private hubStarts(intakeId:string,limit:number):Array<{actor_id:string;credential:boolean}>{
     return this.db.all<{actor_id:string;override_reason:string|null}>(`SELECT actor_id,json_extract(body_json,'$.routing_decision.override_reason') AS override_reason
-      FROM intake_events WHERE task_id=? AND kind='session_start_requested' ORDER BY seq DESC LIMIT ?`,intakeId,limit)
+      FROM intake_events WHERE task_id=? AND kind='session_start_requested' AND actor_id<>? ORDER BY seq DESC LIMIT ?`,intakeId,VERIFICATION_ACTOR,limit)
       .map(row=>({actor_id:row.actor_id,credential:row.actor_id===COMPLETION_ACTOR&&row.override_reason===CREDENTIAL_RELAUNCH_OVERRIDE}));
   }
 
@@ -3367,7 +3385,7 @@ if (url.pathname === '/api/intakes/funnel') {
 
   /** Records the task outcome of a terminal attempt (inside its transaction) and
    * schedules at most one follow-up action: a continuation or a delivery. */
-  private completionOutcome(intake:IntakeRow,saga:SagaRow,claim:CompletionClaim|undefined,reason:string,continuable:boolean,deliver:boolean,now:number,launchFailure?:{failureReason:string;detail?:string}, exitDetail?:string):CompletionRecord{
+  private completionOutcome(intake:IntakeRow,saga:SagaRow,claim:CompletionClaim|undefined,reason:string,continuable:boolean,deliver:boolean,now:number,launchFailure?:{failureReason:string;detail?:string}, exitDetail?:string,verifyEnd=false):CompletionRecord{
     const depth=this.continuationDepth(intake.id);
     const contractOmitted=(this.parse(saga.routing_json) as JsonRecord|null)?.completion_contract_omitted==='launch_budget';
     const baseUnfinished=claim?undefined:this.unfinishedCause(intake,saga,reason,launchFailure?(launchFailure.detail??launchFailure.failureReason):exitDetail);
@@ -3377,12 +3395,12 @@ if (url.pathname === '/api/intakes/funnel') {
     const blocker=unfinished?.blocker,hard=continuable&&!!blocker&&HARD_BLOCKERS.includes(blocker.cause);
     const record:CompletionRecord={controlled:true,session_id:saga.session_id,outcome:claim?'claimed':'unfinished',
       reason:claim?'completion_claimed':contractOmitted?'completion_contract_omitted_launch_budget':hard?'blocked_'+blocker!.cause:reason,depth,
-      ...(claim?.summary?{summary:claim.summary}:{}),...(claim?{verification:{state:'pending',key:'verify:'+saga.operation_id,attempts:0,tries:0,
-        next_action_at:this.operatorStepPending(intake)?null:now,original_session_id:saga.session_id,summary:claim.summary,excluded_policy_ids:[]}}:{}),
+      ...(claim?.summary?{summary:claim.summary}:{}),...(claim||verifyEnd?{verification:{state:'pending',key:'verify:'+saga.operation_id,attempts:0,tries:0,
+        next_action_at:this.operatorStepPending(intake)?null:now,original_session_id:saga.session_id,summary:claim?.summary??("No completion claim. End reason: "+reason),excluded_policy_ids:[]}}:{}),
       ...(unfinished?{cause:unfinished.cause}:{}),...(blocker?{blocker}:{})};
     // P6: a claimed intake with a pending operator step holds verification until
     // the step is done. No continuation is scheduled while waiting.
-    const heldStep = claim ? this.operatorStepPending(intake) : null;
+    const heldStep = record.verification ? this.operatorStepPending(intake) : null;
     if (heldStep) this.queueOperatorStepAlert(intake.id, saga.session_id, heldStep, now);
     // A fresh session cannot clear a permission, credential or external blocker:
     // never spend the bounded continuations on one. A running job gets time first.
@@ -3393,16 +3411,17 @@ if (url.pathname === '/api/intakes/funnel') {
     // gap, not task failure. Relaunch the same route once the host had time to
     // ack the new generation (bounded, backed off), outside the recovery budget.
     const credentialRelaunches=!claim&&continuable&&!contractOmitted&&!hard&&reason===ENGINE_AUTH_REJECTED_REASON?this.credentialRelaunchDepth(intake.id):undefined;
-    if(credentialRelaunches!==undefined&&credentialRelaunches<MAX_CREDENTIAL_RELAUNCHES)
+    // Only a verdict may authorize another worker or terminal delivery during review.
+    if(!record.verification&&credentialRelaunches!==undefined&&credentialRelaunches<MAX_CREDENTIAL_RELAUNCHES)
       record.continuation={state:'pending',key:'continue:'+saga.operation_id,tries:0,next_action_at:now+credentialRelaunchDelay(credentialRelaunches)};
-    else if(!claim&&continuable&&!contractOmitted&&!hard&&depth<limit&&reason!==ENGINE_AUTH_REJECTED_REASON)
+    else if(!record.verification&&continuable&&!contractOmitted&&!hard&&depth<limit&&reason!==ENGINE_AUTH_REJECTED_REASON)
       record.continuation={state:'pending',key:'continue:'+saga.operation_id,tries:0,next_action_at:blocker?.cause==='waiting'?now+BLOCKED_WAIT_MS:now};
-    else if(deliver)record.delivery={state:'pending',key:'terminal:'+saga.operation_id,tries:0,next_action_at:now};
+    else if(!record.verification&&deliver)record.delivery={state:'pending',key:'terminal:'+saga.operation_id,tries:0,next_action_at:now};
     // Fail loudly (intake 42b42c9b): a session that ended on its own with no completion
     // claim and nothing appended (no note, evidence or blocker) produced no visible work.
     // Typed alert to the developer even when a continuation follows; owner is not changed.
     const silent=!claim&&(reason==='exit_without_completion_claim'||reason===NO_PROGRESS_REASON||reason.startsWith('native_exit_')||reason.startsWith('session_')&&reason!=='session_stop_confirmed')&&this.appendsSinceStart(intake,saga).length===0;
-    if(silent&&record.continuation){
+    if(silent&&(record.continuation||record.verification)){
       const alert={recipient:DEVELOPER_ALERT_RECIPIENT,kind:'session_ended_no_output',reason,session_id:saga.session_id,machine_id:saga.machine_id,
         detail:'Session ended with containment empty, no completion claim and no appended output.'};
       this.appendEvent(intake.id,'developer-alert:session_ended_no_output:'+saga.session_id,COMPLETION_ACTOR,'developer_alert_raised',alert,now);
@@ -3410,7 +3429,7 @@ if (url.pathname === '/api/intakes/funnel') {
     }
     // Every unclaimed end Hub does not recover itself (bound spent, lost host,
     // failed launch) gets a developer owner; only an operator stop is exempt.
-    if(!claim&&!record.continuation&&!['stop_requested','session_stop_confirmed'].includes(record.reason))
+    if(!record.verification&&!claim&&!record.continuation&&!['stop_requested','session_stop_confirmed'].includes(record.reason))
       this.raiseDeveloperAlert(intake.id,saga.session_id,silent&&!hard?'session_ended_no_output':hard?'blocked':continuable&&!contractOmitted?'recovery_exhausted':'not_recoverable',record.reason,depth,now,unfinished);
     this.appendEvent(intake.id,'completion:'+saga.operation_id,COMPLETION_ACTOR,claim?'task_completion_claimed':'task_unfinished',
       {session_id:saga.session_id,reason:record.reason,depth,next:heldStep?'operator-step-wait':record.continuation?'continue':record.delivery?'deliver':record.verification?'verify':'none',
@@ -3756,7 +3775,7 @@ if (url.pathname === '/api/intakes/funnel') {
       // and carry exclusions so a later crash cannot select a broken route again.
       const exitCode=record.reason==='native_exit_75'?75:record.reason==='native_exit_127'?127:record.reason==='native_exit_124'?124:undefined;
       const span=exitCode!==undefined?this.db.one<{created_at:number;updated_at:number}>(
-        'SELECT created_at,updated_at FROM dispatch_sagas WHERE operation_id=?',previousSaga.operation_id):undefined;
+        'SELECT created_at,updated_at FROM dispatch_sagas WHERE operation_id=?',saga.operation_id):undefined;
       const startRefused=!!span&&isFastStartRefusal(exitCode,span.created_at,span.updated_at);
       const repeatedCrash=record.depth>0&&/^native_exit_-?[1-9][0-9]*$/.test(record.reason);
       // A silent end (no appends since start) means the route produced no
@@ -3764,7 +3783,7 @@ if (url.pathname === '/api/intakes/funnel') {
       // switch engine/model/host with a fresh deadline (intake 62f78b5d: the
       // antigravity route died at 2 h with exit 124 and no output, and both
       // recoveries re-pinned it and burned).
-      const silentNoOutput=this.appendsSinceStart(intake,previousSaga).length===0;
+      const silentNoOutput=this.appendsSinceStart(intake,saga).length===0;
       // Urgent intakes never re-pin a dead route (AC3: exit-124/deadline/silent
       // failover); ordinary intakes keep the established same-route renewal so
       // bounded deadline budgets do not exhaust the routing pool.
@@ -4589,15 +4608,15 @@ if (url.pathname === '/api/intakes/funnel') {
     return {intake_id:id,session_id:result.session.id};
   }
   /** Running, Hub-controlled task attempts the progress watchdog may recover.
-   * Interactive, shell, canary, verifier and scheduled sessions are exempt. */
+   * Shell, canary and scheduled sessions are exempt. */
   private watchdogCandidates():Array<{saga:SagaRow;intake:IntakeRow;startedAt:number}>{
     const rows=this.db.all<SagaRow>(`SELECT s.* FROM dispatch_sagas s JOIN intakes i ON i.id=s.intake_id AND i.session_id=s.session_id
       WHERE s.state='running' AND i.status='running' AND i.schedule_id IS NULL ORDER BY s.created_at,s.operation_id LIMIT 50`);
     const out:Array<{saga:SagaRow;intake:IntakeRow;startedAt:number}>=[];
     for(const saga of rows){
       if(!this.completionControlled(saga))continue;
-      const route=(this.parse(saga.routing_json) as JsonRecord|null)??{},launch=(this.parse(saga.launch_spec_json) as JsonRecord|null)??{};
-      if(route.acceptance_verification===true||launch.engine==='shell'||launch.start_canary===true||launch.interactive===true)continue;
+      const launch=(this.parse(saga.launch_spec_json) as JsonRecord|null)??{};
+      if(launch.engine==='shell'||launch.start_canary===true)continue;
       const intake=this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?',saga.intake_id);if(!intake)continue;
       const startedAt=this.db.one<{at:number}>('SELECT at FROM intake_events WHERE task_id=? AND event_key=?',intake.id,`started:${saga.attempt_operation_id}:${saga.epoch}`)?.at;
       if(startedAt===undefined)continue;
