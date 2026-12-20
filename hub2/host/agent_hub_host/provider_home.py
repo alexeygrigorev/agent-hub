@@ -266,7 +266,7 @@ def resolve_npm_command():
     return [npm]
 
 
-def _claude_native_path(engine_root, version):
+def _claude_native_path(engine_root, version, *, allow_missing=False):
     system = {'linux': 'linux', 'darwin': 'darwin', 'win32': 'win32'}.get(sys.platform)
     cpu = {'x86_64': 'x64', 'amd64': 'x64', 'aarch64': 'arm64', 'arm64': 'arm64'}.get(platform.machine().lower())
     if not system or not cpu:
@@ -279,6 +279,10 @@ def _claude_native_path(engine_root, version):
         package = json.loads(metadata.read_text(encoding='utf8'))
     except (OSError, ValueError):
         raise ValueError('provider_sdk_native_binary_missing') from None
+    if (allow_missing and package.get('version') == version and not binary.exists()
+            and not binary.is_symlink() and binary.parent.resolve() == binary.parent.absolute()
+            and not metadata.is_symlink()):
+        return binary
     if package.get('version') != version or not binary.is_file() or binary.is_symlink():
         raise ValueError('provider_sdk_native_binary_missing')
     if system != 'win32' and not os.access(binary, os.X_OK):
@@ -402,6 +406,7 @@ def install_managed_claude(version, root=None):
     base = base.resolve()
     make_private(base)
     target = base / ('claude-' + version)
+    repair = None
     if target.exists():
         if target.is_symlink():
             raise ValueError('provider_sdk_install_root_untrusted')
@@ -412,9 +417,13 @@ def install_managed_claude(version, root=None):
             raise ValueError('provider_sdk_install_corrupt') from None
         if package.get('version') != version:
             raise ValueError('provider_sdk_install_corrupt')
-        binary = _claude_native_path(target, version)
-        _verify_claude_binary(binary, version)
-        return str(binary)
+        binary = _claude_native_path(target, version, allow_missing=True)
+        if binary.exists():
+            _verify_claude_binary(binary, version)
+            return str(binary)
+        # Native auto-update can leave only claude.exe.old.<timestamp>.
+        # Never execute or trust that backup. Stage the pinned package again.
+        repair = binary
 
     staging = base / ('.claude-' + version + '-' + uuid.uuid4().hex)
     staging.mkdir(mode=0o700)
@@ -446,7 +455,14 @@ def install_managed_claude(version, root=None):
         binary = _claude_native_path(staging, version)
         _verify_claude_binary(binary, version)
         make_private(staging)
-        os.rename(staging, target)
+        if repair is None:
+            os.rename(staging, target)
+        else:
+            # Same filesystem, atomic no-clobber publication. A racing winner
+            # is independently verified by the existing collision handler.
+            if _claude_native_path(target, version, allow_missing=True) != repair:
+                raise ValueError('provider_sdk_native_binary_untrusted')
+            os.link(binary, repair)
         final_binary = _claude_native_path(target, version)
         _verify_claude_binary(final_binary, version)
         return str(final_binary)
@@ -707,7 +723,11 @@ def go_sdk(home, arguments, text=None):
 
 def native_environment(manifest):
     data = verify(manifest)
-    return home_environment(Path(manifest).parent / 'home', data['provider'])
+    env = home_environment(Path(manifest).parent / 'home', data['provider'])
+    if data['provider'] == 'claude':
+        # Only Hub's pinned installer owns the shared executable.
+        env.update(DISABLE_AUTOUPDATER='1', CLAUDE_CODE_DISABLE_AUTOUPDATER='1')
+    return env
 
 
 def session_binding(manifest, client, session_id, operation_id, epoch):

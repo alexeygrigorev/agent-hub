@@ -142,9 +142,16 @@ class ProvisionTests(unittest.TestCase):
                  mock.patch.object(provider_home, '_verify_claude_binary', return_value='2.1.322'):
                 binary = provider_home.install_managed_claude('2.1.322', root=root)
                 replay = provider_home.install_managed_claude('2.1.322', root=root)
+                self.assertEqual(len(calls), 1)
+                backup = Path(binary + '.old.1797807697375')
+                Path(binary).rename(backup)
+                backup.write_text('do not reuse', encoding='utf8')
+                self.assertEqual(provider_home.install_managed_claude('2.1.322', root=root), binary)
+                self.assertEqual(Path(binary).read_text(encoding='utf8'), 'synthetic native executable')
+                self.assertEqual(backup.read_text(encoding='utf8'), 'do not reuse')
             self.assertEqual(binary, replay)
             self.assertTrue(Path(binary).is_file())
-            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(calls), 2)
             self.assertIn('--ignore-scripts', calls[0])
             self.assertIn('--package-lock=false', calls[0])
             self.assertEqual(calls[0][-1], '@anthropic-ai/claude-code@2.1.322')
@@ -177,7 +184,10 @@ class ProvisionTests(unittest.TestCase):
             binary = str(root / 'claude')
             with mock.patch.object(provider_home, 'verify_managed_claude_binary', return_value='2.1.322'):
                 manifest = provider_home.materialize(root, 'claude', 'claude', 1, bundle, 'sonnet', engine_binary=binary)
-                config = Path(provider_home.native_environment(manifest)['CLAUDE_CONFIG_DIR']) / '.claude.json'
+                env = provider_home.native_environment(manifest)
+                self.assertEqual(env['DISABLE_AUTOUPDATER'], '1')
+                self.assertEqual(env['CLAUDE_CODE_DISABLE_AUTOUPDATER'], '1')
+                config = Path(env['CLAUDE_CONFIG_DIR']) / '.claude.json'
                 self.assertEqual(json.loads(config.read_text(encoding='utf8')),
                                  {'hasCompletedOnboarding': True, 'theme': 'dark'})
                 config.write_text('{"theme":"light","hasCompletedOnboarding":true}', encoding='utf8')
