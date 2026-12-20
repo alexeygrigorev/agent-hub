@@ -61,6 +61,13 @@ class TaskOutputTest(unittest.TestCase):
             {'type': 'error', 'message': 'unavailable'},
             {'type': 'assistant', 'error': 'authentication_failed', 'message': {'content': 'error'}},
             {'type': 'step_start', 'part': {'type': 'step-start'}},
+            # Antigravity startup: init and non-work steps (shape from canary b1de48c3).
+            {'event': 'init', 'conversation_id': 'c', 'init': {'model': 'gemini-4-carbon-medium'}},
+            {'event': 'step_update', 'step_update': {'conversation_id': 'c', 'step_index': 0, 'state': 'DONE', 'step_type': 'user_input'}},
+            {'event': 'step_update', 'step_update': {'conversation_id': 'c', 'step_index': 1, 'state': 'DONE', 'step_type': 'system_message'}},
+            {'event': 'step_update', 'step_update': {'conversation_id': 'c', 'step_index': 9, 'state': 'DONE', 'step_type': 'error_message'}},
+            {'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'error': 'quota'}},
+            {'event': 'other', 'step_update': {'step_type': 'agent_response'}},
         ]
         self.assertFalse(output.has_agent_stream_activity('\n'.join(map(json.dumps, startup))))
         for event in (
@@ -69,6 +76,10 @@ class TaskOutputTest(unittest.TestCase):
             {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'hello'}]}},
             {'type': 'text', 'part': {'type': 'text', 'text': 'hello'}},
             {'type': 'message', 'role': 'assistant', 'content': 'hello'},
+            {'event': 'step_update', 'step_update': {'conversation_id': 'c', 'step_index': 2, 'state': 'DONE',
+                                                     'step_type': 'agent_response', 'usage': {'output_tokens': 801}}},
+            {'event': 'step_update', 'step_update': {'conversation_id': 'c', 'step_index': 3, 'state': 'ACTIVE',
+                                                     'step_type': 'tool', 'tool_name': 'run_command'}},
         ):
             with self.subTest(event=event):
                 self.assertTrue(output.has_agent_stream_activity(json.dumps(event)))

@@ -44,6 +44,7 @@ if args[:2] == ["sessions", "start"]:
     if sc == "replay_timeout_empty_list": time.sleep(60); sys.exit(0)
     first = not (d / "started").exists()
     (d / "started").write_text("1"); (d / "a_running").write_text("1")
+    (d / "captured").unlink(missing_ok=True)
     prompt_text = args[args.index("--prompt") + 1]
     (d / "prompt").write_text(prompt_text)
     (d / "session_workspace").write_text(args[args.index("--workspace") + 1])
@@ -96,6 +97,23 @@ if args[:2] == ["sessions", "show"]:
         row.pop("key", None); row.pop("name", None)
         if sc == "show_running_wrong_host": row["machine_id"] = "desktop"
         print(json.dumps({"session": row})); sys.exit(0)
+    if sc in ("show_pending_listing_409", "show_completed_listing_409") and args[2] == SID and (d / "started").exists():
+        # Antigravity before the first-activity fix (intake f2b62801): Hub projects
+        # the bound native as pending, then the natural finish as completed.
+        if sc == "show_pending_listing_409":
+            row = item("pending", dispatch_state="native_bound", intake_id="intake-canary-1",
+                       attention={"reason": "no_first_activity", "observed_at": 1})
+        else:
+            row = item("completed-awaiting-review", intake_id="intake-canary-1")
+        row.pop("key", None); row.pop("name", None)
+        print(json.dumps({"session": row})); sys.exit(0)
+    if ((d / "show_payload.json").exists() and args[2] == SID and (d / "started").exists()
+            and (d / "a_running").exists() and not (d / "captured").exists()):
+        # show_payload.json describes the session after its run; while the running
+        # stage waits, the live native is projected as running (real Hub view).
+        row = item("running", intake_id="intake-canary-1")
+        row.pop("key", None); row.pop("name", None)
+        print(json.dumps({"session": row})); sys.exit(0)
     if (d / "show_payload.json").exists():
         print((d / "show_payload.json").read_text()); sys.exit(0)
     print(json.dumps({"session": {"id": SID, "intake_id": "intake-canary-1"}})); sys.exit(0)
@@ -109,7 +127,7 @@ if args[:2] == ["sessions", "list"]:
     if sc == "transient_inventory_changed_409" and list_count == 0:
         sys.stderr.write("Session HTTP request failed with status 409 (native_inventory_changed)\n")
         sys.exit(1)
-    if sc == "persistent_inventory_changed_409":
+    if sc in ("persistent_inventory_changed_409", "show_pending_listing_409", "show_completed_listing_409"):
         sys.stderr.write("Session HTTP request failed with status 409 (native_inventory_changed)\n")
         sys.exit(1)
     if sc == "list_auth_401":
@@ -139,6 +157,7 @@ if args[:2] == ["sessions", "list"]:
         else: items.append(item("running"))
     print(json.dumps({"items": items[:1] if sc == "past_first_page" else items, "next": None, "complete": True, "sessions": items, "next_cursor": None})); sys.exit(0)
 if args[:2] == ["sessions", "capture"]:
+    (d / "captured").write_text("1")
     if sc in ("capture_fail", "capture_fail_stop_409_retired", "capture_fail_stop_409_still_running"):
         if sc == "capture_fail_stop_409_retired":
             (d / "a_running").unlink(missing_ok=True)
@@ -716,6 +735,28 @@ class CanaryTest(unittest.TestCase):
                 self.assertIn("sessions capture " + SID, calls)
                 before_capture = calls[:calls.index("sessions capture ")]
                 self.assertNotIn("sessions list --all --json", before_capture)
+
+    def test_exact_session_view_judges_non_running_states_without_full_listing(self):
+        # Intake f2b62801: an antigravity session stayed pending (no first activity)
+        # and then finished naturally, while every history walk 409'd
+        # native_inventory_changed. The canary must judge both states from the
+        # exact-session view, never reporting the listing's 409 as the cause.
+        result, verdict = self.run_canary(
+            "show_completed_listing_409", "--mode", "full", FAKE_ENGINE="antigravity",
+            HUB_CANARY_RUNNING_TIMEOUT_S=OPEN_WINDOW_S)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual((verdict["ok"], verdict["stage"], verdict["reason"]),
+                         (False, "running", "state_completed-awaiting-review:no_reason"), verdict)
+        self.assertNotIn("sessions list --all --json", self.calls())
+
+        (self.tmp / "calls.log").unlink(missing_ok=True)
+        result, verdict = self.run_canary(
+            "show_pending_listing_409", "--mode", "full", FAKE_ENGINE="antigravity",
+            HUB_CANARY_RUNNING_TIMEOUT_S=EXPIRING_WINDOW_S, HUB_CANARY_POLL_S=EXPIRING_POLL_S)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual((verdict["ok"], verdict["stage"], verdict["reason"]),
+                         (False, "running", "timeout_state_pending:no_first_activity"), verdict)
+        self.assertNotIn("sessions list --all --json", self.calls())
 
     def test_exact_session_running_view_keeps_host_workspace_binding(self):
         self.assert_stage("show_running_wrong_host", "list_host_workspace", "host_workspace_mismatch")

@@ -3615,9 +3615,12 @@ class Canary(PhysicalAdmission):
             # complete listing grows with Hub history (~17s at ~10k sessions).
             # A fast natural finish (marker + short hold) used to end before a
             # listing-only poll even saw "running", leaving capture to race a
-            # completed session. Only a running view takes this path; every
-            # other state is still judged from the complete listing.
-            item = self.show_running_item(deadline)
+            # completed session. Any state the exact view reports is judged from
+            # it; the complete listing is only the fallback when show yields no
+            # state. Under native-inventory churn that history walk 409s on every
+            # attempt, which hid a pending-then-completed antigravity session
+            # behind timeout_native_inventory_changed (intake f2b62801).
+            item = self.show_item(deadline)
             if item is None:
                 try:
                     items = self.list_items("running", deadline)
@@ -3658,8 +3661,8 @@ class Canary(PhysicalAdmission):
             self.pause(deadline)
         raise StageFailure(stage, ("timeout_" if stage == "running" else "") + reason)
 
-    def show_running_item(self, deadline):
-        """Exact-session view when it reports this session running, else None."""
+    def show_item(self, deadline):
+        """Exact-session view when it reports a state for this session, else None."""
         if not self.valid_session_id(self.session):
             return None
         rc, out, _ = self.run([*self.hub, "sessions", "show", self.session, "--json"], deadline=deadline)
@@ -3670,7 +3673,8 @@ class Canary(PhysicalAdmission):
         except ValueError:
             return None
         node = payload.get("session", payload) if isinstance(payload, dict) else None
-        if not isinstance(node, dict) or node.get("id") != self.session or node.get("state") != "running":
+        state = node.get("state") if isinstance(node, dict) else None
+        if not isinstance(node, dict) or node.get("id") != self.session or not isinstance(state, str) or not state:
             return None
         return node
 
