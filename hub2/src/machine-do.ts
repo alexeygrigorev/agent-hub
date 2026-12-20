@@ -2078,6 +2078,7 @@ export class MachineDO {
   // Both the host finish and the STOP acknowledgement can win the race.
   // Any operator stop in the epoch takes precedence over automated recovery.
   private recoveryStop(session:SessionRow):boolean{
+    if(session.state!=='running')return false;
     const stops=this.db.all<{request_key:string}>(`SELECT request_key FROM session_commands
       WHERE session_id=? AND machine_id=? AND epoch=? AND kind='stop'`,session.id,session.machine_id,session.epoch);
     return stops.length>0&&stops.every(({request_key:key})=>key===`progress-watchdog:${session.id}:${session.epoch}`

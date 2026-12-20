@@ -2695,7 +2695,7 @@ if (url.pathname === '/api/intakes/funnel') {
           if(claim)status='completed-awaiting-review';
           const launchFailureDetail=launchRefused&&typeof body.failure_reason==='string'
             ?`${body.failure_reason}${typeof body.detail==='string'&&body.detail.trim()?`: ${body.detail.trim()}`:''}`:undefined;
-          const automated=body.reason==='stop_confirmed'&&body.watchdog_stop===true;
+          const automated=current.state==='running'&&body.reason==='stop_confirmed'&&body.watchdog_stop===true;
           const ended=!launchFailed&&!lost&&current.state==='running'&&(automated||body.reason!=='stop_confirmed');
           completion=this.completionOutcome(intake,saga,claim,launchFailed?'launch_failed':automated?NO_PROGRESS_REASON:'session_'+String(body.reason),
             !launchFailed&&!lost&&['dead','idle'].includes(String(body.reason)),true,now,
@@ -3274,22 +3274,26 @@ if (url.pathname === '/api/intakes/funnel') {
       ...(!passed&&gaps.length?{cause:'Acceptance gaps: '+gaps.join(' | ')}:missing?{cause:missing}:{})};
     // Keep the worker's failure policy across the intervening verifier, including
     // urgent route changes, deadline renewals and the original diagnostic.
-    const ended=explicit&&!passed&&!mergeBlocked&&!round?this.db.one<{reason:string;cause:string|null}>(`
-      SELECT json_extract(e.body_json,'$.reason') reason,json_extract(e.body_json,'$.cause') cause
+    const ended=explicit&&!passed&&!mergeBlocked&&!round?this.db.one<{reason:string;cause:string|null;blocker:string|null}>(`
+      SELECT json_extract(e.body_json,'$.reason') reason,json_extract(e.body_json,'$.cause') cause,
+        json_extract(e.body_json,'$.blocker') blocker
       FROM dispatch_sagas s JOIN intake_events e ON e.task_id=s.intake_id AND e.event_key='completion:'||s.operation_id
       WHERE s.intake_id=? AND s.session_id=? AND e.kind='task_unfinished'`,intake.id,origin):undefined;
     if(ended){
       record.reason=ended.reason;
+      if(ended.blocker)record.blocker=this.parse(ended.blocker) as TaskBlocker;
       if(ended.cause)record.cause=[record.cause,ended.cause].filter(Boolean).join(' | ');
     }
+    const resumeAt=explicit&&!passed&&!mergeBlocked?this.resumeAt(intake,record,now):undefined;
+    const hard=record.blocker&&HARD_BLOCKERS.includes(record.blocker.cause);
     if(passed){
       record.delivery={state:'pending',key:'terminal:'+saga.operation_id,tries:0,next_action_at:now};
-    }else if(explicit&&!mergeBlocked&&depth<urgentContinuationLimit(record.reason,intake.priority)){
-      record.continuation={state:'pending',key:'fix:'+saga.operation_id,tries:0,next_action_at:now};
+    }else if(resumeAt!==undefined){
+      record.continuation={state:'pending',key:'fix:'+saga.operation_id,tries:0,next_action_at:resumeAt};
     }else if(!retry){
       record.delivery={state:'pending',key:'terminal:'+saga.operation_id,tries:0,next_action_at:now};
-      this.raiseDeveloperAlert(intake.id,saga.session_id,mergeBlocked?'merge_gate_blocked':ended?'recovery_exhausted':'verification_exhausted',record.reason,depth,
-        now,{cause:record.cause??reason});
+      this.raiseDeveloperAlert(intake.id,saga.session_id,mergeBlocked?'merge_gate_blocked':hard?'blocked':record.reason==='completion_contract_omitted_launch_budget'?'not_recoverable':ended?'recovery_exhausted':'verification_exhausted',record.reason,depth,
+        now,{cause:record.cause??reason,blocker:record.blocker});
     }
     this.appendEvent(intake.id,'verification-result:'+saga.operation_id,VERIFICATION_ACTOR,
       passed?'task_acceptance_verified':explicit?'task_acceptance_verification_failed':'task_verifier_unfinished',
@@ -3385,6 +3389,19 @@ if (url.pathname === '/api/intakes/funnel') {
 
   /** Records the task outcome of a terminal attempt (inside its transaction) and
    * schedules at most one follow-up action: a continuation or a delivery. */
+  /** Apply the same worker recovery policy before and after independent review. */
+  private resumeAt(intake:IntakeRow,record:CompletionRecord,now:number):number|undefined{
+    const {reason,blocker,depth}=record;
+    if(reason==='completion_contract_omitted_launch_budget'||(blocker&&HARD_BLOCKERS.includes(blocker.cause)))return;
+    // A credential rotation gets its own bounded backoff outside the work budget.
+    if(reason===ENGINE_AUTH_REJECTED_REASON){
+      const attempts=this.credentialRelaunchDepth(intake.id);
+      return attempts<MAX_CREDENTIAL_RELAUNCHES?now+credentialRelaunchDelay(attempts):undefined;
+    }
+    if(depth>=urgentContinuationLimit(reason,intake.priority))return;
+    return blocker?.cause==='waiting'?now+BLOCKED_WAIT_MS:now;
+  }
+
   private completionOutcome(intake:IntakeRow,saga:SagaRow,claim:CompletionClaim|undefined,reason:string,continuable:boolean,deliver:boolean,now:number,launchFailure?:{failureReason:string;detail?:string}, exitDetail?:string,verifyEnd=false):CompletionRecord{
     const depth=this.continuationDepth(intake.id);
     const contractOmitted=(this.parse(saga.routing_json) as JsonRecord|null)?.completion_contract_omitted==='launch_budget';
@@ -3402,20 +3419,9 @@ if (url.pathname === '/api/intakes/funnel') {
     // the step is done. No continuation is scheduled while waiting.
     const heldStep = record.verification ? this.operatorStepPending(intake) : null;
     if (heldStep) this.queueOperatorStepAlert(intake.id, saga.session_id, heldStep, now);
-    // A fresh session cannot clear a permission, credential or external blocker:
-    // never spend the bounded continuations on one. A running job gets time first.
-    // Urgent intakes get a higher bound (fresh deadlines each attempt); deadline,
-    // exit-124 and silent ends always consume that bound with a switched route.
-    const limit = urgentContinuationLimit(reason, intake.priority);
-    // Intake 1b3372a2: an authentication_failed / 401 end is a credential sync
-    // gap, not task failure. Relaunch the same route once the host had time to
-    // ack the new generation (bounded, backed off), outside the recovery budget.
-    const credentialRelaunches=!claim&&continuable&&!contractOmitted&&!hard&&reason===ENGINE_AUTH_REJECTED_REASON?this.credentialRelaunchDepth(intake.id):undefined;
-    // Only a verdict may authorize another worker or terminal delivery during review.
-    if(!record.verification&&credentialRelaunches!==undefined&&credentialRelaunches<MAX_CREDENTIAL_RELAUNCHES)
-      record.continuation={state:'pending',key:'continue:'+saga.operation_id,tries:0,next_action_at:now+credentialRelaunchDelay(credentialRelaunches)};
-    else if(!record.verification&&continuable&&!contractOmitted&&!hard&&depth<limit&&reason!==ENGINE_AUTH_REJECTED_REASON)
-      record.continuation={state:'pending',key:'continue:'+saga.operation_id,tries:0,next_action_at:blocker?.cause==='waiting'?now+BLOCKED_WAIT_MS:now};
+    const resumeAt=continuable&&!record.verification?this.resumeAt(intake,record,now):undefined;
+    if(resumeAt!==undefined)
+      record.continuation={state:'pending',key:'continue:'+saga.operation_id,tries:0,next_action_at:resumeAt};
     else if(!record.verification&&deliver)record.delivery={state:'pending',key:'terminal:'+saga.operation_id,tries:0,next_action_at:now};
     // Fail loudly (intake 42b42c9b): a session that ended on its own with no completion
     // claim and nothing appended (no note, evidence or blocker) produced no visible work.
