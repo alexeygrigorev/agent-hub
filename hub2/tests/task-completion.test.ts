@@ -1576,6 +1576,28 @@ test('the verification prompt runs the bare merge-check first for auto-discovery
   assert.doesNotMatch(readOnly,/hub intake merge-check/);
 });
 
+test('reviewing a crash preserves hard blockers and the delay for external jobs',async()=>{
+  for(const cause of ['permission','waiting'] as const){
+    const f=fixture();
+    try{
+      const id=await createIntake(f,'review-blocked-'+cause);
+      await start(f,id,'worker');
+      const worker=await run(f,id);
+      await blocked(f,id,worker.session_id,cause,'Cannot read CI job 42 yet');
+      const before=Date.now();
+      assert.equal((await f.call('/_internal/finish','POST',{...worker,exit_code:1,native_exit_confirmed:true,
+        evidence:{source:'aplexer_status',containment_empty:true,native_exit:{code:1}}})).status,200);
+      await rejectUnfinished(f,id);
+      const record=completion(f,id);
+      assert.equal(record.blocker.cause,cause);
+      if(cause==='permission'){
+        assert.equal(record.continuation,undefined);
+        assert(events(f,id).some(e=>e.kind==='developer_alert_raised'&&e.body.kind==='blocked'));
+      }else assert(record.continuation.next_action_at>=before+15*60_000);
+    }finally{f.close();}
+  }
+});
+
 test('a permission blocker is not continued: Hub alerts the developer at once and the alert names the cause',async()=>{
   const f=fixture();
   try{
