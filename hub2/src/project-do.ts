@@ -41,7 +41,7 @@ import {buildStartPickerEvidence, normalizeStartPickerEvidence} from './start-pi
 import { isOrchestratorLaunch, sessionPurpose, defaultTimeoutSeconds } from './session-purpose';
 import { defaultSessionMemoryMb, SESSION_MEMORY_CAPABILITY, validSessionMemoryMb } from './session-memory';
 import {inheritedModelConstraints,normalizeModelConstraint,remoteAncestors,type InheritedModelConstraint,type Parent as ConstraintAncestor} from './intake-model-constraints';
-import { codeTask, commitCitesIntake, directMainAllowed, mergeEvidenceShapeError, mergeGateAll, mergeGaps, prOnlyOrdered, readOnlyBrief } from './merge-gate';
+import { codeTask, commitCitesIntake, directMainAllowed, isNoBranchRepo, mergeEvidenceShapeError, mergeGateAll, mergeGaps, prOnlyOrdered, readOnlyBrief } from './merge-gate';
 import { githubClient, hubGitHubToken, observeLandedCommit, readSweepMarker, sweepDue, tallyChecks,
   LANDED_SWEEP_MAX_INTAKES_PER_ALARM, LANDED_SWEEP_MIN_INTERVAL_MS, type FetchImpl, type GitHubClient, type LandedSweepMarker } from './landed-close';
 import { completionGitReference, exitGitStateShapeError, prResolutionShapeError, readUnmergedSweepMarker,
@@ -1466,6 +1466,7 @@ if (url.pathname === '/api/intakes/funnel') {
   /** Whether this intake orders work through a pull request: only then does
    * the completion contract carry the PR-recording paragraph. */
   private prOrderedWork(intake: IntakeRow): boolean {
+    if (isNoBranchRepo(intake.project)) return false;
     const parsed = this.parse(intake.acceptance_criteria_json);
     return prOnlyOrdered(intake.title, intake.text, Array.isArray(parsed) ? parsed.filter((c): c is string => typeof c === 'string') : []);
   }
@@ -1575,8 +1576,8 @@ if (url.pathname === '/api/intakes/funnel') {
     let criteria:string[]=[];
     try{const parsed=JSON.parse(intake.acceptance_criteria_json);if(Array.isArray(parsed))criteria=parsed.filter((c:unknown):c is string=>typeof c==='string');}catch{}
     // Direct-to-main is the default: allowed unless the intake explicitly
-    // requests a PR. An explicit direct-push order always wins.
-    const directAllowed=directMainAllowed(intake.title,intake.text,criteria)||!prOnlyOrdered(intake.title,intake.text,criteria);
+    // requests a PR. An explicit direct-push order or no-branch repo policy always wins.
+    const directAllowed=isNoBranchRepo(intake.project)||directMainAllowed(intake.title,intake.text,criteria)||!prOnlyOrdered(intake.title,intake.text,criteria);
     const gate=mergeGateAll(true,records,intake.project,cited,directAllowed);
     // Explicit close/supersede (intake d1f280b9 AC1): the verifier already
     // passed every criterion in the merge_gate_only lane; a recorded reason
@@ -1974,8 +1975,9 @@ if (url.pathname === '/api/intakes/funnel') {
     // derived digest under the parent checkout.
     const workspace = (!exactCwd && absoluteWorkspace && (purpose === 'implement' || purpose === 'fix'))
       ? unwrapHubWorktreePath(rawWorkspace) : rawWorkspace;
+    const noBranchRepo = body.no_branches === true || isNoBranchRepo(intake.project);
     const intakeWorktree = intake.project === 'hub/scratch' || workspace.toLowerCase() === 'scratch'
-      ? undefined : intakeWorktreeInput;
+      ? undefined : (noBranchRepo ? 'detached' : intakeWorktreeInput);
     // Clone source for a repo-only start: only the exact registry origin of the
     // qualified workspace token, so a host never clones anything else for it.
     const cloneUrl = body.repository_clone_url;

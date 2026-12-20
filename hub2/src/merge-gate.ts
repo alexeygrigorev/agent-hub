@@ -186,6 +186,32 @@ const NEGATED_AFTER = /^\W*(?:\w+ ){0,3}(?:is |are |was |must be |will be )?(?:n
 
 export const isDirectMain = (e: Record<string, unknown>): boolean => e.merge_path === 'direct_main';
 
+/** Repositories with a strict no-branch / direct-to-main policy by default
+ * (t4496u: alexeygrigorev/bots-management). Any repository can also enable or
+ * override this in Hub repo metadata (`metadata.no_branches`,
+ * `metadata.direct_to_main`, or `metadata.branch_policy`). */
+export const DEFAULT_NO_BRANCH_REPOS: ReadonlySet<string> = new Set([
+  'alexeygrigorev/bots-management',
+]);
+
+export function isNoBranchRepo(project?: string | null, metadata?: Record<string, unknown> | null): boolean {
+  if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+    if (metadata.no_branches === false || metadata.direct_to_main === false || metadata.branch_policy === 'branches') {
+      return false;
+    }
+    if (
+      metadata.no_branches === true
+      || metadata.direct_to_main === true
+      || metadata.branch_policy === 'no_branches'
+      || metadata.branch_policy === 'direct_to_main'
+    ) {
+      return true;
+    }
+  }
+  const slug = typeof project === 'string' ? project.trim().toLowerCase() : '';
+  return slug.length > 0 && (DEFAULT_NO_BRANCH_REPOS.has(slug) || slug === 'bots-management');
+}
+
 /** Direct-to-main observation: the exact SHA is an ancestor of the default branch
  * with green checks on that same SHA. Direct pushes are allowed by default
  * (standing no-PR policy, Dec 2026): an exact SHA in origin/<default> with

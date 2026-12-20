@@ -344,6 +344,33 @@ def remove_worktree(path: str, branch: Optional[str] = None, *, live_check: Opti
     return _result("ok", reason, final, removed=True, branch_deleted=branch_deleted)
 
 
+DEFAULT_NO_BRANCH_REPOS = frozenset({"alexeygrigorev/bots-management"})
+
+
+def _origin_slug(url: str) -> Optional[str]:
+    m = re.fullmatch(
+        r"(?:[a-z][a-z0-9+.-]*://(?:[^/@]*@)?[^/]+/|[^/@:\s]+@[^/:\s]+:|[^/:\s]+:)"
+        r"([^/\s]+)/([^/\s]+?)(?:\.git)?/?",
+        (url or "").strip(),
+        re.IGNORECASE,
+    )
+    return f"{m.group(1)}/{m.group(2)}".lower() if m else None
+
+
+def _is_no_branch_repo(git_bin: str, repo: str, runner: Callable, plan: Optional[dict] = None) -> bool:
+    if isinstance(plan, dict):
+        if plan.get("no_branches") is False or plan.get("direct_to_main") is False:
+            return False
+        if plan.get("no_branches") is True or plan.get("direct_to_main") is True:
+            return True
+    proc, err = _git(runner, git_bin, ["remote", "get-url", "origin"], repo)
+    if err is None and proc is not None:
+        slug = _origin_slug(proc.stdout or "")
+        if slug in DEFAULT_NO_BRANCH_REPOS:
+            return True
+    return os.path.basename(os.path.normpath(repo)).lower() == "bots-management"
+
+
 def ensure_intake_worktree(workspace: Any, plan: Any, git_bin: str = "git",
                            runner: Optional[Callable] = None, *,
                            home: Optional[str] = None) -> Optional[dict[str, Any]]:
@@ -417,11 +444,15 @@ def ensure_intake_worktree(workspace: Any, plan: Any, git_bin: str = "git",
     if stale is not None:
         # Registered but the directory is gone: git's own metadata cleanup only.
         _git(runner, git_bin, ["worktree", "prune"], repo)
-    exists, _ = _git(runner, git_bin, ["show-ref", "--verify", "--quiet", "refs/heads/" + branch], repo)
-    if exists is not None and exists.returncode == 0:
-        _, err = _git(runner, git_bin, ["worktree", "add", path, branch], repo)
+    if _is_no_branch_repo(git_bin, repo, runner, plan):
+        out["branch"] = None
+        _, err = _git(runner, git_bin, ["worktree", "add", "--detach", path, "origin/main"], repo)
     else:
-        _, err = _git(runner, git_bin, ["worktree", "add", "-b", branch, path, "origin/main"], repo)
+        exists, _ = _git(runner, git_bin, ["show-ref", "--verify", "--quiet", "refs/heads/" + branch], repo)
+        if exists is not None and exists.returncode == 0:
+            _, err = _git(runner, git_bin, ["worktree", "add", path, branch], repo)
+        else:
+            _, err = _git(runner, git_bin, ["worktree", "add", "-b", branch, path, "origin/main"], repo)
     if err:
         return fail(err)
     out["action"] = "recreated" if mode == "resume" else "created"
@@ -438,6 +469,10 @@ def is_not_found(exc: BaseException) -> bool:
 
 def prompt_line(task_id: Any, path: str, branch: Optional[str]) -> str:
     task8 = str(task_id or "")[:8]
+    if not branch:
+        return (f"Hub prepared the detached worktree for intake {task8}: {path} "
+                f"(detached HEAD from origin/main). Commit and fast-forward push directly to origin/main "
+                f"without creating remote branches or PRs; do not create another worktree.")
     return (f"Hub prepared the dedicated worktree for intake {task8}: {path} "
             f"(branch {branch}, from origin/main). Work and commit there; do not create another worktree.")
 

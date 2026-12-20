@@ -269,6 +269,36 @@ class RepoProvisionTests(unittest.TestCase):
             self.assertEqual(outside.read_text(), 'keep this')
             self.assertFalse((trees/'hub-session-two').exists())
 
+    def test_create_repo_worktree_no_branch_policy_uses_detached_head(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fleet, '_check_repo_disk'):
+            root = Path(tmp).resolve()
+            source, checkout, trees = root/'source', root/'bots-management', root/'trees'
+            def git(*args):
+                return subprocess.run(['git', *map(str, args)], check=True, capture_output=True, text=True).stdout.strip()
+            git('init', '-b', 'main', source)
+            git('-C', source, 'config', 'user.name', 'Unit Test')
+            git('-C', source, 'config', 'user.email', 'unit@example.test')
+            (source/'tracked').write_text('base')
+            git('-C', source, 'add', 'tracked')
+            git('-C', source, 'commit', '-m', 'base')
+            git('clone', source, checkout)
+            settings = {'workspaces': {}, 'workspace_roots': [str(root)],
+                        'cleanup_roots': [str(trees)], 'repo_worktree_root': str(trees), 'journal_dir': str(root/'journal')}
+            target = fleet.create_repo_worktree(settings, checkout, 'session-bots', 'main', repo_name='bots-management')
+            self.assertEqual(target, trees/'hub-session-bots'/'bots-management')
+            # Detached HEAD: branch --show-current is empty and no hub/* branch is created.
+            self.assertEqual(git('-C', target, 'branch', '--show-current'), '')
+            self.assertEqual(git('-C', checkout, 'for-each-ref', '--format=%(refname)', 'refs/heads/hub/'), '')
+            # Idempotent retry reuses the detached worktree cleanly.
+            self.assertEqual(fleet.create_repo_worktree(settings, checkout, 'session-bots', 'main', repo_name='bots-management'), target)
+            # Explicit no_branches=True also enforces detached HEAD for any repo.
+            other = root/'other-repo'
+            git('clone', source, other)
+            other_target = fleet.create_repo_worktree(settings, other, 'session-direct', 'main',
+                                                      repo_name='other-repo', no_branches=True)
+            self.assertEqual(git('-C', other_target, 'branch', '--show-current'), '')
+            self.assertEqual(git('-C', other, 'for-each-ref', '--format=%(refname)', 'refs/heads/hub/'), '')
+
     def test_cleanup_fresh_proof_uses_configured_default_branch(self):
         from agent_hub_host.session_cleanup import verify_merged_fresh
         from agent_hub_host.native_sessions import SessionControlError

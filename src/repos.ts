@@ -5,7 +5,7 @@ import { advertisedRepoPaths, allowedMachinesValid, repoPathKey } from './repo-h
 import type { SqlStorage } from '@cloudflare/workers-types';
 
 type Auth = { caller?: { kind?: string; isAdmin?: boolean; machineId?: string }; scopes?: string[]; error?: Response };
-const human = ['label', 'purpose', 'stack', 'key_folders', 'urls', 'aliases', 'category', 'description', 'preferred_workspace_subdir', 'clone_policy', 'seed_data', 'allowed_machines'] as const;
+const human = ['label', 'purpose', 'stack', 'key_folders', 'urls', 'aliases', 'category', 'description', 'preferred_workspace_subdir', 'clone_policy', 'seed_data', 'allowed_machines', 'no_branches', 'direct_to_main'] as const;
 const operatorFields = [...human, 'status', 'canonical', 'portable'] as const;
 const checkoutFields = ['workspace_root', 'checkout_status', 'branch', 'dirty_counts', 'disk_free_bytes', 'cloned_on_demand'] as const;
 const machineFields = ['dir', 'origin', 'org', 'default_branch', 'status', 'canonical', 'last_commit', 'workflows', 'github_url', 'flags'] as const;
@@ -248,7 +248,9 @@ export class RepoRegistry {
     if (!repo || !nameOk(repo.name) || !nameOk(repo.machine) || !pathOk(repo.dir)) return false;
     const allowed = new Set<string>(['name', 'machine', ...machineFields, ...checkoutFields, 'origin_url', ...(seed ? human : [])]);
     if (Object.keys(repo).some(k => !allowed.has(k))) return false;
-    if (seed && human.some(k => !['aliases', 'allowed_machines'].includes(k) && repo[k] !== undefined && !textOk(repo[k]))) return false;
+    if (seed && human.some(k => !['aliases', 'allowed_machines', 'no_branches', 'direct_to_main'].includes(k) && repo[k] !== undefined && !textOk(repo[k]))) return false;
+    if (repo.no_branches !== undefined && typeof repo.no_branches !== 'boolean') return false;
+    if (repo.direct_to_main !== undefined && typeof repo.direct_to_main !== 'boolean') return false;
     if (repo.allowed_machines !== undefined && !allowedMachinesValid(repo.allowed_machines)) return false;
     if (repo.aliases !== undefined && (!Array.isArray(repo.aliases) || repo.aliases.length > 32 || repo.aliases.some((a: any) => !textOk(a) || !a.trim() || a.length > 128))) return false;
     for (const k of ['origin', 'org', 'default_branch', 'canonical', 'github_url', 'workflows']) if (repo[k] !== undefined && repo[k] !== null && !textOk(repo[k])) return false;
@@ -328,7 +330,9 @@ export class RepoRegistry {
     return { input: { ...input, workspace: repo.name,
       repo_context: { repo_id: repo.repo_id || repo.name, name: repo.name, repo_CheckoutsByHost,
         origin_url: repo.origin_url || repo.origin || null, default_branch: repo.default_branch || 'main',
-        clone_policy: repo.clone_policy || 'clone_on_demand', allowed_machines:repo.allowed_machines ?? null },
+        clone_policy: repo.clone_policy || 'clone_on_demand', allowed_machines:repo.allowed_machines ?? null,
+        ...(typeof repo.no_branches === 'boolean' ? { no_branches: repo.no_branches } : {}),
+        ...(typeof repo.direct_to_main === 'boolean' ? { direct_to_main: repo.direct_to_main } : {}) },
       ...(input.prompt ? { prompt: input.prompt.endsWith(summary) ? input.prompt : input.prompt + summary } : {}) } };
   }
   private summary(repo: any): string {
@@ -374,7 +378,7 @@ export class RepoRegistry {
       });
     }
     if (request.method === 'PATCH' && path.startsWith('/api/repos/')) {
-      if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(k => !(operatorFields as readonly string[]).includes(k)) || human.some(k => body[k] !== undefined && (k === 'allowed_machines' ? !allowedMachinesValid(body[k]) : k === 'aliases' ? !Array.isArray(body[k]) || body[k].length > 32 || body[k].some((a: any) => !textOk(a) || a.length > 128 || !a.trim()) : !textOk(body[k])))) return json({ error: 'invalid_repo_fields' }, 400);
+      if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(k => !(operatorFields as readonly string[]).includes(k)) || human.some(k => body[k] !== undefined && (k === 'no_branches' || k === 'direct_to_main' ? typeof body[k] !== 'boolean' : k === 'allowed_machines' ? !allowedMachinesValid(body[k]) : k === 'aliases' ? !Array.isArray(body[k]) || body[k].length > 32 || body[k].some((a: any) => !textOk(a) || a.length > 128 || !a.trim()) : !textOk(body[k])))) return json({ error: 'invalid_repo_fields' }, 400);
       if (body.status !== undefined && !['active', 'archived', 'duplicate'].includes(body.status)) return json({ error: 'invalid_status' }, 400);
       if (body.portable !== undefined && typeof body.portable !== 'boolean') return json({ error: 'invalid_portable' }, 400);
       if (body.canonical !== undefined && body.canonical !== null && !nameOk(body.canonical)) return json({ error: 'invalid_canonical' }, 400);

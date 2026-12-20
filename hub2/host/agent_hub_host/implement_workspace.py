@@ -859,8 +859,41 @@ def _prepare_detached_worktree(root, launch_key):
         raise ValueError(f'implement_worktree_owner_conflict worktree={target}')
 
 
+def _origin_project_slug(root):
+    """Return lower-cased `owner/name` from origin URL when available, else None."""
+    try:
+        code, url = _run_git(root, ('remote', 'get-url', 'origin'), allowed=(0, 1, 2, 128))
+    except ValueError:
+        return None
+    if code != 0 or not url:
+        return None
+    from .git_salvage import project_slug
+    return project_slug(url)
+
+
+def is_no_branch_project(project_id, root=None, no_branch_projects=None):
+    """True when this project/repo enforces a strict no-branch / direct-to-main policy."""
+    from .git_salvage import DEFAULT_NO_BRANCH_REPOS
+    configured = set(DEFAULT_NO_BRANCH_REPOS)
+    for item in (no_branch_projects or ()):
+        if isinstance(item, str) and item.strip():
+            configured.add(item.strip().lower())
+        elif isinstance(item, dict):
+            for name in [item.get('project', ''), *(item.get('aliases') or [])]:
+                if isinstance(name, str) and name.strip():
+                    configured.add(name.strip().lower())
+    candidates = set()
+    if isinstance(project_id, str) and project_id.strip():
+        candidates.add(project_id.strip().lower())
+    if root is not None:
+        slug = _origin_project_slug(root)
+        if slug:
+            candidates.add(slug)
+    return bool(candidates & configured) or 'bots-management' in candidates
+
+
 def prepare_workspace(workspace, purpose, intake_id, project_id, *, session_is_dead=None, allowed_roots=None,
-                      intake_worktree=None, exact_cwd=False, launch_key=None):
+                      intake_worktree=None, exact_cwd=False, launch_key=None, no_branch_projects=None):
     """A bound continuation preserves all commits and dirty files, even offline.
 
     Intake f735c486: a continuation may name a predecessor worktree whose
@@ -894,6 +927,10 @@ def prepare_workspace(workspace, purpose, intake_id, project_id, *, session_is_d
     if _is_plain_directory(root):
         # No repository means no intake branch or worktree to own: run in place.
         return root
+    if is_no_branch_project(project_id, root, no_branch_projects):
+        # No-branch / direct-to-main repo policy (t4496u): never create a named
+        # hub/intake-* branch; use a detached HEAD worktree from origin/<default>.
+        return _prepare_detached_worktree(root, launch_key or f'{project_id}:{intake_id}')
     branch = 'hub/intake-' + digest
     with _LOCK:
         # A continuation may request the previously bound absolute worktree.

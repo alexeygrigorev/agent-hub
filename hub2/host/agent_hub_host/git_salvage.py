@@ -7,12 +7,31 @@ from pathlib import Path
 
 from . import isolated_process
 
+DEFAULT_NO_BRANCH_REPOS = frozenset({'alexeygrigorev/bots-management'})
+
 
 def project_slug(url):
     """Lower-cased `owner/name` of a Git remote URL (https, ssh or scp form), else None."""
     match = re.fullmatch(r'(?:[a-z][a-z0-9+.-]*://(?:[^/@]*@)?[^/]+/|[^/@:\s]+@[^/:\s]+:|[^/:\s]+:)'
                          r'([^/\s]+)/([^/\s]+?)(?:\.git)?/?', url.strip(), re.IGNORECASE)
     return f'{match.group(1)}/{match.group(2)}'.lower() if match else None
+
+
+def no_branch_repo(destination, no_branch_projects=None):
+    """True when `destination` belongs to a no-branch / direct-to-main repo."""
+    slug = project_slug(destination) if isinstance(destination, str) else None
+    if slug is None:
+        return False
+    if slug in DEFAULT_NO_BRANCH_REPOS:
+        return True
+    for item in (no_branch_projects or ()):
+        if isinstance(item, str) and slug == item.strip().lower():
+            return True
+        if isinstance(item, dict):
+            names = [item.get('project', ''), *(item.get('aliases') or [])]
+            if any(isinstance(name, str) and slug == name.strip().lower() for name in names):
+                return True
+    return False
 
 
 def push_held(holds, destination):
@@ -26,7 +45,7 @@ def push_held(holds, destination):
                for name in [item.get('project', ''), *item.get('aliases', [])])
 
 
-def salvage_branch(workspace, timeout=30, holds_fn=None):
+def salvage_branch(workspace, timeout=30, holds_fn=None, no_branch_fn=None):
     """Push only the pinned current branch tip. Never commit or change checkout.
 
     Discover the destination's default branch live, failing closed when it is
@@ -84,6 +103,17 @@ def salvage_branch(workspace, timeout=30, holds_fn=None):
         if urls.returncode or len(destinations) != 1:
             return {**evidence, 'reason': 'ambiguous_push_destination'}
         destination = destinations[0]
+        extra_no_branch = None
+        if no_branch_fn is not None:
+            try:
+                extra_no_branch = no_branch_fn()
+            except Exception:
+                extra_no_branch = None
+        if no_branch_repo(destination, extra_no_branch):
+            keep = git('update-ref', 'refs/hub-salvage/' + branch, sha)
+            return {**evidence, 'status': 'held_local',
+                    'reason': 'no_branch_policy',
+                    'local_ref': 'refs/hub-salvage/' + branch if keep.returncode == 0 else None}
         if holds_fn is not None:
             try:
                 holds = holds_fn()

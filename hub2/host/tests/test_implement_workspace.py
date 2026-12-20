@@ -255,6 +255,30 @@ class ImplementWorkspaceTests(unittest.TestCase):
             prepare_workspace(plain_dir, 'implement', 'intake-plain', 'org/repo',
                               intake_worktree='detached', launch_key='session-plain')
 
+    def test_no_branch_bots_management_uses_detached_worktree_without_hub_intake_branch(self):
+        wt = prepare_workspace(self.shared, 'implement', 'intake-bots-1', 'alexeygrigorev/bots-management',
+                               launch_key='session-bots-1')
+        self.assertTrue(wt.is_dir())
+        self.assertIn('detached-', wt.name)
+        sym = subprocess.run(['git', '-C', str(wt), 'symbolic-ref', '-q', 'HEAD'],
+                             capture_output=True, text=True, check=False)
+        self.assertNotEqual(sym.returncode, 0, 'HEAD must be detached, never a named branch')
+        branches = subprocess.run(['git', '-C', str(self.shared), 'for-each-ref', '--format=%(refname)', 'refs/heads/hub/'],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(branches, '')
+
+    def test_configured_no_branch_project_uses_detached_worktree(self):
+        wt = prepare_workspace(self.shared, 'fix', 'intake-cfg-1', 'org/direct-only',
+                               launch_key='session-cfg-1',
+                               no_branch_projects=[{'project': 'org/direct-only', 'aliases': []}])
+        self.assertIn('detached-', wt.name)
+        sym = subprocess.run(['git', '-C', str(wt), 'symbolic-ref', '-q', 'HEAD'],
+                             capture_output=True, text=True, check=False)
+        self.assertNotEqual(sym.returncode, 0)
+        branches = subprocess.run(['git', '-C', str(self.shared), 'for-each-ref', '--format=%(refname)', 'refs/heads/hub/'],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(branches, '')
+
 
 if __name__ == '__main__':
     unittest.main()

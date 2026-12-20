@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { commitCitesIntake, directMainAllowed, directMainDefaultAllowed, intakeIdsFromText, mergeEvidenceError, mergeGateAll, prOnlyOrdered, readOnlyBrief } from '../src/merge-gate.ts';
+import { commitCitesIntake, directMainAllowed, directMainDefaultAllowed, intakeIdsFromText, isNoBranchRepo, mergeEvidenceError, mergeGateAll, prOnlyOrdered, readOnlyBrief } from '../src/merge-gate.ts';
 
 const SHA = 'a'.repeat(40), MAIN = 'b'.repeat(40);
 const direct = (over: Record<string, unknown> = {}) => ({
@@ -181,4 +181,21 @@ test('a later "no PR" re-check never supersedes direct exact-SHA evidence on a d
   assert.equal(mergeGateAll(true, [noPr, direct()], 'org/app', () => true, false).ok, false);
   // A newer red direct re-observation of the same repository still blocks.
   assert.equal(mergeGateAll(true, [noPr, direct({ merge_commit_in_main: false }), direct()], 'org/app', () => true, true).ok, false);
+});
+
+test('t4496u: isNoBranchRepo enables no-branch/direct-to-main for bots-management and repo metadata', () => {
+  assert.equal(isNoBranchRepo('alexeygrigorev/bots-management'), true);
+  assert.equal(isNoBranchRepo('AlexeyGrigorev/Bots-Management'), true);
+  assert.equal(isNoBranchRepo('bots-management'), true);
+  assert.equal(isNoBranchRepo('alexeygrigorev/agent-hub'), false);
+  assert.equal(isNoBranchRepo('org/custom', { no_branches: true }), true);
+  assert.equal(isNoBranchRepo('org/custom', { direct_to_main: true }), true);
+  assert.equal(isNoBranchRepo('org/custom', { branch_policy: 'no_branches' }), true);
+  assert.equal(isNoBranchRepo('org/custom', { branch_policy: 'direct_to_main' }), true);
+  assert.equal(isNoBranchRepo('alexeygrigorev/bots-management', { no_branches: false }), false);
+  assert.equal(isNoBranchRepo('alexeygrigorev/bots-management', { branch_policy: 'branches' }), false);
+  // Direct-to-main commits on alexeygrigorev/bots-management pass merge-gate cleanly without any PR.
+  const r = mergeGateAll(true, [direct({ repository: 'alexeygrigorev/bots-management' })], 'alexeygrigorev/bots-management', () => true, true);
+  assert.deepEqual(r.problems, []);
+  assert.equal(r.ok, true);
 });

@@ -506,7 +506,9 @@ class SessionRulesTests(unittest.TestCase):
         self.assertIn("scripts/capped-test-retry.sh -- <command>", CAPACITY_RETRY_RULE)
         self.assertNotIn("test-full-local.sh", CAPACITY_RETRY_RULE)
         from agent_hub_host.session_rules import CI_ONLY_TESTS_RULE
-        self.assertIn("gh pr merge --auto --rebase", CI_ONLY_TESTS_RULE)
+        self.assertIn("fast-forward push directly to origin/main without creating remote branches or PRs", CI_ONLY_TESTS_RULE)
+        self.assertIn("alexeygrigorev/bots-management", CI_ONLY_TESTS_RULE)
+        self.assertNotIn("push your branch, open a PR", CI_ONLY_TESTS_RULE)
         self.assertIn(CI_ONLY_TESTS_RULE, SESSION_PREAMBLE)
         self.assertIn("exit 3", CAPACITY_RETRY_RULE)
         self.assertIn("HOLD", CAPACITY_RETRY_RULE)

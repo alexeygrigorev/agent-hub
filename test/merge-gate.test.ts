@@ -121,10 +121,24 @@ describe('AC4 reviewer-auth fallback', () => {
     expect(brief).toContain('"kind":"blocker"');
     expect(brief).toContain('Run ONLY targeted unit tests for the files you changed locally');
     expect(brief).toContain('never run the full suite locally (it runs in CI)');
-    expect(brief).toContain('gh pr merge --auto --rebase');
-    expect(brief).toContain('Never push to main directly or approve deploy gates');
+    expect(brief).toContain('fast-forward push directly to origin/main without creating remote branches or PRs');
+    expect(brief).toContain('alexeygrigorev/bots-management');
+    expect(brief).not.toContain('Never push to main directly');
+    expect(brief).toContain('Never force-push or approve deploy gates');
     expect(brief).toContain('after three unsuccessful finish-merge requeues the watcher creates a prerequisite and alert');
     expect(brief).toContain('hub intake blocker intake-1 --title');
+  });
+
+  it('formats detached HEAD direct-to-main finishBrief cleanly without requiring a branch or PR', () => {
+    const brief = finishBrief(
+      { id: 'intake-bots', title: 'Update bot config', project: 'alexeygrigorev/bots-management' },
+      { path: WT, branch: null, machine: 'hetzner' },
+      ['deploy pending'],
+    );
+    expect(brief).toContain('(detached HEAD)');
+    expect(brief).not.toContain('on branch ?');
+    expect(brief).toContain('fast-forward push directly to origin/main without creating remote branches or PRs');
+    expect(brief).not.toContain('gh pr create');
   });
 });
 
@@ -138,7 +152,7 @@ describe('AC2/AC3 watcher and requeue', () => {
     const first = await mergeGateTick(gate, h.hooks as any);
     expect(first).toMatchObject({ flagged: 1, requeued: 1 });
     expect(h.calls.starts[0]).toMatchObject({ intake_task_id: t.id, cwd: WT, machine: 'hetzner' });
-    expect(h.calls.starts[0].brief).toContain('gh pr merge --auto --rebase');
+    expect(h.calls.starts[0].brief).toContain('fast-forward push directly to origin/main without creating remote branches or PRs');
     expect(gate.get(t.id)!.state).toBe('requeued');
     for (let i = 1; i < MERGE_MAX_REQUEUES; i++) { age(c, t.id, MERGE_IDLE_MS + 1000); await mergeGateTick(gate, h.hooks as any); }
     expect(gate.get(t.id)!.requeues).toBe(MERGE_MAX_REQUEUES);

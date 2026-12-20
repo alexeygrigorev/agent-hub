@@ -889,7 +889,52 @@ def _remove_repo_runtime_files(workspace: Path, offer_id: str) -> None:
             pass  # Nonempty directories and unrelated runtime evidence stay.
 
 
-def create_repo_worktree(settings, checkout: Path, session_id: str, default_branch: str, *, repo_name=None) -> Path:
+DEFAULT_NO_BRANCH_REPOS = frozenset({'alexeygrigorev/bots-management'})
+
+
+def _repo_origin_slug(checkout: Path):
+    """Return lower-cased `owner/name` of checkout's origin remote, or None."""
+    try:
+        proc = subprocess.run(
+            ['git', '-C', str(checkout), 'remote', 'get-url', 'origin'],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    url = proc.stdout.strip()
+    m = re.fullmatch(
+        r'(?:[a-z][a-z0-9+.-]*://(?:[^/@]*@)?[^/]+/|[^/@:\s]+@[^/:\s]+:|[^/:\s]+:)'
+        r'([^/\s]+)/([^/\s]+?)(?:\.git)?/?', url, re.IGNORECASE,
+    )
+    return f'{m.group(1)}/{m.group(2)}'.lower() if m else None
+
+
+def is_no_branch_repo(settings, *, checkout: Optional[Path] = None, repo_name: Optional[str] = None,
+                      explicit: Optional[bool] = None) -> bool:
+    """True when the repo enforces a strict no-branch / direct-to-main policy (t4496u)."""
+    if isinstance(explicit, bool):
+        return explicit
+    configured = set(DEFAULT_NO_BRANCH_REPOS)
+    if isinstance(settings, dict):
+        for key in ('no_branch_repos', 'direct_to_main_repos'):
+            for item in (settings.get(key) or ()):
+                if isinstance(item, str) and item.strip():
+                    configured.add(item.strip().lower())
+    candidates = set()
+    if isinstance(repo_name, str) and repo_name.strip():
+        candidates.add(repo_name.strip().lower())
+    if checkout is not None:
+        candidates.add(checkout.name.strip().lower())
+        slug = _repo_origin_slug(checkout)
+        if slug:
+            candidates.add(slug)
+    return bool(candidates & configured) or 'bots-management' in candidates
+
+
+def create_repo_worktree(settings, checkout: Path, session_id: str, default_branch: str, *,
+                         repo_name=None, no_branches=None) -> Path:
     """Create an opt-in dedicated tree without resetting an existing branch.
 
     An explicit trusted worktree root must also be a configured cleanup root;
@@ -921,7 +966,8 @@ def create_repo_worktree(settings, checkout: Path, session_id: str, default_bran
     if parent.is_symlink():
         raise ValueError('repo_worktree_root_unconfigured')
     target = parent / name
-    branch = 'hub/' + session_id
+    detached_no_branch = is_no_branch_repo(settings, checkout=checkout, repo_name=name, explicit=no_branches)
+    branch = None if detached_no_branch else 'hub/' + session_id
     def remember():
         from . import private_fs
         journal = Path(settings.get('journal_dir') or (Path.home() / '.local' / 'agent-hub' / 'journal'))
@@ -930,6 +976,9 @@ def create_repo_worktree(settings, checkout: Path, session_id: str, default_bran
         marker = journal / 'repo-worktrees' / (session_id + '.json')
         record = {'workspace':str(target), 'checkout':str(checkout), 'branch':branch,
                   'default_branch':default_branch, 'session_id':session_id}
+        if detached_no_branch:
+            record['detached'] = True
+            record['no_branches'] = True
         try:
             existing = json.loads(private_fs.read_bytes(marker, 8192))
         except FileNotFoundError:
@@ -976,17 +1025,21 @@ def create_repo_worktree(settings, checkout: Path, session_id: str, default_bran
                                      capture_output=True, text=True, timeout=15, check=True)
             from .session_cleanup import _parse_worktree_list
             entries = _parse_worktree_list(listing.stdout)
-            if any(e.get('path') == str(target) and e.get('branch') == 'refs/heads/' + branch for e in entries):
+            expected_ref = None if detached_no_branch else 'refs/heads/' + branch
+            if any(e.get('path') == str(target) and e.get('branch') == expected_ref for e in entries):
                 ignore_runtime_artifacts()
                 remember()
                 return target  # Exact retry never fetches or resets a previously created tree.
             raise ValueError('repo_worktree_exists')
-        if git(['show-ref', '--verify', '--quiet', 'refs/heads/' + branch], check=False).returncode != 1:
+        if not detached_no_branch and git(['show-ref', '--verify', '--quiet', 'refs/heads/' + branch], check=False).returncode != 1:
             raise ValueError('repo_worktree_exists')
         git(['fetch', '--prune', 'origin', '+refs/heads/' + default_branch + ':refs/remotes/origin/' + default_branch])
         ignore_runtime_artifacts()
         parent.mkdir(mode=0o700, exist_ok=True)
-        git(['worktree', 'add', '-B', branch, str(target), 'origin/' + default_branch])
+        if detached_no_branch:
+            git(['worktree', 'add', '--detach', str(target), 'origin/' + default_branch])
+        else:
+            git(['worktree', 'add', '-B', branch, str(target), 'origin/' + default_branch])
         remember()
         return target
     finally:
@@ -3896,8 +3949,11 @@ class Dispatcher:
         elif checkout is not None and offer['repo_provision'].get('origin_url'):
             verify_repo_origin(checkout, offer['repo_provision']['origin_url'])
         if checkout is not None and offer['repo_provision'].get('worktree_root'):
+            provision_no_branches = offer['repo_provision'].get('no_branches')
+            if provision_no_branches is None and isinstance(offer['repo_provision'].get('direct_to_main'), bool):
+                provision_no_branches = offer['repo_provision']['direct_to_main']
             created = create_repo_worktree(self.settings, checkout, offer['id'], offer['repo_provision'].get('default_branch'),
-                                           repo_name=offer['repo_provision']['name'])
+                                           repo_name=offer['repo_provision']['name'], no_branches=provision_no_branches)
             if str(created) != offer['workspace']:
                 raise ValueError('repo_worktree_root_unconfigured')
         device_auth = self.settings.get('opencode_auth') if sub.get('launcher_provider') == 'opencode' else None

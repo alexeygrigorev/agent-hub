@@ -50,12 +50,14 @@ CLEAN_EXIT_RULE = (
     "main only with the orchestrator-main release slot."
 )
 CI_ONLY_TESTS_RULE = (
-    "Tests run in CI (Alexey t2558u, intake 178ec5bb): locally run ONLY targeted unit "
-    "tests for the files you changed. Never run a full suite locally (test-full-local.sh, "
-    "make test/test-all, manage.py test without labels, pytest playwright_tests). "
-    "Flow: worktree from origin/main, push your branch, open a PR, CI runs the full "
-    "suite, then gh pr merge --auto --rebase. This supersedes any push-to-main or "
-    "full-local-suite instruction below."
+    "Tests run in CI (Alexey t2558u, intake 178ec5bb; direct-to-main policy t4112u/t4496u): "
+    "locally run ONLY targeted unit tests for the files you changed. Never run a full suite "
+    "locally (test-full-local.sh, make test/test-all, manage.py test without labels, pytest "
+    "playwright_tests). Flow: work in a detached worktree from origin/main and fast-forward "
+    "push directly to origin/main without creating remote branches or PRs (CI runs the full "
+    "suite on main). Only create a feature branch and PR when the intake explicitly orders a "
+    "PR on a repo that allows branches; never create or push non-main branches on no-branch "
+    "repos such as alexeygrigorev/bots-management."
 )
 SESSION_PREAMBLE = SESSION_PREAMBLE + "\n" + CAPACITY_RETRY_RULE + "\n" + CLEAN_EXIT_RULE + "\n" + CI_ONLY_TESTS_RULE
 

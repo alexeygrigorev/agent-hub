@@ -25,6 +25,7 @@ import {
   type ProjectFunnel,
 } from './outcome-funnel';
 import { isLiveActiveSession, MAX_ACTIVE_SESSIONS } from './session-liveness';
+import { DEFAULT_NO_BRANCH_REPOS, isNoBranchRepo } from './merge-gate';
 
 /** GrokBot <1% fallback (intake 408b585e): sanitized quota-evidence export,
  * sticky-agent machine pins and forward grants. The statements are idempotent
@@ -1437,19 +1438,30 @@ export class ControlDO {
     // Holds are not secret and every authenticated launcher/worker pre-push gate must read them.
     if (!actor?.id) return error('forbidden', 403);
     const items: Array<{ project: string; aliases: string[]; reason: string; set_at: number | null }> = [];
+    const noBranchProjects: Array<{ project: string; aliases: string[] }> = [];
+    const seenNoBranch = new Set<string>();
     for (const row of this.db.all<Record<string, unknown>>(
       "SELECT canonical_name, metadata_json FROM repos WHERE status != 'archived' ORDER BY canonical_name")) {
-      const hold = (this.parseObject(row.metadata_json) as Record<string, unknown>).push_hold as Record<string, unknown> | undefined;
-      if (!hold || hold.held !== true) continue;
+      const metadata = this.parseObject(row.metadata_json) as Record<string, unknown>;
       const name = String(row.canonical_name);
+      const aliases = this.db.all<{ alias: string }>('SELECT alias FROM repo_aliases WHERE canonical_name = ?', name).map(a => a.alias);
+      if (isNoBranchRepo(name, metadata)) {
+        noBranchProjects.push({ project: name, aliases });
+        seenNoBranch.add(name.toLowerCase());
+      }
+      const hold = metadata.push_hold as Record<string, unknown> | undefined;
+      if (!hold || hold.held !== true) continue;
       items.push({
         project: name,
-        aliases: this.db.all<{ alias: string }>('SELECT alias FROM repo_aliases WHERE canonical_name = ?', name).map(a => a.alias),
+        aliases,
         reason: typeof hold.reason === 'string' ? hold.reason : '',
         set_at: typeof hold.set_at === 'number' ? hold.set_at : null,
       });
     }
-    return json({ items });
+    for (const repo of DEFAULT_NO_BRANCH_REPOS) {
+      if (!seenNoBranch.has(repo)) noBranchProjects.push({ project: repo, aliases: [] });
+    }
+    return json({ items, no_branch_projects: noBranchProjects });
   }
 
   private showRepo(request: Request, name: string): Response {

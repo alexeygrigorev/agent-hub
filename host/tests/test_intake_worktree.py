@@ -295,6 +295,17 @@ class EnsureTests(GitSandbox):
         self.assertIsNone(iw.ensure_intake_worktree(self.repo, {"mode": "none"}, home=self.home))
         self.assertIsNone(iw.ensure_intake_worktree(self.repo, None, home=self.home))
 
+    def test_no_branch_repo_creates_detached_worktree_and_direct_main_prompt(self):
+        plan = {"mode": "create", "task_id": "abcd1234-0000", "suffix": "wt-nobran1", "no_branches": True}
+        out = iw.ensure_intake_worktree(self.repo, plan, home=self.home)
+        path = os.path.join(self.gitdir, "repo-wt-nobran1")
+        self.assertEqual(out, {"action": "created", "path": path, "branch": None, "error": None})
+        self.assertEqual(_git(path, "branch", "--show-current").strip(), "")
+        self.assertEqual(_git(self.repo, "for-each-ref", "--format=%(refname)", "refs/heads/repo-wt-nobran1").strip(), "")
+        line = iw.prompt_line("abcd1234-0000", path, None)
+        self.assertIn("detached HEAD from origin/main", line)
+        self.assertIn("fast-forward push directly to origin/main without creating remote branches or PRs", line)
+
     def test_failures_never_delete(self):
         notrepo = os.path.join(self.gitdir, "notrepo")
         os.makedirs(notrepo)

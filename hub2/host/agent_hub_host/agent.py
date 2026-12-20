@@ -1011,6 +1011,7 @@ class Bridge:
                 intake_worktree=offer['launch'].get('intake_worktree'),
                 exact_cwd=offer['launch'].get('exact_cwd') is True,
                 launch_key=offer.get('session_id'),
+                no_branch_projects=self._no_branch_projects(),
             )
         launch['workspace'] = str(workspace)
         requested_workspace = offer['launch']['workspace']
@@ -1678,7 +1679,7 @@ class Bridge:
             # All verified exits (normal, deadline and explicit stop) converge
             # here. Preserve committed work before journaling the finish, so a
             # continuation cannot race ahead of its salvage receipt.
-            salvage = salvage_branch(row['workspace'], holds_fn=self._push_holds) if workspace_available else None
+            salvage = salvage_branch(row['workspace'], holds_fn=self._push_holds, no_branch_fn=self._no_branch_projects) if workspace_available else None
             if salvage is not None:
                 payload['evidence']['git_salvage'] = salvage
             if native.get('retirement') == 'verified_origin' and len(canonical(payload['evidence']).encode('utf8')) > 8192:
@@ -1721,6 +1722,14 @@ class Bridge:
         """Owner push holds from Hub (intake 925137a1); None when unreadable (callers fail closed)."""
         items = self.client.request('GET', '/api/push-holds').get('items')
         return items if isinstance(items, list) else None
+
+    def _no_branch_projects(self):
+        """No-branch / direct-to-main repo policy list from Hub (t4496u)."""
+        try:
+            items = self.client.request('GET', '/api/push-holds').get('no_branch_projects')
+            return items if isinstance(items, list) else []
+        except Exception:
+            return []
 
     _DIAGNOSTIC_NATIVE_KEYS = ('error', 'last_error', 'failure', 'message', 'reason', 'stderr', 'stderr_tail')
     _DIAGNOSTIC_SECRET = re.compile(

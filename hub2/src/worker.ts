@@ -7,6 +7,7 @@ import { sessionPurpose } from './session-purpose';
 import { validSessionMemoryMb } from './session-memory';
 import { isLiveActiveSession, type LiveSession } from './session-liveness';
 import { qualifiedRepositoryWorkspace, repositoryCloneUrl, REPOSITORY_IDENTITY_CAPABILITY } from './repository-identity';
+import { isNoBranchRepo } from './merge-gate';
 import { ARTIFACT_BODY_LIMIT, ARTIFACT_MAX_BYTES, PREREQUISITE_HEADER } from './intake-relations';
 import type { Actor, CredentialMonitorEvidence, Hub2Env, JsonRecord } from './types';
 
@@ -915,6 +916,7 @@ export async function startSession(request: Request, env: Hub2Env, actor: Actor,
   }
   let canonical: string;
   let repoCanonicalUrl: string | undefined;
+  let repoNoBranches = false;
   if (isScratch || project === SCRATCH_PROJECT) {
     canonical = SCRATCH_PROJECT;
   } else {
@@ -929,10 +931,11 @@ export async function startSession(request: Request, env: Hub2Env, actor: Actor,
       }));
     }
     if (!repoBody.ok) return error('project_not_found_or_forbidden', repoBody.status === 403 ? 403 : 404, 'register it with: hub repos import / PATCH /api/repos/owner%2Fname');
-    const repo = (await repoBody.json()) as { repo?: { canonical_name?: string; canonical_url?: string; status?: string } };
+    const repo = (await repoBody.json()) as { repo?: { canonical_name?: string; canonical_url?: string; status?: string; metadata?: Record<string, unknown> } };
     if (repo.repo?.status !== 'active' || !repo.repo.canonical_name) return error('project_inactive', 409);
     canonical = repo.repo.canonical_name;
     repoCanonicalUrl = repo.repo.canonical_url;
+    repoNoBranches = isNoBranchRepo(canonical, repo.repo.metadata);
   }
   let workspace = isScratch ? 'scratch' : (cwd ?? label);
   let requiredCapabilities = Array.isArray(body.needs) ? body.needs : undefined;
@@ -973,9 +976,10 @@ export async function startSession(request: Request, env: Hub2Env, actor: Actor,
   const intakeId = (intake.data.intake as { id?: string } | undefined)?.id ?? (intake.data.id as string | undefined);
   if (!intake.response.ok || !intakeId) return json({ ...intake.data, error: intake.data.error ?? 'intake_create_failed', stage: 'intake' }, intake.response.ok ? 502 : intake.response.status);
   const createdHere = !existingIntake && intake.response.status === 201;
-  const intakeWorktree = body.intake_worktree === undefined ? undefined : text('intake_worktree');
-  if (intakeWorktree !== undefined && intakeWorktree !== 'detached' && intakeWorktree !== 'successor')
+  const intakeWorktreeInput = body.intake_worktree === undefined ? undefined : text('intake_worktree');
+  if (intakeWorktreeInput !== undefined && intakeWorktreeInput !== 'detached' && intakeWorktreeInput !== 'successor')
     return error('invalid_intake_worktree', 400);
+  const intakeWorktree = canonical !== SCRATCH_PROJECT && repoNoBranches ? 'detached' : intakeWorktreeInput;
   const start: JsonRecord = {
     key, workspace, interactive, purpose, with_goal: body.with_goal === true,
     ...(body.memory_mb !== undefined ? { memory_mb: body.memory_mb } : {}),
@@ -988,6 +992,7 @@ export async function startSession(request: Request, env: Hub2Env, actor: Actor,
     ...(text('engine_override_reason') ? { override_reason: text('engine_override_reason') } : {}),
     ...(draftOnly && body.workshop_preparation_fallback === true ? { workshop_preparation_fallback: true } : {}),
     ...(intakeWorktree && canonical !== SCRATCH_PROJECT ? { intake_worktree: intakeWorktree } : {}),
+    ...(repoNoBranches && canonical !== SCRATCH_PROJECT ? { no_branches: true } : {}),
     // An explicit --cwd is the exact directory to run in: the host must not nest a worktree under it.
     ...(cwd !== undefined && !isScratch ? { exact_cwd: true } : {}),
     ...(requiredCapabilities ? { required_capabilities: requiredCapabilities } : {}),

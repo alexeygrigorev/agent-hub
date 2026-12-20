@@ -5,8 +5,9 @@ import worker from '../src/worker';
 const token = 'synthetic-session-start-token-00000000000';
 
 function fixture(options: { refusal?: { status: number; error: string }; createStatus?: number; discard?: { status: number; body: unknown };
-  repoAlias?: string; canonicalUrl?: string | null } = {}) {
+  repoAlias?: string; canonicalUrl?: string | null; repoName?: string; repoMetadata?: Record<string, unknown> } = {}) {
   const projectCalls: Array<{ path: string; project: string | null; body: any }> = [];
+  const repoName = options.repoName ?? 'org/app';
   const control = {
     idFromName: (name: string) => name,
     get: () => ({
@@ -14,10 +15,11 @@ function fixture(options: { refusal?: { status: number; error: string }; createS
         const request = input instanceof Request ? input : new Request(input, init);
         const path = new URL(request.url).pathname;
         if (path === '/_actors/register') return Response.json({ registered: true });
-        if (path === '/api/repos/' + encodeURIComponent('org/app') || path === '/api/repos/org%2Fapp'
+        if (path === '/api/repos/' + encodeURIComponent(repoName) || path === '/api/repos/org%2Fapp'
             || (options.repoAlias && path === '/api/repos/' + encodeURIComponent(options.repoAlias)))
-          return Response.json({ repo: { canonical_name: 'org/app',
-            ...(options.canonicalUrl === null ? {} : { canonical_url: options.canonicalUrl ?? 'https://github.com/org/app.git' }), status: 'active' } });
+          return Response.json({ repo: { canonical_name: repoName,
+            ...(options.canonicalUrl === null ? {} : { canonical_url: options.canonicalUrl ?? `https://github.com/${repoName}.git` }),
+            ...(options.repoMetadata ? { metadata: options.repoMetadata } : {}), status: 'active' } });
         if (path.startsWith('/api/routes/intake/')) return Response.json({ route: { id: 'intake-given', owner: 'org/app' } });
         return Response.json({ error: 'not_found' }, { status: 404 });
       },
@@ -246,4 +248,18 @@ test('hub/scratch launches omit intake_worktree detached even when requested', a
   assert.equal(gStart.project, 'hub/scratch');
   assert.equal(gStart.body.workspace, 'home');
   assert.equal(gStart.body.intake_worktree, undefined);
+});
+
+test('t4496u: bots-management and metadata.no_branches repos force detached worktree and no_branches=true', async () => {
+  const f = fixture({ repoName: 'alexeygrigorev/bots-management' });
+  assert.equal((await f.start({ repo: 'alexeygrigorev/bots-management', workspace: 'bots-management' })).status, 201);
+  const botsStart = f.projectCalls.find(c => c.path.endsWith('/start'))!;
+  assert.equal(botsStart.body.intake_worktree, 'detached');
+  assert.equal(botsStart.body.no_branches, true);
+
+  const g = fixture({ repoName: 'org/direct-repo', repoMetadata: { no_branches: true } });
+  assert.equal((await g.start({ repo: 'org/direct-repo', workspace: 'direct-repo' })).status, 201);
+  const directStart = g.projectCalls.find(c => c.path.endsWith('/start'))!;
+  assert.equal(directStart.body.intake_worktree, 'detached');
+  assert.equal(directStart.body.no_branches, true);
 });

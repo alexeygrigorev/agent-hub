@@ -195,9 +195,50 @@ class SalvageExitTests(unittest.TestCase):
                     with patch('agent_hub_host.agent.salvage_branch', return_value=proof) as salvage:
                         fixture.bridge.reconcile()
                         fixture.bridge.reconcile()
-                        salvage.assert_called_once_with(str(fixture.root), holds_fn=fixture.bridge._push_holds)
+                        salvage.assert_called_once_with(
+                            str(fixture.root),
+                            holds_fn=fixture.bridge._push_holds,
+                            no_branch_fn=fixture.bridge._no_branch_projects,
+                        )
                     payload = json.loads(fixture.journal.db.execute("SELECT payload FROM outbox WHERE path LIKE '%/finish'").fetchone()['payload'])
                     self.assertEqual(payload['evidence']['git_salvage'], proof)
                 finally:
                     fixture.doCleanups()
                     fixture.tearDown()
+
+
+class SalvageNoBranchPolicyTests(unittest.TestCase):
+    def test_no_branch_repo_never_pushes_remote_branch(self):
+        from agent_hub_host.git_salvage import no_branch_repo
+        self.assertTrue(no_branch_repo('https://github.com/alexeygrigorev/bots-management.git'))
+        self.assertTrue(no_branch_repo('git@github.com:alexeygrigorev/bots-management.git'))
+        self.assertFalse(no_branch_repo('https://github.com/alexeygrigorev/agent-hub.git'))
+        self.assertTrue(no_branch_repo('https://github.com/org/direct.git', [{'project': 'org/direct', 'aliases': []}]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / 'alexeygrigorev' / 'bots-management.git'
+            remote.parent.mkdir(parents=True)
+            subprocess.run(['git', 'init', '--bare', '-b', 'main', str(remote)], check=True, capture_output=True)
+            repo = root / 'work'
+            subprocess.run(['git', 'clone', str(remote), str(repo)], check=True, capture_output=True)
+            subprocess.run(['git', '-C', str(repo), 'config', 'user.name', 'Test'], check=True)
+            subprocess.run(['git', '-C', str(repo), 'config', 'user.email', 'test@example.test'], check=True)
+            (repo / 'a.txt').write_text('base\n')
+            subprocess.run(['git', '-C', str(repo), 'add', 'a.txt'], check=True)
+            subprocess.run(['git', '-C', str(repo), 'commit', '-m', 'base'], check=True, capture_output=True)
+            subprocess.run(['git', '-C', str(repo), 'push', 'origin', 'main'], check=True, capture_output=True)
+            subprocess.run(['git', '-C', str(repo), 'checkout', '-b', 'hub/intake-deadbeef'], check=True, capture_output=True)
+            (repo / 'a.txt').write_text('change\n')
+            subprocess.run(['git', '-C', str(repo), 'commit', '-am', 'change'], check=True, capture_output=True)
+            # Point push URL at a GitHub-style bots-management slug so no_branch_repo triggers before any network push.
+            subprocess.run(['git', '-C', str(repo), 'remote', 'set-url', '--push', 'origin',
+                            'https://github.com/alexeygrigorev/bots-management.git'], check=True)
+            result = salvage_branch(repo)
+            self.assertEqual(result['status'], 'held_local')
+            self.assertEqual(result['reason'], 'no_branch_policy')
+            self.assertEqual(result['local_ref'], 'refs/hub-salvage/hub/intake-deadbeef')
+            # Remote must have only main, never hub/intake-deadbeef.
+            heads = subprocess.run(['git', '-C', str(remote), 'for-each-ref', '--format=%(refname:short)', 'refs/heads'],
+                                   capture_output=True, text=True, check=True).stdout.splitlines()
+            self.assertEqual(heads, ['main'])
