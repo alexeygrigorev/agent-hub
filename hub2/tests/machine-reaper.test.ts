@@ -13,7 +13,7 @@ import { HOST_INVENTORY_LOST_MS, HOST_LAUNCH_QUEUE_MAX_MS, LIVE_SNAPSHOT_TTL_MS,
 const machineActor={id:'machine:h1',kind:'machine',resource_id:'h1',generation:'1',scopes:['machine:heartbeat','session:report']};
 const header={'Content-Type':'application/json','x-hub2-actor':JSON.stringify(machineActor)};
 
-function fixture(revokeFailures=0,projectFailures=0,accounts?:unknown){
+function fixture(revokeFailures=0,projectFailures=0,accounts?:unknown,missingResult=false){
  const database=new DatabaseSync(':memory:'),events:Array<{path:string;body:any}>=[],sockets:any[]=[];
  const revocations:any[]=[],kv=new Map<string,unknown>();let kvHook:((key:string)=>void)|undefined,kvDeleteHook:(()=>void)|undefined;
  let sqlHook:((query:string,args:unknown[])=>void)|undefined;
@@ -41,7 +41,7 @@ function fixture(revokeFailures=0,projectFailures=0,accounts?:unknown){
   PROJECTS:{idFromName:(id:string)=>id,get:()=>({fetch:async(request:Request)=>{
    const path=new URL(request.url).pathname;
    if(path==='/_internal/reaped'&&projectFailures>0){projectFailures--;return Response.json({error:'unavailable'},{status:503});}
-   events.push({path,body:await request.json()});return Response.json({ok:true});
+   events.push({path,body:await request.json()});return Response.json({ok:true,...(missingResult&&path==='/_internal/finish'?{missing_result:true}:{})});
   }})},
  };
  let machine=new MachineDO(ctx,env);
@@ -106,6 +106,12 @@ test('stop proof lookup searches session history without scanning machine acknow
  // A newer mismatched receipt must not expose an older valid acknowledgement.
  f.database.prepare('UPDATE session_commands SET result_json=? WHERE id=?').run(JSON.stringify({stopped:true,evidence:'native_exit',native_id:'foreign'}),'latest');f.clearCache();
  assert.notEqual((await view()).stop_confirmed,true);
+});
+
+test('a confirmed exit without finish stays visible after restart',async()=>{
+ const {f,view}=await positivelyReaped();
+ f.restart();
+ assert.equal((await view()).attention.reason,'session_exited_without_finish');
 });
 
 test('positive reaped receipt confirms a stopped session without a stop ACK after restart',async()=>{
@@ -224,7 +230,7 @@ test('session attention preserves launch-failure, outbox and SIGHUP exit reasons
 });
 
 test('repo label ACK binds canonical cwd for public view and qualified exit without changing request',async()=>{
- const f=fixture(),session='repo-label-lifecycle',epoch=await startOffered(f,session),frames:any[]=[];
+ const f=fixture(0,0,undefined,true),session='repo-label-lifecycle',epoch=await startOffered(f,session),frames:any[]=[];
  const socket={readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:'repo-label'}),send:(value:string)=>frames.push(JSON.parse(value))};
  f.sockets.push(socket);
  const binding={version:1,requested_workspace:'relay',resolved_workspace:'/owned/enrolled/relay'};
@@ -247,6 +253,7 @@ test('repo label ACK binds canonical cwd for public view and qualified exit with
  assert.equal(launch.workspace,'relay');
  assert.equal((f.database.prepare('SELECT request_digest FROM sessions WHERE id=?').get(session) as any).request_digest,'digest-'+session);
  const view=await (await f.call('/api/sessions/'+session,'GET',undefined,{'x-hub2-actor':JSON.stringify({id:'operator',kind:'operator',scopes:['operator:admin']})})).json() as any;
+ assert.equal(view.session.attention.reason,'session_missing_result');
  assert.equal(view.session.workspace,binding.resolved_workspace);
  assert.equal(view.session.requested_workspace,'relay');
  assert.equal(f.events.find(event=>event.path==='/_internal/claim')?.body.workspace_binding.resolved_workspace,binding.resolved_workspace);

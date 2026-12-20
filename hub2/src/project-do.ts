@@ -2975,6 +2975,10 @@ if (url.pathname === '/api/intakes/funnel') {
         ||identity?.id!==body.native_id||identity?.tag!=='task-hub2-'+saga.session_id||identity?.workspace!==boundWorkspace(launch,binding)||normalizedExit!==body.exit_code)return error(lateLost?'invalid_late_loss_finish_proof':'invalid_launch_failure_proof',400);
     }
     const completionDigest=await sha256Hex(JSON.stringify({operation_id:saga.operation_id,attempt_operation_id:saga.attempt_operation_id,session_id:saga.session_id,machine_id:saga.machine_id,epoch:saga.epoch,native_id:body.native_id,exit_code:body.exit_code,evidence,...(launchFailed?{launch_failed:true}:{}),...(stopRequested?{stop_requested:true}:{}),...(lateLost?{late_lost:true}:{})}));
+    // Replay the verdict for this attempt even after a continuation takes ownership.
+    const missingResult=()=>!stopRequested&&!launchFailed&&!!this.db.one(
+      "SELECT 1 FROM intake_events WHERE task_id=? AND event_key=? AND kind='task_unfinished'",
+      intake.id,'completion:'+saga.operation_id);
     const replay=()=>{
       const event=this.db.one<{body_json:string}>('SELECT body_json FROM intake_events WHERE task_id=? AND event_key=?',intake.id,'finish:'+saga.operation_id);
       if(!event||(this.parse(event.body_json) as JsonRecord)?.completion_digest!==completionDigest)throw new HttpError('completion_proof_conflict',409);
@@ -2985,7 +2989,7 @@ if (url.pathname === '/api/intakes/funnel') {
       replay();
       this.transaction(()=>this.pinWorkspaceBinding(saga,binding));
       await this.releaseSessionCap(saga.operation_id,saga.session_id);
-      return json({ok:true,duplicate:true});
+      return json({ok:true,duplicate:true,...(missingResult()?{missing_result:true}:{})});
     }
 
     const now = Date.now();
@@ -3092,7 +3096,7 @@ if (url.pathname === '/api/intakes/funnel') {
     await this.scheduleNext();
     await this.releaseSessionCap(saga.operation_id,saga.session_id);
     if(this.db.one<{status:string}>('SELECT status FROM intakes WHERE id=?',intake.id)?.status==='accepted')await this.resolveIntakeAttention(intake.id,'intake_closed');
-    return json({ ok: true, intake_id: intake.id,...(duplicate?{duplicate:true}:{}) });
+    return json({ ok: true, intake_id: intake.id,...(missingResult()?{missing_result:true}:{}),...(duplicate?{duplicate:true}:{}) });
   }
 
   private async releaseSessionCap(operationId:string,sessionId:string):Promise<void>{

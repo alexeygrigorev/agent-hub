@@ -172,3 +172,26 @@ test('freshness transition invalidates a generation-bound cursor even without re
   assert.equal(response.status,409);assert.equal((await response.json() as any).error,'native_inventory_changed');
  }finally{Date.now=now;f.db.close();}
 });
+
+test('fresh live census surfaces idle native workers and clears on activity',async()=>{
+ const f=fixture();await f.boot();
+ const now=Date.now();
+ const status=async()=>await (await f.call('/_internal/status','GET',undefined,admin)).json() as any;
+ await publish(f,await chunks([row(),{...row(2),last_activity_ms:now},row(3,'exited')],{at:now-100}));
+ assert.deepEqual((await status()).attention.map((a:any)=>[a.session_id,a.reason]),[['native:h1:'+row().id,'session_idle']]);
+ await publish(f,await chunks([{...row(),last_activity_ms:now},{...row(2),last_activity_ms:now}]));
+ assert.deepEqual((await status()).attention,[]);
+ f.db.close();
+});
+
+test('a vanished live native worker leaves a warning until it returns',async()=>{
+ const f=fixture();await f.boot();
+ const now=Date.now(),live={...row(),last_activity_ms:now};
+ const status=async()=>await (await f.call('/_internal/status','GET',undefined,admin)).json() as any;
+ await publish(f,await chunks([live,row(2,'exited')],{at:now-200}));
+ await publish(f,await chunks([],{at:now-100}));
+ assert.deepEqual((await status()).attention.map((a:any)=>[a.session_id,a.reason]),[['native:h1:'+live.id,'native_worker_disappeared']]);
+ await publish(f,await chunks([live]));
+ assert.deepEqual((await status()).attention,[]);
+ f.db.close();
+});
