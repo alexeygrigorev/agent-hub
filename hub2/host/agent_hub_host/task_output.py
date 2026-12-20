@@ -336,6 +336,14 @@ def has_agent_stream_activity(output):
             return True
         if kind == 'message' and event.get('role') == 'assistant' and event.get('content'):
             return True
+        # Antigravity (agy stream-json) has no `type`: {"event":"step_update",
+        # "step_update":{"step_type":...}}. Without this, a running antigravity
+        # session never reported first activity and Hub kept projecting it as
+        # pending (intake f2b62801). Ignore user input, system and error steps.
+        step = event.get('step_update')
+        if event.get('event') == 'step_update' and isinstance(step, dict) and not step.get('error'):
+            if step.get('step_type') in ('agent_response', 'tool'):
+                return True
     return False
 
 
