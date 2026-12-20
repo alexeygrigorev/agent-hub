@@ -107,6 +107,7 @@ async function run(f:F,id:string){
 async function finish(f:F,binding:any,exit:number,deadline=false){
   const r=await f.call('/_internal/finish','POST',{...binding,exit_code:exit,native_exit_confirmed:true,evidence:{result:'exit',native_deadline:{exceeded:deadline}}});
   assert.equal(r.status,200,JSON.stringify(await r.clone().json()));
+  return await r.json() as any;
 }
 async function claim(f:F,id:string,sessionId:string,acceptance=AC.map(()=>({status:'met',proof:'commit abc123, CI run 42 green, live check ok'})),key='claim-'+sessionId,status=201){
   const r=await f.call('/api/intakes/'+id+'/events','POST',{key,event:{kind:'task_complete',session_id:sessionId,summary:'Feature shipped and verified live.',acceptance}});
@@ -285,7 +286,8 @@ test('false completion: exit 0 without a completion claim keeps the task unfinis
     await f.call('/api/intakes/'+id+'/events','POST',{key:'handoff',note:'HANDOFF: NOT DONE, PR still open'});
     await claim(f,id,'00000000-0000-4000-8000-000000000000',undefined,'foreign',409);
     await claim(f,id,first.session_id,[{status:'met',proof:'only one'}],'partial');
-    await finish(f,first,0);
+    assert.equal((await finish(f,first,0)).missing_result,true);
+    assert.equal((await finish(f,first,0)).missing_result,true);
     let row=intakeRow(f,id);
     assert.equal(row.status,'failed','exit 0 is not task completion');
     assert.deepEqual({outcome:completion(f,id).outcome,reason:completion(f,id).reason,state:completion(f,id).continuation.state},

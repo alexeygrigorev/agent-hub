@@ -71,8 +71,22 @@ export class MachineNativeInventory {
   const rows=validateRows(parsed,m.row_count);
   // Hashing yielded; queue serialization retains this exact staging identity.
   this.db.transaction(this.ctx,()=>{
+   // Keep an operator-visible trace when a previously live unmanaged worker
+   // disappears between complete snapshots. Absence never authorizes a stop.
+   const now=Date.now();
+   if(active){
+    const incoming=JSON.stringify(rows.map(row=>row.id));
+    this.db.run(`INSERT OR IGNORE INTO attention(session_id,reason,observed_at)
+      SELECT 'native:'||m.machine_id||':'||n.native_id,'native_worker_disappeared',?
+      FROM native_inventory_rows n CROSS JOIN machines m
+      WHERE json_extract(n.row_json,'$.worker_alive')=1 AND json_extract(n.row_json,'$.state')='running'
+      AND n.native_id NOT IN (SELECT value FROM json_each(?))
+      AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.native_id=n.native_id)`,now,incoming);
+   }
    this.db.run('DELETE FROM native_inventory_rows');
    for(const row of rows)this.db.run('INSERT INTO native_inventory_rows(native_id,row_json) VALUES(?,?)',row.id,JSON.stringify(row));
+   this.db.run(`DELETE FROM attention WHERE reason='native_worker_disappeared'
+     AND (observed_at<? OR substr(session_id,-36) IN (SELECT native_id FROM native_inventory_rows))`,now-24*60*60_000);
    this.db.run('INSERT OR REPLACE INTO native_inventory_meta(singleton,metadata_json) VALUES(1,?)',encoded);
    this.db.run('DELETE FROM native_inventory_chunks');this.db.run('DELETE FROM native_inventory_upload');
   });
