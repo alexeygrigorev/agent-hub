@@ -725,6 +725,11 @@ def interactive_argv(provider, argv, prompt, *, model, effort=None, with_goal=Fa
                 pass
             else:
                 result += ['--effort', 'xhigh' if provider == 'antigravity' and effort == 'max' else effort]
+        if provider == 'claude' and '--dangerously-skip-permissions' in result:
+            # Fresh isolated homes lack Hub's provisioned acknowledgement. After
+            # workspace trust a second modal defaults to exit. Apply the existing
+            # launch policy only to this process, without changing user settings.
+            result += ['--settings', '{"skipDangerousModePermissionPrompt":true}']
         if not with_goal:
             result += ['--prompt-interactive', prompt] if provider == 'antigravity' else [prompt]
     else:

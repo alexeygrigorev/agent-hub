@@ -70,6 +70,13 @@ class ClaudeHeadlessSettingsTest(unittest.TestCase):
     def test_interactive_claude_keeps_workspace_settings(self):
         child = self.launch(interactive=True)
         self.assertNotIn('--setting-sources', child)
+        self.assertEqual(json.loads(child[child.index('--settings') + 1]),
+                         {'skipDangerousModePermissionPrompt': True})
+
+    def test_interactive_without_skip_flag_does_not_acknowledge_permission_mode(self):
+        child = nl.interactive_argv('claude', ['claude', '--model', 'opus', '-p', 'goal'],
+                                    'goal', model='opus')
+        self.assertNotIn('--settings', child)
 
 
 if __name__ == '__main__':

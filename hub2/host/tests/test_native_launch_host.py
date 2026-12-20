@@ -1460,7 +1460,7 @@ class HeadlessStreamOutputTests(unittest.TestCase):
                     prefix = (['claude', '--dangerously-skip-permissions', '--model', 'opus'] if provider == 'claude'
                               else ['agy', '--model', self.MODELS[provider], '--dangerously-skip-permissions'])
                     trust = (['--settings', json.dumps({'trustedWorkspaces': [self.workspace]}, separators=(',', ':'))]
-                             if provider == 'antigravity' else [])
+                             if provider == 'antigravity' else ['--settings', '{"skipDangerousModePermissionPrompt":true}'])
                     # Argon-medium carries its effort in the model name (intake 4b6f6d3f).
                     want_effort = effort and not (provider == 'antigravity' and effort == 'medium')
                     self.assertEqual(child, [*prefix, *(['--effort', effort] if want_effort else []), *trust, *(['--prompt-interactive'] if provider == 'antigravity' else []), prompt])
@@ -1649,7 +1649,7 @@ class AntigravityWorkspaceTrustTests(unittest.TestCase):
         workspace.mkdir()
         _, captured = self.launch(workspace, provider='claude', model='opus')
         self.assertFalse(any('trustedWorkspaces' in arg for arg in captured['child']))
-        self.assertNotIn('--settings', captured['child'])
+        self.assertEqual(self.settings_of(captured['child']), {'skipDangerousModePermissionPrompt': True})
         # Headless agy through the local profile path stays byte-identical.
         _, captured = self.launch(workspace, interactive=False)
         self.assertFalse(any('trustedWorkspaces' in arg or '--settings' in arg for arg in captured['child']))
