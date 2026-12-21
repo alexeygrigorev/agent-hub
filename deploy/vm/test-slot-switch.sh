@@ -70,7 +70,16 @@ curl() {
       printf '{"state":"standby","port":%s}' "$port"
       ;;
     http://127.0.0.1:*/health)
-      [[ "$url" == "http://127.0.0.1:$(active_port)/health" ]]
+      [[ "$url" == "http://127.0.0.1:$(active_port)/health" ]] || return 1
+      if [[ -f "$FIXTURE/health-fail-remaining" ]]; then
+        local remaining
+        remaining="$(cat "$FIXTURE/health-fail-remaining")"
+        if ((remaining > 0)); then
+          printf '%s\n' "$((remaining - 1))" > "$FIXTURE/health-fail-remaining"
+          return 28
+        fi
+      fi
+      printf '{"ok":true,"service":"hub2"}'
       ;;
     *) return 1 ;;
   esac
@@ -107,4 +116,58 @@ if finish_public_probe; then
 fi
 
 cancel_public_probe
-printf 'PASS: Hub slot ownership, prior-service rollback and HTTP 502 gate\n'
+
+# Verify wait_for_slot retries transient /health timeouts and uses the 90s
+# active budget (tested via AGENT_HUB_SLOT_ACTIVE_TIMEOUT_S override).
+printf '2\n' > "$FIXTURE/health-fail-remaining"
+wait_for_slot 8787 active
+printf '99\n' > "$FIXTURE/health-fail-remaining"
+if err_out="$(AGENT_HUB_SLOT_ACTIVE_TIMEOUT_S=2 wait_for_slot 8787 active 2>&1)"; then
+  echo 'wait_for_slot unexpectedly succeeded when health stayed down' >&2
+  exit 1
+fi
+[[ "$err_out" == *'ERROR: Hub slot 8787 did not become active within 2 seconds.'* ]]
+rm -f "$FIXTURE/health-fail-remaining"
+
+# Verify publish_cli_release retries transient /health timeouts without
+# raising JSONDecodeError, and fails cleanly when /health stays empty.
+pub_sha="$(printf 'a%.0s' {1..40})"
+pub_digest="$(printf 'b%.0s' {1..64})"
+pub_token="$(printf 'c%.0s' {1..32})"
+write_root_file "$TRANSACTION_DIR/applied" "2026-12-21T00:00:00Z"
+write_root_file "$TRANSACTION_DIR/cli-assets-required" "yes"
+write_root_file "$TRANSACTION_DIR/target.sha" "$pub_sha"
+write_root_file "$TRANSACTION_DIR/transaction-token" "$pub_token"
+mkdir -p "$FIXTURE/.git"
+git() {
+  if [[ "$*" == *"rev-parse HEAD"* ]]; then
+    printf '%s\n' "$pub_sha"
+    return 0
+  fi
+  command git "$@"
+}
+pub_dir="$(publisher_directory "$pub_token")"
+mkdir -p "$pub_dir/scripts"
+write_root_file "$pub_dir/ready" "yes"
+cat > "$pub_dir/scripts/publish-hub2-release.py" <<'PY'
+import sys
+print("stub-publish", *sys.argv[1:])
+PY
+
+printf '2\n' > "$FIXTURE/health-fail-remaining"
+pub_out="$(publish_cli_release "$pub_sha" "$pub_digest" 2>&1)"
+[[ "$pub_out" == *'stub-publish'* ]]
+[[ "$pub_out" != *'JSONDecodeError'* ]]
+
+printf '99\n' > "$FIXTURE/health-fail-remaining"
+sleep() { :; }
+if pub_err="$(publish_cli_release "$pub_sha" "$pub_digest" 2>&1)"; then
+  echo 'publish_cli_release unexpectedly succeeded when health stayed empty' >&2
+  exit 1
+fi
+[[ "$pub_err" == *'ERROR: the active Hub2 API must be healthy before release publication'* ]]
+[[ "$pub_err" != *'JSONDecodeError'* ]]
+unset -f sleep git
+rm -f "$FIXTURE/health-fail-remaining"
+
+printf 'PASS: Hub slot ownership, prior-service rollback, publish health retry and HTTP 502 gate\n'
