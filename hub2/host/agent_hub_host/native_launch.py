@@ -1432,9 +1432,8 @@ class NativeLauncher:
         "Yes" for non-home folders in its project config (home trust is never
         persisted), which also enables that project's .claude hooks/MCP.
 
-        One key at a time, each verified on screen before the next: Down moves
-        "No, exit" to Yes only after the cursor is re-read as 'no'; Enter is sent
-        only on a verified 'yes'. Success needs a positive Claude ready screen.
+        Confirm a stable Yes before sending Enter. A verified return to No on
+        the same dialog allows one reselection. Success needs a Claude ready screen.
         A dialog that is unverified, does not react, or leaves no ready pane
         raises claude_workspace_trust_unverified (fail loudly). With neither a
         dialog nor a ready screen by the deadline the launch proceeds, logged.
@@ -1466,6 +1465,27 @@ class NativeLauncher:
                     return text
                 sleep(0.5)
 
+        def wait_for_selection(limit, *, saw_yes=False, after_enter=False):
+            previous = result = None
+
+            def settled(text):
+                nonlocal previous, result, saw_yes
+                state = claude_workspace_trust_prompt(text, workspace)
+                if after_enter and state is None and claude_ready_screen(text):
+                    result = 'ready'
+                    return True
+                saw_yes = saw_yes or state == 'yes'
+                retry = state == 'no' and (saw_yes or after_enter)
+                confirm = state == 'yes' and not after_enter
+                if state == previous and (retry or confirm):
+                    result = state
+                    return True
+                previous = state
+                return False
+
+            wait_for(settled, limit)
+            return result
+
         deadline = clock() + wait_seconds
         # 'unverified' frames (Claude still painting, torn redraw) keep polling;
         # only a state that is still unverified at the deadline refuses.
@@ -1476,19 +1496,26 @@ class NativeLauncher:
             if not claude_ready_screen(text):
                 log.warning('CLAUDE TRUST CHECK no dialog or ready screen within %ss native=%s', wait_seconds, native_id)
             return False
-        if state == 'no':
-            key('1b5b42')
-            text = wait_for(lambda t: claude_workspace_trust_prompt(t, workspace) in ('yes', None), clock() + step_seconds)
-            state = claude_workspace_trust_prompt(text, workspace)
-        if state != 'yes':
-            raise RuntimeError('claude_workspace_trust_unverified')
-        key('0d')
-        text = wait_for(lambda t: claude_workspace_trust_prompt(t, workspace) is None and claude_ready_screen(t),
-                        max(deadline, clock() + step_seconds))
-        if claude_workspace_trust_prompt(text, workspace) is not None or not claude_ready_screen(text):
-            raise RuntimeError('claude_workspace_trust_unverified')
-        log.warning('CLAUDE WORKSPACE TRUST ACCEPTED native=%s', native_id)
-        return True
+        for _ in range(2):
+            if state == 'no':
+                key('1b5b42')
+            elif state != 'yes':
+                break
+            # Claude can render Yes briefly and then redraw the same dialog
+            # with No selected. Never confirm the transient frame.
+            state = wait_for_selection(clock() + step_seconds, saw_yes=state == 'yes')
+            if state == 'no':
+                continue
+            if state != 'yes':
+                break
+            key('0d')
+            state = wait_for_selection(max(deadline, clock() + step_seconds), after_enter=True)
+            if state == 'ready':
+                log.warning('CLAUDE WORKSPACE TRUST ACCEPTED native=%s', native_id)
+                return True
+            if state != 'no':
+                break
+        raise RuntimeError('claude_workspace_trust_unverified')
 
     def inventory(self):
         from .native_inventory import collect_native_inventory, CENSUS_TIMEOUT_SECONDS, MAX_CENSUS_BYTES

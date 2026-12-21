@@ -165,6 +165,64 @@ class ClaudeWorkspaceTrustLauncherTests(unittest.TestCase):
         self.assertEqual(pane.sends(), ['1b5b42', '0d'])
         self.assertTrue(pane.dismissed and not pane.dead)
 
+    def test_transient_yes_is_reselected_before_enter(self):
+        pane = FakePane()
+        original_screen = pane.screen
+
+        def screen():
+            text = original_screen()
+            if pane.sends() == ['1b5b42'] and pane.selected == 'yes':
+                pane.selected = 'no'
+            return text
+
+        pane.screen = screen
+        with self.assertLogs('agent_hub_host.native_launch', level='WARNING'):
+            self.assertTrue(self.accept(pane))
+        self.assertEqual(pane.sends(), ['1b5b42', '1b5b42', '0d'])
+
+    def test_same_dialog_returns_to_no_after_enter_then_recovers(self):
+        pane = FakePane()
+        original_apply = pane.apply
+
+        def apply(key):
+            if pane.sends() == ['1b5b42', '0d']:
+                pane.selected = 'no'
+            else:
+                original_apply(key)
+
+        pane.apply = apply
+        with self.assertLogs('agent_hub_host.native_launch', level='WARNING'):
+            self.assertTrue(self.accept(pane))
+        self.assertEqual(pane.sends(), ['1b5b42', '0d', '1b5b42', '0d'])
+
+    def test_new_dialog_or_unrecognized_screen_after_enter_does_not_get_more_input(self):
+        for subsequent_screen in (
+            trust_screen(HOME + '2', 'no'),
+            'Bypass Permissions mode\n ❯ No, exit\n  Yes, I accept\n',
+        ):
+            with self.subTest(screen=subsequent_screen):
+                pane = FakePane()
+                original_screen = pane.screen
+                pane.screen = lambda: subsequent_screen if pane.dismissed else original_screen()
+                with self.assertRaisesRegex(RuntimeError, '^claude_workspace_trust_unverified$'):
+                    self.accept(pane)
+                self.assertEqual(pane.sends(), ['1b5b42', '0d'])
+
+    def test_persistent_reversion_gets_only_one_reselection(self):
+        pane = FakePane()
+        original_screen = pane.screen
+
+        def screen():
+            text = original_screen()
+            if pane.selected == 'yes':
+                pane.selected = 'no'
+            return text
+
+        pane.screen = screen
+        with self.assertRaisesRegex(RuntimeError, '^claude_workspace_trust_unverified$'):
+            self.accept(pane)
+        self.assertEqual(pane.sends(), ['1b5b42', '1b5b42'])
+
     def test_partial_first_frame_and_cursorless_redraw_keep_polling(self):
         # Review of PR 729 (A): Claude still painting, and a ConPTY redraw
         # without the cursor line, must not abort a launch that then settles.
