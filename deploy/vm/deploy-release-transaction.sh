@@ -1139,19 +1139,32 @@ publish_cli_release() {
   run_root test -f "$TRANSACTION_DIR/cli-assets-required" || fail "the applied deploy did not request matched CLI assets"
   [[ "$(read_root_file "$TRANSACTION_DIR/target.sha")" == "$deploy_sha" && "$(git -C "$REPO" rev-parse HEAD)" == "$deploy_sha" ]] \
     || fail "publication commit must match the applied Hub2 deploy"
-  local port attempt health_body="" healthy=0
+  local port attempt health_body="" healthy=0 health_rc=0
   port="$(active_port)"
   for ((attempt = 1; attempt <= 15; attempt++)); do
     run_root systemctl is-active --quiet "$(slot_unit "$port")"
     if health_body="$(curl -fsS --max-time 5 "http://127.0.0.1:$port/health" 2>/dev/null)" &&
-      [[ -n "$health_body" ]] &&
+      [[ -n "$health_body" ]]; then
+      health_rc=0
       python3 -c '
 import json, sys
-health = json.loads(sys.argv[1])
-sys.exit(0 if isinstance(health, dict) and health.get("ok") is True and health.get("service") == "hub2" else 1)
-' "$health_body" 2>/dev/null; then
-      healthy=1
-      break
+try:
+    health = json.loads(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+if not isinstance(health, dict):
+    sys.exit(1)
+if health.get("ok") is True and health.get("service") == "hub2":
+    sys.exit(0)
+sys.exit(2)
+' "$health_body" 2>/dev/null || health_rc=$?
+      if ((health_rc == 0)); then
+        healthy=1
+        break
+      elif ((health_rc == 2)); then
+        # Valid JSON response from /health that is not active hub2 (e.g. bootstrap mode).
+        break
+      fi
     fi
     if ((attempt < 15)); then sleep 1; fi
   done
