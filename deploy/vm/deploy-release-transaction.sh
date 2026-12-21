@@ -532,12 +532,17 @@ ensure_legacy_boot_guard() {
 }
 
 wait_for_slot() {
-  local port="$1" goal="$2" attempt body started="$SECONDS" unit
+  local port="$1" goal="$2" body started="$SECONDS" unit timeout_s
   unit="$(slot_unit "$port")" || return 1
-  for ((attempt=1; attempt<=45 && SECONDS-started<45; attempt++)); do
+  if [[ "$goal" == active ]]; then
+    timeout_s="${AGENT_HUB_SLOT_ACTIVE_TIMEOUT_S:-90}"
+  else
+    timeout_s=45
+  fi
+  while ((SECONDS - started < timeout_s)); do
     run_root systemctl is-active --quiet "$unit" || return 1
     if [[ "$goal" == active ]]; then
-      if curl -fsS --max-time 2 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+      if curl -fsS --max-time 5 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
         printf 'Hub slot %s is healthy.\n' "$port"
         return 0
       fi
@@ -548,7 +553,7 @@ wait_for_slot() {
     fi
     sleep 1
   done
-  printf 'ERROR: Hub slot %s did not become %s within 45 seconds.\n' "$port" "$goal" >&2
+  printf 'ERROR: Hub slot %s did not become %s within %s seconds.\n' "$port" "$goal" "$timeout_s" >&2
   return 1
 }
 
@@ -1134,14 +1139,23 @@ publish_cli_release() {
   run_root test -f "$TRANSACTION_DIR/cli-assets-required" || fail "the applied deploy did not request matched CLI assets"
   [[ "$(read_root_file "$TRANSACTION_DIR/target.sha")" == "$deploy_sha" && "$(git -C "$REPO" rev-parse HEAD)" == "$deploy_sha" ]] \
     || fail "publication commit must match the applied Hub2 deploy"
-  local port
+  local port attempt health_body="" healthy=0
   port="$(active_port)"
-  run_root systemctl is-active --quiet "$(slot_unit "$port")"
-  curl -fsS --max-time 3 "http://127.0.0.1:$port/health" | python3 -c '
+  for ((attempt = 1; attempt <= 15; attempt++)); do
+    run_root systemctl is-active --quiet "$(slot_unit "$port")"
+    if health_body="$(curl -fsS --max-time 5 "http://127.0.0.1:$port/health" 2>/dev/null)" &&
+      [[ -n "$health_body" ]] &&
+      python3 -c '
 import json, sys
-health = json.load(sys.stdin)
-sys.exit(0 if health.get("ok") is True and health.get("service") == "hub2" else 1)
-' || fail "the active Hub2 API must be healthy before release publication"
+health = json.loads(sys.argv[1])
+sys.exit(0 if isinstance(health, dict) and health.get("ok") is True and health.get("service") == "hub2" else 1)
+' "$health_body" 2>/dev/null; then
+      healthy=1
+      break
+    fi
+    if ((attempt < 15)); then sleep 1; fi
+  done
+  [[ "$healthy" == 1 ]] || fail "the active Hub2 API must be healthy before release publication"
 
   publication_token="$(read_root_file "$TRANSACTION_DIR/transaction-token")"
   publisher_dir="$(publisher_directory "$publication_token")"
