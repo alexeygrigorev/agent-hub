@@ -313,3 +313,92 @@ test('drain health reports backlog age and a stale poller heartbeat without mail
     await rm(healthDir, { recursive: true, force: true });
   }
 });
+
+test('oncall ingest accepts large 60 KB dev-mailbox payloads with duplicated text/text_body and rejects bodies over 512 KiB', async () => {
+  const largeDir = await mkdtemp(resolve(root, '.local/tmp/oncall-large-'));
+  const single = await createFixture({ ...spec, dataDir: largeDir });
+  try {
+    const tokens = await json(await single.fetch('/api/oncall-alerts/config', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${spec.env.HUB2_BOOTSTRAP_TOKEN}` },
+      body: '{}',
+    }));
+
+    // Regression for dev-mailbox:06c41b878a351c1c73f4a6a8877b4a748ea2930db77fe84d81692465ed62cfb8
+    // (37 KB digest -> 76.8 KB JSON) and full 60,000-char Dapier BODY_LIMIT emails
+    // (~125+ KB JSON, exceeding both the former 64 KiB ingest cap and 96 KiB default forward cap).
+    const digestLine = '- contabo-ci-2 retired-cmp-unmatched@file: 2026-12-20 12:15:00 UTC to 2026-12-20 12:16:00 UTC (60s, ~15 responses)\r\n';
+    const fullText = ('Short Traefik 502/503/504 windows from VictoriaMetrics:\r\n' + digestLine.repeat(600)).slice(0, 60_000);
+    assert.equal(fullText.length, 60_000);
+    const devPayload = {
+      from: 'DTC Alerts <alerts@dtcdev.click>',
+      to: 'dev@dtcdev.click',
+      subject: '[contabo-deadman] daily short 503 digest',
+      snippet: fullText.replace(/\s+/g, ' ').slice(0, 200),
+      date: '2026-12-21T07:05:07+00:00',
+      message_id: '<010001a2976b14e5-afa90453-4706-4d65-a19b-0be73682063a-000000@email.amazonses.com>',
+      'message-id': '<010001a2976b14e5-afa90453-4706-4d65-a19b-0be73682063a-000000@email.amazonses.com>',
+      text: fullText,
+      text_body: fullText,
+      attachments: [],
+    };
+    const serialized = JSON.stringify(devPayload);
+    assert.ok(Buffer.byteLength(serialized, 'utf8') > 98_304, 'payload must exceed former 64 KiB and 96 KiB limits');
+
+    const deliveryKey = '3d3620cd4a69859ab50209e527e31e701e1a77ac46346073989202401ad91ccc';
+    const accepted = await single.fetch('/webhooks/oncall', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokens.ingest_token}`,
+        'Content-Type': 'application/json',
+        'X-Delivery-Id': deliveryKey,
+      },
+      body: serialized,
+    });
+    assert.equal(accepted.status, 202);
+    const acceptedBody = await json(accepted);
+    assert.equal(acceptedBody.status, 'pending');
+
+    const offers = await json(await single.fetch('/api/oncall-alerts/offers', {
+      headers: { Authorization: `Bearer ${tokens.poll_token}` },
+    }));
+    assert.equal(offers.offers.length, 1);
+    assert.equal(offers.offers[0].payload.text.length, 60_000);
+    assert.equal(offers.offers[0].payload.text_body, fullText);
+
+    const ack = await single.fetch(`/api/oncall-alerts/${offers.offers[0].delivery_id}/ack`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokens.poll_token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ lease_token: offers.offers[0].lease_token }),
+    });
+    assert.equal(ack.status, 200);
+
+    // Unauthenticated oversized bodies are refused at the edge with 401 before buffering.
+    const oversizedBody = JSON.stringify({ text: 'x'.repeat(530_000) });
+    const unauthOversized = await single.fetch('/webhooks/oncall', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Delivery-Id': 'unauth-oversized' },
+      body: oversizedBody,
+    });
+    assert.equal(unauthOversized.status, 401);
+
+    // Authenticated bodies exceeding ONCALL_INGEST_BODY_LIMIT (512 KiB) fail with 413 body_too_large.
+    const tooLarge = await single.fetch('/webhooks/oncall', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokens.ingest_token}`,
+        'Content-Type': 'application/json',
+        'X-Delivery-Id': 'oversized-delivery',
+      },
+      body: oversizedBody,
+    });
+    assert.equal(tooLarge.status, 413);
+    assert.equal((await json(tooLarge)).error, 'body_too_large');
+  } finally {
+    await single.dispose();
+    await rm(largeDir, { recursive: true, force: true });
+  }
+});

@@ -12,7 +12,7 @@ import { MeteredDb, initializeSchema, schemaMigrationCeiling } from './db';
 import { SqlReceiptMeter, SQL_PROBE_HEADER, wrapSqlNamespaces } from './sql-receipt';
 import { randomToken, safeEqual, sha256Hex } from './crypto';
 import { credentialKey, openCredential, sealCredential } from './credential-crypto';
-import { actorFrom, bodyObject, boundedString, boundedText, error, forbiddenScope, hasScope, HttpError, HUB2_FORWARD_BODY_LIMIT, json } from './http';
+import { actorFrom, bodyObject, boundedString, boundedText, error, forbiddenScope, hasScope, HttpError, HUB2_FORWARD_BODY_LIMIT, json, ONCALL_INGEST_BODY_LIMIT } from './http';
 import { modelPolicyCandidateViolation, type ModelPolicyRoute } from './model-policy';
 import {
   FUNNEL_WINDOWS,
@@ -1013,7 +1013,7 @@ export class ControlDO {
     if (!(await this.oncallAuthorized(request, 'ingest_token_hash'))) return error('unauthorized', 401);
     const deliveryKey = request.headers.get('X-Delivery-Id') || '';
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(deliveryKey)) return error('invalid_delivery_id', 400);
-    const raw = await boundedText(request, 65_536);
+    const raw = await boundedText(request, ONCALL_INGEST_BODY_LIMIT);
     let payload: unknown;
     try { payload = JSON.parse(raw); } catch { return error('invalid_json', 400); }
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return error('invalid_json_object', 400);

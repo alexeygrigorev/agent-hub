@@ -2,6 +2,10 @@ import { isDeploymentActor } from './types';
 import type { Actor, JsonRecord } from './types';
 
 export const HUB2_FORWARD_BODY_LIMIT = 98_304;
+// Dapier dev-mailbox duplicates up to 60,000-character inbound email bodies
+// across `text` and `text_body` (ASCII-escaped JSON), while oncallOffers batches
+// at most 10 rows under the host poller's 10 MiB HTTP response ceiling.
+export const ONCALL_INGEST_BODY_LIMIT = 524_288;
 
 export function json(body: JsonRecord, status = 200, headers?: HeadersInit): Response {
   const out = new Headers(headers);

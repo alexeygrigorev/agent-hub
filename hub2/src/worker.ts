@@ -1,7 +1,7 @@
 import { mcp } from './mcp';
 import { publicAuthentication, cookieActor, noStore } from './auth';
 import { safeEqual } from './crypto';
-import { bodyObject, boundedText, error, forbiddenScope, hasScope, HttpError, HUB2_FORWARD_BODY_LIMIT, json } from './http';
+import { bodyObject, boundedText, error, forbiddenScope, hasScope, HttpError, HUB2_FORWARD_BODY_LIMIT, json, ONCALL_INGEST_BODY_LIMIT } from './http';
 import { pickModelRouteDetailed, simulateModelRoutes, type PickInput } from './model-picker';
 import { sessionPurpose } from './session-purpose';
 import { validSessionMemoryMb } from './session-memory';
@@ -49,7 +49,19 @@ const router = {
         return control.fetch(await forwardRequest(request, CONTROL + path));
       }
       if (path === '/webhooks/oncall' && request.method === 'POST') {
-        return control.fetch(await forwardRequest(request, CONTROL + '/_oncall/ingest'));
+        if (!/^Bearer [A-Za-z0-9_-]{32,256}$/.test(request.headers.get('Authorization') || ''))
+          return error('unauthorized', 401);
+        return control.fetch(
+          await forwardRequest(
+            request,
+            CONTROL + '/_oncall/ingest',
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            { bodyLimit: ONCALL_INGEST_BODY_LIMIT },
+          ),
+        );
       }
       if (path === '/api/oncall-alerts/offers' && request.method === 'GET') {
         return control.fetch(await forwardRequest(request, CONTROL + '/_oncall/offers'));
