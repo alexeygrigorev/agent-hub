@@ -195,6 +195,27 @@ class ClaudeWorkspaceTrustLauncherTests(unittest.TestCase):
             self.assertTrue(self.accept(pane))
         self.assertEqual(pane.sends(), ['1b5b42', '0d', '1b5b42', '0d'])
 
+    def test_missed_yes_retries_only_after_the_first_down_response_window(self):
+        pane = FakePane()
+        original_apply = pane.apply
+        clock = Clock()
+        down_times = []
+
+        def apply(key):
+            if key == '1b5b42':
+                down_times.append(clock())
+            original_apply(key)
+            if pane.sends() == ['1b5b42']:
+                pane.selected = 'no'
+
+        pane.apply = apply
+        adapter = nl.NativeLauncher({}, aplexer='synthetic-aplexer', runner=pane)
+        with self.assertLogs('agent_hub_host.native_launch', level='WARNING'):
+            self.assertTrue(adapter.accept_claude_workspace_trust(
+                NATIVE_ID, HOME, sleep=clock.sleep, clock=clock, step_seconds=3))
+        self.assertEqual(down_times, [0.0, 3.0])
+        self.assertEqual(pane.sends(), ['1b5b42', '1b5b42', '0d'])
+
     def test_new_dialog_or_unrecognized_screen_after_enter_does_not_get_more_input(self):
         for subsequent_screen in (
             trust_screen(HOME + '2', 'no'),
