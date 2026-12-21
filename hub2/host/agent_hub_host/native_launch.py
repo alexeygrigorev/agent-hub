@@ -1465,25 +1465,31 @@ class NativeLauncher:
                     return text
                 sleep(0.5)
 
-        def wait_for_selection(limit, *, saw_yes=False, after_enter=False):
+        def wait_for_selection(limit, *, saw_yes=False, after_down=False, after_enter=False):
             previous = result = None
+            stable_no = False
 
             def settled(text):
-                nonlocal previous, result, saw_yes
+                nonlocal previous, result, saw_yes, stable_no
                 state = claude_workspace_trust_prompt(text, workspace)
                 if after_enter and state is None and claude_ready_screen(text):
                     result = 'ready'
                     return True
                 saw_yes = saw_yes or state == 'yes'
-                retry = state == 'no' and (saw_yes or after_enter)
+                stable_no = state == previous == 'no'
+                retry = stable_no and (saw_yes or after_enter)
                 confirm = state == 'yes' and not after_enter
-                if state == previous and (retry or confirm):
+                if retry or (confirm and state == previous):
                     result = state
                     return True
                 previous = state
                 return False
 
             wait_for(settled, limit)
+            # A brief Yes can be missed between captures. Give the first Down
+            # its full response window before retrying on a still verified No.
+            if result is None and after_down and stable_no:
+                return 'no'
             return result
 
         deadline = clock() + wait_seconds
@@ -1503,7 +1509,8 @@ class NativeLauncher:
                 break
             # Claude can render Yes briefly and then redraw the same dialog
             # with No selected. Never confirm the transient frame.
-            state = wait_for_selection(clock() + step_seconds, saw_yes=state == 'yes')
+            state = wait_for_selection(
+                clock() + step_seconds, saw_yes=state == 'yes', after_down=state == 'no')
             if state == 'no':
                 continue
             if state != 'yes':
