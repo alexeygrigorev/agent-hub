@@ -170,4 +170,31 @@ fi
 unset -f sleep git
 rm -f "$FIXTURE/health-fail-remaining"
 
+# Verify non-active JSON (e.g. bootstrap mode) fails immediately without 15s sleep.
+curl() {
+  local url="${@: -1}"
+  if [[ "$url" == "http://127.0.0.1:$(active_port)/health" ]]; then
+    printf '{"status":"bootstrap","dispatch_enabled":false}'
+    return 0
+  fi
+  return 1
+}
+git() {
+  if [[ "$*" == *"rev-parse HEAD"* ]]; then
+    printf '%s\n' "$pub_sha"
+    return 0
+  fi
+  command git "$@"
+}
+sleep() {
+  echo 'unexpected sleep on non-active JSON health response' >&2
+  return 1
+}
+if pub_err="$(publish_cli_release "$pub_sha" "$pub_digest" 2>&1)"; then
+  echo 'publish_cli_release unexpectedly succeeded on bootstrap health response' >&2
+  exit 1
+fi
+[[ "$pub_err" == *'ERROR: the active Hub2 API must be healthy before release publication'* ]]
+unset -f sleep git curl
+
 printf 'PASS: Hub slot ownership, prior-service rollback, publish health retry and HTTP 502 gate\n'
