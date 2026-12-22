@@ -1,3 +1,4 @@
+import { registerSession } from './session-register';
 import { mcp } from './mcp';
 import { publicAuthentication, cookieActor, noStore } from './auth';
 import { safeEqual } from './crypto';
@@ -192,6 +193,8 @@ const router = {
         return request.method === 'GET' ? await routingSimulation(request, env, actor) : error('method_not_allowed', 405);
       if (path === '/api/sessions/human-stops')
         return request.method === 'GET' ? await humanStops(env, actor) : error('method_not_allowed', 405);
+      if (path === '/api/sessions/register')
+        return request.method === 'POST' ? await registerSession(request, env, actor) : error('method_not_allowed', 405);
       if (path === '/api/sessions/reap')
         return request.method === 'POST' ? await reapSessions(request, env, actor) : error('method_not_allowed', 405);
       if (path === '/api/fleet' || path === '/api/fleet/machines' || path === '/api/sessions')

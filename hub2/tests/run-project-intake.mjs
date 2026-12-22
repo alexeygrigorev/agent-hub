@@ -23,3 +23,4 @@ await import('./orchestrator-token.test.ts');
 await import('./intake-stats-promote.test.ts');
 await import('./disk-backpressure.test.ts');
 await import('./design-gate.test.ts');
+await import('./session-register.test.ts');

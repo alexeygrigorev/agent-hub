@@ -78,6 +78,13 @@ def run_heartbeat_loop(beat, stop, interval=LIVE_SESSION_HEARTBEAT_SECONDS):
 
 
 
+def _registered(row):
+    try:
+        return bool(row['registered'])
+    except (KeyError, IndexError, TypeError):
+        return False
+
+
 class Journal:
     def __init__(self, path):
         path = Path(path)
@@ -115,6 +122,8 @@ class Journal:
             self.db.execute("ALTER TABLE launches ADD COLUMN legacy_failure_json TEXT")
         if "workspace_repair_digest" not in {row[1] for row in self.db.execute("PRAGMA table_info(launches)")}:
             self.db.execute("ALTER TABLE launches ADD COLUMN workspace_repair_digest TEXT")
+        if "registered" not in {row[1] for row in self.db.execute("PRAGMA table_info(launches)")}:
+            self.db.execute("ALTER TABLE launches ADD COLUMN registered INTEGER NOT NULL DEFAULT 0")
         if "stop_dispatched" not in {row[1] for row in self.db.execute("PRAGMA table_info(launches)")}:
             self.db.execute("ALTER TABLE launches ADD COLUMN stop_dispatched INTEGER NOT NULL DEFAULT 0")
         self.db.execute("CREATE INDEX IF NOT EXISTS launches_active ON launches(state,operation_id)")
@@ -1558,12 +1567,14 @@ class Bridge:
                 # Shell cd can move the native display workspace. A separately
                 # qualified launch origin may stop leaked exiting descendants;
                 # it cannot manufacture a finish or weaken lookup identity.
-                if not observe_only:
+                if not observe_only and not _registered(row):
                     exiting_reaper.reap(self, row)
                 self._report_native_observation(row)
                 continue
             if observe_only:
                 pass  # Late-exit lookup is observation only: never a native mutation.
+            elif _registered(row):
+                pass  # Externally launched: Hub never reaps or alters its processes.
             elif native is None and not workspace_available:
                 exiting_reaper.reap(self, row)
             elif native is not None and exiting_reaper.reap(self, row, native):
@@ -1596,7 +1607,7 @@ class Bridge:
                 row = self.journal.db.execute("SELECT * FROM launches WHERE operation_id=?", (row['operation_id'],)).fetchone()
             phase = native.get("phase", native.get("state"))
             deadline = row['runtime_deadline']
-            if row['state']=='running' and type(deadline) is int and int(time.time()*1000)>=deadline and phase!='exited':
+            if row['state']=='running' and not _registered(row) and type(deadline) is int and int(time.time()*1000)>=deadline and phase!='exited':
                 with self.journal.db:
                     self.journal.db.execute("UPDATE launches SET state='deadline_stopping' WHERE operation_id=? AND state='running'",
                                             (row['operation_id'],))
@@ -1604,7 +1615,7 @@ class Bridge:
             if phase != "exited":
                 if observe_only:
                     continue
-                if row['state'] == 'running' and self._check_antigravity_first_run_block(row, native):
+                if row['state'] == 'running' and not _registered(row) and self._check_antigravity_first_run_block(row, native):
                     row = self.journal.db.execute("SELECT * FROM launches WHERE operation_id=?", (row['operation_id'],)).fetchone()
                 if row['state'] in {'aborting','deadline_stopping'}:
                     self.native('kill',row['native_id'],allow_failure=True)
@@ -1638,6 +1649,7 @@ class Bridge:
             if exit_info.get('oom_killed') is True:
                 exit_info = self._oom_exit_with_limit(row, native, exit_info)
             launcher_state = (
+                "registered-finished" if _registered(row) else
                 "retired-finished" if not workspace_available or native.get("retirement") == "verified_origin"
                 else self.launcher.finalize(row["native_id"], {"tag": row["tag"], "workspace": row["workspace"]})
             )
@@ -1679,7 +1691,8 @@ class Bridge:
             # All verified exits (normal, deadline and explicit stop) converge
             # here. Preserve committed work before journaling the finish, so a
             # continuation cannot race ahead of its salvage receipt.
-            salvage = salvage_branch(row['workspace'], holds_fn=self._push_holds, no_branch_fn=self._no_branch_projects) if workspace_available else None
+            salvage = (salvage_branch(row['workspace'], holds_fn=self._push_holds, no_branch_fn=self._no_branch_projects)
+                       if workspace_available and not _registered(row) else None)
             if salvage is not None:
                 payload['evidence']['git_salvage'] = salvage
             if native.get('retirement') == 'verified_origin' and len(canonical(payload['evidence']).encode('utf8')) > 8192:
@@ -2672,6 +2685,11 @@ class Bridge:
         """Newest real work signal for the Hub progress watchdog: PTY activity,
         agent-hook events and the attempt's stdout/stderr log writes (headless
         engines stream there, so PTY activity alone stays at launch time)."""
+        if _registered(row):
+            # An externally launched session streams to its own terminal, not to a Hub task log:
+            # its PTY activity and agent-hook events are the progress signal.
+            values=[value for value in (activity,(status or {}).get('reported_state_event_ms')) if type(value) is int and value>0]
+            return max(values,default=None)
         from .task_output import output_activity_ms
         try:
             output=output_activity_ms('hub2-'+row['session_id'],row['operation_id'],row['epoch'],row['workspace'])
@@ -2717,7 +2735,7 @@ class Bridge:
         return None
 
     def live_sessions(self):
-        rows=self.journal.db.execute("SELECT session_id,operation_id,epoch,native_id,tag,workspace,state,native_dispatch_started FROM launches WHERE state IN ('launching','running','aborting','deadline_stopping') ORDER BY session_id LIMIT 100").fetchall()
+        rows=self.journal.db.execute("SELECT session_id,operation_id,epoch,native_id,tag,workspace,state,native_dispatch_started,registered FROM launches WHERE state IN ('launching','running','aborting','deadline_stopping') ORDER BY session_id LIMIT 100").fetchall()
         result=[]
         prior_activity = getattr(self, '_first_activity_sources', {})
         current_activity = {}
@@ -2785,7 +2803,7 @@ class Bridge:
             if progress is not None:entry['progress_age_ms']=max(0,int(time.time()*1000)-progress)
             if phase == 'running':
                 key = (row['session_id'], row['operation_id'], row['epoch'], native_id)
-                first_activity = prior_activity.get(key) or self._first_activity_source(row, native_id, status)
+                first_activity = prior_activity.get(key) or (None if _registered(row) else self._first_activity_source(row, native_id, status))
                 if first_activity:
                     current_activity[key] = first_activity
                     entry.update(first_activity_source=first_activity, operation_id=row['operation_id'], epoch=row['epoch'])
@@ -3147,7 +3165,40 @@ class Bridge:
             self._apply_heartbeat_health_response(hb_response, passed_checks)
             self.publish_managed_readiness()
 
+    def adopt_registered(self, entries):
+        """Intake 36f9e4b5: journal an already-running session the Hub registered.
+        The native is only observed (aplexer status); it is never started, stopped or written to.
+        From here the ordinary reconcile loop reports its verified exit like any Hub session."""
+        if not isinstance(entries, list):
+            return
+        db = self.journal.db
+        for entry in entries[:50]:
+            try:
+                if (not isinstance(entry, dict) or not isinstance(entry.get('session_id'), str)
+                        or not isinstance(entry.get('operation_id'), str) or type(entry.get('epoch')) is not int
+                        or not isinstance(entry.get('native_id'), str) or not UUID_RE.fullmatch(entry['native_id'])
+                        or not isinstance(entry.get('workspace'), str) or not isinstance(entry.get('tag'), str)
+                        or type(entry.get('runtime_deadline')) is not int or len(entry['operation_id']) > 200):
+                    continue
+                if db.execute('SELECT 1 FROM launches WHERE session_id=? OR operation_id=? OR native_id=?',
+                              (entry['session_id'], entry['operation_id'], entry['native_id'])).fetchone():
+                    continue
+                if self.lookup(entry['native_id'], {'tag': entry['tag'], 'workspace': entry['workspace']}, timeout=10) is None:
+                    continue
+                digest = hashlib.sha256(canonical({k: entry[k] for k in ('session_id', 'operation_id', 'epoch', 'native_id', 'workspace', 'tag')}).encode()).hexdigest()
+                with db:
+                    db.execute(
+                        "INSERT OR IGNORE INTO launches(operation_id,session_id,epoch,digest,workspace,tag,native_id,state,interactive,runtime_deadline,native_dispatch_started,registered) "
+                        "VALUES(?,?,?,?,?,?,?,'running',1,?,1,1)",
+                        (entry['operation_id'], entry['session_id'], entry['epoch'], digest, entry['workspace'], entry['tag'],
+                         entry['native_id'], entry['runtime_deadline']))
+                logging.getLogger(__name__).info('Adopted registered session=%s native=%s tag=%s', entry['session_id'], entry['native_id'], entry['tag'])
+            except Exception:
+                logging.getLogger(__name__).warning('Registered session adoption deferred session=%s', entry.get('session_id') if isinstance(entry, dict) else None, exc_info=True)
+
     def _apply_heartbeat_health_response(self, response, sent_checks):
+        if isinstance(response, dict) and response.get('registered_sessions'):
+            self.adopt_registered(response['registered_sessions'])
         if sent_checks:
             passed = getattr(self, '_engine_health_passed', None)
             if isinstance(passed, dict):
