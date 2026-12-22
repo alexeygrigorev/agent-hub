@@ -345,6 +345,18 @@ function startupView(state: string, launch: JsonRecord, now: number): StartupVie
 export function expectedNativeTag(sessionId:string,launch:JsonRecord):string{
   return launch.registered===true&&typeof launch.registered_tag==='string'?launch.registered_tag:`task-hub2-${sessionId}`;
 }
+const NON_AGENT_ENGINES=new Set(['shell','sh','bash','zsh','fish','dash','ksh','csh','tcsh','cmd','pwsh','powershell','unknown','none']);
+/** Resolve a native row's real agent engine: shell-wrapped agents (e.g. engine=shell, agent=codex) register under their agent, while bare shells are refused. */
+export function registeredNativeEngine(native:Pick<NativeRow,'engine'|'agent'>):string|null{
+  for(const candidate of [native.engine,native.agent]){
+    if(typeof candidate==='string'){
+      const trimmed=candidate.trim();
+      if(trimmed&&!NON_AGENT_ENGINES.has(trimmed.toLowerCase()))return trimmed;
+    }
+  }
+  return null;
+}
+const UNREGISTERED_SESSION_SQL="COALESCE(CASE WHEN json_valid(launch_json) THEN json_type(launch_json,'$.registered') END,'')<>'true'";
 /** Registered sessions run under their operator's own limits: Hub never stops one at a deadline. */
 export const REGISTERED_TIMEOUT_SECONDS=30*86400;
 const SCHEMA = [
@@ -677,13 +689,14 @@ export class MachineDO {
     if (found.length > 1) return error('ambiguous_native_selector', 409);
     const native = found[0];
     if (native.state !== 'running' || native.phase !== 'running' || native.worker_alive !== true) return error('native_session_not_running', 409);
-    if (native.engine === 'shell') return error('registered_engine_unsupported', 409);
+    const resolvedEngine = registeredNativeEngine(native);
+    if (!resolvedEngine) return error('registered_engine_unsupported', 409);
     const bound = this.db.one<{ id: string }>('SELECT id FROM sessions WHERE native_id=?', native.id);
     if (bound) return error('native_already_tracked', 409);
     const timeout = REGISTERED_TIMEOUT_SECONDS;
     const activity = typeof native.last_activity_ms === 'number' && native.last_activity_ms > 0 ? { source: 'pty_output', observed_at: now } : undefined;
     const launch: JsonRecord = {
-      engine: native.engine ?? native.agent ?? 'unknown', workspace: native.workspace, interactive: true, purpose: 'registered',
+      engine: resolvedEngine, workspace: native.workspace, interactive: true, purpose: 'registered',
       prompt: '', timeout_seconds: timeout, registered: true, externally_launched: true, registered_tag: native.tag,
       registered_by: typeof body.registered_by === 'string' ? (body.registered_by as string).slice(0, 120) : null, registered_cwd: native.cwd,
       _hub_native_bound_at: now, _hub_activity_reporting: true, ...(activity ? { _hub_first_activity: activity } : {}),
@@ -2078,13 +2091,13 @@ export class MachineDO {
       SELECT MIN(offer_expires_at) AS due FROM sessions WHERE state='offered' AND offer_expires_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM machine_outbox b WHERE b.id='expiry:'||sessions.id||':'||sessions.epoch AND b.state='pending')
       UNION ALL SELECT MIN(MAX(s.created_at+?,${LAUNCH_DEADLINE_SQL})) AS due FROM sessions s WHERE s.state IN ('staged','offered','claimed') AND s.native_id IS NULL
       UNION ALL SELECT MIN(MAX(updated_at,COALESCE((SELECT observed_at FROM machine_liveness WHERE singleton=1),0))+?) AS due
-        FROM sessions WHERE state='running' AND native_id IS NOT NULL
+        FROM sessions WHERE state='running' AND native_id IS NOT NULL AND ${UNREGISTERED_SESSION_SQL}
       UNION ALL SELECT MIN(created_at+60000) AS due FROM session_commands WHERE kind IN ('stop','cancel') AND state='pending'
       UNION ALL SELECT ? AS due
       UNION ALL SELECT ? AS due
       UNION ALL SELECT ? AS due
       UNION ALL SELECT MIN(next_action_at) AS due FROM machine_outbox WHERE (state='pending' OR (kind='wake' AND state='wake_pending'))
-      UNION ALL SELECT ? AS due WHERE EXISTS(SELECT 1 FROM sessions WHERE state IN ('claimed','running'))
+      UNION ALL SELECT ? AS due WHERE EXISTS(SELECT 1 FROM sessions WHERE state IN ('claimed','running') AND ${UNREGISTERED_SESSION_SQL})
     )`,CLAIMED_WITHOUT_NATIVE_GRACE_MS,HOST_INVENTORY_LOST_MS,nativeDue??null,presenceDue,wakeDue,Date.now()+SESSION_REAP_INTERVAL_MS);
     if (next?.due !== null && next?.due !== undefined) {
       // Ordinary requests preserve pending wakes, even overdue ones. Only the
@@ -2952,7 +2965,10 @@ export class MachineDO {
     const now=Date.now(),machine=this.db.one<MachineRow>('SELECT * FROM machines LIMIT 1');
     const inventory=this.db.one<{observed_at:number}>('SELECT observed_at FROM machine_liveness WHERE singleton=1');
     const sessions=this.liveSessions(),active=sessions.filter(row=>isLiveActiveSession(row,now)).length;
-    const rows=this.db.all<SessionRow>("SELECT * FROM sessions WHERE state IN ('claimed','running') ORDER BY updated_at,id LIMIT 200");
+    // Registered (externally launched) sessions are observed only and never stopped or reaped by Hub.
+    const rows=this.db.all<SessionRow>(
+      `SELECT * FROM sessions WHERE state IN ('claimed','running') AND ${UNREGISTERED_SESSION_SQL} ORDER BY updated_at,id LIMIT 200`,
+    ).filter(session=>(this.parse(session.launch_json) as JsonRecord).registered!==true);
     const confirmedStops=rows.filter(session=>this.stopConfirmed(session));
     const timedOutClaims=rows.filter(session=>session.state==='claimed'&&!session.native_id
       &&now-session.updated_at>=CLAIMED_WITHOUT_NATIVE_GRACE_MS&&!this.stopConfirmed(session));

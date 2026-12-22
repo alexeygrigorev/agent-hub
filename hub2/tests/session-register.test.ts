@@ -1,8 +1,9 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
-import {MachineDO} from '../src/machine-do';
+import {MachineDO,registeredNativeEngine} from '../src/machine-do';
 import {ProjectDO} from '../src/project-do';
+import {HOST_INVENTORY_LOST_MS,SESSION_IDLE_MS} from '../src/session-liveness';
 import worker from '../src/worker';
 import {sha256Hex} from '../src/crypto';
 
@@ -99,11 +100,97 @@ test('registration is operator-only and refuses a stale inventory or a session t
  const call=(body:any)=>machine.fetch(new Request('https://m.test/_internal/register-native',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({operation_id:'op',session_id:'s1',project_id:'org/repo',intake_id:'i1',machine_id:'h1',title:'T',acceptance_criteria:['a'],...body})}));
  await machine.fetch(new Request('https://m.test/api/heartbeat',{method:'POST',headers:{'x-hub2-actor':JSON.stringify(host),'Content-Type':'application/json'},body:JSON.stringify({labels:[],engines:['codex'],capabilities:['headless'],native_sessions:[]})}));
  assert.equal((await call({selector:'x'})).status,503,'no inventory yet');
- await inventory(machine,[nativeRow({state:'exited',phase:'exited',worker_alive:false}),nativeRow({id:'22222222-2222-4333-8444-555555555555',tag:'other',engine:'shell'})]);
+ await inventory(machine,[
+  nativeRow({state:'exited',phase:'exited',worker_alive:false}),
+  nativeRow({id:'22222222-2222-4333-8444-555555555555',tag:'bare-shell',engine:'shell',agent:null}),
+  nativeRow({id:'33333333-2222-4333-8444-555555555555',tag:'bash-shell',engine:'shell',agent:'bash'}),
+  nativeRow({id:'44444444-2222-4333-8444-555555555555',tag:'astra-hub-reliability',engine:'shell',agent:'codex'}),
+ ]);
+ assert.equal(registeredNativeEngine({engine:'shell',agent:null}),null);
+ assert.equal(registeredNativeEngine({engine:'shell',agent:'shell'}),null);
+ assert.equal(registeredNativeEngine({engine:'shell',agent:'codex'}),'codex');
  assert.equal((await call({selector:'sol-analytics-dtc'})).status,409);
  assert.equal((await (await call({selector:'sol-analytics-dtc'})).json() as any).error,'native_session_not_running');
- assert.equal((await (await call({selector:'other'})).json() as any).error,'registered_engine_unsupported');
+ assert.equal((await (await call({selector:'bare-shell'})).json() as any).error,'registered_engine_unsupported');
+ assert.equal((await (await call({selector:'bash-shell'})).json() as any).error,'registered_engine_unsupported');
+ const shellAgent=await call({operation_id:'op-shell-agent',session_id:'s-shell-agent',intake_id:'i-shell-agent',selector:'astra-hub-reliability'});
+ assert.equal(shellAgent.status,201,await shellAgent.clone().text());
+ const shellAgentBody=await shellAgent.json() as any;
+ assert.equal(shellAgentBody.launch.engine,'codex');
+ assert.equal(shellAgentBody.launch.registered,true);
+ const shellView=await machine.fetch(new Request('https://m.test/api/sessions/s-shell-agent',{headers:{'x-hub2-actor':JSON.stringify(admin)}}));
+ assert.equal(shellView.status,200,await shellView.clone().text());
+ assert.equal((await shellView.json() as any).session.engine,'codex');
  const denied=await worker.fetch(new Request('https://hub.test/api/sessions/register',{method:'POST',headers:{Authorization:'Bearer wrong',Origin:'https://hub.test','Content-Type':'application/json'},body:'{}'}),env);
  assert.ok([401,403].includes(denied.status));
+ m.sql.close();p.sql.close();
+});
+
+test('MachineDO.reapInactive and alarm skip registered sessions even when PTY activity is older than SESSION_IDLE_MS',async()=>{
+ const m=context(),p=context();let machine:MachineDO,project:ProjectDO;
+ const control={idFromName:(id:string)=>id,get:()=>({fetch:async()=>Response.json({authorized:true,registered:true,revoked:true,route:{id:'x',owner:'org/repo',resource_id:'org/repo'}})})};
+ const projectEvents:Array<{path:string;body:any}>=[];
+ const env:any={
+  CONTROL:control,
+  MACHINES:{idFromName:(id:string)=>id,get:()=>({fetch:(request:Request)=>machine.fetch(request)})},
+  PROJECTS:{idFromName:(id:string)=>id,get:()=>({fetch:async(request:Request)=>{projectEvents.push({path:new URL(request.url).pathname,body:await request.json()});return Response.json({ok:true});}})},
+  ACCOUNTS:control,MAILBOXES:control,HUB2_DEV_OPERATOR_TOKEN:token,
+ };
+ project=new ProjectDO(p.ctx,env);machine=new MachineDO(m.ctx,env);
+ const now=Date.now(),stalePtyAt=now-SESSION_IDLE_MS-60_000;
+ const beat=(nativeSessions:any[]=[])=>machine.fetch(new Request('https://m.test/api/heartbeat',{method:'POST',headers:{'x-hub2-actor':JSON.stringify(host),'Content-Type':'application/json'},body:JSON.stringify({labels:[],engines:['codex'],capabilities:['headless'],native_sessions:nativeSessions})}));
+ assert.equal((await beat()).status,200);
+ const regNativeId='11111111-2222-4333-8444-555555555555';
+ const managedNativeId='22222222-2222-4333-8444-555555555555';
+ await inventory(machine,[
+  nativeRow({id:regNativeId,tag:'astra-hub-reliability',engine:'shell',agent:'codex',last_activity_ms:stalePtyAt}),
+  nativeRow({id:managedNativeId,tag:'task-hub2-s-managed',engine:'codex',agent:'codex',last_activity_ms:stalePtyAt}),
+ ]);
+ // 1. Register a live session whose PTY last_activity_ms is already older than SESSION_IDLE_MS (6h).
+ const regRes=await machine.fetch(new Request('https://m.test/_internal/register-native',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+  operation_id:'op-reg',session_id:'s-registered',project_id:'org/repo',intake_id:'i-reg',machine_id:'h1',
+  selector:'astra-hub-reliability',title:'Registered idle session',acceptance_criteria:['stays untouched'],
+ })}));
+ assert.equal(regRes.status,201,await regRes.clone().text());
+ // Also create a normal Hub-launched running session that goes idle past SESSION_IDLE_MS, to prove reaping still works for managed sessions.
+ const reserve=await machine.fetch(new Request('https://m.test/_internal/reserve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+  operation_id:'op-managed',dispatch_id:'dispatch-managed',attempt:0,session_id:'s-managed',project_id:'org/repo',
+  intake_id:'i-managed',machine_id:'h1',request_digest:'digest-managed',title:'Managed session',acceptance_criteria:['reap when idle'],
+  account_id:'codex',launch:{workspace:'/work/dtc',engine:'codex',model:'gpt-6.2-sol',prompt:'work',interactive:false},
+ })}));
+ assert.equal(reserve.status,201);
+ const reserved=await reserve.json() as any;
+ assert.equal((await machine.fetch(new Request('https://m.test/_internal/activate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({operation_id:'op-managed',session_id:'s-managed',epoch:reserved.epoch})}))).status,201);
+ m.sql.prepare("UPDATE sessions SET state='running',native_id=?,updated_at=? WHERE id='s-managed'").run(managedNativeId,now);
+ // Both sessions report PTY activity older than SESSION_IDLE_MS (>6h).
+ assert.equal((await beat([
+  {session_id:'s-registered',native_id:regNativeId,phase:'running',last_activity_at:stalePtyAt,exit_code:null,containment_empty:false},
+  {session_id:'s-managed',native_id:managedNativeId,phase:'running',last_activity_at:stalePtyAt,exit_code:null,containment_empty:false},
+ ])).status,200);
+ // Dry-run reap lists only the Hub-launched session, never the registered session.
+ const dry=await (await machine.fetch(new Request('https://m.test/_internal/reap',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dry_run:true})}))).json() as any;
+ assert.deepEqual(dry.candidates.map((c:any)=>c.session_id),['s-managed']);
+ // Alarm -> reapInactive(false) enqueues a reap: stop only for the managed session, never for the registered session.
+ await machine.alarm();
+ const regStops=m.sql.prepare("SELECT * FROM session_commands WHERE session_id='s-registered'").all();
+ assert.deepEqual(regStops,[]);
+ const managedStops=m.sql.prepare("SELECT kind,request_key,state FROM session_commands WHERE session_id='s-managed'").all() as any[];
+ assert.equal(managedStops.length,1);
+ assert.equal(managedStops[0].kind,'stop');
+ assert.ok(String(managedStops[0].request_key).startsWith('reap:s-managed:'));
+ assert.equal((m.sql.prepare("SELECT state FROM sessions WHERE id='s-registered'").get() as any).state,'running');
+ // Even if host liveness goes stale past HOST_INVENTORY_LOST_MS when only the registered session remains running,
+ // reapInactive skips it and scheduleNext does not arm a past/overdue alarm loop.
+ m.sql.prepare("UPDATE sessions SET state='stopped' WHERE id='s-managed'").run();
+ m.sql.prepare("DELETE FROM session_commands WHERE session_id='s-managed'").run();
+ const staleHostAt=Date.now()-HOST_INVENTORY_LOST_MS-10_000;
+ m.sql.prepare('UPDATE machine_liveness SET observed_at=? WHERE singleton=1').run(staleHostAt);
+ m.sql.prepare("UPDATE sessions SET updated_at=? WHERE id='s-registered'").run(staleHostAt);
+ (machine as any).db.cache?.clear?.();
+ await machine.alarm();
+ assert.equal((m.sql.prepare("SELECT state FROM sessions WHERE id='s-registered'").get() as any).state,'running');
+ assert.equal(projectEvents.some(e=>e.body?.session_id==='s-registered'),false);
+ const nextAlarm=await m.ctx.storage.getAlarm();
+ assert.ok(nextAlarm===null||nextAlarm>Date.now(),`expected no overdue alarm for registered session, got ${nextAlarm}`);
  m.sql.close();p.sql.close();
 });
