@@ -276,7 +276,7 @@ for (const recovery of ['continuation','verification'] as const) {
       const repo='repo-'+'a'.repeat(59),caps=['headless','effort','repo-identity:v1','workspace:'+repo];
       f.machineViews.set('h1',{os:'windows',engines:desktop,capabilities:caps});
       f.machineViews.set('h2',{os:'linux',engines:['codex','go'],capabilities:caps});
-      const go={...candidates[1],id:'go-muse',engine:'go',model:'opencode-go/muse-spark-1.3-contributor',
+      const go={...candidates[1],id:'go-muse',engine:'go',model:'opencode-go/muse-ember-1.1',
         account_id:'shared-go',effort:undefined};
       f.setPolicy([{...candidates[0],account_id:'shared-codex'},go]);
       const own=await intake(f,'recovery-'+recovery);

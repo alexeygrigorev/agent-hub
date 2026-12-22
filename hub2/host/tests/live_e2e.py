@@ -93,7 +93,7 @@ def run(args):
                                  env=environment, stdout=log, stderr=log, start_new_session=os.name != "nt")
         started = operator.request("POST", "/api/intakes/" + intake["id"] + "/start?" + urlencode({"project": project}), {
             "machine_id": machine, "key": "start-" + suffix,
-            "workspace": str(workspace), "engine": "opencode", "model": "opencode-go/muse-spark-1.3-contributor",
+            "workspace": str(workspace), "engine": "opencode", "model": "opencode-go/muse-ember-1.1",
             "prompt": prompt, "interactive": False, "timeout_seconds": 120})
         record["session_id"] = started["session"]["id"]
         deadline = time.monotonic() + 240

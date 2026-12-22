@@ -368,7 +368,7 @@ class OpsWatchdogTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         start = self.starts()[-1]
         self.assertIn('--machine fixture-machine', start)
-        self.assertIn('--engine go --model opencode-go/muse-spark-1.3-contributor --reason ', start)
+        self.assertIn('--engine go --model opencode-go/muse-ember-1.1 --reason ', start)
         for override in ('--profile', '--force', 'claude ', 'opus'):
             self.assertNotIn(override, start)
         self.assertNotIn('a start', self.calls())

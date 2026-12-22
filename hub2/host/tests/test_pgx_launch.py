@@ -42,7 +42,7 @@ class PgxAdapterArgvTest(unittest.TestCase):
         self.assertEqual(nl.adapter_argv('pgx', 'goal-text', None)[-2], nl.PGX_MODEL)
 
     def test_pgx_rejects_other_models_including_subscription_glm(self):
-        for model in ('other/model', 'glm-5.3-flash', 'opencode-go/muse-spark-1.3-contributor', 'glm-5.4'):
+        for model in ('other/model', 'glm-5.3-flash', 'opencode-go/muse-ember-1.1', 'glm-5.4'):
             with self.assertRaises(ValueError, msg=model):
                 nl.adapter_argv('pgx', 'goal-text', model)
 

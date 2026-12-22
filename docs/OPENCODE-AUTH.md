@@ -4,7 +4,7 @@ OpenCode v2 stores current credentials in its SQLite database. Legacy
 `auth.json` is a migration input, not the current device-login source.
 Importing that JSON into an isolated home resurrects stale Go API credentials.
 Hub uses the native Console device login for the pinned subscribed
-`opencode-go/muse-spark-1.3-contributor` route. No API key is required.
+`opencode-go/muse-ember-1.1` route. No API key is required.
 
 Configure the trusted machine-local `subscriptions.json` with:
 

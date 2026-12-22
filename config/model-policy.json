@@ -43,7 +43,7 @@
     {
       "id": "go-muse",
       "engine": "go",
-      "model": "opencode-go/muse-spark-1.3-contributor",
+      "model": "opencode-go/muse-ember-1.1",
       "account_id": "shared-go",
       "weight": 1,
       "capabilities": [],

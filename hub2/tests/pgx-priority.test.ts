@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { buildRoutingPool, type RoutingSnapshot } from '../src/routing-pool.ts';
 
 const pgx = {id: 'pgx-glm53-flash', engine: 'pgx', model: 'pgx/glm-5.3-flash', account_id: 'pgx', weight: 100, capabilities: [], enabled: true};
-const go = {id: 'go-muse', engine: 'go', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'shared-go', weight: 1, capabilities: [], enabled: true};
+const go = {id: 'go-muse', engine: 'go', model: 'opencode-go/muse-ember-1.1', account_id: 'shared-go', weight: 1, capabilities: [], enabled: true};
 const sonnet = {id: 'claude-sonnet-medium', engine: 'claude', model: 'sonnet', effort: 'medium', account_id: 'claude', weight: 1, capabilities: [], enabled: true};
 const opus = {id: 'claude-opus-medium', engine: 'claude', model: 'opus', effort: 'medium', account_id: 'claude', weight: 1, capabilities: [], enabled: true};
 const policy = [pgx, go, sonnet, opus];

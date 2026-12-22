@@ -57,7 +57,7 @@ sensitive commits that reach it without a valid final trailer.
 
 ## Model routing rule (2026-10-14)
 
-OpenCode (`oc`, `--engine opencode`) always runs Muse Spark 1.3 (`opencode-go/muse-spark-1.3-contributor`), never a GLM / Z.ai Coding Plan model. All GLM / Z.ai work goes through zcodex (`--profile zcodex`, launcher `zai` route).
+OpenCode (`oc`, `--engine opencode`) always runs Muse Ember 1.1 (`opencode-go/muse-ember-1.1`), never a GLM / Z.ai Coding Plan model. All GLM / Z.ai work goes through zcodex (`--profile zcodex`, launcher `zai` route).
 
 ## Model map
 
