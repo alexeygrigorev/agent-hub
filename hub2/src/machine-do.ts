@@ -1399,8 +1399,9 @@ export class MachineDO {
 
   /** Next alarm needed by the disconnect watch, or null when nothing is pending. */
   private presenceDue(presence:HostPresence|undefined,now:number):number|null{
-    // Live sessions already keep the reaper alarm (which runs this check) armed.
-    if(!presence||!presence.running_seen_at||presence.alerted_at||now-presence.disconnected_since>HOST_DISCONNECT_WATCH_MS)return null;
+    if(!presence||presence.alerted_at||now-presence.disconnected_since>HOST_DISCONNECT_WATCH_MS)return null;
+    // Registered sessions do not arm the reaper alarm; still check stranded live sessions after a socket drop.
+    if(!presence.running_seen_at&&!this.db.one("SELECT 1 FROM sessions WHERE machine_id=? AND state IN ('offered','claimed','running') LIMIT 1",presence.machine_id))return null;
     const first=presence.disconnected_since+HOST_DISCONNECT_ALERT_MS;
     return Math.max(first,(presence.checked_at??0)+HOST_DISCONNECT_RECHECK_MS);
   }
