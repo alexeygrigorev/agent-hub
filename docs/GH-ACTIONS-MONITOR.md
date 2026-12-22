@@ -10,10 +10,14 @@ scheduled workflows across the 12 active prod repos.
 15 minutes via `scripts/gh_actions_monitor.py` under the
 `gh-actions-monitor.timer` systemd timer (Hetzner, operator user):
 
-* Per repo it fetches `actions/runs?branch=main&status=completed` (push /
-  dispatch / schedule on `main`) plus `actions/runs?event=release` (deploy
-  workflows cut from releases), newest-first, and keeps the latest completed
-  run per workflow.
+* Per repo it fetches active workflows (`actions/workflows` where
+  `state == "active"`) plus `actions/runs?branch=main&status=completed`
+  (push / dispatch / schedule on `main`) and `actions/runs?event=release`
+  (deploy workflows cut from releases), picks the newest completed run per
+  active workflow by timestamp, and ignores historical runs older than the
+  freshness window (default 7 days, `GH_ACTIONS_MONITOR_MAX_RUN_AGE_S`).
+  Deleted/disabled workflows and stale red entries are pruned from state
+  without emitting false `FAIL` or `RECOVERED` mail.
 * `failure` / `timed_out` = red; `success` / `skipped` / `neutral` = green;
   `cancelled` / `stale` / `action_required` holds the previous state (no flap
   from superseded deploys or operator cancels).

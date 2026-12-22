@@ -13,6 +13,9 @@ scheduled runs, and mails ops-only alerts to dev@dtcdev.click:
   * non-active workflows (deleted/disabled; state != "active" in
     repos/{repo}/actions/workflows) are excluded and pruned from state without
     emitting false FAIL or RECOVERED mail,
+  * historical runs older than the freshness window (default 7 days,
+    GH_ACTIONS_MONITOR_MAX_RUN_AGE_S) are ignored and any stale red state for
+    them is pruned without emitting false FAIL or RECOVERED mail,
   * >30m without a successful poll -> one [monitoring-gap] mail per episode
     (reminder at most 1/hour), plus 1 RECOVERED when polling resumes.
 
@@ -80,6 +83,7 @@ IGNORED_EVENTS = frozenset({"pull_request", "pull_request_target"})
 STALE_AFTER_S = 30 * 60  # >30m without a successful poll -> monitoring-gap
 GAP_REMINDER_S = 60 * 60  # gap reminder at most 1/hour while polling stays down
 RED_REMINDER_S = 24 * 60 * 60  # still-red reminder at most every 24h
+DEFAULT_MAX_RUN_AGE_S = 7 * 24 * 60 * 60  # ignore historical runs older than 7 days
 MAX_MAILS_PER_RUN = 20  # bound one poll sweep; remainder is summarized
 MAX_WORKFLOW_PAGES = 20  # bound workflow-list pagination (20 * 100 = 2000 workflows/repo)
 STATE_VERSION = 1
@@ -87,6 +91,53 @@ STATE_VERSION = 1
 
 def utcnow() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
+
+
+def max_run_age_s() -> float:
+    raw = os.environ.get("GH_ACTIONS_MONITOR_MAX_RUN_AGE_S", "").strip()
+    if not raw:
+        return float(DEFAULT_MAX_RUN_AGE_S)
+    try:
+        value = float(raw)
+    except ValueError:
+        return float(DEFAULT_MAX_RUN_AGE_S)
+    return value if value >= 0 else float(DEFAULT_MAX_RUN_AGE_S)
+
+
+def parse_iso_utc(value: object) -> datetime.datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed.astimezone(datetime.timezone.utc)
+
+
+def run_timestamp(run: dict) -> datetime.datetime | None:
+    for field in ("run_started_at", "created_at", "updated_at"):
+        ts = parse_iso_utc(run.get(field))
+        if ts is not None:
+            return ts
+    return None
+
+
+def is_fresh_run(
+    run: dict,
+    now: datetime.datetime,
+    max_age_s: float = DEFAULT_MAX_RUN_AGE_S,
+) -> bool:
+    if max_age_s <= 0:
+        return True
+    ts = run_timestamp(run)
+    if ts is None:
+        return True
+    return (now - ts).total_seconds() <= max_age_s
 
 
 def default_state_dir() -> Path:
@@ -222,11 +273,25 @@ def covered_run(run: dict) -> bool:
     return True
 
 
+def _run_recency_key(run: dict) -> tuple[float, int] | None:
+    ts = run_timestamp(run)
+    if ts is None:
+        return None
+    run_id = run.get("id")
+    rid = int(run_id) if isinstance(run_id, int) else 0
+    return (ts.timestamp(), rid)
+
+
 def latest_per_workflow(
     runs: list,
     active_workflow_ids: set[str] | frozenset[str] | None = None,
 ) -> dict[str, dict]:
-    """Newest completed covered run per active workflow id (runs arrive newest-first)."""
+    """Newest completed covered run per active workflow id.
+
+    Uses run timestamps (tie-breaking by run id) when present so an out-of-order
+    API response cannot let an older run shadow a newer one; falls back to
+    first-seen order when runs omit timestamps.
+    """
     latest: dict[str, dict] = {}
     for run in runs:
         if not isinstance(run, dict) or run.get("status") != "completed":
@@ -240,6 +305,11 @@ def latest_per_workflow(
         if active_workflow_ids is not None and key not in active_workflow_ids:
             continue
         if key not in latest:
+            latest[key] = run
+            continue
+        new_key = _run_recency_key(run)
+        old_key = _run_recency_key(latest[key])
+        if new_key is not None and (old_key is None or new_key > old_key):
             latest[key] = run
     return latest
 
@@ -394,6 +464,7 @@ def main(argv: list[str] | None = None) -> int:
     repos_env = os.environ.get("GH_ACTIONS_MONITOR_REPOS", "")
     repos = [r.strip() for r in repos_env.split(",") if r.strip()] or list(REPOS)
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    run_max_age_s = max_run_age_s()
 
     poll_ok = False
     fetch_errors: list[str] = []
@@ -419,6 +490,11 @@ def main(argv: list[str] | None = None) -> int:
             active_workflow_ids=active_workflows,
         )
         for workflow_id, run in sorted(workflows.items()):
+            if not is_fresh_run(run, now, run_max_age_s):
+                existing = repo_state.get(workflow_id)
+                if isinstance(existing, dict) and existing.get("status") == "red":
+                    repo_state.pop(workflow_id, None)
+                continue
             evaluated += 1
             name = str(run.get("name") or workflow_id)
             verdict = classify(run.get("conclusion"))

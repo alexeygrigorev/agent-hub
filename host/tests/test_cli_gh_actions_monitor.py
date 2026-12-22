@@ -7,6 +7,7 @@ never called. State lives under disposable dirs.
 Run: scripts/capped-test-run.sh -- scripts/with-temp-home.sh -- \
   python3 -m pytest host/tests/test_cli_gh_actions_monitor.py -q -p no:cacheprovider
 """
+import datetime
 import json
 import os
 import pathlib
@@ -23,8 +24,9 @@ SCRIPT = ROOT / "scripts" / "gh_actions_monitor.py"
 
 
 def run_payload(repo, workflow_id, name, conclusion, event="push",
-                head_branch="main", run_id=101, head_sha="a" * 40):
-    return {
+                head_branch="main", run_id=101, head_sha="a" * 40,
+                created_at=None, updated_at=None, run_started_at=None):
+    payload = {
         "id": run_id,
         "name": name,
         "workflow_id": workflow_id,
@@ -36,6 +38,13 @@ def run_payload(repo, workflow_id, name, conclusion, event="push",
         "pull_requests": [],
         "html_url": f"https://github.com/{repo}/actions/runs/{run_id}",
     }
+    if created_at is not None:
+        payload["created_at"] = created_at
+    if updated_at is not None:
+        payload["updated_at"] = updated_at
+    if run_started_at is not None:
+        payload["run_started_at"] = run_started_at
+    return payload
 
 
 def workflow_payload(workflow_id, name, state="active", path=None):
@@ -48,6 +57,7 @@ def workflow_payload(workflow_id, name, state="active", path=None):
 
 
 FAKE_GH = r'''
+import datetime
 import json, os, pathlib, sys, urllib.parse
 d = pathlib.Path(os.environ["FAKE_GH_DIR"])
 mode = os.environ.get("FAKE_GH_MODE", "ok")
@@ -425,6 +435,103 @@ class MonitorTest(unittest.TestCase):
             saved = json.loads((self.state / "state.json").read_text())
             self.assertEqual(saved["repos"]["o/r"]["7"]["status"], "red")
         self.assertEqual(len(self.mails()), 1)
+
+    def test_stale_historical_failed_run_is_ignored(self):
+        # Reproduces DataTalksClub/course-management-platform incident on
+        # 2026-12-22T08:24Z: active workflow 299363219 ("E2E Smoke (Dev)") has
+        # a 7-week-old failed run 41845974293 (created 2026-11-04T14:16:51Z).
+        repo = "DataTalksClub/course-management-platform"
+        stale_ts = (
+            datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(days=48)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        proc = self.run_monitor(
+            repos=(repo,),
+            payload_runs=[
+                run_payload(repo, 299363219, "E2E Smoke (Dev)", "failure",
+                            event="schedule", run_id=41845974293,
+                            created_at=stale_ts, updated_at=stale_ts,
+                            run_started_at=stale_ts),
+            ],
+            payload_workflows=[
+                workflow_payload(299363219, "E2E Smoke (Dev)", state="active"),
+            ],
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual(self.mails(), [])
+        saved = json.loads((self.state / "state.json").read_text())
+        self.assertNotIn("299363219", saved["repos"].get(repo, {}))
+
+    def test_stale_previously_red_workflow_prunes_state_without_false_mail(self):
+        repo = "DataTalksClub/course-management-platform"
+        self.state.mkdir(parents=True, exist_ok=True)
+        stale_reminder = time.time() - 48 * 3600
+        (self.state / "state.json").write_text(json.dumps({
+            "version": 1,
+            "last_ok_poll": time.time() - 300,
+            "repos": {
+                repo: {
+                    "299363219": {
+                        "status": "red",
+                        "conclusion": "failure",
+                        "run_id": 41845974293,
+                        "red_since": "2026-12-22T08:23:34Z",
+                        "incident_id": f"{repo}/299363219/41845974293",
+                        "last_reminder": stale_reminder,
+                    }
+                }
+            },
+        }))
+        stale_ts = (
+            datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(days=42)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        proc = self.run_monitor(
+            repos=(repo,),
+            payload_runs=[
+                run_payload(repo, 299363219, "E2E Smoke (Dev)", "cancelled",
+                            event="workflow_dispatch", run_id=42920866331,
+                            created_at=stale_ts, updated_at=stale_ts),
+            ],
+            payload_workflows=[
+                workflow_payload(299363219, "E2E Smoke (Dev)", state="active"),
+            ],
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual(self.mails(), [])
+        saved = json.loads((self.state / "state.json").read_text())
+        self.assertNotIn("299363219", saved["repos"][repo])
+
+    def test_out_of_order_runs_pick_newest_timestamp(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        older = (now - datetime.timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        newer = (now - datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        proc = self.run_monitor(
+            payload_runs=[
+                run_payload("o/r", 7, "ci", "failure", run_id=101,
+                            created_at=older, run_started_at=older),
+                run_payload("o/r", 7, "ci", "success", run_id=102,
+                            created_at=newer, run_started_at=newer),
+            ],
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual(self.mails(), [])
+
+    def test_fresh_failed_run_within_window_still_alerts(self):
+        recent = (
+            datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(hours=2)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        proc = self.run_monitor(
+            payload_runs=[
+                run_payload("o/r", 7, "ci", "failure", run_id=201,
+                            created_at=recent, run_started_at=recent),
+            ],
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+        mails = self.mails()
+        self.assertEqual(len(mails), 1)
+        self.assertIn("[github-actions] FAIL o/r ci (main)", mails[0])
 
     def test_covering_all_twelve_prod_repos_by_default(self):
         import importlib.util
