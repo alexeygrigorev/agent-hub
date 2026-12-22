@@ -2644,7 +2644,7 @@ class Canary(PhysicalAdmission):
         self.admission_time_left(deadline)
         self.physical_admit(deadline, workspace, worker_bytes, floor_gb)
 
-    def admit_past_young_holds(self, deadline, workspace=None, *, seam="start"):
+    def admit_past_young_holds(self, deadline, workspace=None, *, seam="start", retry_until=None):
         """Fresh admission, repeated while the refusal is only a still-young resident without a finite cap
         or transient host session churn.
 
@@ -2653,6 +2653,7 @@ class Canary(PhysicalAdmission):
         admission inside the same bounded deadline; any other refusal ends at once, and when the deadline
         runs out the last young-hold refusal (with its closed diagnostic) is the one reported.
         """
+        repeat_limit = deadline if retry_until is None else min(deadline, retry_until)
         held = None
         while True:
             attempt_deadline = min(deadline, time.monotonic() + ADMISSION_BUDGET_S)
@@ -2664,7 +2665,7 @@ class Canary(PhysicalAdmission):
                 if held is not None and (
                     failure.reason == "admission_deadline_exceeded"
                     or (
-                        time.monotonic() >= deadline
+                        time.monotonic() >= repeat_limit
                         and failure.reason in (
                             "quota_timeout",
                             "managed_inflight_timeout",
@@ -2673,16 +2674,22 @@ class Canary(PhysicalAdmission):
                     )
                 ):
                     raise held
-                if not (is_young_resident_hold(failure) or is_host_churn_hold(failure)) or time.monotonic() + self.poll >= deadline:
+                if not (is_young_resident_hold(failure) or is_host_churn_hold(failure)) or time.monotonic() + self.poll >= repeat_limit:
                     raise
                 held = failure
-            self.pause(deadline)
+            self.pause(repeat_limit)
 
     def admission_allows(self, deadline, workspace=None):
-        """Replay-seam wrapper: True only when a fresh admission passes (retrying transient young/churn holds)."""
+        """Replay-seam wrapper: True only when a fresh admission passes (retrying transient young/churn holds).
+
+        Replay retries cap their repeat window so a persistent young resident never consumes the entire
+        cleanup/stop_timeout budget needed for fallback lookup and stale-pending evaluation.
+        """
         stage = self.current_stage
+        now = time.monotonic()
+        retry_until = now + min(15.0, max(0.0, (deadline - now) * 0.5))
         try:
-            self.admit_past_young_holds(deadline, workspace, seam="replay")
+            self.admit_past_young_holds(deadline, workspace, seam="replay", retry_until=retry_until)
             return True
         except StageFailure as failure:
             self.admission_hold = failure.reason
@@ -3336,6 +3343,8 @@ class Canary(PhysicalAdmission):
         intake titled `name` and derives `session_id` deterministically from
         `['hub2-start-session-v1', repo, intake_id, key]`. Matching that cryptographic
         binding proves key ownership without sending a start replay or gating on admission.
+        `intake list --all` omits already-archived intakes, which is safe because canary
+        intakes are archived only after terminal session retirement is confirmed.
         Returns (resolved_sid, conflict, authoritative).
         """
         if not all(isinstance(v, str) and v for v in (name, key, repo, machine)):
@@ -3425,10 +3434,10 @@ class Canary(PhysicalAdmission):
 
     def prior_session_definitively_gone(self, sid, native_id, key, repo, machine, workspace, deadline, *, name=None):
         if sid is None and isinstance(name, str) and name:
-            intake_sid, intake_conflict, _ = self.resolve_sid_via_intake(
+            intake_sid, intake_conflict, intake_auth = self.resolve_sid_via_intake(
                 name=name, key=key, repo=repo, machine=machine, deadline=deadline,
             )
-            if intake_conflict or intake_sid:
+            if intake_conflict or intake_sid or not intake_auth:
                 return False
         try:
             items = self.list_items("cleanup", deadline)
@@ -3626,7 +3635,18 @@ class Canary(PhysicalAdmission):
             if self._fail_prior_pending(pfile, rec, sid, native_id, key, repo, machine, workspace, deadline):
                 return
         if rec.get("session_id") != sid or (native_id is not None and rec.get("native_id") != native_id):
+            preserved_updated_at = rec.get("updated_at")
+            if self.parse_timestamp_ms(preserved_updated_at) is None:
+                try:
+                    mtime = pathlib.Path(pfile).stat().st_mtime
+                    preserved_updated_at = datetime.datetime.fromtimestamp(
+                        mtime, datetime.timezone.utc,
+                    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                except OSError:
+                    pass
             rec = dict(rec, session_id=sid, native_id=native_id)
+            if preserved_updated_at is not None:
+                rec["updated_at"] = preserved_updated_at
             try:
                 atomic_write_private_json(pfile, rec)
             except OSError:
