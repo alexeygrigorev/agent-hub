@@ -2644,8 +2644,9 @@ class Canary(PhysicalAdmission):
         self.admission_time_left(deadline)
         self.physical_admit(deadline, workspace, worker_bytes, floor_gb)
 
-    def admit_past_young_holds(self, deadline):
-        """Fresh admission, repeated while the refusal is only a still-young resident without a finite cap.
+    def admit_past_young_holds(self, deadline, workspace=None, *, seam="start"):
+        """Fresh admission, repeated while the refusal is only a still-young resident without a finite cap
+        or transient host session churn.
 
         That premise expires by itself: once the row is mature (>= MATURE_RESIDENT_AGE_S) and running it
         reserves nothing extra (coordinator_reserve / resident_reserve). Every repeat is a complete fresh
@@ -2656,7 +2657,9 @@ class Canary(PhysicalAdmission):
         while True:
             attempt_deadline = min(deadline, time.monotonic() + ADMISSION_BUDGET_S)
             try:
-                return self.admit(attempt_deadline)
+                if workspace is None and seam == "start":
+                    return self.admit(attempt_deadline)
+                return self.admit(attempt_deadline, workspace, seam=seam)
             except StageFailure as failure:
                 if held is not None and (
                     failure.reason == "admission_deadline_exceeded"
@@ -2676,10 +2679,10 @@ class Canary(PhysicalAdmission):
             self.pause(deadline)
 
     def admission_allows(self, deadline, workspace=None):
-        """Replay-seam wrapper: True only when a fresh admission passes."""
+        """Replay-seam wrapper: True only when a fresh admission passes (retrying transient young/churn holds)."""
         stage = self.current_stage
         try:
-            self.admit(deadline, workspace, seam="replay")
+            self.admit_past_young_holds(deadline, workspace, seam="replay")
             return True
         except StageFailure as failure:
             self.admission_hold = failure.reason
@@ -3317,7 +3320,116 @@ class Canary(PhysicalAdmission):
             return False
         return self.pending_record_age_s(rec, pfile) >= threshold
 
-    def prior_session_definitively_gone(self, sid, native_id, key, repo, machine, workspace, deadline):
+    @staticmethod
+    def hub2_deterministic_session_id(repo, intake_id, key):
+        """Hub2 ProjectDO start session UUID derived from ['hub2-start-session-v1', repo, intake_id, key]."""
+        if not all(isinstance(v, str) and v for v in (repo, intake_id, key)):
+            return None
+        raw = json.dumps(["hub2-start-session-v1", repo, intake_id, key], separators=(",", ":"), ensure_ascii=False)
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        return f"{digest[:8]}-{digest[8:12]}-5{digest[13:16]}-a{digest[17:20]}-{digest[20:32]}"
+
+    def resolve_sid_via_intake(self, *, name, key, repo, machine, deadline):
+        """Read-only Hub2 lookup of an auto-created canary session via its project intake.
+
+        Hub2 `sessions list` omits request keys, while `sessions start` creates a project
+        intake titled `name` and derives `session_id` deterministically from
+        `['hub2-start-session-v1', repo, intake_id, key]`. Matching that cryptographic
+        binding proves key ownership without sending a start replay or gating on admission.
+        Returns (resolved_sid, conflict, authoritative).
+        """
+        if not all(isinstance(v, str) and v for v in (name, key, repo, machine)):
+            return None, False, False
+        rc, out, _ = self.run(
+            [*self.hub, "intake", "list", "--project", repo, "--search", name, "--all"],
+            deadline=deadline,
+        )
+        if rc != 0:
+            return None, False, False
+        try:
+            payload = json.loads(out)
+        except ValueError:
+            return None, False, False
+        items = payload.get("items") if isinstance(payload, dict) else (payload if isinstance(payload, list) else None)
+        if not isinstance(items, list):
+            return None, False, False
+        matched_sids = set()
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            row_proj = row.get("project")
+            if row_proj is not None and row_proj != repo:
+                continue
+            intake_id = row.get("id")
+            if not isinstance(intake_id, str) or not intake_id:
+                continue
+            expected_sid = self.hub2_deterministic_session_id(repo, intake_id, key)
+            if not expected_sid or row.get("session_id") != expected_sid:
+                continue
+            assigned_machine = row.get("assigned_machine_id")
+            if assigned_machine is not None and assigned_machine != machine:
+                return None, True, True
+            matched_sids.add(expected_sid)
+        if len(matched_sids) > 1:
+            return None, True, True
+        if len(matched_sids) == 1:
+            return next(iter(matched_sids)), False, True
+        return None, False, True
+
+    def resolve_shown_session(
+        self,
+        session_id,
+        *,
+        expected_key,
+        expected_repo,
+        expected_machine,
+        expected_workspace,
+        deadline,
+    ):
+        """Exact-session scope check and native_id lookup: (resolved_native, authoritative, conflict)."""
+        if not self.valid_session_id(session_id):
+            return None, False, True
+        rc, out, _ = self.run([*self.hub, "sessions", "show", session_id, "--json"], deadline=deadline)
+        if rc != 0:
+            return None, False, False
+        try:
+            payload = json.loads(out)
+        except ValueError:
+            return None, False, False
+        node = payload.get("session", payload) if isinstance(payload, dict) else None
+        if not isinstance(node, dict) or node.get("id") != session_id:
+            return None, False, False
+        if self.row_conflicts_scope(node, expected_repo, expected_machine, expected_workspace):
+            return None, False, True
+        req_ws = node.get("requested_workspace")
+        if req_ws is not None:
+            if not isinstance(req_ws, str) or not req_ws:
+                return None, False, True
+            try:
+                if pathlib.Path(req_ws).resolve() != pathlib.Path(expected_workspace).resolve():
+                    return None, False, True
+            except OSError:
+                return None, False, True
+        row_key, key_conflict = self.row_authoritative_key(node)
+        if key_conflict or (expected_key and row_key is not None and row_key != expected_key):
+            return None, False, True
+        row_nat = node.get("native_id")
+        if row_nat is not None and not self.valid_native_id(row_nat):
+            return None, False, True
+        authoritative = (
+            self.row_matches_scope(node, expected_repo, expected_machine, expected_workspace)
+            and isinstance(node.get("state"), str)
+            and bool(node.get("state"))
+        )
+        return row_nat, authoritative, False
+
+    def prior_session_definitively_gone(self, sid, native_id, key, repo, machine, workspace, deadline, *, name=None):
+        if sid is None and isinstance(name, str) and name:
+            intake_sid, intake_conflict, _ = self.resolve_sid_via_intake(
+                name=name, key=key, repo=repo, machine=machine, deadline=deadline,
+            )
+            if intake_conflict or intake_sid:
+                return False
         try:
             items = self.list_items("cleanup", deadline)
         except StageFailure:
@@ -3363,7 +3475,8 @@ class Canary(PhysicalAdmission):
         try:
             if not self.is_prior_pending_stale(rec, pfile):
                 return False
-            if not self.prior_session_definitively_gone(sid, native_id, key, repo, machine, workspace, deadline):
+            name = rec.get("name") if isinstance(rec, dict) else None
+            if not self.prior_session_definitively_gone(sid, native_id, key, repo, machine, workspace, deadline, name=name):
                 return False
             # The session is provably gone (authoritative session_not_found, or
             # no sid to resolve with no live match). Intake archival via Hub
@@ -3439,6 +3552,15 @@ class Canary(PhysicalAdmission):
         native_id = raw_native if self.valid_native_id(raw_native) else None
         if not key or not repo or not machine or not workspace:
             raise StageFailure("cleanup", "prior_pending_corrupt")
+        name = rec.get("name") if isinstance(rec.get("name"), str) and rec.get("name") else None
+        if not sid and name:
+            intake_sid, intake_conflict, _ = self.resolve_sid_via_intake(
+                name=name, key=key, repo=repo, machine=machine, deadline=deadline,
+            )
+            if intake_conflict:
+                if self._fail_prior_pending(pfile, rec, sid, native_id, key, repo, machine, workspace, deadline):
+                    return
+            sid = intake_sid
         if (not sid and all(isinstance(rec.get(k), str) and rec.get(k) for k in ("repo", "machine", "workspace", "name", "key", "prompt", "mode"))
                 and self.admission_allows(deadline, rec["workspace"])):
             # Replays keep the ORIGINAL recorded workspace/key/body; admission only
@@ -3454,9 +3576,31 @@ class Canary(PhysicalAdmission):
                 replay_args += ["--engine", "shell"]
             _, out, _ = self.run(replay_args, deadline=deadline)
             sid = self.extract_session_id(out)
+            if not sid and name:
+                intake_sid, intake_conflict, _ = self.resolve_sid_via_intake(
+                    name=name, key=key, repo=repo, machine=machine, deadline=deadline,
+                )
+                if intake_conflict:
+                    if self._fail_prior_pending(pfile, rec, sid, native_id, key, repo, machine, workspace, deadline):
+                        return
+                sid = intake_sid
+        shown_authoritative = False
+        if sid and not native_id:
+            shown_native, shown_authoritative, show_conflict = self.resolve_shown_session(
+                sid,
+                expected_key=key,
+                expected_repo=repo,
+                expected_machine=machine,
+                expected_workspace=workspace,
+                deadline=deadline,
+            )
+            if show_conflict:
+                if self._fail_prior_pending(pfile, rec, sid, native_id, key, repo, machine, workspace, deadline):
+                    return
+            native_id = native_id or shown_native
         items = None
         conflict = False
-        if not sid or not native_id:
+        if not sid or (not native_id and not shown_authoritative):
             try:
                 items = self.list_items("cleanup", deadline)
             except StageFailure:
@@ -3481,6 +3625,12 @@ class Canary(PhysicalAdmission):
         if not sid:
             if self._fail_prior_pending(pfile, rec, sid, native_id, key, repo, machine, workspace, deadline):
                 return
+        if rec.get("session_id") != sid or (native_id is not None and rec.get("native_id") != native_id):
+            rec = dict(rec, session_id=sid, native_id=native_id)
+            try:
+                atomic_write_private_json(pfile, rec)
+            except OSError:
+                pass
         confirmed, resolved_native = self.stop_or_confirm_retired(
             sid,
             f"{key}-reconcile",
@@ -4077,11 +4227,57 @@ class Canary(PhysicalAdmission):
     def cleanup(self, deadline=None):
         limit_deadline = deadline if deadline is not None else (time.monotonic() + self.stop_timeout)
         if not self.session and self.start_attempted:
-            # A lost or interrupted response is reconciled first with the identical
-            # idempotent key and payload, then by unambiguous client_key/key + scope.
-            if self.admission_allows(limit_deadline):
+            # Resolve an already-created Hub2 session read-only via its project intake
+            # and deterministic key-derived session UUID first (no admission gate needed),
+            # then replay with the identical idempotent key and payload, then list.
+            intake_sid, intake_conflict, _ = self.resolve_sid_via_intake(
+                name=self.name, key=self.key, repo=self.repo, machine=self.machine, deadline=limit_deadline,
+            )
+            if intake_conflict:
+                return "FAILED_needs_reconciliation"
+            if intake_sid:
+                shown_native, _, show_conflict = self.resolve_shown_session(
+                    intake_sid,
+                    expected_key=self.key,
+                    expected_repo=self.repo,
+                    expected_machine=self.machine,
+                    expected_workspace=self.workspace,
+                    deadline=limit_deadline,
+                )
+                if show_conflict:
+                    return "FAILED_needs_reconciliation"
+                self.session = intake_sid
+                self.native = self.native or shown_native
+                try:
+                    self.write_pending_state()
+                except OSError:
+                    pass
+            if not self.session and self.admission_allows(limit_deadline):
                 _, out, _ = self.run(self.start_args(), deadline=limit_deadline)
                 self.remember_receipt(out)
+                if not self.session:
+                    intake_sid, intake_conflict, _ = self.resolve_sid_via_intake(
+                        name=self.name, key=self.key, repo=self.repo, machine=self.machine, deadline=limit_deadline,
+                    )
+                    if intake_conflict:
+                        return "FAILED_needs_reconciliation"
+                    if intake_sid:
+                        shown_native, _, show_conflict = self.resolve_shown_session(
+                            intake_sid,
+                            expected_key=self.key,
+                            expected_repo=self.repo,
+                            expected_machine=self.machine,
+                            expected_workspace=self.workspace,
+                            deadline=limit_deadline,
+                        )
+                        if show_conflict:
+                            return "FAILED_needs_reconciliation"
+                        self.session = intake_sid
+                        self.native = self.native or shown_native
+                        try:
+                            self.write_pending_state()
+                        except OSError:
+                            pass
             if not self.session:
                 try:
                     items = self.list_items("cleanup", limit_deadline)
