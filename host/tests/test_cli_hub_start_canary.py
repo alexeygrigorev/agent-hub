@@ -2775,7 +2775,7 @@ class CanaryTest(unittest.TestCase):
             "repo": repo,
             "run_id": "9646995dde0c",
             "session_id": None,
-            "updated_at": now_iso_offset(-258) if hasattr(self, "now_iso_offset") else "2026-12-22T04:22:06Z",
+            "updated_at": "2026-12-22T04:22:06Z",
             "workspace": ws,
         }))
         os.chmod(pfile, 0o600)
@@ -6475,12 +6475,32 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(saved["session_id"], det_sid)
         self.assertEqual(saved["native_id"], NATIVE)
         self.assertEqual(saved["updated_at"], orig_updated)
+        pfile.unlink()
+
+        # 1b. Legacy pending record without updated_at preserves its file st_mtime as updated_at
+        #     when checkpointing recovered session_id / native_id.
+        legacy_pfile = self.write_pending(c, workspace=ws)
+        legacy_mtime = 1797913326  # 2026-12-22T04:22:06Z
+        os.utime(legacy_pfile, (legacy_mtime, legacy_mtime))
+        with self.assertRaises(mod.StageFailure):
+            c.reconcile_prior_pending()
+        legacy_saved = json.loads(legacy_pfile.read_text())
+        self.assertEqual(legacy_saved["session_id"], det_sid)
+        self.assertEqual(legacy_saved["native_id"], NATIVE)
+        self.assertEqual(legacy_saved["updated_at"], "2026-12-22T04:22:06Z")
+        legacy_pfile.unlink()
 
         # 2. Same intake title with an unrelated key's session_id is never matched; conflicting
-        #    assigned_machine_id or conflicting shown workspace fails closed without stopping.
-        pfile.unlink()
+        #    assigned_machine_id, multiple distinct bound intakes, or conflicting shown workspace
+        #    fails closed without stopping.
+        intake_id_2 = "f2c36f60-c84d-4857-b641-e3e25cc361be"
+        det_sid_2 = mod.Canary.hub2_deterministic_session_id(repo, intake_id_2, key)
         for items, show_ws in (
             ([{"id": intake_id, "project": repo, "title": name, "assigned_machine_id": "OTHER-HOST", "session_id": det_sid}], ws),
+            ([
+                {"id": intake_id, "project": repo, "title": name, "assigned_machine_id": machine, "session_id": det_sid},
+                {"id": intake_id_2, "project": repo, "title": name, "assigned_machine_id": machine, "session_id": det_sid_2},
+            ], ws),
             ([{"id": intake_id, "project": repo, "title": name, "assigned_machine_id": machine, "session_id": det_sid}], str(self.tmp / "wrong-ws")),
         ):
             c_bad = self.canary(sample_mem_available=lambda: 1 * GIB)
@@ -6507,18 +6527,107 @@ class AdmissionTests(unittest.TestCase):
             self.assertEqual([a for a in bad_calls if a[1:3] == ["sessions", "stop"]], [])
             bad_path.unlink()
 
-        # 3. Stale null-sid pending file whose Hub2 intake has a deterministic session is NOT disposed as gone.
-        c_stale = self.canary()
-        c_stale.run = lambda argv, *a, **kw: (
-            (0, json.dumps({"items": [{"id": intake_id, "project": repo, "title": name, "assigned_machine_id": machine, "session_id": det_sid}]}), "")
-            if argv[1:3] == ["intake", "list"] else (0, "[]", "")
-        )
-        c_stale.list_items = lambda stage, deadline: []
-        self.assertFalse(c_stale.prior_session_definitively_gone(
-            None, None, key, repo, machine, ws, time.monotonic() + 5, name=name,
-        ))
+        # 3. Stale null-sid pending file: prior_session_definitively_gone refuses disposal when
+        #    Hub2 intake owns a deterministic session OR when intake list fails / is non-authoritative
+        #    (even if Hub2 sessions list returns [] without keys), and allows disposal only when
+        #    intake list authoritatively returns empty items and sessions list has no match.
+        for intake_resp, expected_gone in (
+            ((0, json.dumps({"items": [{"id": intake_id, "project": repo, "title": name, "assigned_machine_id": machine, "session_id": det_sid}]}), ""), False),
+            ((1, "", "hub2 unavailable"), False),
+            ((0, "not-json", ""), False),
+            ((0, json.dumps({"filtered_page": True}), ""), False),
+            ((0, json.dumps({"items": []}), ""), True),
+        ):
+            c_stale = self.canary()
+            c_stale.run = lambda argv, *a, _resp=intake_resp, **kw: (
+                _resp if argv[1:3] == ["intake", "list"] else (0, "[]", "")
+            )
+            c_stale.list_items = lambda stage, deadline: []
+            self.assertEqual(
+                c_stale.prior_session_definitively_gone(
+                    None, None, key, repo, machine, ws, time.monotonic() + 5, name=name,
+                ),
+                expected_gone,
+                intake_resp,
+            )
 
-        # 4. admission_allows retries transient host-churn and young-resident holds before replaying start.
+        # 3b. Current-run Canary.cleanup() intake resolution:
+        #     (i) before replay under 1 GiB RAM hold -> "stopped" without start replay;
+        #     (ii) after empty-stdout replay -> "stopped";
+        #     (iii) intake machine conflict or sessions show workspace conflict -> "FAILED_needs_reconciliation".
+        c_clean_hold = self.canary(sample_mem_available=lambda: 1 * GIB)
+        c_clean_hold.workspace, c_clean_hold.repo, c_clean_hold.machine = ws, repo, machine
+        c_clean_hold.name, c_clean_hold.key = name, key
+        c_clean_hold.start_attempted, c_clean_hold.in_cleanup = True, True
+        clean_hold_calls = []
+
+        def run_clean_hold(argv, *a, **kw):
+            clean_hold_calls.append(list(argv))
+            if argv[1:3] == ["intake", "list"]:
+                return 0, json.dumps({"items": [{"id": intake_id, "project": repo, "title": name, "assigned_machine_id": machine, "session_id": det_sid}]}), ""
+            if argv[1:3] == ["sessions", "show"]:
+                return 0, json.dumps({"session": {"id": det_sid, "intake_id": intake_id, "project_id": repo, "machine_id": machine, "workspace": ws, "state": "running", "native_id": NATIVE}}), ""
+            if argv[1:3] == ["sessions", "stop"]:
+                return 0, "{}", ""
+            if argv[1:3] == ["list", "--json"]:
+                return 0, "[]", ""
+            return 1, "", ""
+
+        c_clean_hold.run = run_clean_hold
+        self.assertEqual(c_clean_hold.cleanup(deadline=time.monotonic() + 5), "stopped")
+        self.assertEqual([a for a in clean_hold_calls if a[1:3] == ["sessions", "start"]], [])
+
+        c_clean_post = self.canary()
+        c_clean_post.workspace, c_clean_post.repo, c_clean_post.machine = ws, repo, machine
+        c_clean_post.name, c_clean_post.key = name, key
+        c_clean_post.start_attempted, c_clean_post.in_cleanup = True, True
+        intake_polls = []
+
+        def run_clean_post(argv, *a, **kw):
+            if argv[1:3] == ["intake", "list"]:
+                intake_polls.append(1)
+                items = [] if len(intake_polls) == 1 else [{"id": intake_id, "project": repo, "title": name, "assigned_machine_id": machine, "session_id": det_sid}]
+                return 0, json.dumps({"items": items}), ""
+            if argv[1:3] == ["sessions", "start"]:
+                return 1, "", "timed out after creating intake"
+            if argv[1:3] == ["sessions", "show"]:
+                return 0, json.dumps({"session": {"id": det_sid, "intake_id": intake_id, "project_id": repo, "machine_id": machine, "workspace": ws, "state": "running", "native_id": NATIVE}}), ""
+            if argv[1:3] == ["sessions", "stop"]:
+                return 0, "{}", ""
+            if argv[1:3] == ["list", "--json"]:
+                return 0, "[]", ""
+            return 1, "", ""
+
+        c_clean_post.run = run_clean_post
+        self.assertEqual(c_clean_post.cleanup(deadline=time.monotonic() + 5), "stopped")
+        self.assertEqual(len(intake_polls), 2)
+
+        for conflict_items, conflict_ws in (
+            ([{"id": intake_id, "project": repo, "title": name, "assigned_machine_id": "OTHER-HOST", "session_id": det_sid}], ws),
+            ([{"id": intake_id, "project": repo, "title": name, "assigned_machine_id": machine, "session_id": det_sid}], str(self.tmp / "wrong-ws")),
+        ):
+            c_clean_bad = self.canary(sample_mem_available=lambda: 1 * GIB)
+            c_clean_bad.workspace, c_clean_bad.repo, c_clean_bad.machine = ws, repo, machine
+            c_clean_bad.name, c_clean_bad.key = name, key
+            c_clean_bad.start_attempted, c_clean_bad.in_cleanup = True, True
+            clean_stops = []
+
+            def run_clean_bad(argv, *a, _items=conflict_items, _ws=conflict_ws, **kw):
+                if argv[1:3] == ["sessions", "stop"]:
+                    clean_stops.append(list(argv))
+                if argv[1:3] == ["intake", "list"]:
+                    return 0, json.dumps({"items": _items}), ""
+                if argv[1:3] == ["sessions", "show"]:
+                    return 0, json.dumps({"session": {"id": det_sid, "intake_id": intake_id, "project_id": repo, "machine_id": machine, "workspace": _ws, "state": "running", "native_id": NATIVE}}), ""
+                return 1, "", ""
+
+            c_clean_bad.run = run_clean_bad
+            self.assertEqual(c_clean_bad.cleanup(deadline=time.monotonic() + 5), "FAILED_needs_reconciliation")
+            self.assertEqual(clean_stops, [])
+
+        # 4. admission_allows retries transient host-churn and young-resident holds before replaying start,
+        #    fails fast on non-young/non-churn holds, and caps persistent young-hold retries to at most half
+        #    the cleanup deadline so fallback lookup / stale evaluation keep budget.
         c_churn = self.canary()
         c_churn.poll = 0.001
         churn = mod.StageFailure("admission", "resident_fallback_changed", admission_diagnostic={"category": "census_changed"})
@@ -6535,6 +6644,30 @@ class AdmissionTests(unittest.TestCase):
         c_churn.admit = flaky_admit
         self.assertTrue(c_churn.admission_allows(time.monotonic() + 5, ws))
         self.assertEqual(seen, [(ws, "replay")] * 3)
+
+        for non_retry_reason in ("memory_below_floor", "quota_no_eligible_route"):
+            c_fast = self.canary()
+            c_fast.poll = 0.001
+            fast_calls = []
+
+            def hard_refusal(deadline=None, workspace=None, *, seam="start", _reason=non_retry_reason):
+                fast_calls.append((workspace, seam))
+                raise mod.StageFailure("admission", _reason)
+
+            c_fast.admit = hard_refusal
+            self.assertFalse(c_fast.admission_allows(time.monotonic() + 5, ws))
+            self.assertEqual(c_fast.admission_hold, non_retry_reason)
+            self.assertEqual(fast_calls, [(ws, "replay")])
+
+        c_cap = self.canary()
+        c_cap.poll = 0.01
+        c_cap.admit = lambda deadline=None, workspace=None, *, seam="start": (_ for _ in ()).throw(
+            mod.StageFailure("admission", "resident_bound_unknown", admission_diagnostic=dict(self.YOUNG_HOLD))
+        )
+        cap_deadline = time.monotonic() + 0.12
+        self.assertFalse(c_cap.admission_allows(cap_deadline, ws))
+        self.assertEqual(c_cap.admission_hold, "resident_bound_unknown")
+        self.assertGreater(cap_deadline - time.monotonic(), 0.03)
 
     # ---- bridge through the whole-archive-verified CLI --------------------------
 
