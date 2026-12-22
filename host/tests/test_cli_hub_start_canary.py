@@ -32,7 +32,8 @@ def item(state, **kw):
     key = (d / "session_key").read_text() if (d / "session_key").exists() else None
     eng = (d / "session_engine").read_text() if (d / "session_engine").exists() else os.environ.get("FAKE_ENGINE", "shell")
     ws = (d / "session_workspace").read_text() if (d / "session_workspace").exists() else os.environ["HUB_CANARY_WORKSPACE"]
-    base = {"id": SID, "state": state, "intake_id": None, "project_id": "owner/repo", "machine_id": "HOST-1", "workspace": ws,
+    base = {"id": SID, "state": state, "intake_id": None, "project_id": os.environ.get("HUB_CANARY_REPO", "owner/repo"),
+            "machine_id": os.environ.get("HUB_CANARY_MACHINE", "HOST-1"), "workspace": ws,
             "epoch": 1, "operation_id": "op:0", "native_id": NATIVE, "engine": eng, "model": None,
             "name": name, "key": key, "interactive": False, "evidence": None, "attention": None}
     base.update(kw); return base
@@ -115,8 +116,16 @@ if args[:2] == ["sessions", "show"]:
         row.pop("key", None); row.pop("name", None)
         print(json.dumps({"session": row})); sys.exit(0)
     if (d / "show_payload.json").exists():
-        print((d / "show_payload.json").read_text()); sys.exit(0)
+        _sp = (d / "show_payload.json").read_text()
+        try:
+            _sp_id = json.loads(_sp).get("session", {}).get("id")
+        except Exception:
+            _sp_id = SID
+        if _sp_id is None or _sp_id == SID or args[2] == _sp_id:
+            print(_sp); sys.exit(0)
     print(json.dumps({"session": {"id": SID, "intake_id": "intake-canary-1"}})); sys.exit(0)
+if args[:2] == ["intake", "list"] and (d / "intake_list.json").exists():
+    print((d / "intake_list.json").read_text()); sys.exit(0)
 if args[:2] == ["intake", "update"]:
     if sc == "archive_update_fail": sys.exit(1)
     (d / "archived_intake").write_text(" ".join(args)); sys.exit(0)
@@ -2727,6 +2736,111 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertEqual((v["ok"], v["stage"], v["reason"]), (False, "cleanup", "prior_pending_reconciliation_failed"))
         self.assertTrue(stale.exists())
+
+    def test_hub2_null_sid_prior_pending_reconciles_via_intake_without_replay_or_full_list(self):
+        # Regression for run 10b480029d06 / pending 9646995dde0c.json (intake f926205b):
+        # Hub2 `sessions list` never exposes request keys and 409s under native-inventory
+        # churn, while the lost-response `sessions start` created intake e1b25e59-...
+        # (`hub-canary-shell-9646995dde0c`, completed-awaiting-review) with deterministic
+        # session_id 46605959-2ab2-57a0-a177-3d12bc1bba4d. Even when admission holds (no
+        # start replay allowed) and `sessions list` 409s, reconciliation resolves the
+        # session read-only via `intake list` + `sessions show`, confirms retirement,
+        # archives the intake, and unlinks the pending record.
+        from scripts import hub_start_canary as mod
+        pending_dir = self.state / "pending"
+        self.state.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(self.state, 0o700)
+        pending_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(pending_dir, 0o700)
+        for p in pending_dir.glob("*.json"):
+            p.unlink()
+        ws = str((self.tmp / "ws").resolve())
+        repo = "alexeygrigorev/agent-hub"
+        machine = "hetzner-aplexer"
+        intake_id = "e1b25e59-b73c-4746-a530-f2f14bb250ad"
+        key = "canary-9646995dde0c"
+        prior_sid = "46605959-2ab2-57a0-a177-3d12bc1bba4d"
+        prior_native = "ab6a5716-957d-4aa5-a858-079006a5f985"
+        self.assertEqual(mod.Canary.hub2_deterministic_session_id(repo, intake_id, key), prior_sid)
+        pfile = pending_dir / "9646995dde0c.json"
+        pfile.write_text(json.dumps({
+            "candidate_sha": None,
+            "key": key,
+            "machine": machine,
+            "mode": "shell",
+            "name": "hub-canary-shell-9646995dde0c",
+            "native_id": None,
+            "prompt": "printf CANARY-OK; sleep 30",
+            "purpose": "review",
+            "repo": repo,
+            "run_id": "9646995dde0c",
+            "session_id": None,
+            "updated_at": now_iso_offset(-258) if hasattr(self, "now_iso_offset") else "2026-12-22T04:22:06Z",
+            "workspace": ws,
+        }))
+        os.chmod(pfile, 0o600)
+        created = int(time.time() * 1000) - 60000
+        (self.tmp / "intake_list.json").write_text(json.dumps({
+            "items": [{
+                "id": intake_id,
+                "project": repo,
+                "title": "hub-canary-shell-9646995dde0c",
+                "status": "completed-awaiting-review",
+                "assigned_machine_id": machine,
+                "session_id": prior_sid,
+            }],
+            "filtered_page": True,
+            "next": None,
+        }))
+        (self.tmp / "show_payload.json").write_text(json.dumps({
+            "session": {
+                "id": prior_sid,
+                "state": "completed-awaiting-review",
+                "intake_id": intake_id,
+                "project_id": repo,
+                "machine_id": machine,
+                "workspace": ws,
+                "requested_workspace": ws,
+                "epoch": 1,
+                "operation_id": "op-9646995dde0c:0",
+                "native_id": prior_native,
+                "created_at": created,
+                "evidence": {
+                    "session_id": prior_sid,
+                    "machine_id": machine,
+                    "intake_id": intake_id,
+                    "native_id": prior_native,
+                    "epoch": 1,
+                    "operation_id": "op-9646995dde0c",
+                    "attempt_operation_id": "op-9646995dde0c:0",
+                    "evidence_digest": "b" * 64,
+                    "exit_code": 0,
+                    "native_exit_confirmed": True,
+                    "evidence": {
+                        "source": "aplexer_retirement",
+                        "containment_empty": True,
+                        "native_identity": {"id": prior_native, "tag": f"task-hub2-{prior_sid}", "workspace": ws},
+                        "native_exit": {"code": 0, "exited_at_ms": created + 30000},
+                    },
+                },
+            }
+        }))
+        self.addCleanup(lambda: (self.tmp / "intake_list.json").unlink(missing_ok=True))
+        self.addCleanup(lambda: (self.tmp / "show_payload.json").unlink(missing_ok=True))
+        r, v = self.run_canary(
+            "reconcile_stop_409", "--mode", "shell",
+            HUB_CANARY_REPO=repo, HUB_CANARY_MACHINE=machine,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(v["ok"], v)
+        self.assertFalse(pfile.exists())
+        calls = self.calls().splitlines()
+        # No start replay was needed for 9646995dde0c, and full `sessions list` was avoided during reconcile.
+        reconcile_starts = [ln for ln in calls if ln.startswith("sessions start ") and key in ln]
+        self.assertEqual(reconcile_starts, [])
+        self.assertIn(f"intake list --project {repo} --search hub-canary-shell-9646995dde0c --all", calls)
+        self.assertIn(f"sessions stop {prior_sid} --key {key}-reconcile", "\n".join(calls))
+        self.assertIn(f"intake update {intake_id} --status archived --note periodic_shell_canary", calls)
 
     def test_periodic_alert_state_failures_emit_structured_json_without_traceback(self):
         self.state.mkdir(mode=0o700, exist_ok=True)
@@ -6314,6 +6428,113 @@ class AdmissionTests(unittest.TestCase):
         c.wait_gone = lambda deadline: None
         self.assertEqual(c.cleanup(deadline=time.monotonic() + 5), "stopped")
         self.assertEqual(admitted, [])
+
+    def test_hub2_intake_reconciliation_security_checkpointing_and_churn_retry(self):
+        mod = self.mod()
+        ws = str((self.tmp / "orig-ws").resolve())
+        repo, machine, key, name = "owner/repo", "HOST-1", "canary-old", "hub-canary-shell-old"
+        intake_id = "e1b25e59-b73c-4746-a530-f2f14bb250ad"
+        det_sid = mod.Canary.hub2_deterministic_session_id(repo, intake_id, key)
+
+        # 1. Admission hold (1 GiB RAM) does NOT block read-only intake resolution, and
+        #    if archive fails transiently, recovered session_id + native_id are checkpointed
+        #    into the pending file while preserving updated_at.
+        c = self.canary(sample_mem_available=lambda: 1 * GIB)
+        c.pending_dir = self.state / "pending"
+        orig_updated = "2026-12-22T04:22:06Z"
+        pfile = self.write_pending(c, workspace=ws, updated_at=orig_updated)
+        calls = []
+
+        def fake_run(argv, *a, **kw):
+            calls.append(list(argv))
+            if argv[1:3] == ["intake", "list"]:
+                return 0, json.dumps({"items": [
+                    {"id": "other-intake", "project": repo, "title": name, "assigned_machine_id": machine, "session_id": "unrelated-key-sid"},
+                    {"id": intake_id, "project": repo, "title": name, "assigned_machine_id": machine, "session_id": det_sid},
+                ]}), ""
+            if argv[1:3] == ["sessions", "show"] and argv[3] == det_sid:
+                return 0, json.dumps({"session": {
+                    "id": det_sid, "intake_id": intake_id, "project_id": repo, "machine_id": machine,
+                    "workspace": ws, "requested_workspace": ws, "state": "running", "native_id": NATIVE,
+                }}), ""
+            if argv[1:3] == ["sessions", "stop"] and argv[3] == det_sid:
+                return 0, "{}", ""
+            if argv[1:3] == ["list", "--json"]:
+                return 0, "[]", ""
+            if argv[1:3] == ["intake", "update"]:
+                return 1, "", "transient 503"
+            return 1, "", ""
+
+        c.run = fake_run
+        c.list_items = mock.Mock(side_effect=AssertionError("authoritative show must skip full sessions list"))
+        with self.assertRaises(mod.StageFailure) as caught:
+            c.reconcile_prior_pending()
+        self.assertEqual(caught.exception.reason, "prior_pending_reconciliation_failed")
+        self.assertEqual([a for a in calls if "start" in a and "sessions" in a], [])
+        saved = json.loads(pfile.read_text())
+        self.assertEqual(saved["session_id"], det_sid)
+        self.assertEqual(saved["native_id"], NATIVE)
+        self.assertEqual(saved["updated_at"], orig_updated)
+
+        # 2. Same intake title with an unrelated key's session_id is never matched; conflicting
+        #    assigned_machine_id or conflicting shown workspace fails closed without stopping.
+        pfile.unlink()
+        for items, show_ws in (
+            ([{"id": intake_id, "project": repo, "title": name, "assigned_machine_id": "OTHER-HOST", "session_id": det_sid}], ws),
+            ([{"id": intake_id, "project": repo, "title": name, "assigned_machine_id": machine, "session_id": det_sid}], str(self.tmp / "wrong-ws")),
+        ):
+            c_bad = self.canary(sample_mem_available=lambda: 1 * GIB)
+            c_bad.pending_dir = self.state / "pending"
+            bad_path = self.write_pending(c_bad, workspace=ws)
+            bad_calls = []
+
+            def run_bad(argv, *a, _items=items, _ws=show_ws, **kw):
+                bad_calls.append(list(argv))
+                if argv[1:3] == ["intake", "list"]:
+                    return 0, json.dumps({"items": _items}), ""
+                if argv[1:3] == ["sessions", "show"]:
+                    return 0, json.dumps({"session": {
+                        "id": det_sid, "intake_id": intake_id, "project_id": repo, "machine_id": machine,
+                        "workspace": _ws, "state": "running", "native_id": NATIVE,
+                    }}), ""
+                return 1, "", ""
+
+            c_bad.run = run_bad
+            with self.assertRaises(mod.StageFailure) as caught_bad:
+                c_bad.reconcile_prior_pending()
+            self.assertEqual(caught_bad.exception.reason, "prior_pending_reconciliation_failed")
+            self.assertTrue(bad_path.exists())
+            self.assertEqual([a for a in bad_calls if a[1:3] == ["sessions", "stop"]], [])
+            bad_path.unlink()
+
+        # 3. Stale null-sid pending file whose Hub2 intake has a deterministic session is NOT disposed as gone.
+        c_stale = self.canary()
+        c_stale.run = lambda argv, *a, **kw: (
+            (0, json.dumps({"items": [{"id": intake_id, "project": repo, "title": name, "assigned_machine_id": machine, "session_id": det_sid}]}), "")
+            if argv[1:3] == ["intake", "list"] else (0, "[]", "")
+        )
+        c_stale.list_items = lambda stage, deadline: []
+        self.assertFalse(c_stale.prior_session_definitively_gone(
+            None, None, key, repo, machine, ws, time.monotonic() + 5, name=name,
+        ))
+
+        # 4. admission_allows retries transient host-churn and young-resident holds before replaying start.
+        c_churn = self.canary()
+        c_churn.poll = 0.001
+        churn = mod.StageFailure("admission", "resident_fallback_changed", admission_diagnostic={"category": "census_changed"})
+        young = mod.StageFailure("admission", "resident_bound_unknown", admission_diagnostic=dict(self.YOUNG_HOLD))
+        seq = [churn, young, None]
+        seen = []
+
+        def flaky_admit(deadline=None, workspace=None, *, seam="start"):
+            seen.append((workspace, seam))
+            nxt = seq.pop(0)
+            if nxt is not None:
+                raise nxt
+
+        c_churn.admit = flaky_admit
+        self.assertTrue(c_churn.admission_allows(time.monotonic() + 5, ws))
+        self.assertEqual(seen, [(ws, "replay")] * 3)
 
     # ---- bridge through the whole-archive-verified CLI --------------------------
 
