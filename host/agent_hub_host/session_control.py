@@ -760,6 +760,11 @@ def add_commands(sub):
     link.add_argument('session')
     link.add_argument('--intake-task-id', required=True)
     link.add_argument('--key')
+    register = commands.add_parser('register', help='Register an already-running aplexer session under an open intake (never restarts, stops or writes to it); Hub then tracks it with the end-of-session verifier and the stall watchdog')
+    register.add_argument('--host', required=True, help='Host (machine id) the aplexer session runs on')
+    register.add_argument('--session', required=True, help='aplexer session: UUID, tag, or <workspace>:<tag> selector')
+    register.add_argument('--intake-task-id', required=True, help='Open intake (task) the session belongs to')
+    register.add_argument('--key', help='Stable idempotency key; reuse exactly after a lost response')
     start = commands.add_parser('start', help='Start a model-routed session; waits (bounded 150s) until running or a typed failure; --no-wait returns the receipt only')
     start.add_argument('--engine', help='Engine override (operators only)')
     start.add_argument('--model', help='Explicit model label, e.g. fable or gpt-6.1-sol (operators only)')
@@ -1123,6 +1128,11 @@ def _execute(args):
         if isinstance(result, dict) and recorded is not None:
             result = {**result, 'merge_evidence': recorded}
         return result
+    if cmd == 'register':
+        import uuid
+        return request('POST', '/api/sessions/register',
+                       {'key': getattr(args, 'key', None) or 'register-' + uuid.uuid4().hex, 'host': args.host,
+                        'session': args.session, 'intake_task_id': args.intake_task_id})
     if cmd == 'link':
         from urllib.parse import quote
         return request('POST', '/api/sessions/' + quote(args.session, safe='') + '/link',

@@ -2,7 +2,7 @@ import {SessionWakes,wakeProof,strictWakeProof,type WakeRecord,type WakeSession}
 import { linkSession } from './session-intake-link';
 import {MachineNativeCommands,NATIVE_COMMAND_SCHEMA} from './machine-native-commands';
 import {boundWorkspace,mergeWorkspaceBinding,WORKSPACE_BINDING_FIELD,WORKSPACE_REPAIR_FIELD,WORKSPACE_RECOVERY_TURN_FIELD} from './workspace-binding';
-import {MachineNativeInventory, NATIVE_INVENTORY_SCHEMA, validNativeAbsenceEvidence, nativeAbsenceObservation, type Meta, type NativeAbsenceEvidence} from './machine-native-inventory';
+import {MachineNativeInventory, NATIVE_INVENTORY_SCHEMA, validNativeAbsenceEvidence, nativeAbsenceObservation, type Meta, type NativeAbsenceEvidence, type NativeRow} from './machine-native-inventory';
 import { nativeOom, nativeReturncode } from './native-exit';
 import { SESSION_MEMORY_CAPABILITY } from './session-memory';
 import { ENGINE_PREFLIGHT_FAILURES, FAST_START_FAILURE_MS, isFastStartRefusal, MAX_START_TIMEOUT_SECONDS, NO_PROGRESS_REASON, OOM_REASON, nativeSilent, updateCompletionDeadline } from './task-completion';
@@ -341,6 +341,12 @@ function startupView(state: string, launch: JsonRecord, now: number): StartupVie
       ? {reason:'no_first_activity', observed_at:boundAt + FIRST_ACTIVITY_GRACE_MS} : undefined;
   return {state:'pending',dispatch_state:'native_bound',...(warning?{startup_warning:warning}:{})};
 }
+/** A registered session keeps the tag its operator launched it with; Hub-launched sessions use the task tag. */
+export function expectedNativeTag(sessionId:string,launch:JsonRecord):string{
+  return launch.registered===true&&typeof launch.registered_tag==='string'?launch.registered_tag:`task-hub2-${sessionId}`;
+}
+/** Registered sessions run under their operator's own limits: Hub never stops one at a deadline. */
+export const REGISTERED_TIMEOUT_SECONDS=30*86400;
 const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS machine_capabilities(machine_id TEXT PRIMARY KEY,engines_json TEXT NOT NULL,capabilities_json TEXT NOT NULL,resources_json TEXT) WITHOUT ROWID',
   'CREATE TABLE IF NOT EXISTS machine_liveness(singleton INTEGER PRIMARY KEY CHECK(singleton=1),observed_at INTEGER NOT NULL)',
@@ -571,6 +577,8 @@ export class MachineDO {
         if(!row||!(['pending','acked'].includes(row.state)||row.state==='outcome_uncertain'&&b.phase==='receipt')||row.machine_id!==b.machine_id||row.operation_id!==b.operation_id||row.recipient!==b.recipient)return error('delivery_binding_not_found',404);
         return json({authorized:true,message_id:row.message_id,epoch:row.epoch,operation_id:row.operation_id,recipient:row.recipient,machine_id:row.machine_id,session_id:row.session_id});
       }
+      if (url.pathname === '/_internal/register-native' && request.method === 'POST') return await this.registerNative(request);
+      if (url.pathname === '/_internal/register-native-cancel' && request.method === 'POST') return await this.cancelRegisteredNative(request);
       if (url.pathname === '/_internal/status' && request.method === 'GET') return this.machineView();
       if (url.pathname === '/_internal/routing-snapshot' && request.method === 'GET') return await this.routingView(true);
       if (url.pathname === '/_internal/routing' && request.method === 'GET') return await this.routingView();
@@ -634,6 +642,94 @@ export class MachineDO {
       if (caught instanceof HttpError) return error(caught.code, caught.status);
       return error('internal_error', 500);
     }
+  }
+
+  /** Intake 36f9e4b5: bind an already-running aplexer session to an intake. The
+   * session row is created `running` straight from the host's fresh native
+   * inventory; nothing is launched, stopped, or sent to the native process. */
+  private async registerNative(request: Request): Promise<Response> {
+    const body = await bodyObject(request, 8192);
+    const required = ['operation_id', 'session_id', 'project_id', 'intake_id', 'machine_id', 'selector', 'title'];
+    if (required.some(key => typeof body[key] !== 'string' || !(body[key] as string).length)
+      || !Array.isArray(body.acceptance_criteria) || body.acceptance_criteria.length < 1
+      || (body.selector as string).length > 600) return error('invalid_registration', 400);
+    const selector = body.selector as string, attemptOperation = `${body.operation_id as string}:0`;
+    const machine = this.db.one<MachineRow>('SELECT * FROM machines WHERE machine_id=?', body.machine_id as string);
+    if (!machine) return error('machine_not_enrolled', 404);
+    const prior = this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=?', body.session_id as string);
+    if (prior) {
+      if (prior.operation_id !== attemptOperation || prior.machine_id !== machine.machine_id || prior.intake_id !== body.intake_id)
+        return error('idempotency_conflict', 409);
+      return json({ session_id: prior.id, epoch: prior.epoch, native_id: prior.native_id, state: prior.state, duplicate: true,
+        launch: this.parse(prior.launch_json) });
+    }
+    if (this.db.schemaVersion < 8) return error('native_inventory_unavailable', 503);
+    const now = Date.now();
+    if (this.nativeInventory.status(now).fresh !== true) return error('native_inventory_stale', 503);
+    const found = this.db.all<{ native_id: string; row_json: string }>('SELECT native_id,row_json FROM native_inventory_rows').map(row => JSON.parse(row.row_json) as NativeRow)
+      .filter(row => {
+        const split = selector.lastIndexOf(':');
+        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(selector)) return row.id === selector.toLowerCase();
+        if (split > 0) return row.tag === selector.slice(split + 1) && row.workspace === selector.slice(0, split);
+        return row.tag === selector || (/^[0-9a-f]{8,35}$/i.test(selector) && row.id.startsWith(selector.toLowerCase()));
+      });
+    if (found.length === 0) return error('native_session_not_found', 404);
+    if (found.length > 1) return error('ambiguous_native_selector', 409);
+    const native = found[0];
+    if (native.state !== 'running' || native.phase !== 'running' || native.worker_alive !== true) return error('native_session_not_running', 409);
+    if (native.engine === 'shell') return error('registered_engine_unsupported', 409);
+    const bound = this.db.one<{ id: string }>('SELECT id FROM sessions WHERE native_id=?', native.id);
+    if (bound) return error('native_already_tracked', 409);
+    const timeout = REGISTERED_TIMEOUT_SECONDS;
+    const activity = typeof native.last_activity_ms === 'number' && native.last_activity_ms > 0 ? { source: 'pty_output', observed_at: now } : undefined;
+    const launch: JsonRecord = {
+      engine: native.engine ?? native.agent ?? 'unknown', workspace: native.workspace, interactive: true, purpose: 'registered',
+      prompt: '', timeout_seconds: timeout, registered: true, externally_launched: true, registered_tag: native.tag,
+      registered_by: typeof body.registered_by === 'string' ? (body.registered_by as string).slice(0, 120) : null, registered_cwd: native.cwd,
+      _hub_native_bound_at: now, _hub_activity_reporting: true, ...(activity ? { _hub_first_activity: activity } : {}),
+    };
+    const digest = await sha256Hex(JSON.stringify([body.session_id, native.id, body.intake_id]));
+    const epoch = machine.next_epoch + 1;
+    this.db.transaction(this.ctx, () => {
+      const fresh = this.db.one<MachineRow>('SELECT * FROM machines WHERE machine_id=?', machine.machine_id);
+      if (!fresh || fresh.next_epoch + 1 !== epoch) throw new HttpError('registration_race', 409);
+      this.db.run('UPDATE machines SET next_epoch=? WHERE machine_id=?', epoch, machine.machine_id);
+      this.db.run(`INSERT INTO sessions(id, operation_id, request_digest, dispatch_id, attempt, account_id, project_id, intake_id, machine_id, epoch, title,
+        acceptance_criteria_json, launch_json, state, native_id, offer_expires_at, evidence_json, evidence_digest, exit_code, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, 'running', ?, NULL, NULL, NULL, NULL, ?, ?)`,
+        body.session_id, attemptOperation, digest, body.operation_id, body.project_id, body.intake_id, machine.machine_id, epoch,
+        (body.title as string).slice(0, 240), JSON.stringify(body.acceptance_criteria), JSON.stringify(launch), native.id, now, now);
+      this.db.run("INSERT INTO machine_session_operations(operation_id,session_id,epoch,request_digest,state) VALUES(?,?,?,?,'current')",
+        attemptOperation, body.session_id, epoch, digest);
+      this.db.run('INSERT INTO launch_admissions VALUES(?,?,?,?)', attemptOperation, body.session_id, epoch, now);
+      this.db.run(`INSERT INTO native_sessions(session_id,native_id,phase,last_activity_at,exit_code,containment_empty,observed_at)
+        VALUES(?,?,'running',?,NULL,0,?) ON CONFLICT(session_id) DO UPDATE SET native_id=excluded.native_id,phase='running',observed_at=excluded.observed_at`,
+        body.session_id, native.id, native.last_activity_ms ?? null, now);
+    });
+    await this.ensureDeadline(now + 30_000);
+    await this.scheduleNext();
+    console.info('[hub2] SESSION_REGISTERED', JSON.stringify({ session_id: body.session_id, machine_id: machine.machine_id, intake_id: body.intake_id, native_id: native.id, tag: native.tag }));
+    return json({ session_id: body.session_id, operation_id: body.operation_id, attempt_operation_id: attemptOperation, epoch, native_id: native.id,
+      state: 'running', launch }, 201);
+  }
+
+  /** Compensation when the project side refuses after the machine row exists. */
+  private async cancelRegisteredNative(request: Request): Promise<Response> {
+    const body = await bodyObject(request, 2048);
+    if (typeof body.session_id !== 'string' || typeof body.operation_id !== 'string') return error('invalid_registration', 400);
+    const row = this.db.one<SessionRow>('SELECT * FROM sessions WHERE id=?', body.session_id);
+    if (!row) return json({ cancelled: true, duplicate: true });
+    const launch = this.parse(row.launch_json) as JsonRecord;
+    if (launch.registered !== true || row.operation_id !== `${body.operation_id}:0` || row.state !== 'running' || row.evidence_digest !== null)
+      return error('not_cancellable', 409);
+    this.db.transaction(this.ctx, () => {
+      this.db.run('DELETE FROM native_sessions WHERE session_id=?', row.id);
+      this.db.run('DELETE FROM launch_admissions WHERE operation_id=?', row.operation_id);
+      this.db.run('DELETE FROM machine_session_operations WHERE operation_id=?', row.operation_id);
+      this.db.run('DELETE FROM sessions WHERE id=? AND state=\'running\'', row.id);
+    });
+    await this.scheduleNext();
+    return json({ cancelled: true });
   }
 
   private async queueEngineUpdate(request: Request): Promise<Response> {
@@ -849,7 +945,14 @@ export class MachineDO {
     }
     const unhealthyNames = Object.keys(await this.engineHealth(now)).sort();
     await this.scheduleNext();
-    return json({ ok: true, machine_id: machineId, last_seen: now, ...(unhealthyNames.length ? { unhealthy_engines: unhealthyNames } : {}) });
+    // Registered (externally launched) sessions have no host journal row until the host adopts them here.
+    const registered = this.db.all<SessionRow>("SELECT * FROM sessions WHERE machine_id=? AND state='running' AND native_id IS NOT NULL AND json_extract(launch_json,'$.registered')=1 ORDER BY created_at,id LIMIT 50", machineId)
+      .map(row => {
+        const launch = this.parse(row.launch_json) as JsonRecord, admission = this.db.one<{ observed_at: number }>('SELECT observed_at FROM launch_admissions WHERE operation_id=? AND session_id=? AND epoch=?', row.operation_id, row.id, row.epoch);
+        return { session_id: row.id, operation_id: row.operation_id, epoch: row.epoch, native_id: row.native_id, workspace: launch.workspace, tag: launch.registered_tag,
+          runtime_deadline: admission ? admission.observed_at + Number(launch.timeout_seconds) * 1000 : null };
+      }).filter(entry => entry.runtime_deadline !== null);
+    return json({ ok: true, machine_id: machineId, last_seen: now, ...(unhealthyNames.length ? { unhealthy_engines: unhealthyNames } : {}), ...(registered.length ? { registered_sessions: registered } : {}) });
   }
 
   /** An engine that refused to start on its auth/preflight check is gated out
@@ -1623,7 +1726,7 @@ export class MachineDO {
     const identity = evidence.native_identity as JsonRecord | undefined;
     const nativeExit = evidence.native_exit as JsonRecord | undefined;
     if (!['aplexer_status', 'aplexer_retirement'].includes(String(evidence.source)) || evidence.containment_empty !== true
-      || !identity || identity.id !== body.native_id || identity.tag !== `task-hub2-${row.id}`
+      || !identity || identity.id !== body.native_id || identity.tag !== expectedNativeTag(row.id,launch)
       || identity.workspace !== boundWorkspace(launch) || !nativeExit || nativeReturncode(nativeExit) !== body.exit_code) return error('unqualified_native_exit_evidence', 409);
     const oom = nativeOom(nativeExit);
     const lateLaunchFailure=launchFailed&&row.state==='failed'&&row.native_id===null&&row.evidence_digest===null;
@@ -2829,6 +2932,11 @@ export class MachineDO {
     if(this.db.one(`SELECT id FROM session_commands WHERE session_id=? AND machine_id=? AND epoch=? AND kind='stop' LIMIT 1`,session.id,session.machine_id,session.epoch))
       return json({stopped:false,reason:'stop_already_requested'});
     const lastActivity=progress.progress_at;
+    // A registered (externally launched) session is watched but never stopped by Hub: it raises attention instead.
+    if((this.parse(session.launch_json) as JsonRecord).registered===true){
+      this.db.run('INSERT OR IGNORE INTO attention(session_id,reason,operation_id,observed_at) VALUES (?,?,?,?)',session.id,NO_PROGRESS_REASON,session.operation_id,now);
+      return json({stopped:false,outcome:'registered_observe_only',stalled:true,last_activity_at:lastActivity});
+    }
     const outcome=await this.enqueueInternalStop(session,`progress-watchdog:${session.id}:${session.epoch}`,NO_PROGRESS_REASON,now);
     if(outcome==='stop_requested'){
       this.db.run('INSERT OR IGNORE INTO attention(session_id,reason,operation_id,observed_at) VALUES (?,?,?,?)',session.id,NO_PROGRESS_REASON,session.operation_id,now);
@@ -3571,6 +3679,7 @@ export class MachineDO {
       created_at:new Date(row.created_at).toISOString(),updated_at:new Date(row.updated_at).toISOString(),
       last_activity_at:startup.state==='pending'?null:this.db.one<{last_activity_at:number|null}>('SELECT last_activity_at FROM native_sessions WHERE session_id=?',row.id)?.last_activity_at??null,
       start_reason:launch.start_reason??null,
+      ...(launch.registered===true?{registered:true,externally_launched:true,provenance:'registered',native_tag:launch.registered_tag??null}:{}),
       ...stopView(launch._hub_stop),
       interactive:launch.interactive,evidence:this.sessionEvidence(row),
       ...this.hostQueueView(row,attentionRow),

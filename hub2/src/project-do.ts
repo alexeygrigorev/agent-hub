@@ -229,6 +229,7 @@ export class ProjectDO {
       if(url.pathname==='/_internal/evidence-read'&&request.method==='POST')return await this.evidenceRead(request);
       if (url.pathname === '/_internal/finish' && request.method === 'POST') return await this.finishInternal(request);
       if (url.pathname === '/_internal/started' && request.method === 'POST') return await this.startedInternal(request);
+      if (url.pathname === '/_internal/register-session' && request.method === 'POST') return await this.registerSessionInternal(request);
       if ((url.pathname === '/_internal/stopped' || url.pathname === '/_internal/reaped') && request.method === 'POST') return await this.stoppedInternal(request);
       if (url.pathname === '/_internal/auth-fallback' && request.method === 'POST') return await this.authFallbackInternal(request);
       if (url.pathname === '/_internal/requeue' && request.method === 'POST') return await this.requeueInternal(request);
@@ -2876,6 +2877,76 @@ if (url.pathname === '/api/intakes/funnel') {
     return json({ launch_allowed: true, epoch: saga.epoch, engine: launch.engine, model: launch.model ?? null, observed_at: now });
   }
 
+  /** Intake 36f9e4b5: attach an already-running aplexer session to an open
+   * intake. The saga is born `running` with the normal completion contract, so
+   * the existing end-of-session verifier and progress watchdog track it exactly
+   * like a Hub-launched session. Nothing is started, stopped or written to the
+   * native process. */
+  private async registerSessionInternal(request: Request): Promise<Response> {
+    const actor = actorFrom(request);
+    if (actor?.kind !== 'operator' || !hasScope(actor, 'operator:admin')) return error('forbidden', 403);
+    const body = await bodyObject(request, 4096);
+    if (Object.keys(body).some(k => !['key', 'machine_id', 'selector', 'intake_task_id'].includes(k))
+      || typeof body.key !== 'string' || typeof body.machine_id !== 'string' || typeof body.selector !== 'string'
+      || typeof body.intake_task_id !== 'string') return error('invalid_registration', 400);
+    const intake = this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?', body.intake_task_id);
+    if (!intake) return error('unknown_intake_task', 404);
+    const hash = await sha256Hex(JSON.stringify(['hub2-register-session-v1', intake.project, intake.id, body.key]));
+    const operationId = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+    const sessionId = `${hash.slice(32, 40)}-${hash.slice(40, 44)}-5${hash.slice(45, 48)}-a${hash.slice(49, 52)}-${hash.slice(52, 64)}`;
+    const digest = await sha256Hex(JSON.stringify([operationId, body.machine_id, body.selector, intake.id]));
+    const view = (saga: SagaRow, duplicate: boolean) => json({ registered: true, duplicate, session: {
+      id: saga.session_id, intake_id: saga.intake_id, machine_id: saga.machine_id, native_id: saga.native_id, state: saga.state, epoch: saga.epoch,
+      provenance: 'registered', externally_launched: true }, tracking: { verifier: 'end_of_session', watchdog: 'progress_observe_only' } }, duplicate ? 200 : 201);
+    const existing = this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE operation_id=?', operationId);
+    if (existing) return existing.request_digest === digest ? view(existing, true) : error('idempotency_conflict', 409);
+    const busy = () => !!this.db.one("SELECT 1 FROM dispatch_sagas WHERE intake_id=? AND state<>'complete'", intake.id);
+    if (intake.status !== 'open' || intake.session_id !== null || busy())
+      return error('intake_already_assigned', 409, `intake is ${intake.status}${intake.session_id ? ` with session ${intake.session_id}` : ''}; register only into an open intake with no active session`);
+    const criteria = this.parse(intake.acceptance_criteria_json);
+    if (!Array.isArray(criteria) || criteria.length < 1) return error('acceptance_criteria_required', 409);
+    const participants = [intake.owner_actor_id, intake.assigned_actor_id, actor.id].filter((v): v is string => !!v);
+    if (!await this.registerControlRoute('session', sessionId, body.machine_id, intake.project, participants, intake.id)) return error('session_route_registration_pending', 503);
+    const machine = this.env.MACHINES.get(this.env.MACHINES.idFromName(body.machine_id));
+    const bound = await machine.fetch('https://machine.internal/_internal/register-native', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ operation_id: operationId, session_id: sessionId, project_id: intake.project, intake_id: intake.id, machine_id: body.machine_id,
+        selector: body.selector, title: intake.title, acceptance_criteria: criteria, registered_by: actor.id }),
+    });
+    const machineBody = await bound.json().catch(() => ({})) as JsonRecord;
+    if (!bound.ok) return error(typeof machineBody.error === 'string' ? machineBody.error : 'registration_failed', bound.status === 404 || bound.status === 409 || bound.status === 503 ? bound.status : 502);
+    const launch = machineBody.launch as JsonRecord, epoch = Number(machineBody.epoch), nativeId = String(machineBody.native_id);
+    const attempt = `${operationId}:0`;
+    const committed = this.transaction(() => {
+      const current = this.db.one<IntakeRow>('SELECT * FROM intakes WHERE id=?', intake.id);
+      if (!current || current.status !== 'open' || current.session_id !== null || busy()) return false;
+      const now = Date.now(), at = Math.max(now, current.updated_at + 1);
+      const spec = Object.fromEntries(Object.entries(launch).filter(([k]) => !k.startsWith('_hub_')));
+      this.db.run(`INSERT INTO dispatch_sagas(operation_id, request_digest, request_key, intake_id, session_id, machine_id, account_id, attempt_operation_id, launch_spec_json, routing_json, native_id, route_registered, epoch, state, attempt, next_action_at, last_reason, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 1, ?, 'running', 0, NULL, NULL, ?, ?)`,
+        operationId, digest, 'register:' + body.key, intake.id, sessionId, body.machine_id, attempt, JSON.stringify(spec),
+        JSON.stringify({ completion_contract: true, registered: true, externally_launched: true }), nativeId, epoch, now, now);
+      this.db.run("UPDATE intakes SET status='running', assigned_machine_id=?, assigned_actor_id=?, session_id=?, final_evidence_json=NULL, updated_at=? WHERE id=?",
+        body.machine_id, actor.id, sessionId, at, intake.id);
+      this.appendEvent(intake.id, `start:${operationId}:requested`, actor.id, 'session_start_requested',
+        { operation_id: operationId, session_id: sessionId, machine_id: body.machine_id, registered: true, externally_launched: true }, at);
+      this.appendEvent(intake.id, `started:${attempt}:${epoch}`, `machine:${body.machine_id}`, 'native_session_started',
+        { session_id: sessionId, machine_id: body.machine_id, epoch, native_id: nativeId, registered: true }, at);
+      this.appendEvent(intake.id, `registered:${operationId}`, actor.id, 'session_registered',
+        { session_id: sessionId, machine_id: body.machine_id, native_id: nativeId, native_tag: launch.registered_tag ?? null, workspace: launch.workspace ?? null,
+          engine: launch.engine ?? null, selector: body.selector, registered_by: actor.id, externally_launched: true,
+          tracking: { verifier: 'end_of_session', watchdog: 'progress_observe_only' } }, at);
+      return true;
+    });
+    if (!committed) {
+      await machine.fetch('https://machine.internal/_internal/register-native-cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId, operation_id: operationId }) }).catch(() => undefined);
+      return error('intake_already_assigned', 409);
+    }
+    await this.scheduleNext();
+    return view(this.db.one<SagaRow>('SELECT * FROM dispatch_sagas WHERE operation_id=?', operationId)!, false);
+  }
+
   private async startedInternal(request: Request): Promise<Response> {
     const body = await bodyObject(request, 8192);
     if (typeof body.operation_id !== 'string' || typeof body.attempt_operation_id !== 'string'
@@ -4671,6 +4742,15 @@ if (url.pathname === '/api/intakes/funnel') {
           body:JSON.stringify({session_id:saga.session_id,epoch:saga.epoch,attempt_operation_id:saga.attempt_operation_id})});
         result=response.ok?await response.json() as JsonRecord:{};
       }catch(caught){console.error('[hub2] progress watchdog check failed',saga.session_id,caught instanceof Error?caught.message:'');continue;}
+      if(result.stalled===true&&result.stopped!==true){
+        // Registered sessions are watched, never stopped: record the stall once for the operator.
+        const stallKey=`registered-stall:${saga.attempt_operation_id}:${saga.epoch}`;
+        if(!this.db.one('SELECT 1 FROM intake_events WHERE task_id=? AND event_key=?',intake.id,stallKey))
+          this.transaction(()=>this.appendEvent(intake.id,stallKey,COMPLETION_ACTOR,'registered_session_stalled',{
+            session_id:saga.session_id,machine_id:saga.machine_id,silent_ms:SILENT_NO_PROGRESS_MS,last_activity_at:result.last_activity_at??null,
+            note:'Registered (externally launched) session shows no progress; Hub watches it but never stops it.'},now));
+        continue;
+      }
       if(result.stopped!==true)continue;
       this.transaction(()=>this.appendEvent(intake.id,markerKey,COMPLETION_ACTOR,'session_no_progress_stop',{
         session_id:saga.session_id,machine_id:saga.machine_id,reason:NO_PROGRESS_REASON,silent_ms:SILENT_NO_PROGRESS_MS,
