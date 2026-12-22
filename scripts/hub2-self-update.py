@@ -31,6 +31,8 @@ UNITS = ('agent-hub2-host.service', 'agent-hub2-host-update.service', 'agent-hub
 MAX_MANIFEST = 128 * 1024
 MAX_ARTIFACT = 32 * 1024 * 1024
 UPDATE_LOCK_FD = ContextVar("update_lock_fd", default=None)
+UPDATE_LOCK_TIMEOUT = 60.0
+UPDATE_LOCK_POLL = 0.2
 
 
 def fetch(url, limit):
@@ -1951,11 +1953,20 @@ def prune(root, releases):
 
 
 @contextlib.contextmanager
-def update_lock(root):
+def update_lock(root, *, timeout=0.0, poll_interval=UPDATE_LOCK_POLL):
     # Never delete the shared inode. Child installers inherit this descriptor
     # so a killed updater cannot race their writes during the next recovery.
     with (root / 'update.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(poll_interval, remaining))
         token = UPDATE_LOCK_FD.set(lock.fileno())
         try:
             yield
@@ -2159,7 +2170,8 @@ def validate_expected_manifest(manifest, expected_tuple):
 
 
 def install(base_url, root, *, install_service=False, restart=True, scheduled=False,
-            expected_host_version=None, expected_cli_sha256=None, expected_updater_sha256=None):
+            expected_host_version=None, expected_cli_sha256=None, expected_updater_sha256=None,
+            lock_timeout=None):
     expected_tuple = validate_expected_tuple(
         expected_host_version, expected_cli_sha256, expected_updater_sha256,
     )
@@ -2171,7 +2183,8 @@ def install(base_url, root, *, install_service=False, restart=True, scheduled=Fa
             if handed_off != 0:
                 raise RuntimeError(f'candidate updater exited with status {handed_off}')
             return
-    with update_lock(root):
+    effective_lock_timeout = (0.0 if scheduled else UPDATE_LOCK_TIMEOUT) if lock_timeout is None else lock_timeout
+    with update_lock(root, timeout=effective_lock_timeout):
         base = base_url.rstrip('/') + '/cli/'
         releases = root / 'releases'
         releases.mkdir(exist_ok=True)

@@ -2617,17 +2617,57 @@ elif event == 'show':
              None),
         ])
 
+    def test_non_scheduled_install_waits_for_concurrent_update_lock_and_scheduled_fails_fast(self):
+        self.old_release()
+        tuple_kwargs = self._expected_tuple()
+        lock_path = self.root / 'update.lock'
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, lock_fd)
+
+        # Scheduled runs must remain non-blocking so timer invocations never pile up.
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with patch.object(updater.time, 'sleep', side_effect=AssertionError('scheduled run must not sleep on busy lock')):
+                with self.assertRaises(BlockingIOError):
+                    self.install(scheduled=True)
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        self.assertEqual(self.calls, [])
+
+        # Non-scheduled (deploy-gate / explicit) runs wait for a concurrent holder
+        # (such as the 5-minute systemd updater timer) to release update.lock.
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        released = threading.Event()
+        def release_soon():
+            time.sleep(0.1)
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            released.set()
+        releaser = threading.Thread(target=release_soon, daemon=True)
+        releaser.start()
+        try:
+            with patch.object(updater, 'UPDATE_LOCK_TIMEOUT', 2.0), \
+                 patch.object(updater, 'UPDATE_LOCK_POLL', 0.02):
+                self.install(install_service=True, **tuple_kwargs)
+        finally:
+            releaser.join(timeout=2.0)
+            if not released.is_set():
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        self.assertTrue(released.is_set())
+        self.assertEqual((self.root / 'current').resolve(), (self.root / 'releases' / SHA).resolve())
+
     def test_expected_tuple_under_lock_rejects_changed_manifest_busy_lock_and_backoff(self):
         old = self.old_release()
         tuple_kwargs = self._expected_tuple()
 
-        # 1. Busy update.lock refuses without mutating state.
+        # 1. Busy update.lock refuses after bounded wait without mutating state.
         lock_path = self.root / 'update.lock'
         lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         self.addCleanup(os.close, lock_fd)
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            with self.assertRaises(BlockingIOError):
+            with patch.object(updater, 'UPDATE_LOCK_TIMEOUT', 0.05), \
+                 patch.object(updater, 'UPDATE_LOCK_POLL', 0.01), \
+                 self.assertRaises(BlockingIOError):
                 self.install(install_service=True, **tuple_kwargs)
         finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -3407,7 +3447,7 @@ class FixtureDiscoveryContractTests(unittest.TestCase):
     every named test stays collected with working addCleanup/assertions,
     and the collected counts stay at the exactly audited numbers."""
 
-    EXPECTED_TEST_COUNTS = {'ReleaseTests': 108, 'HostDropinAlignmentTests': 18}
+    EXPECTED_TEST_COUNTS = {'ReleaseTests': 109, 'HostDropinAlignmentTests': 18}
 
     def test_guarded_classes_remain_unittest_test_cases(self):
         for name in self.EXPECTED_TEST_COUNTS:
