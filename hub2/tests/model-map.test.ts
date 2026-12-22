@@ -22,7 +22,7 @@ test('the seed carries the frontier table Alexey confirmed', () => {
   assert.deepEqual(
     { astra: latest.astra, sol: latest.sol, terra: latest.terra, luna: latest.luna, fable: latest.fable, sonnet: latest.sonnet, opus: latest.opus },
     { astra: 'gpt-6.3-astra', sol: 'gpt-6.2-sol', terra: 'gpt-6.1-terra', luna: 'gpt-6-luna', fable: 'claude-fable-5-2',
-      sonnet: 'claude-sonnet-5-5', opus: 'claude-opus-5-5' });
+      sonnet: 'claude-sonnet-5-6', opus: 'claude-opus-5-6' });
   assert.equal(latest.haiku, 'claude-haiku-5-5');
   // Google families carry plain names with no version number.
   for (const family of ['carbon', 'neon', 'hydrogen']) assert.equal(latest[family], family);
@@ -47,8 +47,8 @@ test('a family name resolves to the current latest model and is case-insensitive
 test('the latest id the map shows is itself startable', () => {
   assert.equal(resolveModelFamily(map, 'gpt-6.2-sol')?.family, 'sol');
   assert.equal(resolveModelFamily(map, 'claude-sonnet-5.5')?.family, 'copilot-sonnet');
-  assert.deepEqual(pick({ model: 'claude-opus-5-5' }), ['claude-opus-medium']);
-  assert.deepEqual(pick({ model: 'claude-sonnet-5-5' }), ['claude-sonnet-medium']);
+  assert.deepEqual(pick({ model: 'claude-opus-5-6' }), ['claude-opus-medium']);
+  assert.deepEqual(pick({ model: 'claude-sonnet-5-6' }), ['claude-sonnet-medium']);
   assert.deepEqual(pick({ model: 'claude-sonnet-5.5' }), ['copilot-sonnet-medium']);
   assert.deepEqual(pick({ model: 'claude-fable-5-2' }), ['claude-fable-5-2']);
   assert.deepEqual(pick({ model: 'gpt-6.2-sol' }), ['codex-sol-medium']);

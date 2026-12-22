@@ -111,14 +111,14 @@ test('Hub2 restores managed Claude admission and credential read/writeback', asy
     files: { '.claude/.credentials.json': rotated }, accepted: true });
 });
 
-test('Claude canary pins 2.1.322 to RMTHZ, promotes after green smoke, then serves all hosts', async () => {
+test('Claude canary pins 2.1.354 to RMTHZ, promotes after green smoke, then serves all hosts', async () => {
   const f = fixture();
   const otherMachine = { id: 'machine:LAPTOP-PHA6TCNC', kind: 'machine', scopes: ['host'], resource_id: 'LAPTOP-PHA6TCNC' };
   const deniedStart = await f.call('/api/engines/update', 'POST', { engine: 'claude', canary: 'RMTHZ' }, otherMachine);
   assert.equal(deniedStart.status, 403);
   const started = await f.call('/api/engines/update', 'POST', { engine: 'claude', canary: 'RMTHZ' }, machine);
   assert.equal(started.status, 202);
-  assert.equal((await started.json() as any).target_version, '2.1.322');
+  assert.equal((await started.json() as any).target_version, '2.1.354');
   const conflictingCanary = await f.call('/api/engines/update', 'POST', {
     engine: 'claude', canary: 'LAPTOP-PHA6TCNC',
   });
@@ -126,8 +126,8 @@ test('Claude canary pins 2.1.322 to RMTHZ, promotes after green smoke, then serv
   const canary = await f.call('/api/engines/sync', 'GET', undefined, machine);
   const canarySync = await canary.json() as any;
   const canaryBundle = canarySync.engines[0];
-  assert.equal(canaryBundle.version, '2.1.322');
-  assert.equal(canarySync.latest_version, '2.1.322');
+  assert.equal(canaryBundle.version, '2.1.354');
+  assert.equal(canarySync.latest_version, '2.1.354');
   const other = await f.call('/api/engines/sync', 'GET', undefined,
     { id: 'machine:LAPTOP-PHA6TCNC', kind: 'machine', scopes: ['host'], resource_id: 'LAPTOP-PHA6TCNC' });
   const oldBundle = (await other.json() as any).engines[0];
@@ -140,13 +140,13 @@ test('Claude canary pins 2.1.322 to RMTHZ, promotes after green smoke, then serv
   assert.deepEqual(f.acknowledgements, [{ machine: 'RMTHZ', generation: 7 }]);
 
   const versionReport = await f.call('/api/engines/version-report', 'POST', {
-    engines: { claude: { installed: '2.1.322', latest: '2.1.322', result: 'green' } },
+    engines: { claude: { installed: '2.1.354', latest: '2.1.354', result: 'green' } },
   }, machine);
   assert.equal(versionReport.status, 200);
   const promoted = await f.call('/api/engines/sync', 'GET', undefined,
     { id: 'machine:LAPTOP-PHA6TCNC', kind: 'machine', scopes: ['host'], resource_id: 'LAPTOP-PHA6TCNC' });
   const promotedBundle = (await promoted.json() as any).engines[0];
-  assert.equal(promotedBundle.version, '2.1.322');
+  assert.equal(promotedBundle.version, '2.1.354');
   assert.equal(typeof promotedBundle.revision, 'string');
   assert.notEqual(promotedBundle.revision, oldBundle.revision);
   assert.equal(promotedBundle.revision, canaryBundle.revision);
@@ -159,14 +159,14 @@ test('Claude fleet rollout returns to the prior desired version after a host smo
   const canary = await f.call('/api/engines/sync', 'GET', undefined, machine);
   const canaryBundle = (await canary.json() as any).engines[0];
   await f.call('/api/engines/version-report', 'POST', {
-    engines: { claude: { installed: '2.1.322', latest: '2.1.322', result: 'green' } },
+    engines: { claude: { installed: '2.1.354', latest: '2.1.354', result: 'green' } },
   }, machine);
   const rollout = await f.call('/api/engines/versions', 'GET', undefined, admin);
   assert.equal(((await rollout.json() as any).rollouts[0]).state, 'rolling');
 
   const failedHost = { id: 'machine:LAPTOP-PHA6TCNC', kind: 'machine', scopes: ['host'], resource_id: 'LAPTOP-PHA6TCNC' };
   const failed = await f.call('/api/engines/version-report', 'POST', {
-    engines: { claude: { installed: '2.1.312', latest: '2.1.322', result: 'failed' } },
+    engines: { claude: { installed: '2.1.312', latest: '2.1.354', result: 'failed' } },
   }, failedHost);
   assert.equal(failed.status, 200);
   const rolledBack = await f.call('/api/engines/sync', 'GET', undefined, failedHost);

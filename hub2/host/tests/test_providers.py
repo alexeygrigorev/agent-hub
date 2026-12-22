@@ -23,11 +23,11 @@ class ProvisionTests(unittest.TestCase):
     }})
 
     def test_claude_sdk_must_be_the_fable_capable_release(self):
-        self.assertEqual(provider_home.SDK_VERSIONS['claude'], '2.1.322')
+        self.assertEqual(provider_home.SDK_VERSIONS['claude'], '2.1.354')
         with mock.patch.object(provider_home.shutil, 'which', return_value='/usr/bin/claude'), \
              mock.patch.object(provider_home.subprocess, 'run', return_value=mock.Mock(
-                 returncode=0, stdout='2.1.322\n')):
-            self.assertEqual(provider_home.sdk_version('claude'), '2.1.322')
+                 returncode=0, stdout='2.1.354\n')):
+            self.assertEqual(provider_home.sdk_version('claude'), '2.1.354')
         with mock.patch.object(provider_home.shutil, 'which', return_value='/usr/bin/claude'), \
              mock.patch.object(provider_home.subprocess, 'run', return_value=mock.Mock(
                  returncode=0, stdout='2.1.289\n')):

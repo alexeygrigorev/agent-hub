@@ -30,7 +30,7 @@ from pathlib import Path
 
 PATHS = {'codex': '.codex/auth.json', 'claude': '.claude/.credentials.json',
          'go': '.local/share/opencode-hub/device-auth.json', 'zai': '.config/goz/config.json'}
-SDK_VERSIONS = {'codex': '0.166.0', 'claude': '2.1.322', 'go': '2.0.32'}
+SDK_VERSIONS = {'codex': '0.166.0', 'claude': '2.1.354', 'go': '2.0.32'}
 # Providers whose SDK refresh policy is verified from this release onward: any
 # installed stable release at or above the floor is accepted (Hub engine
 # updates move Codex forward independently of host releases). Others stay exact.

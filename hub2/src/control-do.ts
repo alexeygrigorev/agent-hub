@@ -130,7 +130,7 @@ const DEFAULT_ENGINE_REGISTRY: ReadonlyArray<{ engine: string; binary: string; v
 const CLAUDE_ENGINE_LABEL = 'hub-claude';
 const CLAUDE_ACCOUNT_ID = 'claude';
 const CLAUDE_BASELINE_VERSION = '2.1.312';
-const CLAUDE_LATEST_VERSION = '2.1.322';
+const CLAUDE_LATEST_VERSION = '2.1.354';
 const ENGINE_LOGIN_TTL_MS = 10 * 60_000;
 // Pending on-call alert deliveries: hard cap (ingest answers 503 beyond it),
 // loud-backlog thresholds, and retention of saved idempotency rows.

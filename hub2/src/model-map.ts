@@ -52,10 +52,10 @@ export const MODEL_MAP_SEED: readonly ModelFamily[] = [
   seed('terra', 'gpt-6.1-terra', 'codex'),
   seed('luna', 'gpt-6-luna', 'codex', 'active', [], 'Runs at max effort only.'),
   seed('fable', 'claude-fable-5-2', 'claude'),
-  // Sonnet, Opus and Haiku are generation 5.5. The Claude engine spells that
-  // with dashes: a real run accepts claude-sonnet-5-5 and rejects claude-sonnet-5.5.
-  seed('sonnet', 'claude-sonnet-5-5', 'claude'),
-  seed('opus', 'claude-opus-5-5', 'claude'),
+  // Sonnet, Opus and Haiku are generation 5.6 (Haiku stays 5.5, disabled). The Claude engine spells that
+  // with dashes: a real run accepts claude-sonnet-5-6 and rejects claude-sonnet-5.5.
+  seed('sonnet', 'claude-sonnet-5-6', 'claude'),
+  seed('opus', 'claude-opus-5-6', 'claude'),
   seed('haiku', 'claude-haiku-5-5', 'claude', 'disabled', [], 'The model policy forbids Haiku routes.'),
   // Google families go by plain names only; they carry no version number here.
   seed('carbon', 'carbon', 'antigravity'),
