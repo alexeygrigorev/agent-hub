@@ -210,7 +210,7 @@ class ManagedOps(unittest.TestCase):
   start=self.start_args()
   for banned in ('--workspace','--profile','--force','--with-goal','--headless','--intake-worktree','--effort'):self.assertNotIn(banned,start)
   self.assertEqual(self.opt(start,'--cwd'),r['requested'])
-  self.assertEqual((self.opt(start,'--engine'),self.opt(start,'--model')),('go','opencode-go/muse-spark-1.3-contributor'))
+  self.assertEqual((self.opt(start,'--engine'),self.opt(start,'--model')),('go','opencode-go/muse-ember-1.1'))
   self.assertIn('go-muse',self.opt(start,'--reason'));self.assertEqual(r['route']['policy'],'go-muse')
   self.assertEqual(self.opt(start,'--intake-task-id'),'99204fc9-818d-4c2c-8613-4d02d0caa674')
   self.assertIn('--interactive',start);self.assertIn('--intake-task-id',start)
@@ -221,7 +221,7 @@ class ManagedOps(unittest.TestCase):
    {'provider':'gemini','harness':['antigravity'],'state':'fresh','remaining_percent':gem,'limit_reached':gem==0},
    {'provider':'zai','harness':['zcodex'],'state':'fresh','remaining_percent':zai,'limit_reached':zai==0},
    {'provider':'anthropic','harness':['claude'],'state':'fresh','remaining_percent':90,'limit_reached':False}]})
-  for quota,engine,model,effort in ((pools(50,50,50),'go','opencode-go/muse-spark-1.3-contributor',None),
+  for quota,engine,model,effort in ((pools(50,50,50),'go','opencode-go/muse-ember-1.1',None),
                                     (pools(0,50,50),'antigravity','gemini-4-hydrogen-medium','medium'),
                                     (pools(0,0,50),'zcodex','glm-5.3-flash','medium')):
    with self.subTest(engine=engine):

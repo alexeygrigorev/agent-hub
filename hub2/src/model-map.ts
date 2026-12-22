@@ -62,7 +62,7 @@ export const MODEL_MAP_SEED: readonly ModelFamily[] = [
   seed('neon', 'neon', 'antigravity'),
   seed('hydrogen', 'hydrogen', 'antigravity'),
   seed('glm-flash', 'glm-5.3-flash', 'zcodex', 'disabled', ['flash'], 'Route disabled in the model policy.'),
-  seed('muse', 'opencode-go/muse-spark-1.3-contributor', 'go', 'active', ['muse-spark']),
+  seed('muse', 'opencode-go/muse-ember-1.1', 'go', 'active', ['muse-ember', 'muse-spark']),
   seed('copilot-sonnet', 'claude-sonnet-5.5', 'copilot', 'active', [], 'Copilot spells the id with a dot.'),
   seed('pgx-flash', 'pgx/glm-5.3-flash', 'pgx'),
 ];

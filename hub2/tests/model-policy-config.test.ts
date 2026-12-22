@@ -84,11 +84,11 @@ test('the Hub policy validator accepts the committed pool and rejects banned can
   assert.deepEqual(zaiRoutes.map(c => [c.id, c.engine, c.model, c.account_id]),
     [['glm-flash-zcodex', 'zcodex', 'glm-5.3-flash', 'zai-central']],
     'the committed policy carries exactly the GLM 5.3 Flash zcodex route');
-  assert.equal(modelPolicyCandidateViolation(route({id: 'go-orin-muse', engine: 'go', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'go-orin'})), null);
-  assert.equal(modelPolicyCandidateViolation(route({id: 'opencode-go', engine: 'opencode', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'go-orin'})), null);
+  assert.equal(modelPolicyCandidateViolation(route({id: 'go-orin-muse', engine: 'go', model: 'opencode-go/muse-ember-1.1', account_id: 'go-orin'})), null);
+  assert.equal(modelPolicyCandidateViolation(route({id: 'opencode-go', engine: 'opencode', model: 'opencode-go/muse-ember-1.1', account_id: 'go-orin'})), null);
   assert.equal(modelPolicyCandidateViolation(route({id: 'go-orin-claude', engine: 'claude', model: 'sonnet', effort: 'medium', account_id: 'go-orin'})), 'go_orin_picker_route_forbidden');
-  assert.equal(modelPolicyCandidateViolation(route({id: 'go-orin', engine: 'opencode', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'shared-go'})), 'go_orin_picker_route_forbidden');
-  assert.equal(modelPolicyCandidateViolation(route({id: 'opencode-go', engine: 'go-orin', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'shared-go'})), 'go_orin_picker_route_forbidden');
+  assert.equal(modelPolicyCandidateViolation(route({id: 'go-orin', engine: 'opencode', model: 'opencode-go/muse-ember-1.1', account_id: 'shared-go'})), 'go_orin_picker_route_forbidden');
+  assert.equal(modelPolicyCandidateViolation(route({id: 'opencode-go', engine: 'go-orin', model: 'opencode-go/muse-ember-1.1', account_id: 'shared-go'})), 'go_orin_picker_route_forbidden');
   assert.equal(modelPolicyCandidateViolation(route({engine: 'claude', model: 'haiku', effort: 'medium'})), 'haiku_picker_route_forbidden');
   assert.equal(modelPolicyCandidateViolation(route({engine: 'claude', model: 'opus', effort: 'medium'})), null);
   assert.equal(modelPolicyCandidateViolation(route({engine: 'claude', model: 'opus', effort: 'max'})), 'claude_picker_route_forbidden');
@@ -266,7 +266,7 @@ test('The committed policy disables zcodex, keeps Go on Muse, and enables PGX Fl
     [{id: 'glm-flash-zcodex', engine: 'zcodex', model: 'glm-5.3-flash', effort: 'medium', account_id: 'zai-central', weight: 1, capabilities: [], enabled: false},
      {id: 'pgx-glm53-flash', engine: 'pgx', model: 'pgx/glm-5.3-flash', account_id: 'pgx', weight: 100, capabilities: [], enabled: true}]);
   assert.deepEqual(policy.candidates.filter(candidate => candidate.engine === 'go').map(candidate => candidate.model),
-    ['opencode-go/muse-spark-1.3-contributor']);
+    ['opencode-go/muse-ember-1.1']);
   const pgx = policy.candidates.find(candidate => candidate.id === 'pgx-glm53-flash')!;
   assert.equal(modelPolicyCandidateViolation(pgx), null, 'the committed PGX route stays eligible');
   assert.equal(isModelPolicyCandidateAllowed(pgx), true);
@@ -283,7 +283,7 @@ test('The committed policy disables zcodex, keeps Go on Muse, and enables PGX Fl
     assert.equal(modelPolicyCandidateViolation(invalid), 'pgx_picker_route_forbidden');
     assert.equal(isModelPolicyCandidateAllowed(invalid), false);
   }
-  assert.equal(modelPolicyCandidateViolation({id: 'pgx-glm53-flash', engine: 'go', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'shared-go', weight: 1, capabilities: [], enabled: true}), 'pgx_picker_route_forbidden');
+  assert.equal(modelPolicyCandidateViolation({id: 'pgx-glm53-flash', engine: 'go', model: 'opencode-go/muse-ember-1.1', account_id: 'shared-go', weight: 1, capabilities: [], enabled: true}), 'pgx_picker_route_forbidden');
   assert.equal(modelPolicyCandidateViolation({id: 'pgx-other', engine: 'pgx', model: 'pgx/other', account_id: 'pgx', weight: 1, capabilities: [], enabled: true}), 'pgx_picker_route_forbidden');
   assert.equal(modelPolicyCandidateViolation({id: 'pgx-impostor', engine: 'codex', model: 'pgx/glm-5.3-flash', account_id: 'pgx', weight: 1, capabilities: [], enabled: true}), 'pgx_picker_route_forbidden');
 });

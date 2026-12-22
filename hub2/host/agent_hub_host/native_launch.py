@@ -111,7 +111,7 @@ TOMBSTONE_METADATA_BYTES = 65536
 # The only approved OpenCode subscription model; subscription GLM never leaves
 # the zai route. The self-hosted PGX route (provider pgx, model below) is the
 # only other approved OpenCode model: no subscription, tailnet-only endpoint.
-OPENCODE_MODEL = "opencode-go/muse-spark-1.3-contributor"
+OPENCODE_MODEL = "opencode-go/muse-ember-1.1"
 PGX_MODEL = "pgx/glm-5.3-flash"
 PGX_ENDPOINT_BASE_URL = "http://100.94.38.85:8000/v1"
 PGX_ENDPOINT_MODELS_URL = PGX_ENDPOINT_BASE_URL + "/models"

@@ -14,7 +14,7 @@ import sys
 
 GO_ACCOUNTS = ('shared-go', 'go-orin')
 OPENCODE_GO_PROVIDER = 'opencode-go'
-OPENCODE_GO_MODEL = 'muse-spark-1.3-contributor'
+OPENCODE_GO_MODEL = 'muse-ember-1.1'
 ACCOUNT_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,63}$')
 STRIP_ENV = (
     'OPENCODE_API_KEY', 'OPENCODE_GO_API_KEY', 'OPENCODE_ZEN_API_KEY',
@@ -219,7 +219,7 @@ def _model_list_has_go_model(payload):
 def probe_go_account_health(cfg, runner=subprocess.run, base_env=None):
     """Run a real, secret-free `opencode api model.list --standalone` check.
 
-    Returns (True, None) only when opencode-go/muse-spark-1.3-contributor is
+    Returns (True, None) only when opencode-go/muse-ember-1.1 is
     returned by the live provider catalog for this account's store.
     """
     try:

@@ -120,7 +120,7 @@ const pool=[
  {id:'codex-astra-medium',engine:'codex',model:'gpt-6-astra',effort:'medium',account_id:'codex',weight:1,capabilities:['review-only'],enabled:true},
  {id:'claude-sonnet-medium',engine:'claude',model:'sonnet',effort:'medium',account_id:'claude',weight:1,capabilities:[],enabled:true},
  {id:'claude-opus-medium',engine:'claude',model:'opus',effort:'medium',account_id:'claude',weight:1,capabilities:[],enabled:true},
- {id:'go-muse',engine:'go',model:'opencode-go/muse-spark-1.3-contributor',account_id:'shared-go',weight:1,capabilities:[],enabled:true},
+ {id:'go-muse',engine:'go',model:'opencode-go/muse-ember-1.1',account_id:'shared-go',weight:1,capabilities:[],enabled:true},
  {id:'zai-glm-flash',engine:'zai',model:'glm-5.3-flash',account_id:'zai-central',weight:1,capabilities:[],enabled:true},
  {id:'gemini-argon-medium',engine:'antigravity',model:'gemini-4-argon-medium',account_id:'gemini',weight:1,capabilities:[],enabled:true},
 ];
@@ -526,7 +526,7 @@ test('--with-goal on the live hetzner-aplexer advertisement only draws goal-capa
   {id:'codex-sol-medium',engine:'codex',model:'gpt-6.1-sol',effort:'medium',account_id:'codex',weight:1,capabilities:[],enabled:true},
   {id:'claude-opus-medium',engine:'claude',model:'opus',effort:'medium',account_id:'claude',weight:1,capabilities:[],enabled:true},
   {id:'claude-sonnet-medium',engine:'claude',model:'sonnet',effort:'medium',account_id:'claude',weight:1,capabilities:[],enabled:true},
-  {id:'go-muse',engine:'go',model:'opencode-go/muse-spark-1.3-contributor',account_id:'shared-go',weight:1,capabilities:[],enabled:true},
+  {id:'go-muse',engine:'go',model:'opencode-go/muse-ember-1.1',account_id:'shared-go',weight:1,capabilities:[],enabled:true},
   {id:'zai-glm-flash',engine:'zai',model:'glm-5.3-flash',account_id:'zai',weight:1,capabilities:[],enabled:true},
   {id:'antigravity-carbon-medium',engine:'antigravity',model:'gemini-4-carbon-medium',effort:'medium',account_id:'gemini',weight:1,capabilities:[],enabled:true},
  ]};
@@ -1421,7 +1421,7 @@ test('intake 62ccfa1e: an engine that failed its preflight check on a machine is
 
 test('intake f488c75c AC7: go-orin is routable above its 25% assistant reserve and fails closed at or below it',async()=>{
  const goOrinPolicy=[
-  {id:'go-orin-muse',engine:'go',model:'opencode-go/muse-spark-1.3-contributor',account_id:'go-orin',weight:1,capabilities:[],enabled:true},
+  {id:'go-orin-muse',engine:'go',model:'opencode-go/muse-ember-1.1',account_id:'go-orin',weight:1,capabilities:[],enabled:true},
   {id:'claude-sonnet-medium',engine:'claude',model:'sonnet',effort:'medium',account_id:'claude',weight:1,capabilities:['effort'],enabled:true},
  ];
  // At 25% remaining (at reserve floor): hard-excluded with assistant_reserve.

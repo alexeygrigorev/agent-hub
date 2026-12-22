@@ -100,8 +100,8 @@ try {
   assert.equal(pools.length, 1);
   assert.deepEqual({ provider: pools[0].provider, account: pools[0].account, engines: pools[0].engines, routing: pools[0].routing, state: pools[0].state, remaining_percent: pools[0].remaining_percent },
     { provider: 'go', account: 'go-orin', engines: ['opencode'], routing: 'disabled', state: 'fresh', remaining_percent: 64 });
-  assert.equal((await call('/api/model-policy', 'PUT', { candidates: [{ id: 'go-orin-route', engine: 'opencode', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'go-orin', weight: 1, capabilities: [], enabled: true }] })).status, 200);
-  assert.equal((await call('/api/model-policy', 'PUT', { candidates: [{ id: 'go-orin-bad', engine: 'go-orin', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'go-orin', weight: 1, capabilities: [], enabled: true }] })).status, 400);
+  assert.equal((await call('/api/model-policy', 'PUT', { candidates: [{ id: 'go-orin-route', engine: 'opencode', model: 'opencode-go/muse-ember-1.1', account_id: 'go-orin', weight: 1, capabilities: [], enabled: true }] })).status, 200);
+  assert.equal((await call('/api/model-policy', 'PUT', { candidates: [{ id: 'go-orin-bad', engine: 'go-orin', model: 'opencode-go/muse-ember-1.1', account_id: 'go-orin', weight: 1, capabilities: [], enabled: true }] })).status, 400);
 
   // Connected host reporting auth:expired:l:claude prevents /api/quota from reporting claude as fresh.
   assert.equal((await call('/api/model-policy', 'PUT', { candidates: [{ id: 'claude-opus-medium', engine: 'claude', model: 'opus', effort: 'medium', account_id: 'claude', weight: 1, capabilities: [], enabled: true }] })).status, 200);

@@ -18,7 +18,7 @@ import {
 
 const admin = { id: 'human:ops-owner', kind: 'operator', scopes: ['operator:admin'] };
 const candidates = [
-  { id: 'go-muse', engine: 'go', model: 'opencode-go/muse-spark-1.3-contributor', account_id: 'go-private', weight: 1, capabilities: [], enabled: true },
+  { id: 'go-muse', engine: 'go', model: 'opencode-go/muse-ember-1.1', account_id: 'go-private', weight: 1, capabilities: [], enabled: true },
   { id: 'sol-route', engine: 'codex', model: 'gpt-6.1-sol', effort: 'medium', account_id: 'codex-private', weight: 1, capabilities: [], enabled: true },
   { id: 'terra-route', engine: 'codex', model: 'gpt-6.1-terra', effort: 'medium', account_id: 'codex-private', weight: 1, capabilities: [], enabled: true },
   { id: 'luna-route', engine: 'codex', model: 'gpt-6.1-luna', effort: 'medium', account_id: 'codex-private', weight: 1, capabilities: [], enabled: true },
@@ -117,7 +117,7 @@ test('standing-role deadline rotation and exit raise no recovery_exhausted when 
       prompt: 'Run the oncall check now.',
       interactive: true,
       engine: 'go',
-      model: 'opencode-go/muse-spark-1.3-contributor',
+      model: 'opencode-go/muse-ember-1.1',
       reason: 'ops-watchdog oncall pinned route go-muse',
       timeout_seconds: 7200,
     });
@@ -147,7 +147,7 @@ test('standing-role deadline rotation and exit raise no recovery_exhausted when 
       prompt: 'Run the oncall check now.',
       interactive: true,
       engine: 'go',
-      model: 'opencode-go/muse-spark-1.3-contributor',
+      model: 'opencode-go/muse-ember-1.1',
       reason: 'ops-watchdog oncall pinned route go-muse',
       timeout_seconds: 7200,
     });
@@ -179,7 +179,7 @@ test('standing-role real-down alerts once after the 5-minute grace window and cl
       prompt: 'Run the oncall check now.',
       interactive: true,
       engine: 'go',
-      model: 'opencode-go/muse-spark-1.3-contributor',
+      model: 'opencode-go/muse-ember-1.1',
       reason: 'ops-watchdog oncall pinned route go-muse',
       timeout_seconds: 7200,
     });
@@ -217,7 +217,7 @@ test('standing-role real-down alerts once after the 5-minute grace window and cl
       prompt: 'Run the oncall check now.',
       interactive: true,
       engine: 'go',
-      model: 'opencode-go/muse-spark-1.3-contributor',
+      model: 'opencode-go/muse-ember-1.1',
       reason: 'ops-watchdog oncall pinned route go-muse',
       timeout_seconds: 7200,
     });

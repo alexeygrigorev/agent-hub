@@ -20,9 +20,9 @@ const refusal = (run: () => unknown): HttpError => {
 test('the seed carries the frontier table Alexey confirmed', () => {
   const latest = Object.fromEntries(map.families.map(row => [row.family, row.latest_model]));
   assert.deepEqual(
-    { astra: latest.astra, sol: latest.sol, terra: latest.terra, luna: latest.luna, fable: latest.fable, sonnet: latest.sonnet, opus: latest.opus },
+    { astra: latest.astra, sol: latest.sol, terra: latest.terra, luna: latest.luna, fable: latest.fable, sonnet: latest.sonnet, opus: latest.opus, muse: latest.muse },
     { astra: 'gpt-6.3-astra', sol: 'gpt-6.2-sol', terra: 'gpt-6.1-terra', luna: 'gpt-6-luna', fable: 'claude-fable-5-2',
-      sonnet: 'claude-sonnet-5-6', opus: 'claude-opus-5-6' });
+      sonnet: 'claude-sonnet-5-6', opus: 'claude-opus-5-6', muse: 'opencode-go/muse-ember-1.1' });
   assert.equal(latest.haiku, 'claude-haiku-5-5');
   // Google families carry plain names with no version number.
   for (const family of ['carbon', 'neon', 'hydrogen']) assert.equal(latest[family], family);
@@ -40,6 +40,9 @@ test('a family name resolves to the current latest model and is case-insensitive
   assert.equal(resolveModelFamily(map, 'Astra')?.latest_model, 'gpt-6.3-astra');
   assert.equal(resolveModelFamily(map, 'SOL')?.latest_model, 'gpt-6.2-sol');
   assert.equal(resolveModelFamily(map, 'flash')?.family, 'glm-flash');
+  assert.equal(resolveModelFamily(map, 'muse')?.latest_model, 'opencode-go/muse-ember-1.1');
+  assert.equal(resolveModelFamily(map, 'muse-ember')?.latest_model, 'opencode-go/muse-ember-1.1');
+  assert.equal(resolveModelFamily(map, 'muse-spark')?.latest_model, 'opencode-go/muse-ember-1.1');
   assert.equal(resolveModelFamily(map, 'gpt-6.1-sol'), null);
   assert.equal(resolveModelFamily(undefined, 'sol'), null);
 });
@@ -52,6 +55,7 @@ test('the latest id the map shows is itself startable', () => {
   assert.deepEqual(pick({ model: 'claude-sonnet-5.5' }), ['copilot-sonnet-medium']);
   assert.deepEqual(pick({ model: 'claude-fable-5-2' }), ['claude-fable-5-2']);
   assert.deepEqual(pick({ model: 'gpt-6.2-sol' }), ['codex-sol-medium']);
+  assert.deepEqual(pick({ model: 'opencode-go/muse-ember-1.1' }), ['go-muse']);
   assert.equal(staleModelHint(map, 'claude-sonnet-5.5'), null);
 });
 
@@ -104,6 +108,9 @@ test('a versioned id that is not the family latest is refused with the current m
   const error = refusal(() => pick({ model: 'gpt-6.3-sol' }));
   assert.equal(error.code, 'model_policy_unavailable');
   assert.equal(error.detail, 'gpt-6.3-sol is not the current sol model; the latest is gpt-6.2-sol');
+  const staleMuse = refusal(() => pick({ model: 'opencode-go/muse-spark-1.3-contributor' }));
+  assert.equal(staleMuse.code, 'model_policy_unavailable');
+  assert.equal(staleMuse.detail, 'opencode-go/muse-spark-1.3-contributor is not the current muse model; the latest is opencode-go/muse-ember-1.1');
 });
 
 test('a family that is not active is refused by name', () => {

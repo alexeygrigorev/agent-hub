@@ -518,7 +518,7 @@ import json, math, sys
 preferred, fallback, excluded, role, quota_ok = sys.argv[1:6]
 # local engine name -> (Hub quota provider, Hub engine, model, effort, policy id)
 routes = {
-    "opencode": ("go", "go", "opencode-go/muse-spark-1.3-contributor", "-", "go-muse"),
+    "opencode": ("go", "go", "opencode-go/muse-ember-1.1", "-", "go-muse"),
     "antigravity": ("gemini", "antigravity", "gemini-4-hydrogen-medium", "medium", "antigravity-hydrogen-medium"),
     "zcodex": ("zai", "zcodex", "glm-5.3-flash", "medium", "glm-flash-zcodex"),
 }

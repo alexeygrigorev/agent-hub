@@ -186,7 +186,7 @@ test('independent evidence closes unclaimed work or sends its specific gap to a 
 
 test('full canary draws only from engines with native marker proof while ordinary reviews still allow Copilot',async()=>{
   const copilot={...candidates[3],id:'copilot-sonnet-medium',engine:'copilot',model:'claude-sonnet-5.5',account_id:'copilot'};
-  const go={...candidates[0],id:'go-muse',engine:'go',model:'opencode-go/muse-spark-1.3-contributor',account_id:'shared-go'};
+  const go={...candidates[0],id:'go-muse',engine:'go',model:'opencode-go/muse-ember-1.1',account_id:'shared-go'};
   const routes=[copilot];
   const f=fixture(routes);
   try{
@@ -2575,7 +2575,7 @@ test('intake d3258fcc: engine_auth_expired raises a deduplicated developer_alert
 });
 
 test('Muse exit 127 restarts on a healthy route; further crashes exhaust the budget with a visible developer alert',async()=>{
-  const muse={id:'go-muse',engine:'go',model:'opencode-go/muse-spark-1.3-contributor',effort:null,account_id:'shared-go',weight:1,capabilities:[],enabled:true};
+  const muse={id:'go-muse',engine:'go',model:'opencode-go/muse-ember-1.1',effort:null,account_id:'shared-go',weight:1,capabilities:[],enabled:true};
   const f=fixture([muse,candidates[0],candidates[3]]);
   try{
     const id=await createIntake(f,'muse-127-recovery');
@@ -2619,7 +2619,7 @@ test('Muse exit 127 restarts on a healthy route; further crashes exhaust the bud
 });
 
 test('21a07a26 path: repeated Muse exit 1 changes route before exhausting controlled recovery',async()=>{
-  const muse={id:'go-muse',engine:'go',model:'opencode-go/muse-spark-1.3-contributor',effort:null,account_id:'shared-go',weight:1,capabilities:[],enabled:true};
+  const muse={id:'go-muse',engine:'go',model:'opencode-go/muse-ember-1.1',effort:null,account_id:'shared-go',weight:1,capabilities:[],enabled:true};
   const f=fixture([muse,candidates[0]]);
   try{
     const id=await createIntake(f,'21a07a26-repeated-crash');
@@ -2824,7 +2824,7 @@ test('operator-written context is left alone when a successor starts',async()=>{
 });
 
 const neon={id:'neon-high',engine:'antigravity',model:'gemini-4-neon-high',effort:'high',account_id:'ag-private',weight:1,capabilities:[],enabled:true};
-const muse={id:'go-muse',engine:'go',model:'opencode-go/muse-spark-1.3-contributor',effort:null,account_id:'shared-go',weight:1,capabilities:[],enabled:true};
+const muse={id:'go-muse',engine:'go',model:'opencode-go/muse-ember-1.1',effort:null,account_id:'shared-go',weight:1,capabilities:[],enabled:true};
 const pin={engine:'antigravity',model:'gemini-4-neon-high',effort:'high',override_reason:'owner pin'};
 
 test('an owner-pinned model survives two early native exits, with one successor per completed attempt',async()=>{
@@ -3161,7 +3161,7 @@ test('a review-purpose intake skips the merge gate after a verifier pass; a code
 
 test('32f4c5eb: verifier retry relocates to an advertised engine or waits until a fresh operator round',async()=>{
   for(const relocate of [true,false]){
-    const go={...candidates[0],id:'go-muse',engine:'go',model:'opencode-go/muse-spark-1.3-contributor',account_id:'shared-go'};
+    const go={...candidates[0],id:'go-muse',engine:'go',model:'opencode-go/muse-ember-1.1',account_id:'shared-go'};
     const copilot={...candidates[3],id:'copilot-sonnet-medium',engine:'copilot',model:'claude-sonnet-5.5',account_id:'copilot'};
     const routes=[go];
     const f=fixture(routes);

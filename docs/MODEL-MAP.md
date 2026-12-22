@@ -108,7 +108,7 @@ with a real `claude -p --model <id>` run on 2026-12-18.
 | neon | `neon` | antigravity | active |
 | hydrogen | `hydrogen` | antigravity | active |
 | glm-flash | `glm-5.3-flash` | zcodex | disabled |
-| muse | `opencode-go/muse-spark-1.3-contributor` | go | active |
+| muse | `opencode-go/muse-ember-1.1` | go | active |
 | copilot-sonnet | `claude-sonnet-5.5` | copilot | active |
 | pgx-flash | `pgx/glm-5.3-flash` | pgx | active |
 

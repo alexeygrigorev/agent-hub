@@ -94,7 +94,7 @@ incidents; `orchestrator-main` drives Hub queue work. Developer relays
 ## Oncall model policy
 
 The official `oncall-engineer` start and watchdog recovery paths are now pinned
-to OpenCode with `opencode-go/muse-spark-1.3-contributor`. They do not select
+to OpenCode with `opencode-go/muse-ember-1.1`. They do not select
 Argon (including medium), Astra, Opus, or a high-effort model. When Hub quota
 is unavailable, the local fallback stays on the pinned route; if that route is
 unavailable, recovery holds rather than widening the allowlist. This describes

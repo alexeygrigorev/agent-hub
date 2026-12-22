@@ -28,7 +28,7 @@ def _make_store(root, name, *, create_runtime_db=True):
 
 class OpencodeAccountsTest(unittest.TestCase):
     def test_model_list_2032_and_legacy_providers(self):
-        model = {'id': 'muse-spark-1.3-contributor', 'providerID': 'opencode-go'}
+        model = {'id': 'muse-ember-1.1', 'providerID': 'opencode-go'}
         check = opencode_accounts._model_list_has_go_model
         self.assertTrue(check({'location': {'directory': 'desktop'}, 'data': [model]}))
         self.assertFalse(check({'data': [None, dict(model, providerID='opencode'), dict(model, id='free')]}))
@@ -46,7 +46,7 @@ class OpencodeAccountsTest(unittest.TestCase):
             binary.parent.mkdir(parents=True)
             binary.touch()
             runner = Mock(side_effect=[Mock(returncode=0, stdout='{"data":[]}'), Mock(
-                returncode=0, stdout='{"location":{}, "data":[{"id":"muse-spark-1.3-contributor","providerID":"opencode-go"}]}')])
+                returncode=0, stdout='{"location":{}, "data":[{"id":"muse-ember-1.1","providerID":"opencode-go"}]}')])
             self.assertEqual(opencode_accounts.probe_go_engine_health(runner=runner), (True, None))
             self.assertEqual([call.args[0][0] for call in runner.call_args_list], [str(binary)] * 2)
             runtime, source = [call.kwargs['env'] for call in runner.call_args_list]
@@ -59,7 +59,7 @@ class OpencodeAccountsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             accounts = {name: _make_store(tmp, name) for name in opencode_accounts.GO_ACCOUNTS}
             runner = Mock(side_effect=[FileNotFoundError(), Mock(returncode=0,
-                stdout='{"providers":{"opencode-go":{"models":["muse-spark-1.3-contributor"]}}}')])
+                stdout='{"providers":{"opencode-go":{"models":["muse-ember-1.1"]}}}')])
             self.assertEqual(opencode_accounts.probe_go_engine_health(
                 {'opencode_auth_accounts': accounts}, runner, Path(tmp)/'subscriptions', tmp), (True, None))
             self.assertEqual(runner.call_count, 2)
@@ -111,13 +111,13 @@ class OpencodeAccountsTest(unittest.TestCase):
                 })()
             self.assertEqual(opencode_accounts.probe_go_account_health(cfg, runner=runner_free), (False, 'model_unavailable'))
 
-            # Valid opencode-go provider with muse-spark-1.3-contributor -> True, None.
+            # Valid opencode-go provider with muse-ember-1.1 -> True, None.
             seen_env = {}
             def runner_ok(argv, **kwargs):
                 seen_env.update(kwargs.get('env') or {})
                 return type('R', (), {
                     'returncode': 0,
-                    'stdout': json.dumps({'providers': {'opencode-go': {'models': {'muse-spark-1.3-contributor': {}}}}}),
+                    'stdout': json.dumps({'providers': {'opencode-go': {'models': {'muse-ember-1.1': {}}}}}),
                 })()
             ok, reason = opencode_accounts.probe_go_account_health(
                 cfg, runner=runner_ok, base_env={'HTTP_PROXY': 'http://127.0.0.1:8899', 'PATH': '/usr/bin'}

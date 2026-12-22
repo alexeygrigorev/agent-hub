@@ -62,7 +62,7 @@ function workshopFixture() {
   const makeCandidate = (engine: string, model: string, effort?: string): Candidate =>
     ({ id: engine, engine, model, effort, account_id: engine, enabled: true, weight: 1, capabilities: [] });
   const candidates = [makeCandidate('claude', 'opus', 'high'), makeCandidate('codex', 'gpt-6.2-sol', 'medium'),
-    makeCandidate('go', 'opencode-go/muse-spark-1.3-contributor'), makeCandidate('copilot', 'copilot-sonnet-medium')];
+    makeCandidate('go', 'opencode-go/muse-ember-1.1'), makeCandidate('copilot', 'copilot-sonnet-medium')];
   const host = { os: 'linux', connected: true, machine_id: launch.machine, engines: candidates.map(c => c.engine),
     capabilities: ['headless', 'effort'], unhealthy_engines: [] as { engine: string; reason: string; gated: boolean }[] };
   const quota = { claude: 80, codex: 80, go: 80 };
@@ -156,12 +156,12 @@ test('workshop webhook dispatches through the real picker when Claude is gated, 
     { name: 'Claude account exhausted', engine: 'codex', model: 'gpt-6.2-sol', configure: (f: ReturnType<typeof workshopFixture>) => {
       f.quota.claude = 0;
     } },
-    { name: 'Claude unhealthy and Codex at reserve', engine: 'go', model: 'opencode-go/muse-spark-1.3-contributor',
+    { name: 'Claude unhealthy and Codex at reserve', engine: 'go', model: 'opencode-go/muse-ember-1.1',
       configure: (f: ReturnType<typeof workshopFixture>) => {
         f.host.unhealthy_engines = [{ engine: 'claude', reason: 'engine_auth_check_unavailable', gated: true }];
         f.quota.codex = 15;
       } },
-    { name: 'Claude and Codex unadvertised', engine: 'go', model: 'opencode-go/muse-spark-1.3-contributor',
+    { name: 'Claude and Codex unadvertised', engine: 'go', model: 'opencode-go/muse-ember-1.1',
       configure: (f: ReturnType<typeof workshopFixture>) => { f.host.engines = ['go', 'copilot']; } },
   ];
   for (const entry of cases) await t.test(entry.name, async () => {
