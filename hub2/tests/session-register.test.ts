@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
-import {MachineDO,registeredNativeEngine} from '../src/machine-do';
+import {HOST_ALERT_RECIPIENT,HOST_DISCONNECT_ALERT_MS,MachineDO,registeredNativeEngine} from '../src/machine-do';
 import {ProjectDO} from '../src/project-do';
 import {HOST_INVENTORY_LOST_MS,SESSION_IDLE_MS} from '../src/session-liveness';
 import worker from '../src/worker';
@@ -12,9 +12,9 @@ const admin={id:'human:dev',kind:'operator',scopes:['operator:admin']};
 const host={id:'machine:h1',kind:'machine',resource_id:'h1',generation:'1',scopes:['machine:heartbeat','session:report']};
 const nativeId='11111111-2222-4333-8444-555555555555';
 function context(){
- const sql=new DatabaseSync(':memory:');let alarm:number|null=null;
- const ctx:any={id:{toString:()=>'ctx'},storage:{sql:{exec(q:string,...args:any[]){const s=sql.prepare(q);return {toArray:()=>s.columns().length?s.all(...args):(s.run(...args),[])};}},transactionSync(fn:()=>unknown){sql.exec('BEGIN');try{const value=fn();sql.exec('COMMIT');return value;}catch(e){sql.exec('ROLLBACK');throw e;}},async getAlarm(){return alarm;},async setAlarm(value:number){alarm=value;},async deleteAlarm(){alarm=null;}},blockConcurrencyWhile:(fn:()=>unknown)=>Promise.resolve(fn()),getWebSockets:()=>[]};
- return {ctx,sql};
+ const sql=new DatabaseSync(':memory:');let alarm:number|null=null;const kv=new Map<string,unknown>(),sockets:any[]=[];
+ const ctx:any={id:{toString:()=>'ctx'},storage:{sql:{exec(q:string,...args:any[]){const s=sql.prepare(q);return {toArray:()=>s.columns().length?s.all(...args):(s.run(...args),[])};}},async get(key:string){return structuredClone(kv.get(key));},async put(key:string,value:unknown){kv.set(key,structuredClone(value));},async delete(key:string){return kv.delete(key);},transactionSync(fn:()=>unknown){sql.exec('BEGIN');try{const value=fn();sql.exec('COMMIT');return value;}catch(e){sql.exec('ROLLBACK');throw e;}},async getAlarm(){return alarm;},async setAlarm(value:number){alarm=value;},async deleteAlarm(){alarm=null;}},blockConcurrencyWhile:(fn:()=>unknown)=>Promise.resolve(fn()),getWebSockets:()=>sockets};
+ return {ctx,sql,kv,sockets};
 }
 async function inventory(machine:MachineDO,rows:any[]){
  const raw=JSON.stringify(rows),at=Date.now(),digest=await sha256Hex(raw);
@@ -193,4 +193,42 @@ test('MachineDO.reapInactive and alarm skip registered sessions even when PTY ac
  const nextAlarm=await m.ctx.storage.getAlarm();
  assert.ok(nextAlarm===null||nextAlarm>Date.now(),`expected no overdue alarm for registered session, got ${nextAlarm}`);
  m.sql.close();p.sql.close();
+});
+
+test('socket disconnect on a host holding only a registered session still arms the 15-minute host disconnect alert',async()=>{
+ const m=context(),p=context();let machine:MachineDO,project:ProjectDO;
+ const control={idFromName:(id:string)=>id,get:()=>({fetch:async()=>Response.json({authorized:true,registered:true,current:true})})};
+ const env:any={CONTROL:control,MACHINES:{idFromName:(id:string)=>id,get:()=>({fetch:(request:Request)=>machine.fetch(request)})},PROJECTS:{idFromName:(id:string)=>id,get:()=>({fetch:(request:Request)=>project.fetch(request)})},ACCOUNTS:control,MAILBOXES:control,HUB2_DEV_OPERATOR_TOKEN:token};
+ const realNow=Date.now;let now=1_800_000_000_000;Date.now=()=>now;
+ try{
+  project=new ProjectDO(p.ctx,env);machine=new MachineDO(m.ctx,env);
+  const liveSocket={readyState:1,close(){this.readyState=3;},send(){},deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:'c',stop_only:false})};
+  m.sockets.push(liveSocket);
+  assert.equal((await machine.fetch(new Request('https://m.test/api/heartbeat',{method:'POST',headers:{'x-hub2-actor':JSON.stringify(host),'Content-Type':'application/json'},body:JSON.stringify({labels:[],engines:['codex'],capabilities:['headless'],native_sessions:[]})}))).status,200);
+  await inventory(machine,[nativeRow({tag:'astra-hub-reliability',engine:'shell',agent:'codex',last_activity_ms:now-1000})]);
+  const regRes=await machine.fetch(new Request('https://m.test/_internal/register-native',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+   operation_id:'op-disc',session_id:'s-disc',project_id:'org/repo',intake_id:'i-disc',machine_id:'h1',
+   selector:'astra-hub-reliability',title:'Registered on disconnecting host',acceptance_criteria:['alert on disconnect'],
+  })}));
+  assert.equal(regRes.status,201);
+  // Drain the initial 30s registration deadline while connected: no idle reaper alarm remains armed.
+  now+=31_000;
+  await machine.alarm();
+  assert.equal(await m.ctx.storage.getAlarm(),null,'connected host with only a registered session has no idle reaper alarm');
+  // Now the daemon WebSocket drops and no subsequent HTTP heartbeats arrive.
+  liveSocket.close();
+  await machine.webSocketClose(liveSocket as any,1006,'',false);
+  const armed=await m.ctx.storage.getAlarm();
+  assert.equal(armed,now+HOST_DISCONNECT_ALERT_MS,'stranded registered session arms 15-minute disconnect check');
+  now+=HOST_DISCONNECT_ALERT_MS;
+  const realError=console.error,errors:string[]=[];console.error=(...args:unknown[])=>{errors.push(args.map(String).join(' '));};
+  try{await machine.alarm();}finally{console.error=realError;}
+  const alerts=errors.filter(line=>line.includes('HOST_DISCONNECTED alert='+HOST_ALERT_RECIPIENT));
+  assert.equal(alerts.length,1);
+  assert.match(alerts[0],/sessions_without_socket/);
+  assert.equal((m.sql.prepare("SELECT state FROM sessions WHERE id='s-disc'").get() as any).state,'running');
+ }finally{
+  Date.now=realNow;
+  m.sql.close();p.sql.close();
+ }
 });
