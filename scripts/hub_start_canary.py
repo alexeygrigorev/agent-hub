@@ -2656,7 +2656,7 @@ class Canary(PhysicalAdmission):
         repeat_limit = deadline if retry_until is None else min(deadline, retry_until)
         held = None
         while True:
-            attempt_deadline = min(deadline, time.monotonic() + ADMISSION_BUDGET_S)
+            attempt_deadline = min(repeat_limit, time.monotonic() + ADMISSION_BUDGET_S)
             try:
                 if workspace is None and seam == "start":
                     return self.admit(attempt_deadline)
@@ -3343,8 +3343,8 @@ class Canary(PhysicalAdmission):
         intake titled `name` and derives `session_id` deterministically from
         `['hub2-start-session-v1', repo, intake_id, key]`. Matching that cryptographic
         binding proves key ownership without sending a start replay or gating on admission.
-        `intake list --all` omits already-archived intakes, which is safe because canary
-        intakes are archived only after terminal session retirement is confirmed.
+        Project-scoped `intake list --all` walks all pages (including archived rows when no
+        `--status` filter is passed).
         Returns (resolved_sid, conflict, authoritative).
         """
         if not all(isinstance(v, str) and v for v in (name, key, repo, machine)):

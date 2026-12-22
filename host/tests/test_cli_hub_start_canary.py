@@ -136,6 +136,9 @@ if args[:2] == ["sessions", "list"]:
     if sc == "transient_inventory_changed_409" and list_count == 0:
         sys.stderr.write("Session HTTP request failed with status 409 (native_inventory_changed)\n")
         sys.exit(1)
+    if (d / "list_409_before_start").exists() and not (d / "started").exists():
+        sys.stderr.write("Session HTTP request failed with status 409 (native_inventory_changed)\n")
+        sys.exit(1)
     if sc in ("persistent_inventory_changed_409", "show_pending_listing_409", "show_completed_listing_409"):
         sys.stderr.write("Session HTTP request failed with status 409 (native_inventory_changed)\n")
         sys.exit(1)
@@ -2825,6 +2828,8 @@ class CanaryTest(unittest.TestCase):
                 },
             }
         }))
+        (self.tmp / "list_409_before_start").write_text("1")
+        self.addCleanup(lambda: (self.tmp / "list_409_before_start").unlink(missing_ok=True))
         self.addCleanup(lambda: (self.tmp / "intake_list.json").unlink(missing_ok=True))
         self.addCleanup(lambda: (self.tmp / "show_payload.json").unlink(missing_ok=True))
         r, v = self.run_canary(
@@ -2838,6 +2843,8 @@ class CanaryTest(unittest.TestCase):
         # No start replay was needed for 9646995dde0c, and full `sessions list` was avoided during reconcile.
         reconcile_starts = [ln for ln in calls if ln.startswith("sessions start ") and key in ln]
         self.assertEqual(reconcile_starts, [])
+        first_new_start_idx = next(i for i, ln in enumerate(calls) if ln.startswith("sessions start "))
+        self.assertEqual([ln for ln in calls[:first_new_start_idx] if ln.startswith("sessions list")], [])
         self.assertIn(f"intake list --project {repo} --search hub-canary-shell-9646995dde0c --all", calls)
         self.assertIn(f"sessions stop {prior_sid} --key {key}-reconcile", "\n".join(calls))
         self.assertIn(f"intake update {intake_id} --status archived --note periodic_shell_canary", calls)
@@ -6668,6 +6675,30 @@ class AdmissionTests(unittest.TestCase):
         self.assertFalse(c_cap.admission_allows(cap_deadline, ws))
         self.assertEqual(c_cap.admission_hold, "resident_bound_unknown")
         self.assertGreater(cap_deadline - time.monotonic(), 0.03)
+
+        # Slow second admission attempt (e.g. quota_timeout at its supplied attempt_deadline)
+        # must also be bounded by retry_until (t=115), never receiving the full cleanup deadline (t=160).
+        clock = [100.0]
+        supplied_deadlines = []
+        c_slow_retry = self.canary()
+        c_slow_retry.poll = 2.0
+
+        def slow_second_admit(deadline=None, workspace=None, *, seam="start"):
+            supplied_deadlines.append(deadline)
+            if len(supplied_deadlines) == 1:
+                raise mod.StageFailure(
+                    "admission", "resident_fallback_changed", admission_diagnostic={"category": "census_changed"},
+                )
+            clock[0] = deadline
+            raise mod.StageFailure("admission", "quota_timeout")
+
+        c_slow_retry.admit = slow_second_admit
+        with mock.patch.object(mod.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(mod.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + max(0.0, s))):
+            self.assertFalse(c_slow_retry.admission_allows(160.0, ws))
+        self.assertEqual(supplied_deadlines, [115.0, 115.0])
+        self.assertEqual(c_slow_retry.admission_hold, "resident_fallback_changed")
+        self.assertEqual(clock[0], 115.0)
 
     # ---- bridge through the whole-archive-verified CLI --------------------------
 
