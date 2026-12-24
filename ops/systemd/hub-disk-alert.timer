@@ -2,8 +2,11 @@
 Description=Run Hub host early disk alert every 5 minutes
 
 [Timer]
-OnBootSec=2m
-OnUnitActiveSec=5m
+# Calendar schedule, not OnBootSec/OnUnitActiveSec: a monotonic-only timer that is
+# re-enabled long after boot has no reference point left (boot offset elapsed, the
+# service activation stamp is gone after unit GC) and stays "elapsed" forever. That
+# silenced the root alert on RMTHZ from 2026-12-13 to 2026-12-24 while / reached 99%.
+OnCalendar=*:0/5
 Persistent=true
 Unit=hub-disk-alert.service
 

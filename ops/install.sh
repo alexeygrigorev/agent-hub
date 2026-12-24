@@ -60,4 +60,7 @@ systemctl --user enable --now ops-watchdog.timer
 systemctl --user enable --now hub-intake-recovery-alerts.timer
 systemctl --user enable --now hub-disk-hygiene.timer
 systemctl --user enable --now hub-disk-alert.timer
+# enable --now leaves an already-active timer on its old schedule; restart so a
+# changed unit file takes effect (the alert timer sat "elapsed" for 11 days).
+systemctl --user restart hub-disk-hygiene.timer hub-disk-alert.timer
 echo "installed: $dest, ~/bin/orch-send, ~/bin/oncall-send, ops-watchdog.timer, hub-intake-recovery-alerts.timer, hub-disk-hygiene.timer, hub-disk-alert.timer"

@@ -131,6 +131,61 @@ class DiskAlertAndSendTests(unittest.TestCase):
             self.assertTrue(r3['delivery']['ok'])
             self.assertEqual(len(captured.read_text(encoding='utf-8').splitlines()), 2)
 
+    def test_long_episode_repeats_reminder_every_repeat_hours(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'state'
+            fake_oncall = Path(tmp) / 'oncall-send'
+            captured = Path(tmp) / 'captured.txt'
+            fake_oncall.write_text(
+                f'#!/usr/bin/env bash\necho "$@" >> "{captured}"\necho "STATUS=ok"\nexit 0\n',
+                encoding='utf-8',
+            )
+            fake_oncall.chmod(0o755)
+            options = {'mount': Path('/'), 'state_dir': state, 'oncall_bin': str(fake_oncall)}
+            hour = 3600.0
+
+            with mock.patch.object(disk_alert, 'measure_mount_used_pct', return_value=(96.0, 4 * 1024**3, 100 * 1024**3)):
+                first = disk_alert.run_check(now_s=1000.0, **options)
+                quiet = disk_alert.run_check(now_s=1000.0 + 11 * hour, **options)
+                reminder = disk_alert.run_check(now_s=1000.0 + 12 * hour, **options)
+                quiet_again = disk_alert.run_check(now_s=1000.0 + 13 * hour, **options)
+                second_reminder = disk_alert.run_check(now_s=1000.0 + 24 * hour, **options)
+                disabled = disk_alert.run_check(now_s=1000.0 + 90 * hour, repeat_hours=0, **options)
+
+            self.assertTrue(first['delivery']['ok'])
+            self.assertIsNone(quiet['delivery'])
+            self.assertTrue(reminder['delivery']['ok'])
+            self.assertIsNone(quiet_again['delivery'])
+            self.assertTrue(second_reminder['delivery']['ok'])
+            self.assertIsNone(disabled['delivery'])
+            lines = captured.read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertNotIn('REMINDER', lines[0])
+            self.assertIn('[REMINDER: still CRIT after 12h]', lines[1])
+            self.assertIn('[REMINDER: still CRIT after 24h]', lines[2])
+
+    def test_reminder_fires_for_state_written_before_reminders_existed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / 'alert_state.json').write_text('{"level": "CRIT", "last_sent_ts": 1000.0}', encoding='utf-8')
+            with mock.patch.object(disk_alert, 'measure_mount_used_pct',
+                                   return_value=(95.8, 18 * 1024**3, 468 * 1024**3)), \
+                    mock.patch.object(disk_alert.subprocess, 'run', return_value=mock.Mock(returncode=0)) as send:
+                res = disk_alert.run_check(mount=Path('/data'), state_dir=state, mail_to='dev@dtcdev.click',
+                                           now_s=1000.0 + 11 * 86400)
+            self.assertTrue(res['delivery']['ok'])
+            self.assertIn(b'[REMINDER: still CRIT after 264h]', send.call_args.kwargs['input'])
+
+    def test_disk_timers_use_calendar_schedules(self):
+        # Monotonic-only timers (OnBootSec/OnUnitActiveSec) stay "elapsed" forever
+        # when re-enabled long after boot; that silenced the root alert for 11 days.
+        for name in ('hub-disk-alert.timer', 'hub-disk-hygiene.timer', 'hub-data-alert.timer', 'hub-data-hygiene.timer'):
+            text = (REPO_ROOT / 'ops' / 'systemd' / name).read_text(encoding='utf-8')
+            directives = [line.split('=', 1)[0] for line in text.splitlines() if '=' in line and not line.startswith('#')]
+            self.assertIn('OnCalendar', directives, name)
+            self.assertNotIn('OnUnitActiveSec', directives, name)
+            self.assertNotIn('OnBootSec', directives, name)
+
 
 if __name__ == '__main__':
     unittest.main()

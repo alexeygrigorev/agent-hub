@@ -19,8 +19,10 @@ To prevent Hub hosts (starting with RMTHZ) from silently filling `/` to 100% and
 
 3. **Early Disk Alerting (`hub2/host/agent_hub_host/disk_alert.py`, `hub-disk-alert.timer`)**
    - Runs every 5 minutes, storing its sample/dedupe state in tmpfs (`$XDG_RUNTIME_DIR/hub-disk-alert` or `/dev/shm`).
-   - Fires **WARN** at `>= 85%` used on `/`, **CRIT** at `>= 92%` used, and **CRIT** on projected fill within `24h`.
+   - Fires **WARN** at `>= 85%` used on `/`, **CRIT** at `>= 90%` used, and **CRIT** on projected fill within `24h`.
    - Delivers alerts via `oncall-send` (with optional `HUB_DISK_ALERT_HTTP_URL` fallback).
+   - Repeats the alert as a `[REMINDER: still <level> after <N>h]` every 12 hours (`--repeat-hours`, `0` disables) while the mount stays at WARN/CRIT. Before 2026-12-24 an episode was reported once: `/data` mailed CRIT on 2026-12-13 and stayed silent for 11 days at 96%.
+   - The disk timers use `OnCalendar`. A timer with only `OnBootSec`/`OnUnitActiveSec` that is re-enabled long after boot has no reference point left and stays `elapsed` with `Trigger: n/a`; that stopped the root alert on RMTHZ from 2026-12-13 to 2026-12-24 while `/` reached 99%. Check with `systemctl --user list-timers hub-disk-alert.timer`: `NEXT` must show a time.
 
 4. **ENOSPC-Safe `oncall-send` / `orch-send` (`ops/lib/send.sh`)**
    - Attempts durable write to `~/tmp/agent-reports/<role>/inbox/`.
