@@ -531,11 +531,13 @@ ensure_legacy_boot_guard() {
   run_root systemctl daemon-reload
 }
 
+SLOT_ACTIVE_TIMEOUT_S=90
+
 wait_for_slot() {
   local port="$1" goal="$2" body started="$SECONDS" unit timeout_s
   unit="$(slot_unit "$port")" || return 1
   if [[ "$goal" == active ]]; then
-    timeout_s="${AGENT_HUB_SLOT_ACTIVE_TIMEOUT_S:-90}"
+    timeout_s="${AGENT_HUB_SLOT_ACTIVE_TIMEOUT_S:-$SLOT_ACTIVE_TIMEOUT_S}"
   else
     timeout_s=45
   fi
@@ -562,9 +564,22 @@ start_public_probe() {
   PROBE_DIR="$(mktemp -d "$TMPDIR/hub-switch.XXXXXXXX")" || return 1
   (
     exec 9>&-
+    # The standby listener queues requests until the old database owner
+    # stops and the new runtime finishes recovery. Keep the shorter baseline
+    # deadline, but observe the full handoff without dropping any sample.
+    local phase=baseline started rc status
     while :; do
-      status="$(curl -sS --max-time "$request_timeout" --output /dev/null --write-out '%{http_code}'         -H 'Cache-Control: no-cache' "https://hub.dtcdev.click/health?deploy_probe=$(date +%s%N)" 2>/dev/null)" || status=000
-      printf '%s\n' "$status" >> "$PROBE_DIR/status"
+      started=$SECONDS
+      rc=0
+      status="$(curl -sS --max-time "$request_timeout" --output /dev/null --write-out '%{http_code}' \
+        -H 'Cache-Control: no-cache' "https://hub.dtcdev.click/health?deploy_probe=$(date +%s%N)" 2>/dev/null)" || rc=$?
+      printf 'Hub public probe phase=%s http=%s curl_exit=%s elapsed_s=%s limit_s=%s\n' \
+        "$phase" "${status:-000}" "$rc" "$((SECONDS-started))" "$request_timeout"
+      # curl can report HTTP 200 on an incomplete body. Fail closed.
+      if ((rc != 0)); then status=000; fi
+      printf '%s\n' "${status:-000}" >> "$PROBE_DIR/status"
+      phase=handoff
+      request_timeout="${AGENT_HUB_SLOT_ACTIVE_TIMEOUT_S:-$SLOT_ACTIVE_TIMEOUT_S}"
       [[ ! -f "$PROBE_DIR/finish" ]] || break
       sleep 0.25
     done
@@ -643,7 +658,9 @@ switch_slots() {
   load_slot_site "$site" "$to" "$from" || return 1
   # Caddy's previous requests can drain while new arrivals wait at the next
   # slot. Never let both Hub processes initialize or mutate the live databases.
+  local handoff_start=$SECONDS
   run_root systemctl stop "$from_unit" || return 1
+  printf 'Hub previous slot %s stopped after %ss\n' "$from" "$((SECONDS-handoff_start))"
   select_slot "$to" || return 1
   clear_standby_slot "$from" && clear_standby_slot "$to" || return 1
   if [[ "$to" == 8787 ]]; then run_root systemctl start "$to_unit" || return 1; fi
