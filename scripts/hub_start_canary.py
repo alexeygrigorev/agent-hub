@@ -17,7 +17,8 @@ RECOVER_THRESHOLD = 2
 HELPER_FILES = ("hub-deploy-gate-forced.sh", "hub-start-canary.sh", "hub_start_canary.py")
 
 # Fixed trusted ceilings for pre-commit deploy-gate mode (360s active + 60s cleanup < 480s outer wrapper).
-TRUSTED_CONVERGE_TIMEOUT_S = 90.0
+# Includes public downloads, manifest recheck and 30s of readiness samples.
+TRUSTED_CONVERGE_TIMEOUT_S = 180.0
 TRUSTED_RUNNING_TIMEOUT_S = 90.0
 TRUSTED_CAPTURE_TIMEOUT_S = 30.0
 TRUSTED_FULL_CAPTURE_TIMEOUT_S = 120.0

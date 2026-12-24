@@ -4292,7 +4292,7 @@ class TrustedCaptureBudgetTests(unittest.TestCase):
         self.assertEqual(self.canary(HUB_CANARY_CAPTURE_TIMEOUT_S="17").capture_timeout, 17)
         c = self.canary(HUB_CANARY_ACTIVE_BUDGET_S="999", HUB_CANARY_CLEANUP_BUDGET_S="999")
         self.assertEqual((c.active_budget, c.stop_timeout, c.cleanup_budget), (360, 45, 60))
-        self.assertEqual((mod.TRUSTED_RUNNING_TIMEOUT_S, mod.TRUSTED_CONVERGE_TIMEOUT_S), (90, 90))
+        self.assertEqual((mod.TRUSTED_RUNNING_TIMEOUT_S, mod.TRUSTED_CONVERGE_TIMEOUT_S), (90, 180))
 
     def test_full_real_marker_after_30_seconds_can_qualify_before_original_clip(self):
         from scripts import hub_start_canary as mod
