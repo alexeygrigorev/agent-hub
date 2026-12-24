@@ -903,6 +903,8 @@ def run_hygiene(
         'mount': str(mount_path),
         'used_pct_before': round(used_pct, 2),
         'used_pct_after': round(measure_mount_used_pct(mount_path), 2),
+        # False when the --min-used-pct gate kept this run from attempting artifact cleanup.
+        'cleanup_attempted': artifacts_allowed,
         'daily_line': daily_line,
         'log_path': str(log_path),
     }
@@ -910,6 +912,10 @@ def run_hygiene(
 
 INEFFECTIVE_RECLAIM_BYTES = 1024 ** 3
 INEFFECTIVE_REPEAT_HOURS = 12.0
+# Never page below the disk_alert WARN level, even if cleanup starts earlier (80%).
+INEFFECTIVE_ALERT_FLOOR_PCT = 85.0
+# oncall-send saves the inbox item, then may wait 60 s on a hung pane; outlast it.
+INEFFECTIVE_SEND_TIMEOUT_S = 150
 
 
 def ineffective_state_dir() -> Path:
@@ -936,12 +942,15 @@ def notify_ineffective_hygiene(
     """Tell oncall when an apply run ends above the threshold with almost nothing reclaimed.
 
     A run that exits 0 with ``reclaimed_gb=0`` while the mount stays full means the
-    allowlisted categories are exhausted and only a person can free space. One line
-    is sent per episode and repeated every ``repeat_hours``; the episode ends when
-    usage drops below the threshold. This function never deletes anything.
+    automatic cleanup is not helping and a person has to look. One line is sent per
+    episode and repeated every ``repeat_hours`` (``<= 0``: once per episode); the
+    episode ends when usage drops below the alert level, which is the cleanup
+    threshold but never below ``INEFFECTIVE_ALERT_FLOOR_PCT``. A run the
+    ``--min-used-pct`` gate skipped never alerts. This function never deletes anything.
     """
     if threshold_pct is None or result.get('mode') != 'apply':
         return None
+    threshold_pct = max(float(threshold_pct), INEFFECTIVE_ALERT_FLOOR_PCT)
     now_s = time.time() if now_s is None else now_s
     state_dir = state_dir or ineffective_state_dir()
     state_file = state_dir / 'ineffective_state.json'
@@ -951,6 +960,8 @@ def notify_ineffective_hygiene(
             state_file.unlink()
         except OSError:
             pass
+        return None
+    if result.get('cleanup_attempted') is not True:
         return None
     reclaimed = int(result.get('total_bytes', 0))
     if reclaimed >= min_reclaim_bytes:
@@ -964,27 +975,41 @@ def notify_ineffective_hygiene(
     if last_sent is not None and (repeat_hours <= 0 or now_s - last_sent < repeat_hours * 3600):
         return None
 
+    actions = result.get('actions') or []
+    failed = sum(1 for a in actions if a.get('status') == 'REMOVE_FAILED')
+    skipped = len(result.get('skipped') or [])
     msg = (
         f"[DISK HYGIENE INEFFECTIVE] {socket.gethostname()} mount={result.get('mount', '/')} "
         f"used={used_after:.1f}% >= {threshold_pct:.0f}% after an apply run that reclaimed "
-        f"{reclaimed / (1024 ** 3):.2f} GiB (< {min_reclaim_bytes / (1024 ** 3):.0f} GiB): "
-        f"allowlisted categories are exhausted, manual cleanup needed"
+        f"{reclaimed / (1024 ** 3):.2f} GiB (< {min_reclaim_bytes / (1024 ** 3):.0f} GiB; "
+        f"actions={len(actions)} remove_failed={failed} skipped={skipped}): "
+        f"automatic cleanup is not freeing space, manual cleanup needed"
     )
+
+    def save_state() -> bool:
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            state_file.write_text(json.dumps({'last_sent_ts': now_s}), encoding='utf-8')
+            return True
+        except OSError:
+            return False
+
     cmd = oncall_bin or os.environ.get('HUB_DISK_ALERT_ONCALL_BIN') or str(Path.home() / 'bin' / 'oncall-send')
     if not (os.path.isfile(cmd) and os.access(cmd, os.X_OK)):
         return {'ok': False, 'via': 'none', 'message': msg}
     try:
-        proc = subprocess.run([cmd, msg], capture_output=True, text=True, timeout=60, check=False)
+        proc = subprocess.run([cmd, msg], capture_output=True, timeout=INEFFECTIVE_SEND_TIMEOUT_S, check=False)
+    except subprocess.TimeoutExpired:
+        # The sender saves its inbox item before the slow pane delivery, so count the
+        # line as queued; otherwise a hung pane would add a new item on every run.
+        return {'ok': False, 'via': 'oncall-send', 'error': 'TimeoutExpired', 'state_saved': save_state(), 'message': msg}
     except (OSError, subprocess.SubprocessError) as exc:
         return {'ok': False, 'via': 'oncall-send', 'error': type(exc).__name__, 'message': msg}
     ok = proc.returncode in (0, 2)
-    if ok:
-        try:
-            state_dir.mkdir(parents=True, exist_ok=True)
-            state_file.write_text(json.dumps({'last_sent_ts': now_s}), encoding='utf-8')
-        except OSError:
-            pass
-    return {'ok': ok, 'via': 'oncall-send', 'rc': proc.returncode, 'message': msg}
+    return {
+        'ok': ok, 'via': 'oncall-send', 'rc': proc.returncode,
+        'state_saved': save_state() if ok else False, 'message': msg,
+    }
 
 
 def is_ignored_data_artifact(workspace: Path, path: Path) -> bool:
@@ -1285,7 +1310,10 @@ def main(argv: list[str] | None = None) -> int:
         include_docker=not args.no_docker,
     )
     # Alert only; a failed or skipped send must never fail the cleanup unit.
-    result['ineffective_alert'] = notify_ineffective_hygiene(result, threshold_pct=args.min_used_pct)
+    try:
+        result['ineffective_alert'] = notify_ineffective_hygiene(result, threshold_pct=args.min_used_pct)
+    except Exception as exc:  # noqa: BLE001 - the alert is best effort, cleanup results still print
+        result['ineffective_alert'] = {'ok': False, 'via': 'error', 'error': type(exc).__name__}
     if args.json:
         print(json.dumps(result, indent=2))
     else:
