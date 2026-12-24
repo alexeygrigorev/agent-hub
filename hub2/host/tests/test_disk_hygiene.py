@@ -424,7 +424,9 @@ class DiskHygieneTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fake, captured = self._fake_oncall(tmp)
             state = Path(tmp) / 'state'
-            stuck = {'mode': 'apply', 'mount': '/', 'used_pct_after': 99.0, 'total_bytes': 2 * 1024**2}
+            stuck = {'mode': 'apply', 'mount': '/', 'used_pct_after': 99.0, 'total_bytes': 2 * 1024**2,
+                     'cleanup_attempted': True, 'skipped': [{}, {}],
+                     'actions': [{'status': 'REMOVE_FAILED'}, {'status': 'NO_CHANGE'}]}
             options = {'threshold_pct': 85.0, 'state_dir': state, 'oncall_bin': str(fake)}
             hour = 3600.0
 
@@ -441,7 +443,8 @@ class DiskHygieneTests(unittest.TestCase):
             self.assertEqual(len(lines), 2)
             self.assertIn('[DISK HYGIENE INEFFECTIVE]', lines[0])
             self.assertIn('mount=/ used=99.0% >= 85%', lines[0])
-            self.assertIn('reclaimed 0.00 GiB (< 1 GiB)', lines[0])
+            self.assertIn('reclaimed 0.00 GiB (< 1 GiB; actions=2 remove_failed=1 skipped=2)', lines[0])
+            self.assertNotIn('exhausted', lines[0])
 
             # Recovery below the threshold ends the episode; the next one alerts at once.
             ok = {**stuck, 'used_pct_after': 70.0}
@@ -455,12 +458,14 @@ class DiskHygieneTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fake, captured = self._fake_oncall(tmp)
             options = {'state_dir': Path(tmp) / 'state', 'oncall_bin': str(fake), 'now_s': 1000.0}
-            stuck = {'mode': 'apply', 'mount': '/', 'used_pct_after': 99.0, 'total_bytes': 0}
+            stuck = {'mode': 'apply', 'mount': '/', 'used_pct_after': 99.0, 'total_bytes': 0, 'cleanup_attempted': True}
             cases = [
                 ({**stuck, 'mode': 'dry-run'}, 85.0),             # dry run reclaims nothing by design
                 (stuck, None),                                    # no threshold configured
                 ({**stuck, 'used_pct_after': 84.9}, 85.0),        # below threshold
                 ({**stuck, 'total_bytes': 1024**3}, 85.0),        # the run did reclaim 1 GiB
+                ({**stuck, 'cleanup_attempted': False}, 85.0),    # the --min-used-pct gate skipped cleanup
+                ({**stuck, 'used_pct_after': 84.0}, 80.0),        # cleanup starts at 80, alert floor is 85
             ]
             for result, threshold in cases:
                 self.assertIsNone(disk_hygiene.notify_ineffective_hygiene(result, threshold_pct=threshold, **options))
@@ -469,7 +474,7 @@ class DiskHygieneTests(unittest.TestCase):
     def test_ineffective_alert_retries_after_failed_or_missing_delivery(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / 'state'
-            stuck = {'mode': 'apply', 'mount': '/', 'used_pct_after': 99.0, 'total_bytes': 0}
+            stuck = {'mode': 'apply', 'mount': '/', 'used_pct_after': 99.0, 'total_bytes': 0, 'cleanup_attempted': True}
             missing = disk_hygiene.notify_ineffective_hygiene(
                 stuck, threshold_pct=85.0, state_dir=state, oncall_bin=str(Path(tmp) / 'absent'), now_s=1000.0)
             self.assertEqual((missing['ok'], missing['via']), (False, 'none'))
@@ -489,6 +494,7 @@ class DiskHygieneTests(unittest.TestCase):
             fake, captured = self._fake_oncall(tmp)
             result = {
                 'mode': 'apply', 'mount': '/', 'used_pct_after': 99.0, 'total_bytes': 0, 'total_gb': 0.0,
+                'cleanup_attempted': True,
                 'log_path': 'x', 'actions': [], 'daily_line': 'DAILY_HYGIENE_SUMMARY',
             }
             env = {'XDG_RUNTIME_DIR': tmp, 'HUB_DISK_ALERT_ONCALL_BIN': str(fake)}
@@ -507,6 +513,50 @@ class DiskHygieneTests(unittest.TestCase):
                 res = disk_hygiene.run_hygiene(apply=False, home=home, include_docker=False,
                                                sessions_json=home / 'none.json', min_used_pct=85.0)
             self.assertEqual((res['mount'], res['used_pct_before'], res['used_pct_after']), ('/', 91.24, 91.24))
+            self.assertIs(res['cleanup_attempted'], True)
+            # 84.996% rounds to 85.0 for display, but the gate stayed closed: no alert.
+            with mock.patch.object(disk_hygiene, 'measure_mount_used_pct', return_value=84.996):
+                gated = disk_hygiene.run_hygiene(apply=True, home=home, include_docker=False,
+                                                 sessions_json=home / 'none.json', min_used_pct=85.0)
+            self.assertEqual((gated['used_pct_after'], gated['cleanup_attempted']), (85.0, False))
+            self.assertIsNone(disk_hygiene.notify_ineffective_hygiene(
+                gated, threshold_pct=85.0, state_dir=home / 'state', oncall_bin=str(home / 'absent')))
+
+    def test_ineffective_alert_dedupes_after_sender_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake, captured = self._fake_oncall(tmp)
+            state = Path(tmp) / 'state'
+            stuck = {'mode': 'apply', 'mount': '/', 'used_pct_after': 99.0, 'total_bytes': 0, 'cleanup_attempted': True}
+            options = {'threshold_pct': 85.0, 'state_dir': state, 'oncall_bin': str(fake)}
+            timeout = subprocess.TimeoutExpired(cmd='oncall-send', timeout=150)
+            with mock.patch.object(disk_hygiene.subprocess, 'run', side_effect=timeout) as run:
+                hung = disk_hygiene.notify_ineffective_hygiene(stuck, now_s=1000.0, **options)
+                next_run = disk_hygiene.notify_ineffective_hygiene(stuck, now_s=1000.0 + 1800, **options)
+            self.assertEqual((hung['ok'], hung['error'], hung['state_saved']), (False, 'TimeoutExpired', True))
+            self.assertIsNone(next_run)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.kwargs['timeout'], 150)
+
+    def test_main_survives_sender_noise_and_notifier_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            noisy = Path(tmp) / 'oncall-send'
+            noisy.write_text("#!/usr/bin/env bash\nprintf '\\377\\376'\nexit 0\n", encoding='utf-8')
+            noisy.chmod(0o755)
+            result = {
+                'mode': 'apply', 'mount': '/', 'used_pct_after': 99.0, 'total_bytes': 0, 'total_gb': 0.0,
+                'cleanup_attempted': True, 'log_path': 'x', 'actions': [], 'daily_line': 'DAILY_HYGIENE_SUMMARY',
+            }
+            env = {'XDG_RUNTIME_DIR': tmp, 'HUB_DISK_ALERT_ONCALL_BIN': str(noisy)}
+            with mock.patch.object(disk_hygiene, 'run_hygiene', return_value=dict(result)), \
+                    mock.patch.dict(disk_hygiene.os.environ, env), mock.patch('builtins.print') as out:
+                self.assertEqual(disk_hygiene.main(['--apply', '--min-used-pct', '85']), 0)
+            self.assertIn(mock.call('INEFFECTIVE_HYGIENE_ALERT ok=True via=oncall-send'), out.call_args_list)
+            with mock.patch.object(disk_hygiene, 'run_hygiene', return_value=dict(result)), \
+                    mock.patch.object(disk_hygiene, 'notify_ineffective_hygiene', side_effect=RuntimeError('boom')), \
+                    mock.patch('builtins.print') as out:
+                self.assertEqual(disk_hygiene.main(['--apply', '--min-used-pct', '85', '--json']), 0)
+            printed = json.loads(out.call_args.args[0])
+            self.assertEqual(printed['ineffective_alert'], {'ok': False, 'via': 'error', 'error': 'RuntimeError'})
 
 
 if __name__ == '__main__':
