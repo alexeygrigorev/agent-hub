@@ -91,6 +91,9 @@ if name!='hub':sys.exit(98)
 # every other call the way the real CLI does (generic text, no status code).
 if args[:2]==['auth','status']:
  mode=os.environ.get('FAKE_AUTH','')
+ # The live CLI leaves the first probe after a timed-out call unanswered.
+ flaky=root/'auth-unanswered'
+ if flaky.exists() and int(flaky.read_text())>0:flaky.write_text(str(int(flaky.read_text())-1));mode=''
  if mode=='ok':print(json.dumps({'logged_in':True,'base_url':'https://hub.invalid','email':'operator@example.invalid'}));sys.exit(0)
  if mode in ('expired','revoked','never_logged_in','unlisted'):print(json.dumps({'logged_in':False,'state':mode}));sys.exit(1)
  if mode=='list':print('[]');sys.exit(0)
@@ -749,6 +752,7 @@ class ManagedOps(unittest.TestCase):
   starts,stops=self.count('start'),self.count('stop')
   for run in range(4):
    before=len(self.calls())
+   if run==0:(self.fake/'auth-unanswered').write_text('2') # the hold must still open on this run
    out=self.ctl('check',extra={'FAKE_AUTH':'expired'})
    self.assertIn('HELD hub_auth_unavailable: Hub credential is expired',out)
    self.assertIn(' not running locally',out) # the bound native id is named with its local liveness
@@ -766,7 +770,9 @@ class ManagedOps(unittest.TestCase):
   out=self.ctl('check',extra={'FAKE_AUTH':'expired'});self.assertIn(self.record()['binding']['native']+' running locally',out)
   (self.fake/'legacy.json').write_text('[]')
   # A slow Hub that cannot answer the probe keeps the open hold.
+  before=len(self.calls())
   out=self.ctl('check');self.assertIn('probe inconclusive',out);self.assertTrue(mark.exists())
+  self.assertEqual(self.calls()[before:],[['auth','status','--json']]*3) # bounded: three tries, then the run ends
   # The episode is alerted again only after HUB_AUTH_REALERT.
   self.ctl('check',extra={'FAKE_AUTH':'revoked','HUB_AUTH_REALERT':'0'});self.assertEqual(self.hub_auth_alerts(),2)
   # Login works again: the same timer run clears the hold and checks the role.
