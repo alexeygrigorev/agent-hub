@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -899,9 +900,91 @@ def run_hygiene(
         'skipped': skipped,
         'df_before_free_bytes': df_before.free,
         'df_after_free_bytes': df_after.free,
+        'mount': str(mount_path),
+        'used_pct_before': round(used_pct, 2),
+        'used_pct_after': round(measure_mount_used_pct(mount_path), 2),
         'daily_line': daily_line,
         'log_path': str(log_path),
     }
+
+
+INEFFECTIVE_RECLAIM_BYTES = 1024 ** 3
+INEFFECTIVE_REPEAT_HOURS = 12.0
+
+
+def ineffective_state_dir() -> Path:
+    """tmpfs first, so the dedupe state is writable when the root filesystem is full."""
+    runtime = os.environ.get('XDG_RUNTIME_DIR')
+    if runtime and os.path.isdir(runtime) and os.access(runtime, os.W_OK):
+        return Path(runtime) / 'hub-disk-hygiene'
+    shm = Path('/dev/shm')
+    if shm.is_dir() and os.access(shm, os.W_OK):
+        return shm / f'hub-disk-hygiene-{os.getuid()}'
+    return Path.home() / '.local' / 'state' / 'hub-disk-hygiene'
+
+
+def notify_ineffective_hygiene(
+    result: dict[str, Any],
+    *,
+    threshold_pct: float | None,
+    state_dir: Path | None = None,
+    oncall_bin: str | None = None,
+    now_s: float | None = None,
+    repeat_hours: float = INEFFECTIVE_REPEAT_HOURS,
+    min_reclaim_bytes: int = INEFFECTIVE_RECLAIM_BYTES,
+) -> dict[str, Any] | None:
+    """Tell oncall when an apply run ends above the threshold with almost nothing reclaimed.
+
+    A run that exits 0 with ``reclaimed_gb=0`` while the mount stays full means the
+    allowlisted categories are exhausted and only a person can free space. One line
+    is sent per episode and repeated every ``repeat_hours``; the episode ends when
+    usage drops below the threshold. This function never deletes anything.
+    """
+    if threshold_pct is None or result.get('mode') != 'apply':
+        return None
+    now_s = time.time() if now_s is None else now_s
+    state_dir = state_dir or ineffective_state_dir()
+    state_file = state_dir / 'ineffective_state.json'
+    used_after = float(result.get('used_pct_after', 0.0))
+    if used_after < threshold_pct:
+        try:
+            state_file.unlink()
+        except OSError:
+            pass
+        return None
+    reclaimed = int(result.get('total_bytes', 0))
+    if reclaimed >= min_reclaim_bytes:
+        return None
+
+    last_sent: float | None = None
+    try:
+        last_sent = float(json.loads(state_file.read_text(encoding='utf-8'))['last_sent_ts'])
+    except (OSError, ValueError, KeyError, TypeError):
+        last_sent = None
+    if last_sent is not None and (repeat_hours <= 0 or now_s - last_sent < repeat_hours * 3600):
+        return None
+
+    msg = (
+        f"[DISK HYGIENE INEFFECTIVE] {socket.gethostname()} mount={result.get('mount', '/')} "
+        f"used={used_after:.1f}% >= {threshold_pct:.0f}% after an apply run that reclaimed "
+        f"{reclaimed / (1024 ** 3):.2f} GiB (< {min_reclaim_bytes / (1024 ** 3):.0f} GiB): "
+        f"allowlisted categories are exhausted, manual cleanup needed"
+    )
+    cmd = oncall_bin or os.environ.get('HUB_DISK_ALERT_ONCALL_BIN') or str(Path.home() / 'bin' / 'oncall-send')
+    if not (os.path.isfile(cmd) and os.access(cmd, os.X_OK)):
+        return {'ok': False, 'via': 'none', 'message': msg}
+    try:
+        proc = subprocess.run([cmd, msg], capture_output=True, text=True, timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {'ok': False, 'via': 'oncall-send', 'error': type(exc).__name__, 'message': msg}
+    ok = proc.returncode in (0, 2)
+    if ok:
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            state_file.write_text(json.dumps({'last_sent_ts': now_s}), encoding='utf-8')
+        except OSError:
+            pass
+    return {'ok': ok, 'via': 'oncall-send', 'rc': proc.returncode, 'message': msg}
 
 
 def is_ignored_data_artifact(workspace: Path, path: Path) -> bool:
@@ -1201,6 +1284,8 @@ def main(argv: list[str] | None = None) -> int:
         min_used_pct=args.min_used_pct,
         include_docker=not args.no_docker,
     )
+    # Alert only; a failed or skipped send must never fail the cleanup unit.
+    result['ineffective_alert'] = notify_ineffective_hygiene(result, threshold_pct=args.min_used_pct)
     if args.json:
         print(json.dumps(result, indent=2))
     else:
@@ -1208,6 +1293,9 @@ def main(argv: list[str] | None = None) -> int:
         for a in result['actions']:
             print(f"  {a['status']:12s} {a['category']:15s} {a['bytes']:12d}B  {a['path']}")
         print(result['daily_line'])
+        if result['ineffective_alert'] is not None:
+            alert = result['ineffective_alert']
+            print(f"INEFFECTIVE_HYGIENE_ALERT ok={alert['ok']} via={alert['via']}")
     return 0
 
 

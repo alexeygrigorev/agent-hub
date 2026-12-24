@@ -413,6 +413,101 @@ class DiskHygieneTests(unittest.TestCase):
             self.assertTrue(wt_unpushed.exists())
             self.assertGreater(res['categories_bytes']['stale_worktrees'], 0)
 
+    def _fake_oncall(self, tmp, rc=0):
+        fake = Path(tmp) / 'oncall-send'
+        captured = Path(tmp) / 'captured.txt'
+        fake.write_text(f'#!/usr/bin/env bash\necho "$@" >> "{captured}"\nexit {rc}\n', encoding='utf-8')
+        fake.chmod(0o755)
+        return fake, captured
+
+    def test_ineffective_apply_run_above_threshold_alerts_oncall_once_per_12h(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake, captured = self._fake_oncall(tmp)
+            state = Path(tmp) / 'state'
+            stuck = {'mode': 'apply', 'mount': '/', 'used_pct_after': 99.0, 'total_bytes': 2 * 1024**2}
+            options = {'threshold_pct': 85.0, 'state_dir': state, 'oncall_bin': str(fake)}
+            hour = 3600.0
+
+            first = disk_hygiene.notify_ineffective_hygiene(stuck, now_s=1000.0, **options)
+            repeat = disk_hygiene.notify_ineffective_hygiene(stuck, now_s=1000.0 + 0.5 * hour, **options)
+            later = disk_hygiene.notify_ineffective_hygiene(stuck, now_s=1000.0 + 11.5 * hour, **options)
+            reminder = disk_hygiene.notify_ineffective_hygiene(stuck, now_s=1000.0 + 12 * hour, **options)
+
+            self.assertTrue(first['ok'])
+            self.assertIsNone(repeat)
+            self.assertIsNone(later)
+            self.assertTrue(reminder['ok'])
+            lines = captured.read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertIn('[DISK HYGIENE INEFFECTIVE]', lines[0])
+            self.assertIn('mount=/ used=99.0% >= 85%', lines[0])
+            self.assertIn('reclaimed 0.00 GiB (< 1 GiB)', lines[0])
+
+            # Recovery below the threshold ends the episode; the next one alerts at once.
+            ok = {**stuck, 'used_pct_after': 70.0}
+            self.assertIsNone(disk_hygiene.notify_ineffective_hygiene(ok, now_s=1000.0 + 13 * hour, **options))
+            self.assertFalse((state / 'ineffective_state.json').exists())
+            again = disk_hygiene.notify_ineffective_hygiene(stuck, now_s=1000.0 + 14 * hour, **options)
+            self.assertTrue(again['ok'])
+            self.assertEqual(len(captured.read_text(encoding='utf-8').splitlines()), 3)
+
+    def test_ineffective_alert_stays_quiet_when_not_applicable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake, captured = self._fake_oncall(tmp)
+            options = {'state_dir': Path(tmp) / 'state', 'oncall_bin': str(fake), 'now_s': 1000.0}
+            stuck = {'mode': 'apply', 'mount': '/', 'used_pct_after': 99.0, 'total_bytes': 0}
+            cases = [
+                ({**stuck, 'mode': 'dry-run'}, 85.0),             # dry run reclaims nothing by design
+                (stuck, None),                                    # no threshold configured
+                ({**stuck, 'used_pct_after': 84.9}, 85.0),        # below threshold
+                ({**stuck, 'total_bytes': 1024**3}, 85.0),        # the run did reclaim 1 GiB
+            ]
+            for result, threshold in cases:
+                self.assertIsNone(disk_hygiene.notify_ineffective_hygiene(result, threshold_pct=threshold, **options))
+            self.assertFalse(captured.exists())
+
+    def test_ineffective_alert_retries_after_failed_or_missing_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'state'
+            stuck = {'mode': 'apply', 'mount': '/', 'used_pct_after': 99.0, 'total_bytes': 0}
+            missing = disk_hygiene.notify_ineffective_hygiene(
+                stuck, threshold_pct=85.0, state_dir=state, oncall_bin=str(Path(tmp) / 'absent'), now_s=1000.0)
+            self.assertEqual((missing['ok'], missing['via']), (False, 'none'))
+            failing, captured = self._fake_oncall(tmp, rc=1)
+            failed = disk_hygiene.notify_ineffective_hygiene(
+                stuck, threshold_pct=85.0, state_dir=state, oncall_bin=str(failing), now_s=1001.0)
+            self.assertFalse(failed['ok'])
+            self.assertFalse((state / 'ineffective_state.json').exists())
+            working, captured = self._fake_oncall(tmp, rc=2)  # oncall-send: saved to inbox, no live pane
+            sent = disk_hygiene.notify_ineffective_hygiene(
+                stuck, threshold_pct=85.0, state_dir=state, oncall_bin=str(working), now_s=1002.0)
+            self.assertTrue(sent['ok'])
+            self.assertTrue((state / 'ineffective_state.json').is_file())
+
+    def test_main_reports_ineffective_run_and_never_fails_the_unit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake, captured = self._fake_oncall(tmp)
+            result = {
+                'mode': 'apply', 'mount': '/', 'used_pct_after': 99.0, 'total_bytes': 0, 'total_gb': 0.0,
+                'log_path': 'x', 'actions': [], 'daily_line': 'DAILY_HYGIENE_SUMMARY',
+            }
+            env = {'XDG_RUNTIME_DIR': tmp, 'HUB_DISK_ALERT_ONCALL_BIN': str(fake)}
+            with mock.patch.object(disk_hygiene, 'run_hygiene', return_value=result), \
+                    mock.patch.dict(disk_hygiene.os.environ, env), \
+                    mock.patch('builtins.print') as out:
+                self.assertEqual(disk_hygiene.main(['--apply', '--min-used-pct', '85']), 0)
+            self.assertIn('[DISK HYGIENE INEFFECTIVE]', captured.read_text(encoding='utf-8'))
+            self.assertIn(mock.call('INEFFECTIVE_HYGIENE_ALERT ok=True via=oncall-send'), out.call_args_list)
+            self.assertTrue((Path(tmp) / 'hub-disk-hygiene' / 'ineffective_state.json').is_file())
+
+    def test_run_hygiene_reports_mount_usage_for_the_alert(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            with mock.patch.object(disk_hygiene, 'measure_mount_used_pct', return_value=91.239):
+                res = disk_hygiene.run_hygiene(apply=False, home=home, include_docker=False,
+                                               sessions_json=home / 'none.json', min_used_pct=85.0)
+            self.assertEqual((res['mount'], res['used_pct_before'], res['used_pct_after']), ('/', 91.24, 91.24))
+
 
 if __name__ == '__main__':
     unittest.main()
