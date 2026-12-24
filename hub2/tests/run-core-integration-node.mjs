@@ -38,11 +38,11 @@ const fixture=(kind,id,action='state',body)=>api(`/_fixture/${kind}/${encodeURIC
 async function snapshots(){const out={};for(const [kind,id] of [['control','global'],['project',project],['machine',machine],['account',account],...(process.env.HUB2_CORE_PUBLIC_MAIL?[['mailbox','global']]:[])] ){const name=kind==='mailbox'?kind+':'+id:kind;out[name]=expect(await fixture(kind,id),200,kind+' state');assert.equal(out[name].counts.measurement_valid,true,kind+' invalid native meter');}return out;}
 function delta(before,after){return Object.fromEntries(Object.keys(before).map(k=>[k,{reads:after[k].counts.rows_read-before[k].counts.rows_read,writes:after[k].counts.rows_written-before[k].counts.rows_written,alarm_calls:after[k].counts.alarm_operations-before[k].counts.alarm_operations}]));}
 async function test(name,fn){try{await fn();results.push({name,passed:true});}catch(e){results.push({name,passed:false,error:String(e.message),stack:String(e.stack).split('\n').slice(0,6).join('\n')});}}
-async function intake(key,title='Synthetic core lifecycle'){
+async function intake(key,title='Synthetic core lifecycle',targetProject=project){
  const body={title,text:'Explicitly synthetic workerd integration fixture; no native model is launched.',acceptance_criteria:['Synthetic fixture output is received and remains awaiting independent review.'],code_task:false,key};
- return {body,response:await api('/api/intakes?project='+encodeURIComponent(project),'POST',body)};
+ return {body,response:await api('/api/intakes?project='+encodeURIComponent(targetProject),'POST',body)};
 }
-async function start(id,key,targetMachine=machine,engine='opencode'){return api(`/api/intakes/${id}/start?project=${encodeURIComponent(project)}`,'POST',{machine_id:targetMachine,workspace,engine,override_reason:'Deterministic synthetic integration fixture requests explicit engine and host',interactive:false,timeout_seconds:60,key,...(engine==='shell'?{reason:'Explicit synthetic transport-security test, no process launch'}:{})});}
+async function start(id,key,targetMachine=machine,engine='opencode',targetProject=project){return api(`/api/intakes/${id}/start?project=${encodeURIComponent(targetProject)}`,'POST',{machine_id:targetMachine,workspace,engine,override_reason:'Deterministic synthetic integration fixture requests explicit engine and host',interactive:false,timeout_seconds:60,key,...(engine==='shell'?{reason:'Explicit synthetic transport-security test, no process launch'}:{})});}
 async function socket(auth=hostToken){
  const frames=[],socket=new WebSocket(base.replace(/^http/,'ws')+'/api/connect',{headers:{Authorization:'Bearer '+auth}});
  socket.on('message',raw=>{try{frames.push(JSON.parse(raw.toString()));}catch{}});
@@ -137,9 +137,11 @@ try{
   // Regression guard: outlast at least one alarm sweep so this read proves the hold, not a fast runner.
   await sleep(1500);
   final=expect(await api(`/api/intakes/${created.id}?project=${encodeURIComponent(project)}`),200,'final intake');
+  // Worker expiry and wake probes advance the shared clock by up to 65s.
+  // Keep the verifier unlaunched until those probes have restored real time.
+  if(workerCheck)measurements.worker_credentials=await workerCheck.afterFinish();
   }finally{measurements.completion_alarm_hold=expect(await fixture('project',project,'release-alarm',{}),200,'release project completion alarm');}
   assert.equal(final.intake.status,'completed-awaiting-review');assert.notEqual(final.intake.status,'done');completedIntakeId=created.id;
-  if(workerCheck)measurements.worker_credentials=await workerCheck.afterFinish();
   assert.equal('occupied' in expect(await api('/api/account/quota'),200,'account view has no per-session slots').account,false);
   const offers=expect(await api('/api/offers','GET',undefined,hostToken),200,'no finished offer');
   assert.equal(offers.offers.some(offer=>offer.session_id===started.id),false,'finished session must not remain offered');
@@ -332,13 +334,18 @@ try{
   assert(largeRead<=smallRead+4,JSON.stringify({smallRead,largeRead}));measurements.intake_page={small_reads:smallRead,large_reads:largeRead};
  });
  await test('pending saga recovers when alarm persistence fails after state commit',async()=>{
-  const created=expect((await intake('intake-alarm-interruption')).response,201,'alarm interruption intake').intake;
+  // A pre-existing earlier deadline can make scheduleNext skip setAlarm entirely.
+  // Inject into a fresh project so this start owns the first pending deadline.
+  const project='synthetic/alarm-interruption';
+  expect(await api('/api/repos/'+encodeURIComponent(project),'PATCH',{canonical_url:'https://github.com/'+project,purpose:'Synthetic alarm interruption',status:'active',aliases:[],domains:[]}),200,'register isolated alarm project');
+  const created=expect((await intake('intake-alarm-interruption',undefined,project)).response,201,'alarm interruption intake').intake;
   if(liveSocket){liveSocket.socket.close();liveSocket=null;}
   const connection=await socket(hostToken);
   let interrupted;
   try{
+  assert.equal(expect(await fixture('project',project),200,'clean project before fault').alarm,null);
   expect(await fixture('project',project,'fail-next-alarm',{}),200,'arm alarm failure');
-  interrupted=await start(created.id,'start-alarm-interruption',machine,'shell');
+  interrupted=await start(created.id,'start-alarm-interruption',machine,'shell',project);
   expect(interrupted,500,'injected alarm write failure');
   const beforeRestart=expect(await api(`/api/intakes/${created.id}?project=${encodeURIComponent(project)}`),200,'durable interrupted saga');
   assert(beforeRestart.intake.dispatch?.operation_id,'injected failure must leave a durable saga');
