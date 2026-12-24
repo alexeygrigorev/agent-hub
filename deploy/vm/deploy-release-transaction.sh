@@ -697,8 +697,18 @@ switch_slots() {
   to_unit="$(slot_unit "$to")" || return 1
   run_root systemctl enable "$to_unit" || return 1
   load_slot_site "$site" "$to" "$from" || return 1
-  # Caddy's previous requests can drain while new arrivals wait at the next
-  # slot. Never let both Hub processes initialize or mutate the live databases.
+  # Reload only changes new connections. SIGTERM while Node is busy can
+  # close its listen socket with older Caddy GETs still in the accept queue.
+  # Send a fresh loopback request behind them before asking the owner to
+  # stop. This is bounded and best effort so a dead slot cannot block rollback.
+  # The public sampler stays active and rejects every failed transfer.
+  local drain_start=$SECONDS
+  if curl -fsS --max-time 35 --header 'Connection: close' "http://127.0.0.1:$from/health" >/dev/null; then
+    printf 'Hub old slot %s processed post-reload health request after %ss\n' "$from" "$((SECONDS-drain_start))"
+  else
+    printf 'WARNING: old slot %s drain check failed after %ss; proceeding with handoff.\n' "$from" "$((SECONDS-drain_start))" >&2
+  fi
+  # Never let both Hub processes initialize or mutate the live databases.
   local handoff_start=$SECONDS
   run_root systemctl stop "$from_unit" || return 1
   printf 'Hub previous slot %s stopped after %ss\n' "$from" "$((SECONDS-handoff_start))"
