@@ -694,6 +694,20 @@ HUB_AUTH_PROBE=""
 # human login to lose. The probe reads the same config the managed calls use
 # and prints no identity.
 hub_auth_state() {
+  # The first probe after a Hub call that timed out is itself unanswered (seen
+  # live: 13 s and no verdict, then "expired" in under a second), and the
+  # probe always follows such a call. One unanswered probe is therefore not the
+  # final word: ask up to HUB_AUTH_PROBE_TRIES times and stop at the first verdict.
+  local tries="${HUB_AUTH_PROBE_TRIES:-3}" verdict=unknown
+  [[ "$tries" =~ ^[1-9]$ ]] || tries=3
+  while [ "$tries" -gt 0 ]; do
+    verdict=$(hub_auth_probe_once)
+    [ "$verdict" = unknown ] || break
+    tries=$((tries - 1))
+  done
+  echo "$verdict"
+}
+hub_auth_probe_once() {
   local out
   out=$(T="${HUB_AUTH_PROBE_TIMEOUT:-30}" t hub auth status --json 2>/dev/null) || true
   printf '%s' "$out" | python3 -c '
