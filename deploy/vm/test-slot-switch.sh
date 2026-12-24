@@ -61,6 +61,10 @@ curl() {
   local url="${*: -1}"
   case "$url" in
     https://hub.dtcdev.click/health*)
+      if [[ -f "$FIXTURE/slow-first" && ! -e "$FIXTURE/slow-done" ]]; then
+        touch "$FIXTURE/slow-done"
+        sleep 7
+      fi
       if [[ -f "$FIXTURE/inject-502" ]]; then printf 502; else printf 200; fi
       ;;
     http://127.0.0.1:*/healthz)
@@ -88,7 +92,10 @@ curl() {
 select_slot 8787
 ensure_legacy_boot_guard
 start_standby_slot 8791 "$(slot_unit 8791)"
+# A valid baseline may take longer than the old six-second polling loop.
+touch "$FIXTURE/slow-first"
 start_public_probe
+test -f "$FIXTURE/slow-done"
 switch_slots 8787 8791 "$ROOT/deploy/hub.caddy"
 finish_public_probe
 [[ "$(active_port)" == 8791 ]]
