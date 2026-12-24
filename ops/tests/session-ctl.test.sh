@@ -87,6 +87,15 @@ if name=='git':
  sys.exit(0)
 if name in ('gh','systemctl','systemd-run'):sys.exit(96)
 if name!='hub':sys.exit(98)
+# Operator credential: FAKE_AUTH=ok|expired|revoked. A rejected credential fails
+# every other call the way the real CLI does (generic text, no status code).
+if args[:2]==['auth','status']:
+ mode=os.environ.get('FAKE_AUTH','')
+ if mode=='ok':print(json.dumps({'logged_in':True,'base_url':'https://hub.invalid','email':'operator@example.invalid'}));sys.exit(0)
+ if mode in ('expired','revoked'):print(json.dumps({'logged_in':False,'state':mode}));sys.exit(1)
+ print('Status operation failed; check authentication and filters.',file=sys.stderr);sys.exit(1)
+if os.environ.get('FAKE_AUTH') in ('expired','revoked'):
+ print('Session operation failed (RuntimeError); check authentication, session permissions and current versions.',file=sys.stderr);sys.exit(1)
 if args[:2]==['intake','list']:
  if not os.environ.get('FAKE_INTAKES'):sys.exit(1)
  st=option('--status');print(json.dumps({'items':[{'id':'i-'+st,'project':option('--project'),'title':'t '+st,'status':st,'text':'private body'}],'next':None}));sys.exit(0)
@@ -729,6 +738,73 @@ class ManagedOps(unittest.TestCase):
   self.assertEqual(result.returncode,2)
   self.assertIn('DELIVERY=queued',result.stdout)
   self.assertEqual(len(list((self.home/'tmp/agent-reports/oncall/inbox').glob('*.md'))),1)
+ def hub_auth_alerts(self):
+  needs=self.home/'tmp/agent-reports/orchestrator/NEEDS_ALEXEY.md'
+  return needs.read_text().count('recovery is HELD because the Hub credential') if needs.exists() else 0
+ def test_rejected_hub_credential_is_a_named_self_clearing_hold(self):
+  # 24 Dec 2026: the operator credential was revoked and every 3-minute run
+  # ended in the same generic failure, 384 times, with one inbox file per run.
+  self.ctl();inbox=self.home/'tmp/agent-reports/oncall/inbox';mark=self.state()/'hub_auth_blocked'
+  starts,stops=self.count('start'),self.count('stop')
+  for run in range(4):
+   before=len(self.calls())
+   out=self.ctl('check',extra={'FAKE_AUTH':'expired'})
+   self.assertIn('HELD hub_auth_unavailable: Hub credential is expired',out)
+   self.assertIn(' not running locally',out) # the bound native id is named with its local liveness
+   self.assertNotIn('recovery FAILED',out);self.assertNotIn('OK session=',out)
+   if run:
+    # An open hold probes the credential and nothing else.
+    self.assertEqual(self.calls()[before:],[['auth','status','--json']])
+  self.assertFalse((self.state()/'restart_failures').exists())
+  self.assertEqual([x.name for x in inbox.glob('watchdog-*.md')],['watchdog-oncall-hub-auth.md'])
+  self.assertIn('hub auth login',(inbox/'watchdog-oncall-hub-auth.md').read_text())
+  self.assertEqual(self.hub_auth_alerts(),1);self.assertTrue(mark.exists())
+  self.assertEqual((self.count('start'),self.count('stop')),(starts,stops));self.assert_no_native_mutations()
+  # A slow Hub that cannot answer the probe keeps the open hold.
+  out=self.ctl('check');self.assertIn('probe inconclusive',out);self.assertTrue(mark.exists())
+  # The episode is alerted again only after HUB_AUTH_REALERT.
+  self.ctl('check',extra={'FAKE_AUTH':'revoked','HUB_AUTH_REALERT':'0'});self.assertEqual(self.hub_auth_alerts(),2)
+  # Login works again: the same timer run clears the hold and checks the role.
+  out=self.ctl('check',extra={'FAKE_AUTH':'ok'})
+  self.assertIn('Hub auth hold cleared after',out);self.assertIn('OK session=',out)
+  self.assertFalse(mark.exists());self.assertFalse(any(inbox.glob('watchdog-*.md')))
+  self.assertNotIn('HELD',self.ctl('check',extra={'FAKE_AUTH':'ok'}))
+ def test_credential_hold_releases_into_recovery_of_a_dead_session(self):
+  # The outage ledger: the replacement exited before its first running poll
+  # while the credential was rejected. Nothing may be stopped or started
+  # during the hold, and the first run after login replaces the dead session.
+  self.ctl();r=self.record();r.update(binding=None,brief_sent=False)
+  (self.state()/'managed/current.json').write_text(json.dumps(r))
+  p=self.fake/'session.json';s=json.loads(p.read_text());s.update(state='failed',stop_confirmed=False);p.write_text(json.dumps(s))
+  (self.state()/'restart_failures').write_text('384\n')
+  for _ in range(2):
+   out=self.ctl('check',extra={'FAKE_AUTH':'expired'})
+   self.assertIn('HELD hub_auth_unavailable',out);self.assertIn('managed session unbound',out)
+  self.assertEqual((self.state()/'restart_failures').read_text(),'384\n')
+  self.assertEqual((self.count('start'),self.count('stop')),(1,0));self.assertIsNone(self.record()['binding'])
+  out=self.ctl('check',extra={'FAKE_AUTH':'ok','FAKE_STOP_REFUSED':'1'})
+  self.assertIn('Hub auth hold cleared after',out);self.assertIn('owned terminal Hub session',out)
+  self.assertEqual(self.count('start'),2);self.assertNotEqual(self.record()['key'],r['key'])
+  self.assertIn('OK session=',self.ctl('check',extra={'FAKE_AUTH':'ok'}))
+  self.assertEqual((self.state()/'restart_failures').read_text().strip(),'0');self.assert_no_native_mutations()
+ def test_unanswered_auth_probe_never_opens_a_hold(self):
+  # A Hub timeout is not a credential verdict: the failure stays a counted failure.
+  self.ctl()
+  out=self.ctl('check',success=False,extra={'FAKE_SHOW_FAIL':'1'})
+  self.assertIn('recovery FAILED (1 consecutive)',out);self.assertNotIn('HELD',out)
+  self.assertFalse((self.state()/'hub_auth_blocked').exists())
+  # A working login with a failing Hub call is a counted failure too.
+  out=self.ctl('check',success=False,extra={'FAKE_SHOW_FAIL':'1','FAKE_AUTH':'ok'})
+  self.assertIn('recovery FAILED (2 consecutive)',out);self.assertNotIn('HELD',out)
+ def test_repeated_recovery_failures_alert_on_the_second_then_every_twentieth(self):
+  self.ctl();inbox=self.home/'tmp/agent-reports/oncall/inbox';seen=[]
+  for prior in (0,1,2,18,19,20):
+   (self.state()/'restart_failures').write_text(f'{prior}\n')
+   out=self.ctl('check',success=False,extra={'FAKE_SHOW_FAIL':'1'})
+   self.assertIn(f'recovery FAILED ({prior+1} consecutive)',out)
+   seen.append(('ALERT:' in out,len(list(inbox.glob('watchdog-*.md')))))
+   time.sleep(1.1) # alert file names carry a one-second timestamp
+  self.assertEqual(seen,[(False,0),(True,1),(False,1),(False,1),(True,2),(False,2)])
  def test_hourly_inbox_instruction_retained(self):
   self.assertIn('Never put DataOps/dapier access in `NEEDS_ALEXEY.md`',(REPO/'ops/oncall/hourly-check.md').read_text())
 if __name__=='__main__':

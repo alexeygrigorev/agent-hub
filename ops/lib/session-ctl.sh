@@ -676,10 +676,107 @@ restart() {  # $1 = reason
   make_handoff "${1:-manual}"; stop_old || return 1; start
 }
 
+# Hub credential hold (24 Dec 2026 outage). Every managed action goes through
+# `hub`, so a rejected operator credential made each watchdog run end in the
+# same generic managed_outcome_unconfirmed: 384 "recovery FAILED" runs, one
+# inbox alert file per run, and nothing naming the credential. A rejected
+# credential is not a recovery failure the watchdog can retry its way out of.
+# It is a named hold: logged every run, alerted once per episode (and again
+# every HUB_AUTH_REALERT seconds), never counted as a consecutive failure, and
+# cleared by the first run whose probe reports a working login.
+HUB_AUTH_MARK="$STATE/hub_auth_blocked"   # "<since epoch> <last alert epoch> <credential state>"
+HUB_AUTH_HELD=0
+HUB_AUTH_PROBE=""
+# Prints ok, unavailable:<state> or unknown. Only an explicit logged-out answer
+# counts as unavailable; a timeout or an unreadable answer stays unknown so a
+# slow Hub is never reported as a credential problem. Prints no identity.
+hub_auth_state() {
+  local out
+  out=$(HUB_CONFIG_FILE="${HUB_CONFIG_FILE:-$HOME/.config/agent-hub/cli.json}" T="${HUB_AUTH_PROBE_TIMEOUT:-30}" t hub auth status --json 2>/dev/null) || true
+  printf '%s' "$out" | python3 -c '
+import json,sys
+try:
+    doc=json.loads(sys.stdin.read())
+except Exception:
+    print("unknown");sys.exit(0)
+if type(doc) is not dict:
+    print("unknown")
+elif doc.get("logged_in") is True:
+    print("ok")
+elif doc.get("logged_in") is False and doc.get("state") in ("revoked","expired","never_logged_in"):
+    print("unavailable:"+doc["state"])
+else:
+    print("unknown")' 2>/dev/null || echo unknown
+}
+hub_auth_clear() {
+  [ -e "$HUB_AUTH_MARK" ] || return 0
+  local since=0; read -r since _ < "$HUB_AUTH_MARK" 2>/dev/null || true
+  [[ "$since" =~ ^[0-9]+$ ]] || since=$(date +%s)
+  rm -f "$HUB_AUTH_MARK" "$HOME/tmp/agent-reports/oncall/inbox/watchdog-$ROLE-hub-auth.md"
+  log "Hub auth hold cleared after $(( $(date +%s) - since ))s; normal recovery resumes"
+}
+hub_auth_hold() {  # $1 = credential state
+  local now since="" last_alert=0 detail="$1" native="unbound" alert
+  now=$(date +%s)
+  if [ -r "$HUB_AUTH_MARK" ]; then read -r since last_alert _ < "$HUB_AUTH_MARK" || true; fi
+  [[ "$since" =~ ^[0-9]+$ ]] || since=$now
+  [[ "$last_alert" =~ ^[0-9]+$ ]] || last_alert=0
+  # Local read only: tells the operator whether the bound pane is still alive
+  # while Hub cannot be asked. It never starts, stops or adopts anything.
+  if [ -f "$STATE/managed/current.json" ] && [ ! -L "$STATE/managed/current.json" ]; then
+    native=$(python3 -c '
+import json,re,sys
+try:
+    r=json.load(open(sys.argv[1]))
+    b=(r.get("rebound") if isinstance(r.get("rebound"),dict) else r).get("binding") or {}
+    n=b.get("native")
+    print(n if isinstance(n,str) and re.fullmatch(r"[0-9a-f-]{36}",n) else "unbound")
+except Exception:
+    print("unbound")' "$STATE/managed/current.json" 2>/dev/null) || native=unbound
+    if [ "$native" != unbound ]; then
+      if T=15 t a status "$native" --json 2>/dev/null | python3 -c '
+import json,sys
+s=json.load(sys.stdin)
+sys.exit(0 if s.get("phase")=="running" and s.get("worker_alive") is True else 1)' 2>/dev/null; then
+        native="$native running locally"
+      else
+        native="$native not running locally"
+      fi
+    fi
+  fi
+  if [ $((now - last_alert)) -ge "${HUB_AUTH_REALERT:-21600}" ]; then
+    alert="ops-watchdog: $TAG recovery is HELD because the Hub credential in ${HUB_CONFIG_FILE:-$HOME/.config/agent-hub/cli.json} is $detail (held since $(date -u -d "@$since" +%FT%TZ)). The watchdog cannot inspect, stop or start the role without it. Operator action: hub auth login. The hold clears itself on the first watchdog run after login works."
+    printf '\n[%s] %s\n' "$(date -u +%FT%TZ)" "$alert" >> "$HOME/tmp/agent-reports/orchestrator/NEEDS_ALEXEY.md"
+    # One fixed file per role: rewritten, never one new file per run.
+    printf '%s\n' "$alert" > "$HOME/tmp/agent-reports/oncall/inbox/watchdog-$ROLE-hub-auth.md"
+    log "ALERT: $alert"
+    last_alert=$now
+  fi
+  printf '%s %s %s\n' "$since" "$last_alert" "$detail" > "$HUB_AUTH_MARK"
+  log "HELD hub_auth_unavailable: Hub credential is $detail for $((now - since))s; managed session $native; no recovery attempted and no failure counted; clears itself once \`hub auth status\` reports a login"
+  HUB_AUTH_HELD=1
+}
+# True when this run is (or stays) in the credential hold. Probes at most once
+# per run. An inconclusive probe keeps an existing hold but never opens one.
+hub_auth_blocked() {
+  [ "$HUB_AUTH_HELD" = 1 ] && return 0
+  [ -n "$HUB_AUTH_PROBE" ] || HUB_AUTH_PROBE=$(hub_auth_state)
+  case "$HUB_AUTH_PROBE" in
+    unavailable:*) hub_auth_hold "${HUB_AUTH_PROBE#unavailable:}"; return 0 ;;
+    ok) hub_auth_clear; return 1 ;;
+    *) if [ -e "$HUB_AUTH_MARK" ]; then hub_auth_hold "unconfirmed (probe inconclusive, last known rejected)"; return 0; fi; return 1 ;;
+  esac
+}
+
 restart_failed() {  # $1 = Hub report state
+  # A rejected Hub credential is a hold, not another consecutive failure.
+  if hub_auth_blocked; then return 1; fi
   local n; n=$(( $(failures) + 1 )); echo "$n" > "$STATE/restart_failures"
   log "recovery FAILED ($n consecutive)"
-  if [ "$n" -ge 2 ]; then
+  # Alert on the second failure, then every ALERT_EVERY-th: one new inbox file
+  # per 3-minute run buried the oncall inbox under 384 copies of one alert.
+  local every="${ALERT_EVERY:-20}"; [[ "$every" =~ ^[1-9][0-9]*$ ]] || every=20
+  if [ "$n" -eq 2 ] || { [ "$n" -gt 2 ] && [ $((n % every)) -eq 0 ]; }; then
     local alert="ops-watchdog: $TAG automatic recovery failed $n consecutive times; inspect $STATE and journalctl --user -u ops-watchdog.service"
     # Append: preserve unrelated human requests. Durable inbox works even while
     # both sessions are dead; no unsolicited keystrokes into a busy agent pane.
@@ -765,6 +862,18 @@ PY_SNAPSHOT
 
 check() {
   mkdir -p "$HOME/tmp/agent-reports/orchestrator" "$HOME/tmp/agent-reports/oncall/inbox"
+  HUB_AUTH_HELD=0; HUB_AUTH_PROBE=""
+  # An open credential hold is re-probed first: while it lasts, the Hub calls
+  # below cannot succeed and each one only spends its retry budget.
+  if [ -e "$HUB_AUTH_MARK" ] && hub_auth_blocked; then return 0; fi
+  local rc=0
+  check_role || rc=$?
+  # A hold is reported, alerted and self-clearing; it is not a failed unit run.
+  [ "$HUB_AUTH_HELD" = 1 ] && return 0
+  return "$rc"
+}
+
+check_role() {
   intake_snapshot
   local id managed_status=0
   if [ -e "$STATE/managed/current.json" ] || [ -L "$STATE/managed/current.json" ]; then
