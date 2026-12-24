@@ -153,6 +153,9 @@ class PolicyAPI:
                 body = None if method == 'GET' else json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 outer.calls.append((method, copy.deepcopy(body), commit))
                 if method == 'GET':
+                    if getattr(outer, 'fail_apply_read', False) and (fixture.state / 'policy-apply-started').exists():
+                        self.reply(503, {'error': 'read_unavailable'})
+                        return
                     if outer.current['candidates']:
                         self.reply(200, outer.current)
                     else:
@@ -678,6 +681,16 @@ os.execv(sys.executable,[sys.executable,*args])
         self.assertEqual(self.policy.current['version'], 7)
         self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD'), self.candidate)
         self.assertTrue(self.receipt().exists())
+
+    def test_failed_prewrite_read_cancels_prepared_receipt_without_mutation(self):
+        before = self.changed_prior()
+        self.policy.fail_apply_read = True
+        result = self.transaction('apply', success=False)
+        self.assertIn('Protected prepared policy cancelled before mutation', result.stdout)
+        self.assertEqual(self.policy.current, before)
+        self.assertFalse(self.policy.writes())
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD'), self.previous)
 
     def test_lost_apply_response_retains_candidate_and_uncertain_receipt(self):
         self.changed_prior()

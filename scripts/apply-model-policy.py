@@ -107,7 +107,7 @@ def request(base, token, method, body=None):
     req = urllib.request.Request(base+'/api/model-policy', data=None if body is None else wire_body(body), method=method,
                                 headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
     try:
-        response = urllib.request.build_opener(NoRedirect).open(req, timeout=10)
+        response = urllib.request.build_opener(NoRedirect).open(req, timeout=35 if base.startswith('http://127.0.0.1:') else 10)
     except urllib.error.HTTPError as error:
         response = error
     except (OSError, ValueError): raise Problem('http_outcome_unknown') from None

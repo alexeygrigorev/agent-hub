@@ -192,7 +192,7 @@ try:
     request = urllib.request.Request(sys.argv[1], data=data, method=sys.argv[2], headers=headers)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     try:
-        response = opener.open(request, timeout=5)
+        response = opener.open(request, timeout=35)
     except urllib.error.HTTPError as error:
         response = error
     with response:
@@ -222,7 +222,7 @@ def http(method, path, bearer=None, body=None, base=BASE_URL):
             and method in ('GET', 'POST'), 'invalid_request')
     result = subprocess.run([sys.executable, '-I', '-S', '-c', HTTP_PROBE, base + path, method],
                             input=canonical({'token': bearer, 'body': body}),
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, env={})
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=40, env={})
     require(result.returncode == 0 and len(result.stdout) <= 2 * HTTP_LIMIT, 'http_outcome_unknown')
     value = json.loads(result.stdout, object_pairs_hook=unique)
     require(isinstance(value, dict) and set(value) == {'status', 'body'}
