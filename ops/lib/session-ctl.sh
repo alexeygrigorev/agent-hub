@@ -687,12 +687,15 @@ restart() {  # $1 = reason
 HUB_AUTH_MARK="$STATE/hub_auth_blocked"   # "<since epoch> <last alert epoch> <credential state>"
 HUB_AUTH_HELD=0
 HUB_AUTH_PROBE=""
-# Prints ok, unavailable:<state> or unknown. Only an explicit logged-out answer
-# counts as unavailable; a timeout or an unreadable answer stays unknown so a
-# slow Hub is never reported as a credential problem. Prints no identity.
+# Prints ok, unavailable:<state> or unknown. Only a login the server rejected
+# (revoked or expired) counts as unavailable. A timeout or an unreadable answer
+# stays unknown so a slow Hub is never reported as a credential problem, and so
+# does never_logged_in: a host that works through a non-human profile has no
+# human login to lose. The probe reads the same config the managed calls use
+# and prints no identity.
 hub_auth_state() {
   local out
-  out=$(HUB_CONFIG_FILE="${HUB_CONFIG_FILE:-$HOME/.config/agent-hub/cli.json}" T="${HUB_AUTH_PROBE_TIMEOUT:-30}" t hub auth status --json 2>/dev/null) || true
+  out=$(T="${HUB_AUTH_PROBE_TIMEOUT:-30}" t hub auth status --json 2>/dev/null) || true
   printf '%s' "$out" | python3 -c '
 import json,sys
 try:
@@ -703,7 +706,7 @@ if type(doc) is not dict:
     print("unknown")
 elif doc.get("logged_in") is True:
     print("ok")
-elif doc.get("logged_in") is False and doc.get("state") in ("revoked","expired","never_logged_in"):
+elif doc.get("logged_in") is False and doc.get("state") in ("revoked","expired"):
     print("unavailable:"+doc["state"])
 else:
     print("unknown")' 2>/dev/null || echo unknown
@@ -744,7 +747,8 @@ sys.exit(0 if s.get("phase")=="running" and s.get("worker_alive") is True else 1
       fi
     fi
   fi
-  if [ $((now - last_alert)) -ge "${HUB_AUTH_REALERT:-21600}" ]; then
+  local realert="${HUB_AUTH_REALERT:-21600}"; [[ "$realert" =~ ^[0-9]+$ ]] || realert=21600
+  if [ $((now - last_alert)) -ge "$realert" ]; then
     alert="ops-watchdog: $TAG recovery is HELD because the Hub credential in ${HUB_CONFIG_FILE:-$HOME/.config/agent-hub/cli.json} is $detail (held since $(date -u -d "@$since" +%FT%TZ)). The watchdog cannot inspect, stop or start the role without it. Operator action: hub auth login. The hold clears itself on the first watchdog run after login works."
     printf '\n[%s] %s\n' "$(date -u +%FT%TZ)" "$alert" >> "$HOME/tmp/agent-reports/orchestrator/NEEDS_ALEXEY.md"
     # One fixed file per role: rewritten, never one new file per run.
@@ -819,7 +823,9 @@ check_proof() {
   local id; id=$(find_session) || id=""
   if [ "$now" -le "${due:-0}" ] && [ -n "$id" ]; then log "recovery pending proof: session=$id, $((due-now))s left"; hub_report proof_pending; return 2; fi
   # No tick inside the window (none, or only a late one): the recovery failed its proof
-  # and the next recovery path starts, as AC2 requires.
+  # and the next recovery path starts, as AC2 requires. A credential hold keeps
+  # the pending proof and starts nothing: the next path could not run either.
+  if hub_auth_blocked; then return 1; fi
   rm -f "$STATE/proof_due"
   log "recovery proof FAILED (path ${path:-1}): no tick within ${PROOF_WINDOW}s after start${id:+ (session $id alive)}"
   restart_failed proof_failed
