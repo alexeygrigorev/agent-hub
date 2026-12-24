@@ -2272,8 +2272,19 @@ def install(base_url, root, *, install_service=False, restart=True, scheduled=Fa
         activated = False
         with tempfile.TemporaryDirectory(prefix='download-', dir=scratch) as temporary:
             download = Path(temporary)
-            for name, record in manifest['artifacts'].items():
+            def stage(name):
+                record = manifest['artifacts'][name]
                 (download / name).write_bytes(verified_artifact(base, name, record))
+
+            if expected_tuple is not None:
+                # Only the deploy gate fans out. Join every writer before cleanup
+                # or environment preparation, even on a failed checksum.
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    list(pool.map(stage, manifest['artifacts']))
+            else:
+                for name in manifest['artifacts']:
+                    stage(name)
             # Rename an empty marked directory BEFORE creating the venv. Venv
             # scripts embed absolute paths, so renaming a built venv is unsafe.
             prepared = download / 'environment'

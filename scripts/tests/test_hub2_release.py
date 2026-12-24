@@ -1753,6 +1753,26 @@ with api['update_lock'](Path(sys.argv[2])):
         self.assertEqual((self.root / 'previous').resolve(), old)
         self.assertEqual((self.root / 'current').resolve().name, SHA)
 
+    def test_candidate_overlaps_verified_downloads_and_aborts_before_activation(self):
+        old = self.old_release()
+        expected = self._expected_tuple()
+        self.files[HOST] = b'tampered'
+        original = self.fetch
+        barrier = threading.Barrier(2, timeout=5)
+        first = set(list(self.manifest['artifacts'])[:2])
+
+        def fetch(url, limit):
+            if url.rsplit('/', 1)[1] in first:
+                barrier.wait()
+            return original(url, limit)
+
+        self.fetch = fetch
+        with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+            self.install(**expected)
+        self.assertEqual((self.root / 'current').resolve(), old)
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.root / 'releases' / SHA).exists())
+
     def test_corrupt_artifact_never_touches_current_or_installs(self):
         old = self.old_release()
         self.files[HOST] = b'tampered'
