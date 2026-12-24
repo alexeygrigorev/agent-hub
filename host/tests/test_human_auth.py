@@ -347,7 +347,7 @@ class TestHumanStatusLogout(unittest.TestCase):
         # Host untouched (still empty here).
         self.assertEqual(config.load_host_config(), {})
 
-    def _rotating_endpoint(self, calls):
+    def _rotating_endpoint(self, calls, code=400):
         used = set()
 
         def fake_http(req, timeout=10.0, _token_exchange=None):
@@ -356,7 +356,7 @@ class TestHumanStatusLogout(unittest.TestCase):
                 calls.append(body["refresh_token"])
                 if body["refresh_token"] in used:
                     # Server contract: replay revokes the whole family.
-                    raise urllib.error.HTTPError(req.full_url, 400, "x", {}, io.BytesIO(b"{}"))
+                    raise urllib.error.HTTPError(req.full_url, code, "x", {}, io.BytesIO(b"{}"))
                 used.add(body["refresh_token"])
                 data = {"access_token": "h-acc-%d" % len(calls), "refresh_token": "h-ref-%d" % len(calls)}
                 if _token_exchange is not None:
@@ -461,16 +461,172 @@ class TestHumanStatusLogout(unittest.TestCase):
                 raise OSError(errno.ENOSPC, "No space left on device")
             return orig_write(path, data, max_bytes)
 
+        hub = self._rotating_endpoint(calls, code=401)
         with patch.object(config.private_fs, "atomic_write", side_effect=fail_on_second_write), \
-                patch("agent_hub_host.api.safe_http_json", side_effect=self._rotating_endpoint(calls)):
+                patch("agent_hub_host.api.safe_http_json", side_effect=hub):
             with self.assertRaisesRegex(RuntimeError, "Config save failed"):
                 human_auth.human_refresh()
         self.assertEqual(calls, ["h-ref"])
-        # Subsequent refresh attempt must refuse to replay the consumed refresh_token
-        with patch("agent_hub_host.api.safe_http_json", side_effect=self._rotating_endpoint(calls)):
-            with self.assertRaises(human_auth.HumanSessionExpired):
+        # The answer was received but never saved. The next command asks the
+        # Hub exactly once more, records its definite refusal, and from then on
+        # fails fast without sending the consumed refresh token again.
+        with patch("agent_hub_host.api.safe_http_json", side_effect=hub):
+            for _ in range(3):
+                with self.assertRaises(human_auth.HumanSessionRevoked):
+                    human_auth.human_refresh()
+        self.assertEqual(calls, ["h-ref", "h-ref"])
+        self.assertEqual(config.load_human_config()["refresh_pending"], auth.REFRESH_REJECTED)
+
+    # --- interrupted refresh: request sent, answer never committed -----------
+    # 2026-12-24 hetzner: a 10 s read timeout during a Hub stall left cli.json
+    # at refresh_pending and every later `hub` command refused to try again.
+
+    def _hub(self, calls, *, stall=(), grace=False):
+        """Hub2 refresh endpoint model: single-use rotation, no family revocation.
+
+        stall: 1-based request numbers whose answer is lost, as ("unprocessed",
+        n) (the Hub never saw the request) or ("rotated", n) (the Hub rotated
+        and the client stopped listening). grace: the proposed server change,
+        where the previous token is honoured again until the new one is used.
+        """
+        state = {"current": "h-ref", "previous": None, "n": 0}
+        stalls = dict((n, how) for how, n in stall)
+
+        def rotate():
+            state["n"] += 1
+            state["previous"], state["current"] = state["current"], "h-ref-%d" % state["n"]
+            return {"access_token": "h-acc-%d" % state["n"], "refresh_token": state["current"]}
+
+        def fake_http(req, timeout=10.0, _token_exchange=None):
+            if not req.full_url.endswith("/api/token/refresh"):
+                raise AssertionError(req.full_url)
+            sent = json.loads(req.data.decode())["refresh_token"]
+            calls.append((sent, timeout))
+            how = stalls.get(len(calls))
+            if how == "unprocessed":
+                raise TimeoutError("timed out")
+            if sent == state["current"] or (grace and sent == state["previous"]):
+                data = rotate()
+                if how == "rotated":
+                    raise TimeoutError("timed out")
+                if _token_exchange is not None:
+                    _token_exchange.record(data)
+                return data
+            raise urllib.error.HTTPError(req.full_url, 401, "x", {}, io.BytesIO(b'{"error":"invalid_refresh"}'))
+        return fake_http
+
+    def test_lost_answer_before_hub_rotated_is_recovered_by_the_next_command(self):
+        for refresh in (auth.refresh_token, human_auth.human_refresh):
+            with self.subTest(refresh=refresh.__name__):
+                self._write_human()
+                calls = []
+                with patch("agent_hub_host.api.safe_http_json",
+                           side_effect=self._hub(calls, stall=[("unprocessed", 1)])):
+                    with self.assertRaises(TimeoutError):
+                        refresh()
+                    self.assertIs(config.load_human_config()["refresh_pending"], True)
+                    self.assertEqual(refresh(), "h-acc-1")
+                cfg = config.load_human_config()
+                self.assertNotIn("refresh_pending", cfg)
+                self.assertEqual((cfg["access_token"], cfg["refresh_token"]), ("h-acc-1", "h-ref-1"))
+                self.assertEqual([sent for sent, _ in calls], ["h-ref", "h-ref"])
+
+    def test_lost_answer_after_hub_rotated_asks_once_then_fails_fast(self):
+        # Today's Hub forgets the previous token at rotation, so this case
+        # still needs a new login; the client only stops being ambiguous.
+        for refresh in (auth.refresh_token, human_auth.human_refresh):
+            with self.subTest(refresh=refresh.__name__):
+                self._write_human()
+                calls = []
+                with patch("agent_hub_host.api.safe_http_json",
+                           side_effect=self._hub(calls, stall=[("rotated", 1)])):
+                    with self.assertRaises(TimeoutError):
+                        refresh()
+                    for _ in range(3):
+                        with self.assertRaisesRegex(Exception, "revoked or expired|rejected"):
+                            refresh()
+                self.assertEqual([sent for sent, _ in calls], ["h-ref", "h-ref"])
+                self.assertEqual(config.load_human_config()["refresh_pending"], auth.REFRESH_REJECTED)
+
+                def expired_access_only(req, timeout=10.0, _token_exchange=None):
+                    if req.full_url.endswith("/api/auth/me"):
+                        raise urllib.error.HTTPError(req.full_url, 401, "x", {}, io.BytesIO(b""))
+                    raise AssertionError("sent the rejected refresh token again")
+
+                with patch("agent_hub_host.api.safe_http_json", side_effect=expired_access_only):
+                    self.assertEqual(human_auth.human_status(), {"logged_in": False, "state": "revoked"})
+
+    def test_lost_answer_after_hub_rotated_recovers_when_hub_honours_previous_token(self):
+        # With the proposed server grace the same client retry heals the session.
+        self._write_human()
+        calls = []
+        with patch("agent_hub_host.api.safe_http_json",
+                   side_effect=self._hub(calls, stall=[("rotated", 1)], grace=True)):
+            with self.assertRaises(TimeoutError):
+                auth.refresh_token()
+            self.assertEqual(auth.refresh_token(), "h-acc-2")
+        cfg = config.load_human_config()
+        self.assertNotIn("refresh_pending", cfg)
+        self.assertEqual(cfg["refresh_token"], "h-ref-2")
+
+    def test_transient_failures_keep_the_pending_exchange_retryable(self):
+        self._write_human(refresh_pending=True)
+        for failure in (urllib.error.HTTPError("u", 503, "x", {}, io.BytesIO(b"")),
+                        urllib.error.URLError("refused"), TimeoutError("timed out")):
+            with patch("agent_hub_host.api.safe_http_json", side_effect=failure):
+                with self.assertRaises(Exception):
+                    auth.refresh_token()
+            self.assertIs(config.load_human_config()["refresh_pending"], True)
+
+    def test_pending_exchange_is_not_resolved_without_the_refresh_lock(self):
+        import contextlib
+        self._write_human(refresh_pending=True)
+
+        @contextlib.contextmanager
+        def lock_not_acquired(**_kwargs):
+            yield False
+
+        with patch("agent_hub_host.auth.human_refresh_guard", lock_not_acquired), \
+                patch("agent_hub_host.api.safe_http_json", side_effect=AssertionError("raced the holder")):
+            with self.assertRaisesRegex(RuntimeError, "in progress"):
+                auth.refresh_token()
+            with self.assertRaisesRegex(RuntimeError, "in progress"):
                 human_auth.human_refresh()
-        self.assertEqual(calls, ["h-ref"])
+        self.assertIs(config.load_human_config()["refresh_pending"], True)
+
+    def test_refresh_exchange_outlasts_the_ordinary_request_timeout(self):
+        self._write_human()
+        calls = []
+        with patch("agent_hub_host.api.safe_http_json", side_effect=self._hub(calls)):
+            auth.refresh_token()
+            human_auth.human_refresh()
+        self.assertEqual([timeout for _, timeout in calls], [auth.REFRESH_EXCHANGE_TIMEOUT] * 2)
+        self.assertGreaterEqual(auth.REFRESH_EXCHANGE_TIMEOUT, 30)
+        self.assertGreater(auth.REFRESH_LOCK_WAIT, auth.REFRESH_EXCHANGE_TIMEOUT)
+
+    @unittest.skipUnless(hasattr(__import__("signal"), "pthread_sigmask"), "POSIX signal masks only")
+    def test_sigterm_during_exchange_is_delivered_only_after_the_commit(self):
+        import signal
+        self._write_human()
+        seen = []
+        previous = signal.signal(signal.SIGTERM, lambda *_: seen.append(
+            dict(config.load_human_config()).get("refresh_pending", "committed")))
+
+        def killed_mid_exchange(req, timeout=10.0, _token_exchange=None):
+            os.kill(os.getpid(), signal.SIGTERM)  # `timeout N hub ...` fires now
+            time.sleep(0.05)
+            self.assertEqual(seen, [], "signal interrupted the exchange")
+            data = {"access_token": "h-acc-2", "refresh_token": "h-ref-2"}
+            _token_exchange.record(data)
+            return data
+
+        try:
+            with patch("agent_hub_host.api.safe_http_json", side_effect=killed_mid_exchange):
+                self.assertEqual(auth.refresh_token(), "h-acc-2")
+            self.assertEqual(seen, ["committed"])
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        self.assertEqual(config.load_human_config()["refresh_token"], "h-ref-2")
 
     def test_logout_revokes_human_and_preserves_host(self):
         self._write_human()

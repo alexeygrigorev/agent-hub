@@ -20,7 +20,10 @@ import urllib.error
 
 from . import api
 from . import config
-from .auth import HUMAN_SCOPES
+from .auth import (
+    HUMAN_SCOPES, REFRESH_EXCHANGE_TIMEOUT, REFRESH_REJECTED, mark_refresh_rejected,
+    refresh_exchange_signals_deferred, refresh_rejected_by_hub,
+)
 
 
 class HumanSessionRevoked(RuntimeError):
@@ -142,49 +145,61 @@ def human_refresh() -> str:
     seen = config.load_human_config().get("access_token")
     # This operation always refreshes cli.json, even when APLEXER identity
     # makes the active profile resolve to a worker credential.
-    with human_refresh_guard(force_human=True):
+    with human_refresh_guard(force_human=True) as locked:
         cfg = config.load_human_config()
         if seen and cfg.get("access_token") and cfg.get("access_token") != seen:
             return cfg["access_token"]  # another process already rotated
-        return _human_refresh_locked()
+        return _human_refresh_locked(locked=bool(locked))
 
 
-def _human_refresh_locked() -> str:
+def _human_refresh_locked(locked=True) -> str:
     cfg = config.load_human_config()
     if not config.is_human_config(cfg) and not cfg.get("refresh_token"):
         raise RuntimeError("Not logged in as human. Run `hub auth login`.")
-    if cfg.get("refresh_pending"):
-        raise HumanSessionExpired("Human refresh outcome uncertain; run `hub auth login`.")
+    pending = cfg.get("refresh_pending")
+    if pending == REFRESH_REJECTED:
+        raise HumanSessionRevoked("Hub rejected the human refresh credential.")
+    if pending and not locked:
+        # Another process may still be inside this very exchange.
+        raise RuntimeError("Human session refresh is in progress in another process; retry shortly.")
     refresh = cfg.get("refresh_token")
     base_url = cfg.get("base_url")
     if not refresh or not base_url:
         raise HumanSessionExpired("Human session is missing its refresh credential or Hub URL.")
-    # Persist refresh_pending before hitting /api/token/refresh so ENOSPC fails
-    # before consuming the rotating refresh token (and prevents replay if commit fails).
     pending_cfg = dict(cfg)
     pending_cfg["refresh_pending"] = True
-    config.save_human_config(pending_cfg)
-    exchange = config._TokenExchange(
-        base_url, "/api/token/refresh", pending_cfg,
-        _load_fn=config.load_human_config, _save_fn=config.save_human_config,
-    )
-    try:
-        req = urllib.request.Request(
-            exchange.url,
-            data=json.dumps({"grant_type": "refresh_token", "refresh_token": refresh}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+    with refresh_exchange_signals_deferred():
+        if not pending:
+            # Persist refresh_pending before hitting /api/token/refresh so ENOSPC
+            # fails before consuming the rotating refresh token.
+            config.save_human_config(pending_cfg)
+        # else: an earlier exchange was sent and its answer never committed
+        # (timeout, kill, failed save). The session is unusable as it is, so
+        # asking once more under the lock cannot make it worse: the Hub either
+        # never rotated (this succeeds) or answers definitely.
+        exchange = config._TokenExchange(
+            base_url, "/api/token/refresh", pending_cfg,
+            _load_fn=config.load_human_config, _save_fn=config.save_human_config,
         )
-        token_res = api.safe_http_json(req, _token_exchange=exchange)
-        exchange.commit(token_res)
-        return token_res["access_token"]
-    except urllib.error.HTTPError as exc:
-        if exc.code in (400, 401):
-            raise HumanSessionRevoked("Hub rejected the human refresh credential.") from None
-        raise RuntimeError(f"Transient HTTP error during refresh: {exc.code}") from None
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Network error during refresh: {exc}") from None
-    finally:
-        exchange.close()
+        try:
+            req = urllib.request.Request(
+                exchange.url,
+                data=json.dumps({"grant_type": "refresh_token", "refresh_token": refresh}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            token_res = api.safe_http_json(req, timeout=REFRESH_EXCHANGE_TIMEOUT, _token_exchange=exchange)
+            exchange.commit(token_res)
+            return token_res["access_token"]
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 401):
+                if refresh_rejected_by_hub(exc):
+                    mark_refresh_rejected(config.save_human_config, pending_cfg)
+                raise HumanSessionRevoked("Hub rejected the human refresh credential.") from None
+            raise RuntimeError(f"Transient HTTP error during refresh: {exc.code}") from None
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Network error during refresh: {exc}") from None
+        finally:
+            exchange.close()
 
 
 def _authed_get(path):

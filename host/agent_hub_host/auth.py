@@ -146,6 +146,68 @@ def _run_device_login(flow, exchange, base_url, client_kind, name, hostname, req
 import threading
 _refresh_lock = threading.Lock()
 
+# A rotating refresh exchange is not idempotent: once the request is sent the
+# Hub may replace the refresh token even when this client stops listening.
+# The 2026-12-24 hetzner loss was exactly that: the default 10 s read timeout
+# fired during a Hub stall, the Hub rotated anyway, and the answer was dropped.
+# So the exchange waits much longer than an ordinary request, and waiters on
+# the refresh lock outlast one whole exchange.
+REFRESH_EXCHANGE_TIMEOUT = 45.0
+REFRESH_LOCK_WAIT = REFRESH_EXCHANGE_TIMEOUT + 15
+# refresh_pending values: True = request sent, answer never committed (outcome
+# unknown, safe to ask again under the lock); REFRESH_REJECTED = the Hub
+# answered that this refresh credential is invalid (only a new login helps).
+# Both are truthy, so older CLI releases still fail closed on either.
+REFRESH_REJECTED = "rejected"
+_REJECTION_ERRORS = ("invalid_grant", "invalid_refresh", "refresh_replayed")
+
+
+@contextlib.contextmanager
+def refresh_exchange_signals_deferred():
+    """Hold SIGTERM/SIGINT/SIGHUP until the exchange answer is committed.
+
+    `timeout N hub ...` and Ctrl-C otherwise kill the process between the
+    Hub's rotation and the local commit. SIGKILL cannot be deferred; Windows
+    and non-main threads run unprotected.
+    """
+    previous = None
+    signal = None
+    try:
+        import signal
+        if threading.current_thread() is threading.main_thread():
+            wanted = {getattr(signal, name) for name in ("SIGTERM", "SIGINT", "SIGHUP")
+                      if hasattr(signal, name)}
+            previous = signal.pthread_sigmask(signal.SIG_BLOCK, wanted)
+    except (ImportError, AttributeError, ValueError, OSError):
+        previous = None
+    try:
+        yield
+    finally:
+        if previous is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def refresh_rejected_by_hub(exc) -> bool:
+    """Whether an HTTP error is the Hub's definite refusal of the credential."""
+    if exc.code == 401:
+        return True
+    if exc.code != 400:
+        return False
+    try:
+        return json.loads(exc.read(1024 * 1024).decode("utf-8")).get("error") in _REJECTION_ERRORS
+    except Exception:
+        return False
+
+
+def mark_refresh_rejected(save_fn, pending_cfg):
+    """Record a definite refusal so later commands fail fast without a request."""
+    rejected = dict(pending_cfg)
+    rejected["refresh_pending"] = REFRESH_REJECTED
+    try:
+        save_fn(rejected)
+    except Exception:
+        pass  # still pending: the next command asks the Hub once more
+
 
 def _active_profile():
     """Return (kind, cfg, load_fn, save_fn) for refresh: human first, host fallback.
@@ -174,7 +236,8 @@ def human_refresh_guard(*, force_human=False):
     and every service unit use. Human-auth callers force this guard to resolve
     the human profile directly; active config may instead resolve to a native
     worker profile when APLEXER identity is present. Lock contention waits
-    (30 s). Forced human refresh fails closed if its lock is unavailable.
+    for one whole exchange (REFRESH_LOCK_WAIT). Forced human refresh fails
+    closed if its lock is unavailable. Yields whether the lock is held.
     """
     # Never yield inside a try/except here: an exception thrown into the
     # generator at the yield would be swallowed by the handler and yield again
@@ -190,7 +253,7 @@ def human_refresh_guard(*, force_human=False):
         path = None
     manager = None
     if path is not None:
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + REFRESH_LOCK_WAIT
         while manager is None:
             candidate = private_fs.exclusive_lock(path)
             try:
@@ -204,10 +267,10 @@ def human_refresh_guard(*, force_human=False):
                     raise RuntimeError('Human refresh lock unavailable') from None
                 break  # cannot lock (read-only dir etc.): unlocked, as before
     if manager is None:
-        yield
+        yield False
         return
     try:
-        yield
+        yield True
     finally:
         manager.__exit__(None, None, None)
 
@@ -217,7 +280,7 @@ def refresh_token(expected_token=None):
     # The token this caller saw fail; a human profile is rotated by every CLI
     # process sharing the file, so snapshot it before queueing on the lock.
     seen_token = expected_token or config.load_config().get('access_token')
-    with _refresh_lock, refresh_guard(), human_refresh_guard():
+    with _refresh_lock, refresh_guard(), human_refresh_guard() as locked:
         kind, cfg, load_fn, save_fn = _active_profile()
         worker = bool(cfg.get('worker_launch_id'))
         if (worker or kind == 'human') and seen_token and cfg.get('access_token') != seen_token:
@@ -226,12 +289,21 @@ def refresh_token(expected_token=None):
             # server revokes the whole family (2026-11-03 RMTHZ/desktop loss).
             if cfg.get('access_token'):
                 return cfg['access_token']
-        if cfg.get("refresh_pending"):
+        pending = cfg.get("refresh_pending")
+        if pending:
             if worker:
                 raise RuntimeError('Worker credential refresh uncertain; host re-issuance required.')
-            if kind == 'human':
-                raise RuntimeError("Human session refresh uncertain. Run `hub auth login` again.")
-            raise RuntimeError("Token refresh outcome uncertain. Please login again.")
+            if kind != 'human':
+                raise RuntimeError("Token refresh outcome uncertain. Please login again.")
+            if pending == REFRESH_REJECTED:
+                raise RuntimeError("Human session revoked or expired. Run `hub auth login` again.")
+            if not locked:
+                # Another process may still be inside this very exchange.
+                raise RuntimeError("Human session refresh is in progress in another process; retry shortly.")
+            # An earlier exchange was sent and its answer never committed
+            # (timeout, kill, failed save). The session is unusable as it is,
+            # so asking once more under the lock cannot make it worse: the Hub
+            # either never rotated (this succeeds) or answers definitely.
         refresh = cfg.get("refresh_token")
         base_url = cfg.get("base_url")
         if not refresh or not base_url:
@@ -241,54 +313,59 @@ def refresh_token(expected_token=None):
                 raise RuntimeError("Human session expired. Run `hub auth login` again.")
             raise RuntimeError("No refresh token or base URL available. Please login.")
 
-        # Persist refresh_pending before hitting /api/token/refresh so ENOSPC fails
-        # before consuming the rotating refresh token (and prevents replay if commit fails).
         pending_cfg = dict(cfg)
         pending_cfg["refresh_pending"] = True
-        save_fn(pending_cfg)
-        exchange = config._TokenExchange(base_url, "/api/token/refresh", pending_cfg,
-                                          _load_fn=load_fn, _save_fn=save_fn)
-        token_url = exchange.url
-        token_payload = json.dumps({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh
-        }).encode("utf-8")
-        
-        req = urllib.request.Request(token_url, data=token_payload, headers={"Content-Type": "application/json"})
-        try:
-            token_res = api.safe_http_json(req, _token_exchange=exchange)
-            exchange.commit(token_res)
-            return token_res["access_token"]
-        except urllib.error.HTTPError as e:
-            should_repair = False
-            if e.code == 401:
-                should_repair = True
-            elif e.code == 400:
-                try:
-                    body = e.read(1024 * 1024)
-                    err_res = json.loads(body.decode("utf-8"))
-                    if err_res.get("error") == "invalid_grant":
-                        should_repair = True
-                except Exception:
-                    pass
-            
-            if should_repair:
+        with refresh_exchange_signals_deferred():
+            if not pending:
+                # Persist refresh_pending before hitting /api/token/refresh so ENOSPC fails
+                # before consuming the rotating refresh token.
+                save_fn(pending_cfg)
+            exchange = config._TokenExchange(base_url, "/api/token/refresh", pending_cfg,
+                                              _load_fn=load_fn, _save_fn=save_fn)
+            token_url = exchange.url
+            token_payload = json.dumps({
+                "grant_type": "refresh_token",
+                "refresh_token": refresh
+            }).encode("utf-8")
+
+            req = urllib.request.Request(token_url, data=token_payload, headers={"Content-Type": "application/json"})
+            try:
+                token_res = api.safe_http_json(req, timeout=REFRESH_EXCHANGE_TIMEOUT, _token_exchange=exchange)
+                exchange.commit(token_res)
+                return token_res["access_token"]
+            except urllib.error.HTTPError as e:
+                should_repair = False
+                if e.code == 401:
+                    should_repair = True
+                elif e.code == 400:
+                    try:
+                        body = e.read(1024 * 1024)
+                        err_res = json.loads(body.decode("utf-8"))
+                        if err_res.get("error") == "invalid_grant":
+                            should_repair = True
+                    except Exception:
+                        pass
+
+                if not should_repair:
+                    raise RuntimeError(f"Transient HTTP error during refresh: {e.code}")
                 if worker:
                     raise RuntimeError('Worker credential revoked or expired; host re-issuance required.') from None
                 if kind == 'human':
+                    mark_refresh_rejected(save_fn, pending_cfg)
                     raise RuntimeError("Human session revoked or expired. Run `hub auth login` again.")
-                name = cfg.get('client_name', 'agent-hub-host')
-                scopes = cfg.get('requested_scopes', AGENT_SCOPES if kind == 'agent' else HOST_SCOPES)
-                from . import system
-                print(f"Refresh failed (code {e.code} revocation), pairing required again.")
-                device_login(base_url, kind, name, system.get_hostname(), scopes)
-                return get_access_token()
-            else:
-                raise RuntimeError(f"Transient HTTP error during refresh: {e.code}")
-        except urllib.error.URLError as e:
-            raise RuntimeError(f"Network error during refresh: {e}")
-        finally:
-            exchange.close()
+                rejected_code = e.code
+            except urllib.error.URLError as e:
+                raise RuntimeError(f"Network error during refresh: {e}")
+            finally:
+                exchange.close()
+
+        # Interactive re-pairing runs with signals deliverable again.
+        name = cfg.get('client_name', 'agent-hub-host')
+        scopes = cfg.get('requested_scopes', AGENT_SCOPES if kind == 'agent' else HOST_SCOPES)
+        from . import system
+        print(f"Refresh failed (code {rejected_code} revocation), pairing required again.")
+        device_login(base_url, kind, name, system.get_hostname(), scopes)
+        return get_access_token()
 
 def get_access_token() -> str:
     """Active access token: human cli.json first, host.json fallback.
