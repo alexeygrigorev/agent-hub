@@ -1601,9 +1601,9 @@ def test_install_fetches_windows_zcodex_release_exe(tmp_path, monkeypatch):
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX execve command capture')
 @pytest.mark.parametrize('label', ['shared-codex', 'codex-orin'])
 @pytest.mark.parametrize('model,explicit,expected', [
-    ('gpt-6.1-sol', None, 'medium'),
+    ('gpt-6.2-sol', None, 'medium'),
     ('gpt-6-luna', None, 'xhigh'),
-    ('gpt-6.1-sol', 'high', 'high'),
+    ('gpt-6.2-sol', 'high', 'high'),
 ])
 def test_managed_native_effort_4af7f1d6(tmp_path, monkeypatch, label, model, explicit, expected):
     managed = tmp_path / 'managed'
