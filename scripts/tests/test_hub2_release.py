@@ -2665,9 +2665,10 @@ elif event == 'show':
         releaser = threading.Thread(target=release_soon, daemon=True)
         releaser.start()
         try:
-            with patch.object(updater, 'UPDATE_LOCK_TIMEOUT', 2.0), \
+            with patch.object(updater, 'update_lock', wraps=updater.update_lock) as lock, \
                  patch.object(updater, 'UPDATE_LOCK_POLL', 0.02):
                 self.install(install_service=True, **tuple_kwargs)
+                lock.assert_called_once_with(self.root, timeout=110.0)
         finally:
             releaser.join(timeout=2.0)
             if not released.is_set():
@@ -2685,7 +2686,7 @@ elif event == 'show':
         self.addCleanup(os.close, lock_fd)
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            with patch.object(updater, 'UPDATE_LOCK_TIMEOUT', 0.05), \
+            with patch.object(updater, 'CANDIDATE_LOCK_TIMEOUT', 0.05), \
                  patch.object(updater, 'UPDATE_LOCK_POLL', 0.01), \
                  self.assertRaises(BlockingIOError):
                 self.install(install_service=True, **tuple_kwargs)
