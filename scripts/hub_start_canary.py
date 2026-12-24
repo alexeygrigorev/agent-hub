@@ -3167,6 +3167,9 @@ class Canary(PhysicalAdmission):
                     "--expected-cli-sha256", self.candidate_cli_sha256,
                     "--expected-updater-sha256", self.candidate_updater_sha256,
                 ],
+                # Activation includes six 5s readiness samples after download and restart.
+                # Charge all of it to the original convergence deadline.
+                timeout=self.converge_timeout,
                 deadline=effective_deadline,
                 env=updater_env,
                 pass_fd=updater_fd,
