@@ -84,14 +84,6 @@ try{
   expect(await api('/api/intakes?project='+encodeURIComponent(project),'POST',{...first.body,key:'empty-ac',acceptance_criteria:[]}),400,'empty AC');
   const text=expect(await api('/api/intakes?project='+encodeURIComponent(project),'POST',{...first.body,key:'text-ac',acceptance_criteria:'- first criterion\n2. second criterion t7\n\n'}),201,'text AC block');assert.deepEqual(text.intake.acceptance_criteria,['first criterion','second criterion t7']);
  });
- await test('sessions start honors an existing intake_task_id without minting another intake',async()=>{
-  const made=expect((await intake('intake-start-existing')).response,201,'intake to start').intake;
-  const before=(await api('/api/intakes?project='+encodeURIComponent(project))).data.items.length;
-  const r=await api('/api/sessions','POST',{key:'start-existing-key',workspace:'/synthetic/workspace',intake_task_id:made.id});
-  assert.notEqual(r.data.error,'project_required');assert.notEqual(r.data.stage,'intake','must not create a second intake');
-  assert.equal(r.data.intake_id,made.id,'start status '+r.status+' '+JSON.stringify(r.data));
-  const list=await api('/api/intakes?project='+encodeURIComponent(project));assert.equal(list.data.items.length,before,'no second intake');
- });
  await test('reserve/activate/offer/admission/started/finish through real edge',async()=>{
   assert(hostToken,'enrollment prerequisite failed');const before=await snapshots();
   const created=expect((await intake('intake-main')).response,201,'lifecycle intake').intake;
@@ -365,6 +357,15 @@ try{
   expect(await api('/api/offers','GET',undefined,hostToken),200,'credential survives restart');
   assert(completedIntakeId,'completed lifecycle prerequisite did not pass');const restored=expect(await api(`/api/intakes/${completedIntakeId}?project=${encodeURIComponent(project)}`),200,'restored terminal intake');assert.equal(restored.intake.status,'accepted');assert.equal(restored.intake.final_evidence.exit_code,0);
   const snap=await snapshots();for(const v of Object.values(snap))assert.equal(v.counts.measurement_valid,true);measurements.restart=snap;
+ });
+ // This start can leave a pending dispatch. Run it after the idle and alarm-fault assertions.
+ await test('sessions start honors an existing intake_task_id without minting another intake',async()=>{
+  const made=expect((await intake('intake-start-existing')).response,201,'intake to start').intake;
+  const before=(await api('/api/intakes?project='+encodeURIComponent(project))).data.items.length;
+  const r=await api('/api/sessions','POST',{key:'start-existing-key',workspace:'/synthetic/workspace',intake_task_id:made.id});
+  assert.notEqual(r.data.error,'project_required');assert.notEqual(r.data.stage,'intake','must not create a second intake');
+  assert.equal(r.data.intake_id,made.id,'start status '+r.status+' '+JSON.stringify(r.data));
+  const list=await api('/api/intakes?project='+encodeURIComponent(project));assert.equal(list.data.items.length,before,'no second intake');
  });
  await test('one machine accepts multiple sessions below the global live-session cap',async()=>{
   liveSocket=await socket();

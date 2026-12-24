@@ -601,13 +601,13 @@ wait_for_slot() {
 }
 
 start_public_probe() {
-  local request_timeout=25
+  local request_timeout=45
   PROBE_DIR="$(mktemp -d "$TMPDIR/hub-switch.XXXXXXXX")" || return 1
   (
     exec 9>&-
     # The standby listener queues requests until the old database owner
-    # stops and the new runtime finishes recovery. Keep the shorter baseline
-    # deadline, but observe the full handoff without dropping any sample.
+    # stops and the new runtime finishes recovery. Allow the same 45s baseline as public asset checks, then use the handoff
+    # deadline without dropping any sample.
     local phase=baseline started rc status
     while :; do
       started=$SECONDS
