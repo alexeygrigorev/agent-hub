@@ -2,8 +2,9 @@
 Description=Run Hub host disk hygiene every 30 minutes
 
 [Timer]
-OnBootSec=10m
-OnUnitActiveSec=30m
+# Calendar schedule for the same reason as hub-disk-alert.timer: a monotonic-only
+# timer can stay "elapsed" forever after a reinstall on a long-running host.
+OnCalendar=*:10,40
 Persistent=true
 RandomizedDelaySec=2m
 Unit=hub-disk-hygiene.service

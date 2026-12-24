@@ -3,8 +3,9 @@
 Stores samples/state on tmpfs (XDG_RUNTIME_DIR or /dev/shm) so alerting still
 works when the root filesystem is 100% full, and routes alerts through
 oncall-send (which itself falls back to tmpfs on ENOSPC) with optional HTTP
-webhook fallback. Alerts are deduped per episode (fire once on transition or
-escalation until usage recovers).
+webhook fallback. Alerts are deduped per episode (fire on transition or
+escalation) and repeated as a reminder every ``repeat_hours`` while the mount
+stays at WARN/CRIT, so a long episode is never reported only once.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ from typing import Any
 DEFAULT_WARN_USED_PCT = 85.0
 DEFAULT_CRIT_USED_PCT = 90.0
 DEFAULT_FILL_CRIT_HOURS = 24.0
+DEFAULT_REPEAT_HOURS = 12.0
 
 
 def default_state_dir() -> Path:
@@ -153,6 +155,8 @@ def dispatch_alert(
         f"used={report['used_pct']}% avail={report['avail_gb']}GiB/{report['total_gb']}GiB "
         f"({'; '.join(report['reasons']) or 'ok'})"
     )
+    if report.get('reminder_hours') is not None:
+        msg += f" [REMINDER: still {report['level']} after {report['reminder_hours']:.0f}h]"
     if report.get('forced'):
         msg += ' [FORCED_THRESHOLD_TEST]'
 
@@ -201,6 +205,7 @@ def run_check(
     http_url: str | None = None,
     mail_to: str | None = None,
     now_s: float | None = None,
+    repeat_hours: float = DEFAULT_REPEAT_HOURS,
 ) -> dict[str, Any]:
     now_s = time.time() if now_s is None else now_s
     state_dir = state_dir or default_state_dir()
@@ -219,10 +224,26 @@ def run_check(
     delivery: dict[str, Any] | None = None
     if report['level'] in ('WARN', 'CRIT'):
         escalated = prev.get('level') == 'WARN' and report['level'] == 'CRIT'
-        if report['forced'] or escalated or prev.get('level') == 'OK' or not prev:
+        transition = report['forced'] or escalated or prev.get('level') == 'OK' or not prev
+        try:
+            last_sent = float(prev.get('last_sent_ts'))
+            first_sent = float(prev.get('first_sent_ts', last_sent))
+        except (TypeError, ValueError):
+            last_sent = first_sent = None
+        # An episode that outlives repeat_hours is reported again; a state file
+        # without a usable timestamp counts as overdue.
+        overdue = (
+            not transition and repeat_hours > 0
+            and (last_sent is None or now_s - last_sent >= repeat_hours * 3600)
+        )
+        if overdue:
+            report['reminder_hours'] = round((now_s - first_sent) / 3600.0, 1) if first_sent is not None else 0.0
+        if transition or overdue:
             delivery = dispatch_alert(report, oncall_bin=oncall_bin, http_url=http_url, mail_to=mail_to)
             if delivery.get('ok') and not report['forced']:
-                state_file.write_text(json.dumps({'level': report['level'], 'last_sent_ts': now_s}), encoding='utf-8')
+                state = {'level': report['level'], 'last_sent_ts': now_s}
+                state['first_sent_ts'] = first_sent if overdue and first_sent is not None else now_s
+                state_file.write_text(json.dumps(state), encoding='utf-8')
     elif prev.get('level') in ('WARN', 'CRIT'):
         state_file.write_text(json.dumps({'level': 'OK', 'last_sent_ts': now_s}), encoding='utf-8')
 
@@ -237,6 +258,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--mail-to')
     parser.add_argument('--force-used-pct', type=float, default=None)
     parser.add_argument('--force-fill-hours', type=float, default=None)
+    parser.add_argument('--repeat-hours', type=float, default=DEFAULT_REPEAT_HOURS,
+                        help='Repeat the alert while still WARN/CRIT (0 disables reminders)')
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
     if args.require_mount and not args.mount.is_mount():
@@ -248,6 +271,7 @@ def main(argv: list[str] | None = None) -> int:
         mount=args.mount, state_dir=state_dir, mail_to=args.mail_to,
         force_used_pct=args.force_used_pct,
         force_fill_hours=args.force_fill_hours,
+        repeat_hours=args.repeat_hours,
     )
     if args.json:
         print(json.dumps(res, indent=2))
