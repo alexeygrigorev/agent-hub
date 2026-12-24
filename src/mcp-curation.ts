@@ -66,6 +66,7 @@ const PHASE2_CLI_EXCLUSIONS: Record<string, string> = {
 
 /** Combined CLI-only inventory, including routes hidden from the curated MCP list. */
 export const CLI_EXCLUSIONS: Readonly<Record<string, string>> = Object.freeze({
+  'sessions register': 'Operator-only registration of an already-running aplexer session; not exposed to MCP clients.',
   ...BASE_CLI_EXCLUSIONS,
   ...PHASE2_CLI_EXCLUSIONS,
 });

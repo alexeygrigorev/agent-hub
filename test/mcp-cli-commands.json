@@ -198,6 +198,7 @@
   "sessions ping show",
   "sessions protect",
   "sessions reap",
+  "sessions register",
   "sessions send",
   "sessions show",
   "sessions start",
