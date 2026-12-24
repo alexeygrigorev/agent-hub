@@ -1659,7 +1659,7 @@ def test_managed_claude_execution_argv_forces_sonnet_medium(tmp_path, monkeypatc
     assert command == '/managed/bin/claude'
     assert argv.count('--model') == 1
     assert argv.count('--effort') == 1
-    assert argv[argv.index('--model') + 1] == 'sonnet'
+    assert argv[argv.index('--model') + 1] == 'claude-sonnet-5-6'
     assert argv[argv.index('--effort') + 1] == 'medium'
     assert argv[-2:] == ['-p', 'synthetic prompt']
     assert '--hub-session-effort=medium' not in argv
@@ -1675,7 +1675,7 @@ def test_managed_claude_route_preserves_explicit_fable_model():
     args = p.managed_claude_route_args(
         {'provider': 'claude', 'args': ['--model', 'sonnet']}, [],
         ['--model', 'fable', '--hub-session-effort=medium', '-p', 'say ok'])
-    assert args[args.index('--model') + 1] == 'fable'
+    assert args[args.index('--model') + 1] == 'claude-fable-5-2'
     assert args[args.index('--effort') + 1] == 'medium'
     assert args[-2:] == ['-p', 'say ok']
 
@@ -1957,9 +1957,9 @@ def test_managed_opus_exception_is_context_only_and_medium(monkeypatch):
     other = dict(bundle(), label='other-claude', provider='claude', args=[])
     with pytest.raises(ValueError): p.managed_claude_route_args(other, [], ['--model', 'opus'])
     b=dict(bundle(),label='hub-claude',provider='claude',args=[])
-    assert p.managed_claude_route_args(b,[],['--model','opus','--hub-session-effort=medium'])==['--model','opus','--effort','medium']
+    assert p.managed_claude_route_args(b,[],['--model','opus','--hub-session-effort=medium'])==['--model','claude-opus-5-6','--effort','medium']
     context={'model':'opus','effort':'medium'}
-    assert p.managed_claude_route_args(b,[],['--model','opus','--hub-session-effort=medium'],managed=context)==['--model','opus','--effort','medium','--setting-sources','user']
+    assert p.managed_claude_route_args(b,[],['--model','opus','--hub-session-effort=medium'],managed=context)==['--model','claude-opus-5-6','--effort','medium','--setting-sources','user']
     for model in ('haiku','arbitrary','glm-5.3-flash'):
         with pytest.raises(ValueError): p.managed_claude_route_args(b,[],['--model',model],managed=context)
     with pytest.raises(ValueError): p.managed_claude_route_args(b,[],['--model','opus','--hub-session-effort=high'],managed=context)
@@ -2048,7 +2048,7 @@ def test_explicit_managed_claude_execute_binds_actual_attempt_generation_and_chi
     assert len(calls)==1
     assert calls[0][2]['CLAUDE_CONFIG_DIR']==str(dest/'home/.claude')
     assert not any(k.startswith(('ANTHROPIC_','AWS_')) or k in ('CLAUDE_CODE_USE_BEDROCK','HUB2_TOKEN') for k in calls[0][2])
-    assert calls[0][1][calls[0][1].index('--model')+1]=='opus'
+    assert calls[0][1][calls[0][1].index('--model')+1]=='claude-opus-5-6'
     assert calls[0][1][calls[0][1].index('--effort')+1]=='medium'
     assert not any(v.startswith(p.MANAGED_CONTEXT_FLAG) for v in calls[0][1])
     assert requests[0][1].endswith('sync-report') and requests[0][2]['items'][0]['credential_generation']==6

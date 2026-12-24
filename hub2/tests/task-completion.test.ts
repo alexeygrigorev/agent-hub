@@ -185,7 +185,7 @@ test('independent evidence closes unclaimed work or sends its specific gap to a 
 });
 
 test('full canary draws only from engines with native marker proof while ordinary reviews still allow Copilot',async()=>{
-  const copilot={...candidates[3],id:'copilot-sonnet-medium',engine:'copilot',model:'claude-sonnet-5.5',account_id:'copilot'};
+  const copilot={...candidates[3],id:'copilot-sonnet-medium',engine:'copilot',model:'claude-sonnet-5.6',account_id:'copilot'};
   const go={...candidates[0],id:'go-muse',engine:'go',model:'opencode-go/muse-ember-1.1',account_id:'shared-go'};
   const routes=[copilot];
   const f=fixture(routes);
@@ -3162,7 +3162,7 @@ test('a review-purpose intake skips the merge gate after a verifier pass; a code
 test('32f4c5eb: verifier retry relocates to an advertised engine or waits until a fresh operator round',async()=>{
   for(const relocate of [true,false]){
     const go={...candidates[0],id:'go-muse',engine:'go',model:'opencode-go/muse-ember-1.1',account_id:'shared-go'};
-    const copilot={...candidates[3],id:'copilot-sonnet-medium',engine:'copilot',model:'claude-sonnet-5.5',account_id:'copilot'};
+    const copilot={...candidates[3],id:'copilot-sonnet-medium',engine:'copilot',model:'claude-sonnet-5.6',account_id:'copilot'};
     const routes=[go];
     const f=fixture(routes);
     try{

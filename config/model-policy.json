@@ -152,7 +152,7 @@
     {
       "id": "copilot-sonnet-medium",
       "engine": "copilot",
-      "model": "claude-sonnet-5.5",
+      "model": "claude-sonnet-5.6",
       "effort": "medium",
       "account_id": "copilot",
       "weight": 1,

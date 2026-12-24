@@ -291,13 +291,13 @@ test('The committed policy disables zcodex, keeps Go on Muse, and enables PGX Fl
 test('Copilot provides an enabled review fallback on the latest sonnet generation (intake t4448u)', () => {
   const copilot = policy.candidates.find(candidate => candidate.id === 'copilot-sonnet-medium');
   assert.deepEqual(copilot, {
-    id: 'copilot-sonnet-medium', engine: 'copilot', model: 'claude-sonnet-5.5',
+    id: 'copilot-sonnet-medium', engine: 'copilot', model: 'claude-sonnet-5.6',
     effort: 'medium', account_id: 'copilot', weight: 1, capabilities: [], enabled: true,
   });
   assert.equal(modelPolicyCandidateViolation(copilot!), null);
   const route = routing.models.find(model => model.id === 'copilot-sonnet-medium');
   assert.deepEqual(route, {
-    id: 'copilot-sonnet-medium', model: 'claude-sonnet-5.5', provider: 'copilot',
+    id: 'copilot-sonnet-medium', model: 'claude-sonnet-5.6', provider: 'copilot',
     engine: 'copilot', profile: null, effort: 'medium',
   });
   assert.ok(routing.tiers.review.includes('copilot-sonnet-medium'), 'copilot is in the review tier');
