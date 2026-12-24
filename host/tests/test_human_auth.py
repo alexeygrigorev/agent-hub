@@ -569,6 +569,33 @@ class TestHumanStatusLogout(unittest.TestCase):
         self.assertNotIn("refresh_pending", cfg)
         self.assertEqual(cfg["refresh_token"], "h-ref-2")
 
+    def test_refusal_is_not_recorded_over_a_login_made_during_the_exchange(self):
+        # `hub auth login` does not take the refresh lock.
+        for refresh in (auth.refresh_token, human_auth.human_refresh):
+            with self.subTest(refresh=refresh.__name__):
+                self._write_human(refresh_pending=True)
+
+                def login_lands_then_hub_refuses(req, timeout=10.0, _token_exchange=None):
+                    self._write_human(access_token="new-login-acc", refresh_token="new-login-ref")
+                    raise urllib.error.HTTPError(req.full_url, 401, "x", {}, io.BytesIO(b'{"error":"invalid_refresh"}'))
+
+                with patch("agent_hub_host.api.safe_http_json", side_effect=login_lands_then_hub_refuses):
+                    with self.assertRaises(Exception):
+                        refresh()
+                cfg = config.load_human_config()
+                self.assertNotIn("refresh_pending", cfg)
+                self.assertEqual((cfg["access_token"], cfg["refresh_token"]), ("new-login-acc", "new-login-ref"))
+
+    def test_login_clears_a_recorded_refusal(self):
+        self._write_human(refresh_pending=auth.REFRESH_REJECTED)
+        starting = config.load_human_config()
+        exchange = config._TokenExchange(starting["base_url"], "/api/device/token", starting,
+                                          _load_fn=config.load_human_config, _save_fn=config.save_human_config)
+        answer = {"access_token": "new-login-acc", "refresh_token": "new-login-ref"}
+        exchange.record(answer)
+        exchange.commit(answer, client_kind="human")
+        self.assertNotIn("refresh_pending", config.load_human_config())
+
     def test_transient_failures_keep_the_pending_exchange_retryable(self):
         self._write_human(refresh_pending=True)
         for failure in (urllib.error.HTTPError("u", 503, "x", {}, io.BytesIO(b"")),

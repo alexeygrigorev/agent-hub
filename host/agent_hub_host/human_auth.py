@@ -193,7 +193,7 @@ def _human_refresh_locked(locked=True) -> str:
         except urllib.error.HTTPError as exc:
             if exc.code in (400, 401):
                 if refresh_rejected_by_hub(exc):
-                    mark_refresh_rejected(config.save_human_config, pending_cfg)
+                    mark_refresh_rejected(config.load_human_config, config.save_human_config, pending_cfg)
                 raise HumanSessionRevoked("Hub rejected the human refresh credential.") from None
             raise RuntimeError(f"Transient HTTP error during refresh: {exc.code}") from None
         except urllib.error.URLError as exc:

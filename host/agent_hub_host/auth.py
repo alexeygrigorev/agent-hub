@@ -167,8 +167,9 @@ def refresh_exchange_signals_deferred():
     """Hold SIGTERM/SIGINT/SIGHUP until the exchange answer is committed.
 
     `timeout N hub ...` and Ctrl-C otherwise kill the process between the
-    Hub's rotation and the local commit. SIGKILL cannot be deferred; Windows
-    and non-main threads run unprotected.
+    Hub's rotation and the local commit. SIGKILL cannot be deferred; Windows,
+    non-main threads and processes with other running threads (the mask is
+    per thread) run unprotected.
     """
     previous = None
     signal = None
@@ -199,12 +200,21 @@ def refresh_rejected_by_hub(exc) -> bool:
         return False
 
 
-def mark_refresh_rejected(save_fn, pending_cfg):
-    """Record a definite refusal so later commands fail fast without a request."""
+def mark_refresh_rejected(load_fn, save_fn, pending_cfg):
+    """Record a definite refusal so later commands fail fast without a request.
+
+    `hub auth login` does not take the refresh lock, so the profile may have
+    been replaced by a new login while the Hub was answering: never write the
+    refused credential back over it.
+    """
+    def credential(cfg):
+        return {k: v for k, v in cfg.items() if k != "refresh_pending"}
+
     rejected = dict(pending_cfg)
     rejected["refresh_pending"] = REFRESH_REJECTED
     try:
-        save_fn(rejected)
+        if credential(load_fn()) == credential(pending_cfg):
+            save_fn(rejected)
     except Exception:
         pass  # still pending: the next command asks the Hub once more
 
@@ -351,7 +361,7 @@ def refresh_token(expected_token=None):
                 if worker:
                     raise RuntimeError('Worker credential revoked or expired; host re-issuance required.') from None
                 if kind == 'human':
-                    mark_refresh_rejected(save_fn, pending_cfg)
+                    mark_refresh_rejected(load_fn, save_fn, pending_cfg)
                     raise RuntimeError("Human session revoked or expired. Run `hub auth login` again.")
                 rejected_code = e.code
             except urllib.error.URLError as e:
