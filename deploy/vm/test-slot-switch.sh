@@ -61,6 +61,8 @@ curl() {
   local url="${*: -1}"
   case "$url" in
     https://hub.dtcdev.click/health*)
+      printf '%s\n' "$3" >> "$FIXTURE/probe-limits"
+      if [[ -f "$FIXTURE/inject-timeout" ]]; then printf 200; return 28; fi
       if [[ -f "$FIXTURE/slow-first" && ! -e "$FIXTURE/slow-done" ]]; then
         touch "$FIXTURE/slow-done"
         sleep 7
@@ -98,6 +100,8 @@ start_public_probe
 test -f "$FIXTURE/slow-done"
 switch_slots 8787 8791 "$ROOT/deploy/hub.caddy"
 finish_public_probe
+[[ "$(head -1 "$FIXTURE/probe-limits")" == 25 ]]
+[[ "$(tail -1 "$FIXTURE/probe-limits")" == 90 ]]
 [[ "$(active_port)" == 8791 ]]
 [[ "$(cat "$FIXTURE/events")" == $'start agent-hub-hub2-slot-8791.service active=8787\nenable agent-hub-hub2-slot-8791.service active=8787\n127.0.0.1:8791 127.0.0.1:8787\nstop agent-hub-hub2.service active=8787' ]]
 [[ ! -e "$RUNTIME_ROOT/slot-8791" ]]
@@ -112,6 +116,16 @@ grep -Fxq '127.0.0.1:8787 127.0.0.1:8791' "$FIXTURE/events"
 grep -Fxq 'stop agent-hub-hub2-slot-8791.service active=8791' "$FIXTURE/events"
 grep -Fxq 'start agent-hub-hub2.service active=8787' "$FIXTURE/events"
 grep -Fq 'lb_try_duration 90s' "$CADDY_SITE"
+
+# Even an HTTP 200 header does not excuse a transfer timeout.
+start_public_probe
+touch "$FIXTURE/inject-timeout"
+if finish_public_probe; then
+  echo 'public sampler accepted a timed-out transfer' >&2
+  exit 1
+fi
+grep -qx 000 "$PROBE_DIR/status"
+unlink "$FIXTURE/inject-timeout"
 
 # Verify a nonzero count fails the cutover check even when Caddy reload and
 # the newly selected private health endpoint both succeeded.
