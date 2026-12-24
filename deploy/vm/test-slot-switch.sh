@@ -77,6 +77,11 @@ curl() {
       ;;
     http://127.0.0.1:*/health)
       [[ "$url" == "http://127.0.0.1:$(active_port)/health" ]] || return 1
+      if [[ "$*" == *'Connection: close'* ]]; then
+        [[ "$3" == 35 ]] || return 1
+        printf 'drain active=%s\n' "$(active_port)" >> "$FIXTURE/events"
+        if [[ -f "$FIXTURE/dead-owner" ]]; then return 28; fi
+      fi
       if [[ -f "$FIXTURE/health-fail-remaining" ]]; then
         local remaining
         remaining="$(cat "$FIXTURE/health-fail-remaining")"
@@ -103,14 +108,17 @@ finish_public_probe
 [[ "$(head -1 "$FIXTURE/probe-limits")" == 25 ]]
 [[ "$(tail -1 "$FIXTURE/probe-limits")" == 90 ]]
 [[ "$(active_port)" == 8791 ]]
-[[ "$(cat "$FIXTURE/events")" == $'start agent-hub-hub2-slot-8791.service active=8787\nenable agent-hub-hub2-slot-8791.service active=8787\n127.0.0.1:8791 127.0.0.1:8787\nstop agent-hub-hub2.service active=8787' ]]
+[[ "$(cat "$FIXTURE/events")" == $'start agent-hub-hub2-slot-8791.service active=8787\nenable agent-hub-hub2-slot-8791.service active=8787\n127.0.0.1:8791 127.0.0.1:8787\ndrain active=8787\nstop agent-hub-hub2.service active=8787' ]]
 [[ ! -e "$RUNTIME_ROOT/slot-8791" ]]
 grep -Fxq 'ExecCondition=/usr/bin/grep -qx 8787 '"$SLOT_ROOT/active-port" "$UNIT_ROOT/agent-hub-hub2.service.d/50-deploy-slot.conf"
 
 write_root_file "$TRANSACTION_DIR/previous-port" 8787
 write_root_file "$TRANSACTION_DIR/candidate-port" 8791
 touch "$SLOT_ROOT/slot-8791.checkout"
+# An unresponsive candidate must not strand rollback on its drain check.
+touch "$FIXTURE/dead-owner"
 rollback_slot_switch
+grep -Fxq 'drain active=8791' "$FIXTURE/events"
 [[ "$(active_port)" == 8787 ]]
 grep -Fxq '127.0.0.1:8787 127.0.0.1:8791' "$FIXTURE/events"
 grep -Fxq 'stop agent-hub-hub2-slot-8791.service active=8791' "$FIXTURE/events"
