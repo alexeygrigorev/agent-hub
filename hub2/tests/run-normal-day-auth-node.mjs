@@ -93,8 +93,23 @@ base = fixture.origin;
   assert.equal((await call('/_fixture/expire-credential','POST',{token:tokens.access_token},{Authorization:'Bearer '+bootstrap})).status,200);assert.equal((await call('/api/repos','GET',undefined,bearer)).status,401);
   const refreshed=await call('/api/token/refresh','POST',{refresh_token:tokens.refresh_token});assert.equal(refreshed.status,200);const newer=await refreshed.json();
   assert.equal((await call('/api/repos','GET',undefined,{Authorization:'Bearer '+tokens.access_token})).status,401);
-  assert.equal((await call('/api/token/refresh','POST',{refresh_token:tokens.refresh_token})).status,401);
-  assert.equal((await call('/api/token/revoke','POST',{}, {Authorization:'Bearer '+newer.access_token})).status,200);
+  // A refresh whose answer was lost: the replaced token fetches the identical pair again (no second rotation).
+  const refresh=async token=>{const r=await call('/api/token/refresh','POST',{refresh_token:token});return{status:r.status,body:await r.json()};};
+  const again=await refresh(tokens.refresh_token);assert.equal(again.status,200);assert.equal(again.body.access_token,newer.access_token);assert.equal(again.body.refresh_token,newer.refresh_token);
+  assert.equal((await call('/api/repos','GET',undefined,{Authorization:'Bearer '+newer.access_token})).status,200);
+  // Only the immediately replaced token is honoured: after the next rotation the older one is dead.
+  const third=await refresh(newer.refresh_token);assert.equal(third.status,200);assert.notEqual(third.body.refresh_token,newer.refresh_token);
+  assert.equal((await refresh(tokens.refresh_token)).status,401);assert.equal((await call('/api/repos','GET',undefined,{Authorization:'Bearer '+newer.access_token})).status,401);
+  const thirdAgain=await refresh(newer.refresh_token);assert.equal(thirdAgain.status,200);assert.equal(thirdAgain.body.refresh_token,third.body.refresh_token);
+  // A forged token and a replay after the window both fail; the pair the client holds keeps working.
+  assert.equal((await refresh('f'.repeat(64))).status,401);
+  assert.equal((await call('/_fixture/expire-credential','POST',{token:third.body.access_token},{Authorization:'Bearer '+bootstrap})).status,200);
+  assert.equal((await refresh(newer.refresh_token)).status,401);
+  const fourth=await refresh(third.body.refresh_token);assert.equal(fourth.status,200);
+  // Revocation ends the window at once.
+  assert.equal((await call('/api/token/revoke','POST',{}, {Authorization:'Bearer '+fourth.body.access_token})).status,200);
+  assert.equal((await refresh(third.body.refresh_token)).status,401);assert.equal((await refresh(fourth.body.refresh_token)).status,401);
+  Object.assign(newer,fourth.body);
   assert.equal((await call('/api/repos','GET',undefined,{Authorization:'Bearer '+newer.access_token})).status,401);
   assert.equal((await call('/api/repos','GET',undefined,{Cookie:sessionCookie,Authorization:'Bearer invalid'})).status,401);
   if(process.env.HUB2_AUTH_CLI)await test('actual thin CLI login approval refresh and logout',()=>cliRoundtrip(sessionCookie,identity.csrf_token));

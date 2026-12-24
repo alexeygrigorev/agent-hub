@@ -1,5 +1,5 @@
 import { MeteredDb } from './db';
-import { randomToken, sha256Hex } from './crypto';
+import { randomToken, safeEqual, sha256Hex } from './crypto';
 import { bodyObject, boundedText, hasScope, json } from './http';
 import {
   allowlisted,
@@ -23,6 +23,41 @@ export const CONTROL_AUTH_SCHEMA = [
   'CREATE INDEX auth_rate_expiry ON auth_rate(expires_at,bucket)',
 ];
 type Credential = Record<string, any>;
+const ACCESS_MS = 3600000;
+/** How long after a rotation the token it replaced may fetch the same answer again. */
+export const REFRESH_REPLAY_MS = 600000;
+const tokenBytes = new TextEncoder();
+/**
+ * The token pair a refresh issues is a function of the presented refresh token
+ * and the new stored generation. A client whose answer was lost can therefore
+ * be given the identical pair again without the Hub storing any token.
+ */
+async function rotatedTokens(
+  previous: string,
+  generation: string,
+  secret: string,
+): Promise<{ token: string; refresh: string }> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    tokenBytes.encode(previous),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const derive = async (purpose: string) =>
+    [
+      ...new Uint8Array(
+        await crypto.subtle.sign(
+          'HMAC',
+          key,
+          tokenBytes.encode(`hub2-refresh-rotation:${purpose}:${generation}:${secret}`),
+        ),
+      ),
+    ]
+      .map((byte) => byte.toString(16).padStart(2, '0'))
+      .join('');
+  return { token: await derive('access'), refresh: await derive('refresh') };
+}
 export class ControlAuth {
   private lastCleanup = 0;
   constructor(
@@ -540,19 +575,22 @@ export class ControlAuth {
       return authError('invalid_refresh');
     const oldHash = await sha256Hex(b.refresh_token),
       row = this.db.one<Credential>('SELECT * FROM credentials WHERE refresh_hash=?', oldHash);
+    if (!row) return (await this.lostRefreshAnswer(b.refresh_token)) ?? authError('invalid_refresh', 401);
     if (
-      !row ||
       row.kind !== 'operator' ||
       row.revoked_at != null ||
       row.created_at + 30 * 86400000 <= Date.now() ||
       !allowlisted(this.env, row.principal_email)
     )
       return authError('invalid_refresh', 401);
-    const token = randomToken(),
-      refresh = randomToken(),
+    const generation = crypto.randomUUID(),
+      { token, refresh } = await rotatedTokens(
+        b.refresh_token,
+        generation,
+        this.env.HUB2_CREDENTIAL_KEY ?? '',
+      ),
       hash = await sha256Hex(token),
-      rh = await sha256Hex(refresh),
-      generation = crypto.randomUUID();
+      rh = await sha256Hex(refresh);
     const ok = this.db.transaction(this.ctx, () => {
       const current = this.db.one<any>(
         'SELECT refresh_hash,revoked_at FROM credentials WHERE actor_id=?',
@@ -564,7 +602,7 @@ export class ControlAuth {
         hash,
         rh,
         generation,
-        Date.now() + 3600000,
+        Date.now() + ACCESS_MS,
         row.actor_id,
       );
       return true;
@@ -581,6 +619,50 @@ export class ControlAuth {
           noStore,
         )
       : authError('refresh_replayed', 401);
+  }
+  /**
+   * The presented token matches no credential. If it is the token that the most
+   * recent rotation of a live credential replaced, and that rotation is at most
+   * REFRESH_REPLAY_MS old, the client never saw the answer: give it the same
+   * pair again. Nothing is written, so the pair a client did receive stays valid.
+   */
+  private async lostRefreshAnswer(previous: string): Promise<Response | undefined> {
+    const now = Date.now();
+    // expires_at is set only by login and rotation, so it dates the rotation.
+    const recent = this.db.all<Credential>(
+      "SELECT * FROM credentials WHERE kind='operator' AND revoked_at IS NULL AND refresh_hash IS NOT NULL AND expires_at>? AND expires_at<=? ORDER BY expires_at DESC LIMIT 8",
+      now + ACCESS_MS - REFRESH_REPLAY_MS,
+      now + ACCESS_MS,
+    );
+    for (const row of recent) {
+      if (
+        row.created_at + 30 * 86400000 <= now ||
+        !allowlisted(this.env, row.principal_email) ||
+        typeof row.generation !== 'string'
+      )
+        continue;
+      const { token, refresh } = await rotatedTokens(
+        previous,
+        row.generation,
+        this.env.HUB2_CREDENTIAL_KEY ?? '',
+      );
+      if (
+        !safeEqual(await sha256Hex(refresh), row.refresh_hash) ||
+        !safeEqual(await sha256Hex(token), row.token_hash)
+      )
+        continue;
+      return json(
+        {
+          access_token: token,
+          refresh_token: refresh,
+          token_type: 'Bearer',
+          expires_in: Math.max(1, Math.floor((row.expires_at - now) / 1000)),
+        },
+        200,
+        noStore,
+      );
+    }
+    return undefined;
   }
   private async revoke(r: Request): Promise<Response> {
     const token = r.headers.get('Authorization')?.match(/^Bearer ([^\s]{32,256})$/)?.[1];
