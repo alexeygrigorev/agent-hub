@@ -155,7 +155,7 @@ export function matchesModelIntent(candidate: Pick<ModelPolicyRoute, 'id' | 'mod
 const NON_LUNA_MODEL_NAMES = new Set([
   "antigravity-carbon-medium","antigravity-hydrogen-medium","antigravity-neon-high","antigravity-neon-low",
   "antigravity-neon-medium","antigravity-neon-xhigh","antigravity-orchestrator-neon",
-  "astra","beam-free","claude-fable-5-2","claude-sonnet-5.5","copilot-sonnet-medium","deepseek-flash",
+  "astra","beam-free","claude-fable-5-2","claude-sonnet-5.6","copilot-sonnet-medium","deepseek-flash",
   "deepseek-v4-pro","fable",
   "gemini-4-carbon-medium","gemini-4-hydrogen-medium","gemini-4-neon-high","gemini-4-neon-low","gemini-4-neon-medium","gemini-4-neon-xhigh","gemini-pro-orchestrator-neon","glm-5-2","glm-5-3",
   "glm-5-3-flash","glm-5.3-flash","glm-5.4","glm-flash","glm-flash-zcodex",

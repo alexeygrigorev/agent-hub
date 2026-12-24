@@ -3440,7 +3440,8 @@ def managed_claude_route_args(bundle, bypass_flags, extra_argv, *, managed=None)
             elif arg in ('--settings', '--setting-sources') or arg.startswith(('--settings=', '--setting-sources=')):
                 raise ValueError('managed_settings_unverified')
     args = strip_route_flags(list(bundle.get('args') or []) + list(bypass_flags or []) + list(extra_argv))
-    route_args = ['--model', model, '--effort', 'medium']
+    from .model_contract import CLAUDE_MODEL_IDS
+    route_args = ['--model', CLAUDE_MODEL_IDS.get(model, model), '--effort', 'medium']
     if managed:
         # Supported by the pinned Claude 2.1.322 CLI. Project/local settings
         # must never substitute apiKeyHelper/env credentials for this home.

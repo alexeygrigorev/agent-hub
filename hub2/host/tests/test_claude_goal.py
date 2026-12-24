@@ -311,7 +311,7 @@ class ClaudeGoalLaunchTest(unittest.TestCase):
                         self.assertEqual(prefix[prefix.index('--engine') + 1], 'claude')
                         self.assertNotIn(spec['prompt'], child)
                         self.assertNotIn('-p', child)
-                        self.assertEqual(child[child.index('--model') + 1], model)
+                        self.assertEqual(child[child.index('--model') + 1], f'claude-{model}-5-6')
                         self.assertIn('CLAUDE_CONFIG_DIR=' + str(config), prefix)
                         self.assertTrue(child[-1].startswith('/goal '))
                         self.assertEqual([arg for arg in child if arg.startswith('/goal ')], [child[-1]])

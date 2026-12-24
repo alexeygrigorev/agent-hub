@@ -528,17 +528,23 @@ def native_command_model(command):
     return models[0] if models and len(set(models)) == 1 else None
 
 
+# Hub policy names Claude routes by alias, but the alias means whatever the
+# installed binary was built with (`opus` is 5.5 in Claude Code 2.1.322 and 5.6
+# in 2.1.354). Launch the exact id instead. Mirrors hub2/src/model-map.ts.
+CLAUDE_MODEL_IDS = {'sonnet': 'claude-sonnet-5-6', 'opus': 'claude-opus-5-6', 'fable': 'claude-fable-5-2'}
+
+
+def claude_model_id(model):
+    return CLAUDE_MODEL_IDS.get(model, model)
+
+
 def same_native_model(observed, expected):
     """True when the native-reported model matches the Hub launch spec.
 
-    Claude Fable ships under two names for the same route: Hub policy uses
-    the short alias `fable` while the managed binary smoke and some aplexer
-    versions report the full `claude-fable-5-2` id. Treat them as identical so
-    an explicit-model Fable start does not fail as native_model_mismatch.
+    Hub policy uses the short Claude alias while the launched command carries
+    the exact id. Both name the same route.
     """
-    if observed == expected:
-        return True
-    return {observed, expected} == {'fable', 'claude-fable-5-2'}
+    return claude_model_id(observed) == claude_model_id(expected)
 
 
 def command_effort(command):
@@ -607,7 +613,7 @@ def adapter_argv(provider, goal, model):
         return [binary, 'run', '--standalone', '--auto', '--format', 'json', '--model', str(model), goal]
     if provider == 'copilot':
         return [binary, '-p', goal, '--allow-all-tools', '--model', str(model)]
-    return [binary, '--dangerously-skip-permissions', '--model', str(model), '-p', goal]
+    return [binary, '--dangerously-skip-permissions', '--model', str(claude_model_id(model)), '-p', goal]
 
 
 def _headless_insert_flags(provider, argv, flags):
@@ -2368,7 +2374,8 @@ class NativeLauncher:
         output = specification['_task_output']
         output_args = ['--output-dir', str(Path(specification['workspace']).resolve().joinpath(*output['parts']))] if output else []
         selector = ['--profile', profile] if profile else ['--engine', route.get('engine', provider)]
-        args = ['--model', model]
+        # A Hub1 profile accepts only the alias; its exec resolves the exact id.
+        args = ['--model', claude_model_id(model) if provider == 'claude' and not profile else model]
         if provider == 'zai':
             args += ZAI_HARNESS_FLAGS
         args += HEADLESS_OUTPUT_FLAGS.get(provider, ())

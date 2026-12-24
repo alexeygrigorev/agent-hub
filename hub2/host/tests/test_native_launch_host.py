@@ -78,27 +78,45 @@ class AdapterArgvTest(unittest.TestCase):
         self.assertTrue(nl.same_native_model('claude-fable-5-2', 'fable'))
         self.assertFalse(nl.same_native_model('fable', 'sonnet'))
         self.assertFalse(nl.same_native_model('claude-fable-5-2', 'sonnet'))
+        self.assertTrue(nl.same_native_model('claude-opus-5-6', 'opus'))
+        self.assertFalse(nl.same_native_model('claude-opus-5-5', 'opus'))
+
+    def test_claude_aliases_launch_the_exact_ids_of_the_model_map(self):
+        # An alias means whatever the installed binary was built with: `opus`
+        # is 5.5 in Claude Code 2.1.322. The launch must carry the exact id.
+        import re
+        root = Path(__file__).resolve().parents[3]
+        seed = dict(re.findall(r"seed\('([a-z-]+)', '([^']+)', 'claude'", (root / 'hub2/src/model-map.ts').read_text()))
+        self.assertEqual(seed.pop('haiku'), 'claude-haiku-5-5')
+        self.assertEqual(nl.CLAUDE_MODEL_IDS, seed)
+        contract = (root / 'host/agent_hub_host/model_contract.py').read_text()
+        self.assertIn('CLAUDE_MODEL_IDS = ' + repr(nl.CLAUDE_MODEL_IDS), contract)
+        for alias, exact in seed.items():
+            argv = nl.adapter_argv('claude', 'goal', alias)
+            self.assertEqual(argv[argv.index('--model') + 1], exact)
+            interactive = nl.interactive_argv('claude', argv, 'goal', model=alias, effort='medium')
+            self.assertEqual(interactive[interactive.index('--model') + 1], exact)
 
     def test_copilot_route_uses_allow_all_and_model(self):
         # Intake t4448u AC3: copilot is a native review fallback when other
         # engines are exhausted (latest sonnet generation, medium effort).
-        argv = nl.adapter_argv('copilot', 'goal-text', 'claude-sonnet-5.5')
+        argv = nl.adapter_argv('copilot', 'goal-text', 'claude-sonnet-5.6')
         self.assertEqual(argv[0], 'copilot')
         self.assertIn('-p', argv)
         self.assertEqual(argv[argv.index('-p') + 1], 'goal-text')
         self.assertIn('--allow-all-tools', argv)
         self.assertIn('--model', argv)
-        self.assertEqual(argv[argv.index('--model') + 1], 'claude-sonnet-5.5')
+        self.assertEqual(argv[argv.index('--model') + 1], 'claude-sonnet-5.6')
 
     def test_copilot_task_through_aplexer_wrapper(self):
         prompt = 'Verify "two words" and return a verdict.\nKeep this line.'
         for effort in ('medium', None):
             with self.subTest(effort=effort), tempfile.TemporaryDirectory() as workspace:
-                spec = dict(workspace=workspace, model='claude-sonnet-5.5', effort=effort, timeout_seconds=60)
+                spec = dict(workspace=workspace, model='claude-sonnet-5.6', effort=effort, timeout_seconds=60)
                 cmd = nl.NativeLauncher({}).profile_command('verify', spec, {'provider': 'copilot'}, prompt)
                 goal = Path(cmd[cmd.index('--prompt-file') + 1]).read_text(encoding='utf-8')
                 args = [v.split('=', 1)[1] for v in cmd if v.startswith('--engine-arg=')]
-                expected = ['--model', 'claude-sonnet-5.5', '-s']
+                expected = ['--model', 'claude-sonnet-5.6', '-s']
                 if effort:
                     expected += ['--reasoning-effort', 'medium']
                 self.assertEqual(args, expected)
@@ -119,7 +137,7 @@ class AdapterArgvTest(unittest.TestCase):
                         native = ['copilot', '-p', prompt]
                         if tools in task + permissions + extra:
                             native.append(tools)
-                        native += ['-s', '--model', 'claude-sonnet-5.5']
+                        native += ['-s', '--model', 'claude-sonnet-5.6']
                         if effort:
                             native += ['--reasoning-effort', 'medium']
                         with patch.object(sys, 'argv', ['copilot-aplexer', *raw]), patch.object(os, 'execvp') as execute:
@@ -135,14 +153,14 @@ class AdapterArgvTest(unittest.TestCase):
             copilot_aplexer.copilot_argv([])
 
     def test_copilot_headless_effort_and_interactive(self):
-        headless = nl.adapter_argv('copilot', 'goal-text', 'claude-sonnet-5.5')
+        headless = nl.adapter_argv('copilot', 'goal-text', 'claude-sonnet-5.6')
         argv = nl.headless_effort_argv('copilot', headless, 'medium')
         self.assertIn('--reasoning-effort', argv)
         self.assertEqual(argv[argv.index('--reasoning-effort') + 1], 'medium')
         with_output = nl._headless_insert_flags('copilot', argv, nl.HEADLESS_OUTPUT_FLAGS['copilot'])
         self.assertEqual(with_output, ['copilot', '-p', 'goal-text', '--allow-all-tools', '--model',
-                                       'claude-sonnet-5.5', '--reasoning-effort', 'medium', '-s'])
-        interactive = nl.interactive_argv('copilot', headless, 'goal-text', model='claude-sonnet-5.5', effort='medium')
+                                       'claude-sonnet-5.6', '--reasoning-effort', 'medium', '-s'])
+        interactive = nl.interactive_argv('copilot', headless, 'goal-text', model='claude-sonnet-5.6', effort='medium')
         self.assertIn('-i', interactive)
         self.assertEqual(interactive[interactive.index('-i') + 1], 'goal-text')
         self.assertIn('--reasoning-effort', interactive)
@@ -1057,7 +1075,7 @@ class LaunchReceiptTest(unittest.TestCase):
                  mock.patch.object(adapter, 'record_evidence'):
                 adapter.launch('managed-claude', spec)
             self.assertEqual(captured['child'][0], binding['engine_binary_path'])
-            self.assertEqual(captured['child'][captured['child'].index('--model') + 1], 'fable')
+            self.assertEqual(captured['child'][captured['child'].index('--model') + 1], 'claude-fable-5-2')
             self.assertEqual(captured['child'][captured['child'].index('--effort') + 1], 'medium')
             self.assertEqual(captured['child'][captured['child'].index('--output-format') + 1], 'stream-json')
             self.assertIn('--verbose', captured['child'])
@@ -1127,7 +1145,7 @@ class OrdinaryInteractiveNativeEngineTests(unittest.TestCase):
                 self.assertEqual(prefix[prefix.index('--engine')+1],engine)
                 self.assertEqual(got['goal_calls'],0);self.assertEqual(got['receipt']['mode'],'interactive')
                 self.assertNotIn('goal_registration',got['receipt'])
-                self.assertIn(model,got['child']);self.assertNotIn('exec',got['child']);self.assertNotIn('-p',got['child'])
+                self.assertIn(nl.claude_model_id(model),got['child']);self.assertNotIn('exec',got['child']);self.assertNotIn('-p',got['child'])
                 # zcodex (TUI + Node core ~1.1 GiB baseline) gets its engine ceiling (intake f07c1f6c).
                 memory='4096M' if provider=='zai' else '1500M'
                 self.assertEqual(prefix[prefix.index('--memory')+1],memory);self.assertEqual(prefix[prefix.index('--pids')+1],'256')
@@ -1424,7 +1442,7 @@ class HeadlessStreamOutputTests(unittest.TestCase):
         for effort in (None, 'medium'):
             with self.subTest(provider='claude', effort=effort):
                 child, prompt = self.launch('claude', effort=effort)
-                self.assertEqual(child, ['claude', '--dangerously-skip-permissions', '--model', 'opus', '-p',
+                self.assertEqual(child, ['claude', '--dangerously-skip-permissions', '--model', 'claude-opus-5-6', '-p',
                                         *(['--effort', effort] if effort else []), '--setting-sources', 'user',
                                         '--output-format', 'stream-json', '--verbose', prompt])
             with self.subTest(provider='antigravity', effort=effort):
@@ -1443,7 +1461,7 @@ class HeadlessStreamOutputTests(unittest.TestCase):
                     # Argon-medium carries its effort in the model name (intake 4b6f6d3f):
                     # agy rejects --effort for it, so the flag is omitted.
                     want_effort = effort and not (provider == 'antigravity' and effort == 'medium')
-                    self.assertEqual(flags, ['--model', self.MODELS[provider], '--output-format', 'stream-json',
+                    self.assertEqual(flags, ['--model', nl.claude_model_id(self.MODELS[provider]), '--output-format', 'stream-json',
                                              *(['--verbose'] if provider == 'claude' else []),
                                              *(['--setting-sources', 'user'] if provider == 'claude' else []),
                                              *(['--effort', effort] if want_effort else [])])
@@ -1457,7 +1475,7 @@ class HeadlessStreamOutputTests(unittest.TestCase):
             for provider in self.MODELS:
                 with self.subTest(provider=provider, effort=effort):
                     child, prompt = self.launch(provider, effort=effort, interactive=True)
-                    prefix = (['claude', '--dangerously-skip-permissions', '--model', 'opus'] if provider == 'claude'
+                    prefix = (['claude', '--dangerously-skip-permissions', '--model', 'claude-opus-5-6'] if provider == 'claude'
                               else ['agy', '--model', self.MODELS[provider], '--dangerously-skip-permissions'])
                     trust = (['--settings', json.dumps({'trustedWorkspaces': [self.workspace]}, separators=(',', ':'))]
                              if provider == 'antigravity' else ['--settings', '{"skipDangerousModePermissionPrompt":true}'])

@@ -116,4 +116,4 @@ class ManagedEffortTests(unittest.TestCase):
                 p.execute()
             argv = launch.call_args.args[1]
             self.assertIn('--model', argv)
-            self.assertEqual(argv[argv.index('--model') + 1], 'opus')
+            self.assertEqual(argv[argv.index('--model') + 1], 'claude-opus-5-6')

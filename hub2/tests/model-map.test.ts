@@ -49,14 +49,14 @@ test('a family name resolves to the current latest model and is case-insensitive
 
 test('the latest id the map shows is itself startable', () => {
   assert.equal(resolveModelFamily(map, 'gpt-6.2-sol')?.family, 'sol');
-  assert.equal(resolveModelFamily(map, 'claude-sonnet-5.5')?.family, 'copilot-sonnet');
+  assert.equal(resolveModelFamily(map, 'claude-sonnet-5.6')?.family, 'copilot-sonnet');
   assert.deepEqual(pick({ model: 'claude-opus-5-6' }), ['claude-opus-medium']);
   assert.deepEqual(pick({ model: 'claude-sonnet-5-6' }), ['claude-sonnet-medium']);
-  assert.deepEqual(pick({ model: 'claude-sonnet-5.5' }), ['copilot-sonnet-medium']);
+  assert.deepEqual(pick({ model: 'claude-sonnet-5.6' }), ['copilot-sonnet-medium']);
   assert.deepEqual(pick({ model: 'claude-fable-5-2' }), ['claude-fable-5-2']);
   assert.deepEqual(pick({ model: 'gpt-6.2-sol' }), ['codex-sol-medium']);
   assert.deepEqual(pick({ model: 'opencode-go/muse-ember-1.1' }), ['go-muse']);
-  assert.equal(staleModelHint(map, 'claude-sonnet-5.5'), null);
+  assert.equal(staleModelHint(map, 'claude-sonnet-5.6'), null);
 });
 
 test('a start that names a family gets only routes for the latest model', () => {

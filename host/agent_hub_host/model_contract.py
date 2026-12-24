@@ -119,6 +119,11 @@ def configured_selection(selection, engine, provider):
     return dict(matches[0], effort=effort)
 
 
+# Exact ids for the Claude aliases, so an older installed binary cannot launch an
+# older generation. Mirrors hub2/src/model-map.ts.
+CLAUDE_MODEL_IDS = {'sonnet': 'claude-sonnet-5-6', 'opus': 'claude-opus-5-6', 'fable': 'claude-fable-5-2'}
+
+
 def replace_model_args(argv, model):
     """Replace all configured model flags before adding one authoritative flag."""
     result = []
