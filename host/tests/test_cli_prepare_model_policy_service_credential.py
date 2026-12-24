@@ -241,7 +241,7 @@ class ServiceBootstrapTests(unittest.TestCase):
         argv = run.call_args.args[0]; options = run.call_args.kwargs
         self.assertEqual(argv[:4], [sys.executable, '-I', '-S', '-c'])
         self.assertNotIn(OPERATOR, str(argv)); self.assertNotIn(SERVICE, str(argv))
-        self.assertEqual(options['env'], {}); self.assertEqual(options['timeout'], 10)
+        self.assertEqual(options['env'], {}); self.assertEqual(options['timeout'], 40)
         self.assertEqual(options['stderr'], subprocess.DEVNULL)
         self.assertEqual(helper.parse(options['input'])['token'], OPERATOR)
         for base in ('https://hub.example', 'http://127.0.0.1@other.example', 'http://localhost:8787'):

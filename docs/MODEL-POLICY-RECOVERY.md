@@ -134,7 +134,12 @@ cannot overwrite intervening operator changes.
 Rollback restores policy using the protected candidate helper **before checkout
 of the previous release** and before CLI-pointer restoration. It never restores
 a SQLite backup, so concurrent user writes remain intact. Failures before policy
-apply intent can restore code normally. After intent, a missing/corrupt receipt,
+apply intent can restore code normally. If the apply-time read fails after
+intent, the transaction can cancel a validated, transaction-bound `prepared`
+receipt under the helper lock. The helper durably records `applying` before any
+mutation. Cancellation fences late children by persisting `cancelled`, which
+the pinned helper refuses. This path makes no policy write and never accepts
+`applying` or `uncertain`. After intent, a missing/corrupt receipt,
 unproved outcome, unavailable credential/API, or policy CAS conflict stops
 recovery with candidate code and protected metadata retained. Review that state
 through the existing manual reconciliation process; deleting evidence or forcing

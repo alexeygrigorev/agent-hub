@@ -295,7 +295,7 @@ folder, target, token = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 status, output = 1, {"error":"credential_preparation_failed"}
 try:
     result = subprocess.run([sys.executable,"-I","-S",*sys.argv[4:]], stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, timeout=60)
+                            stderr=subprocess.DEVNULL, timeout=150)
     status = result.returncode
     if len(result.stdout) <= 65536:
         value = json.loads(result.stdout)
@@ -474,6 +474,47 @@ policy_recovery() {
     --url "$POLICY_URL" --token-file "$POLICY_CREDENTIAL" \
     --file "$directory/candidates.json" --source-sha "$POLICY_SOURCE_SHA" \
     --receipt "$directory/receipt.json" --transaction-token "$POLICY_TRANSACTION_TOKEN"
+}
+
+# The protected helper (including versions already on the VM) fsyncs
+# "applying" under this same lock BEFORE sending a mutation. A failed
+# pre-write GET leaves "prepared". Fence delayed children with a terminal
+# phase the old helper refuses. Never infer ownership from a policy GET.
+cancel_unwritten_policy() {
+  local directory
+  directory="$(policy_directory)" || return 1
+  validate_policy_credential || return 1
+  run_root env -u HUB2_TOKEN -u HUB_TOKEN -u HUB_CONFIG_FILE -u HUB2_CONFIG -u HUB2_SERVER \
+    python3 -I -S - "$directory" "$POLICY_SOURCE_SHA" "$POLICY_TRANSACTION_TOKEN" "$POLICY_URL" <<'PY_CANCEL'
+import hashlib, pathlib, sys, types
+try:
+    folder, source, token, url = sys.argv[1:]
+    root = pathlib.Path(folder)
+    receipt = root / 'receipt.json'
+    # Same private helper and validator used by policy_recovery rollback.
+    path = root / 'apply-model-policy.py'
+    raw = path.read_bytes()
+    # Only these reviewed versions implement the pre-write fence above.
+    if hashlib.sha256(raw).hexdigest() not in {
+            'ed09f94b888a1fcb47ce4f52e4bed1748d3b040592174586ea5943f7c3f1d91f',
+            '02fb62153dfc9478c5b7a2a418d793c07b476a39f34655214c6d3765373f3a72'}:
+        raise ValueError()
+    helper = {'__name__': 'protected_policy', '__file__': str(path)}
+    exec(compile(raw, str(path), 'exec'), helper)
+    with helper['lock'](receipt):
+        helper['PHASES'].add('cancelled')
+        data = helper['saved'](receipt)
+        if (data.get('transaction_token') != token or data['source_sha'] != source
+                or data['url'] != url or data['applied'] is not None
+                or data['phase'] not in ('prepared', 'cancelled')
+                or data['desired'] != helper['desired'](types.SimpleNamespace(file=root / 'candidates.json'))):
+            raise ValueError()
+        data['phase'] = 'cancelled'
+        helper['save'](receipt, data)
+        print('Protected prepared policy cancelled before mutation; no policy write.')
+except Exception:
+    raise SystemExit(1) from None
+PY_CANCEL
 }
 
 apply_canonical_policy() {
@@ -822,7 +863,7 @@ restore_previous_release() {
     --previous "$previous_sha" --candidate "$previous_sha" --data-dir "$DB_DIR" --print-mode >/dev/null || return 1
 
   if run_root test -f "$TRANSACTION_DIR/policy-apply-started"       && ! run_root test -f "$TRANSACTION_DIR/policy-rolled-back"; then
-    policy_recovery rollback || {
+    policy_recovery rollback || cancel_unwritten_policy || {
       printf 'ERROR: policy rollback unconfirmed; retaining candidate code and protected recovery state.\n' >&2
       return 1
     }
