@@ -399,7 +399,11 @@ class ManagedOps(unittest.TestCase):
   self.assert_no_native_mutations()
   # Planned pre-deadline rotation of a dispatcher-started session: the owned STOP
   # lands, the replacement start is refused the same way and binds to the successor.
-  rotation=self.ctl('check',extra={'MAX_SESSION_AGE':'1','FAKE_START_ASSIGNED':'1','FAKE_DISPATCH_RESTART':'1'})
+  # Rotation uses the rebound timestamp. Fast runners can finish all checks in one second.
+  aged=self.record()
+  aged['rebound']['at']=int(time.time())-120
+  (self.state()/'managed/current.json').write_text(json.dumps(aged))
+  rotation=self.ctl('check',extra={'MAX_SESSION_AGE':'60','FAKE_START_ASSIGNED':'1','FAKE_DISPATCH_RESTART':'1'})
   self.assertIn(f"ROTATE session={live['native_id']}: age",rotation)
   self.assertIn('intake_already_assigned: the dispatcher owns the oncall session; binding to its live dispatch',rotation)
   self.assertIn('rotated session=87654321-4321-4321-a321-210987654321',rotation)
