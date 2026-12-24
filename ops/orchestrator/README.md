@@ -82,6 +82,19 @@ Hub-side check (`src/ops-liveness.ts`, minute alarm; `hub ops status`): it works
 
 The oncall role checks dead processes, limit screens, and unprocessed inbox items older than 20 min. Its recovery uses only the pinned OpenCode Muse route; fresh Hub quota is required when Hub is available, and an unavailable Hub falls back locally to that same route. The orchestrator also checks limit screens and stale ticks. Its recovery requires a configured non-Claude route with fresh Hub quota headroom; Claude and Codex model routes are excluded. Restarts outside recovery are rate limited (10 min). The unit sets `APLEXER_LAUNCH_SYSTEM_SCOPE=system` so sessions it starts do not die with the oneshot unit's cgroup. Manual run: `systemctl --user start ops-watchdog.service`; logs: `journalctl --user -u ops-watchdog.service`; `systemctl --user list-timers ops-watchdog.timer`.
 
+### Hub credential hold
+
+Every managed action (inspect, stop, start, send) goes through `hub` with the operator login in `HUB_CONFIG_FILE`. When that login is rejected, the watchdog cannot recover a role, and retrying does not help. It then holds instead of failing:
+
+- journal line on every run: `HELD hub_auth_unavailable: Hub credential is <state> for <N>s; managed session <native id and local liveness>`;
+- one alert per episode in `~/tmp/agent-reports/orchestrator/NEEDS_ALEXEY.md` and the single file `~/tmp/agent-reports/oncall/inbox/watchdog-<role>-hub-auth.md` (repeated every `HUB_AUTH_REALERT`, default 6 h);
+- the hold is recorded in `<state>/hub_auth_blocked`; no stop or start is attempted, `restart_failures` is not incremented and the unit exits 0;
+- while the hold is open, a run only probes `hub auth status --json`. The first run that sees a working login logs `Hub auth hold cleared after <N>s` and checks the role in the same run.
+
+Only an explicit logged-out answer (`revoked`, `expired`, `never_logged_in`) opens a hold. A timeout or unreadable probe never opens one, so a slow Hub still counts as a recovery failure. To end a hold the operator runs `hub auth login`; nothing else is needed.
+
+Counted recovery failures alert on the second consecutive failure and then on every `ALERT_EVERY`-th (default 20), instead of one new inbox file per run.
+
 ## Restart / handoff (AC3)
 - Context under 15%: the session writes `handoff.md` and runs `session-ctl.sh <role> handoff-restart` (detached; kills itself and starts a fresh one, which reads the handoff in step 0).
 - Manual: write `<reports>/handoff.md`, then `ops/<role>/start.sh restart`.
