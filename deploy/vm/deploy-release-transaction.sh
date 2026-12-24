@@ -558,19 +558,22 @@ wait_for_slot() {
 }
 
 start_public_probe() {
+  local request_timeout=25
   PROBE_DIR="$(mktemp -d "$TMPDIR/hub-switch.XXXXXXXX")" || return 1
   (
     exec 9>&-
     while :; do
-      status="$(curl -sS --max-time 25 --output /dev/null --write-out '%{http_code}'         -H 'Cache-Control: no-cache' "https://hub.dtcdev.click/health?deploy_probe=$(date +%s%N)" 2>/dev/null)" || status=000
+      status="$(curl -sS --max-time "$request_timeout" --output /dev/null --write-out '%{http_code}'         -H 'Cache-Control: no-cache' "https://hub.dtcdev.click/health?deploy_probe=$(date +%s%N)" 2>/dev/null)" || status=000
       printf '%s\n' "$status" >> "$PROBE_DIR/status"
       [[ ! -f "$PROBE_DIR/finish" ]] || break
       sleep 0.25
     done
   ) &
   PROBE_PID=$!
+  # Allow the first bounded request to finish and publish its status.
+  # Five polls per second, plus one second for scheduling and the file write.
   local attempt
-  for ((attempt=1; attempt<=30; attempt++)); do
+  for ((attempt=1; attempt<=(request_timeout+1)*5; attempt++)); do
     if [[ -s "$PROBE_DIR/status" ]]; then
       [[ "$(head -n 1 "$PROBE_DIR/status")" == 200 ]]
       return
