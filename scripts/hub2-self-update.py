@@ -32,6 +32,9 @@ MAX_MANIFEST = 128 * 1024
 MAX_ARTIFACT = 32 * 1024 * 1024
 UPDATE_LOCK_FD = ContextVar("update_lock_fd", default=None)
 UPDATE_LOCK_TIMEOUT = 60.0
+# A scheduled activation can take 80s including service readiness. Leave
+# room for the candidate's own checks within the 180s convergence deadline.
+CANDIDATE_LOCK_TIMEOUT = 110.0
 UPDATE_LOCK_POLL = 0.2
 
 
@@ -2183,7 +2186,8 @@ def install(base_url, root, *, install_service=False, restart=True, scheduled=Fa
             if handed_off != 0:
                 raise RuntimeError(f'candidate updater exited with status {handed_off}')
             return
-    effective_lock_timeout = (0.0 if scheduled else UPDATE_LOCK_TIMEOUT) if lock_timeout is None else lock_timeout
+    default_wait = CANDIDATE_LOCK_TIMEOUT if expected_tuple is not None else UPDATE_LOCK_TIMEOUT
+    effective_lock_timeout = (0.0 if scheduled else default_wait) if lock_timeout is None else lock_timeout
     with update_lock(root, timeout=effective_lock_timeout):
         base = base_url.rstrip('/') + '/cli/'
         releases = root / 'releases'
