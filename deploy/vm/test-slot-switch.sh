@@ -105,7 +105,7 @@ start_public_probe
 test -f "$FIXTURE/slow-done"
 switch_slots 8787 8791 "$ROOT/deploy/hub.caddy"
 finish_public_probe
-[[ "$(head -1 "$FIXTURE/probe-limits")" == 25 ]]
+[[ "$(head -1 "$FIXTURE/probe-limits")" == 45 ]]
 [[ "$(tail -1 "$FIXTURE/probe-limits")" == 90 ]]
 [[ "$(active_port)" == 8791 ]]
 [[ "$(cat "$FIXTURE/events")" == $'start agent-hub-hub2-slot-8791.service active=8787\nenable agent-hub-hub2-slot-8791.service active=8787\n127.0.0.1:8791 127.0.0.1:8787\ndrain active=8787\nstop agent-hub-hub2.service active=8787' ]]

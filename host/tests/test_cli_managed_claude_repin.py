@@ -1023,7 +1023,11 @@ def test_repin_binding_is_current_enrollment_only_with_two_exact_routes(tmp_path
     v2.write_text(json.dumps({'server': 'https://hub.test', 'token': 'synthetic-host-token', 'machine_id': 'test-host'}))
     v2.chmod(0o600)
     sent = []
-    monkeypatch.setattr(api, 'safe_http_json', lambda request: sent.append(request) or {'status': 'recorded'})
+    def record(request, *, timeout):
+        assert timeout == 28.0
+        sent.append(request)
+        return {'status': 'recorded'}
+    monkeypatch.setattr(api, 'safe_http_json', record)
     machine, send = native_import_host.bind_managed_claude_repin('https://hub.test')
     assert machine == 'test-host'
     check = f'/api/engines/hub-claude/generation?generation=7&revision={REV}'

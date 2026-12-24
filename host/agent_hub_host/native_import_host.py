@@ -108,6 +108,9 @@ def _bind(operator_base, *, execution=False, repin=False):
         req = urllib.request.Request(base + path, method=method,
             data=None if payload is None else json.dumps(payload).encode(),
             headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+        # Two observations and two ACKs share the 120s re-pin helper budget.
+        if repin:
+            return api.safe_http_json(req, timeout=28.0)
         return api.safe_http_json(req)
 
     return machine, request
