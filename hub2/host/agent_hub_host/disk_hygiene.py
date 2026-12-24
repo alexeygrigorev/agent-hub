@@ -53,6 +53,10 @@ PROTECTED_DIR_NAMES = frozenset({'.git', '.codex', '.claude', '.gemini', '.zcode
 def default_denylist(home: Path) -> tuple[Path, ...]:
     return (
         home / 'tmp' / 'agent-reports',
+        # Standing roles intentionally have no live process during rotation.
+        # Their exact working directories must survive the STOP/start gap.
+        home / 'git' / 'agent-hub-wt-oncall-run',
+        home / 'git' / 'agent-hub-wt-orchestrator-run',
         home / 'git' / 'relay',
         home / 'git' / 'academy',
         home / 'recordings',

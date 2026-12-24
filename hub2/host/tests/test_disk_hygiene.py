@@ -21,6 +21,18 @@ def _init_git_worktree(path: Path) -> None:
 
 
 class DiskHygieneTests(unittest.TestCase):
+    def test_rotation_gap_protects_standing_worktrees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            deny = disk_hygiene.default_denylist(home)
+            for role in ('oncall', 'orchestrator'):
+                root = home / 'git' / f'agent-hub-wt-{role}-run'
+                (root / 'ops' / role).mkdir(parents=True)
+                self.assertIn(root, disk_hygiene.discover_worktrees(home))
+                self.assertTrue(disk_hygiene.is_denylisted(root, deny))
+                self.assertTrue(disk_hygiene.is_denylisted(root / 'ops' / role, deny))
+                self.assertFalse(disk_hygiene.is_denylisted(root.with_name(root.name + '-old'), deny))
+
     def test_docker_apply_uses_reported_reclaim_after_age_filter(self):
         def result(stdout):
             return subprocess.CompletedProcess([], 0, stdout=stdout)
