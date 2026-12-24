@@ -91,7 +91,7 @@ Every managed action (inspect, stop, start, send) goes through `hub` with the op
 - the hold is recorded in `<state>/hub_auth_blocked`; no stop or start is attempted, `restart_failures` is not incremented and the unit exits 0;
 - while the hold is open, a run only probes `hub auth status --json`. The first run that sees a working login logs `Hub auth hold cleared after <N>s` and checks the role in the same run.
 
-Only an explicit logged-out answer (`revoked`, `expired`, `never_logged_in`) opens a hold. A timeout or unreadable probe never opens one, so a slow Hub still counts as a recovery failure. To end a hold the operator runs `hub auth login`; nothing else is needed.
+Only a login the server rejected (`revoked` or `expired`) opens a hold. A timeout, an unreadable probe or `never_logged_in` never opens one, so a slow Hub still counts as a recovery failure. To end a hold the operator runs `hub auth login`; nothing else is needed.
 
 Counted recovery failures alert on the second consecutive failure and then on every `ALERT_EVERY`-th (default 20), instead of one new inbox file per run.
 

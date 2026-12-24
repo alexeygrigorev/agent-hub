@@ -92,7 +92,8 @@ if name!='hub':sys.exit(98)
 if args[:2]==['auth','status']:
  mode=os.environ.get('FAKE_AUTH','')
  if mode=='ok':print(json.dumps({'logged_in':True,'base_url':'https://hub.invalid','email':'operator@example.invalid'}));sys.exit(0)
- if mode in ('expired','revoked'):print(json.dumps({'logged_in':False,'state':mode}));sys.exit(1)
+ if mode in ('expired','revoked','never_logged_in','unlisted'):print(json.dumps({'logged_in':False,'state':mode}));sys.exit(1)
+ if mode=='list':print('[]');sys.exit(0)
  print('Status operation failed; check authentication and filters.',file=sys.stderr);sys.exit(1)
 if os.environ.get('FAKE_AUTH') in ('expired','revoked'):
  print('Session operation failed (RuntimeError); check authentication, session permissions and current versions.',file=sys.stderr);sys.exit(1)
@@ -760,6 +761,10 @@ class ManagedOps(unittest.TestCase):
   self.assertIn('hub auth login',(inbox/'watchdog-oncall-hub-auth.md').read_text())
   self.assertEqual(self.hub_auth_alerts(),1);self.assertTrue(mark.exists())
   self.assertEqual((self.count('start'),self.count('stop')),(starts,stops));self.assert_no_native_mutations()
+  # The bound pane's local liveness is read from aplexer and named in the hold.
+  (self.fake/'legacy.json').write_text(json.dumps([{'id':self.record()['binding']['native'],'phase':'running','worker_pid':os.getpid(),'tag':'unrelated','workspace':'/unrelated'}]))
+  out=self.ctl('check',extra={'FAKE_AUTH':'expired'});self.assertIn(self.record()['binding']['native']+' running locally',out)
+  (self.fake/'legacy.json').write_text('[]')
   # A slow Hub that cannot answer the probe keeps the open hold.
   out=self.ctl('check');self.assertIn('probe inconclusive',out);self.assertTrue(mark.exists())
   # The episode is alerted again only after HUB_AUTH_REALERT.
@@ -796,6 +801,13 @@ class ManagedOps(unittest.TestCase):
   # A working login with a failing Hub call is a counted failure too.
   out=self.ctl('check',success=False,extra={'FAKE_SHOW_FAIL':'1','FAKE_AUTH':'ok'})
   self.assertIn('recovery FAILED (2 consecutive)',out);self.assertNotIn('HELD',out)
+  # Neither is a host without a human profile, an unlisted state or a non-object answer.
+  for n,mode in enumerate(('never_logged_in','unlisted','list'),3):
+   out=self.ctl('check',success=False,extra={'FAKE_SHOW_FAIL':'1','FAKE_AUTH':mode,'ALERT_EVERY':'1000'})
+   self.assertIn(f'recovery FAILED ({n} consecutive)',out);self.assertNotIn('HELD',out)
+  self.assertFalse((self.state()/'hub_auth_blocked').exists())
+  # An unusable HUB_AUTH_REALERT falls back to the default instead of muting the first alert.
+  self.ctl('check',extra={'FAKE_AUTH':'expired','HUB_AUTH_REALERT':'soon'});self.assertEqual(self.hub_auth_alerts(),1)
  def test_repeated_recovery_failures_alert_on_the_second_then_every_twentieth(self):
   self.ctl();inbox=self.home/'tmp/agent-reports/oncall/inbox';seen=[]
   for prior in (0,1,2,18,19,20):
