@@ -2184,6 +2184,7 @@ class CanaryTest(unittest.TestCase):
         matching_converge_updater = (
             "#!/usr/bin/env python3\n"
             "import json, pathlib, shutil, sys\n"
+            "import time; time.sleep(2.5)  # activation exceeds ordinary command budget\n"
             f"pathlib.Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]) + '\\n')\n"
             f"rel = pathlib.Path({str(empty_root / 'releases' / sha)!r})\n"
             "rel.parent.mkdir(parents=True, exist_ok=True)\n"
@@ -2202,6 +2203,7 @@ class CanaryTest(unittest.TestCase):
             "--run-token", token, "--helper-sha256", helper_sha,
             HUB_BIN="/nonexistent/global-hub-must-not-be-used",
             HUB_CANARY_HOST_RELEASE_ROOT=str(empty_root),
+            HUB_CANARY_CMD_TIMEOUT_S="2",
             HUB_CANARY_CONVERGE_TIMEOUT_S=OPEN_WINDOW_S,
             FAKE_HOST_VERSION=sha,
         )
