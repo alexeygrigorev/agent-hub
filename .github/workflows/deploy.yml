@@ -527,6 +527,7 @@ jobs:
           rm -rf -- "$public_dir"
           mkdir -m 700 -p "$public_dir"
           python3 - "$BUNDLE_DIR" "$public_dir" "$DEPLOY_SHA" <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
           import hashlib
           import json
           import subprocess
@@ -539,11 +540,11 @@ jobs:
           files = sorted(p for p in bundle.iterdir() if p.is_file())
           if not files:
               raise SystemExit("verified bundle is empty")
-          for expected_path in files:
+          def verify_asset(expected_path):
               name = expected_path.name
               url = f"https://hub.dtcdev.click/cli/{name}"
               proc = subprocess.run(
-                  ["curl", "--silent", "--show-error", "--fail", "--max-time", "20", url],
+                  ["curl", "--silent", "--show-error", "--fail", "--max-time", "45", url],
                   capture_output=True,
               )
               if proc.returncode != 0:
@@ -557,6 +558,10 @@ jobs:
                       f"got sha256={actual_sha} ({len(proc.stdout)}B)"
                   )
               (public_dir / name).write_bytes(proc.stdout)
+          # A busy origin can hold multiple GETs in the same event-loop stall.
+          # Bound concurrent transfers and propagate every worker failure.
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              list(pool.map(verify_asset, files))
           manifest = json.loads((public_dir / "manifest.json").read_text(encoding="utf-8"))
           host_release = json.loads((public_dir / "host-release.json").read_text(encoding="utf-8"))
           if manifest.get("built_from_commit") != deploy_sha or host_release.get("host_version") != deploy_sha:

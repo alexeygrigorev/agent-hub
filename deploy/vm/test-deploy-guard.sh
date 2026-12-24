@@ -55,6 +55,35 @@ if min(verify_idx, canary_idx, finalize_idx, rollback_idx) < 0:
     raise SystemExit(1)
 if not (verify_idx < canary_idx < finalize_idx < rollback_idx):
     raise SystemExit(1)
+# Run the exact public verifier against disposable bytes, without network.
+import json, subprocess, tempfile, textwrap
+from pathlib import Path
+from unittest.mock import patch
+source = textwrap.dedent(text[verify_idx:canary_idx].split("<<'PY'\n", 1)[1].split("\n          PY\n", 1)[0])
+with tempfile.TemporaryDirectory(dir=Path(sys.argv[1]).resolve().parents[2] / ".local/tmp") as tmp:
+    bundle, output = Path(tmp)/"bundle", Path(tmp)/"output"
+    bundle.mkdir()
+    output.mkdir()
+    for name, key in [("manifest.json", "built_from_commit"), ("host-release.json", "host_version")]:
+        (bundle/name).write_text(json.dumps({key: "a"*40}))
+    (bundle/"hub_alert_client.py").write_bytes(b"fixture")
+    for failure in ("", "timeout", "mismatch"):
+        def fetch(argv, **kwargs):
+            assert argv[argv.index("--max-time")+1] == "45"
+            name = argv[-1].split("/")[-1]
+            data = (bundle/name).read_bytes()
+            if failure and name == "hub_alert_client.py":
+                return subprocess.CompletedProcess(argv, 28 if failure=="timeout" else 0, b"wrong", b"timeout")
+            return subprocess.CompletedProcess(argv, 0, data, b"")
+        with patch.object(sys, "argv", ["-", str(bundle), str(output), "a"*40]), patch.object(subprocess, "run", fetch):
+            try:
+                exec(source, {})
+            except SystemExit as exc:
+                if not failure or failure not in str(exc):
+                    raise
+            else:
+                if failure:
+                    raise SystemExit("public verifier ignored " + failure)
 canary_block = text[canary_idx:finalize_idx]
 for required in (
     "if: steps.deploy_vm.outputs.applied == 'true' && (inputs.release_mode || 'active') == 'active'",
