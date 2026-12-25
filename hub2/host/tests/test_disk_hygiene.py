@@ -1,5 +1,6 @@
 """Tests for agent_hub_host.disk_hygiene (AC1 & AC5)."""
 import json
+import os
 import subprocess
 import tempfile
 import time
@@ -606,6 +607,129 @@ class DiskHygieneTests(unittest.TestCase):
             with mock.patch.object(disk_hygiene, '_ignored_data', side_effect=subprocess.TimeoutExpired('git', 30)):
                 self._apply_to_idle_projects(home)
             self.assertTrue((worktree / 'build' / 'export.sqlite3').exists())
+
+    def test_keeps_build_output_that_holds_data_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            repo = home / 'git' / 'demo-repo'
+            _init_git_worktree(repo)
+            subprocess.run(['git', 'branch', '-M', 'main'], cwd=repo, check=True)
+            unmerged = repo / '.local' / 'hub-worktrees' / 'unmerged'
+            subprocess.run(['git', 'worktree', 'add', '-q', '-b', 'work', str(unmerged)], cwd=repo, check=True)
+            subprocess.run(['git', 'commit', '-q', '--allow-empty', '-m', 'work'], cwd=unmerged, check=True)
+            checkout = home / 'work' / 'bundle' / 'checkout'
+            _init_git_worktree(checkout)
+            nested = checkout / '.local' / 'hub-worktrees' / 'nested'
+            subprocess.run(['git', 'worktree', 'add', '-q', '--detach', str(nested)], cwd=checkout, check=True)
+            kept = {
+                unmerged / 'build': 'export.sqlite3', nested / 'dist': 'site.dump',
+                checkout / 'target': 'talk.mp4', home / 'work' / 'plain' / '.next': 'pgdata/base/1',
+                home / 'work' / 'plain' / 'build': 'metrics.jsonl',
+            }
+            removed = {
+                home / 'work' / 'other' / 'build': 'app.js',
+                home / 'work' / 'other' / 'dist': 'node_modules/pkg/sample.zip',
+                home / 'work' / 'other' / '.venv': 'lib/sample.sqlite3',
+            }
+            for directory, name in (kept | removed).items():
+                (directory / name).parent.mkdir(parents=True)
+                (directory / name).write_text('x', encoding='utf-8')
+            (checkout / 'Cargo.toml').write_text('[package]\n', encoding='utf-8')
+            now = time.time() + 10 * 86400
+            sessions = [{'workspace': str(path), 'state': 'completed', 'updated_at': now - 5 * 86400}
+                        for path in (unmerged, nested)]
+            with (
+                mock.patch.object(disk_hygiene, 'load_hub_sessions', return_value=sessions),
+                mock.patch.object(disk_hygiene, 'scan_open_paths', return_value=(set(), True)),
+            ):
+                result = disk_hygiene.run_hygiene(
+                    apply=True, home=home, include_docker=False, now_s=now, mount_path=home,
+                )
+            self.assertEqual([str(path) for path, name in kept.items() if not (path / name).exists()], [])
+            self.assertEqual([str(path) for path in removed if path.exists()], [])
+            log = Path(result['log_path']).read_text(encoding='utf-8')
+            for path, name in kept.items():
+                category = disk_hygiene.ARTIFACT_CATEGORIES[path.name]
+                self.assertIn(f"KEPT {category} {path} ('data_file:{name}')", log)
+
+    def test_superseded_engine_keeps_session_data_and_loses_only_caches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            root = home / 'engines'
+            (root / 'demo-new').mkdir(parents=True)
+            (root / 'state.json').write_text('[{"label": "demo", "revision": "new"}]', encoding='utf-8')
+            provisioned = ('credentials.json', 'credential-state.json', 'bundle.json', 'engine/logo.png',
+                           'home/.gemini/antigravity-cli/antigravity-oauth-token', 'home/.codex/auth.json',
+                           'home/.zcode/v2/credentials.json', 'home/.local/share/opencode/auth.json')
+            sessions = {
+                'demo-claude': 'home/.claude/projects/p/s.jsonl',
+                'demo-gemini': 'home/.gemini/tmp/h/chats/session-1.json',
+                'demo-opencode': 'home/.local/share/opencode/storage/session/s.json',
+                'demo-codex': 'home/.codex/archived_sessions/s.json',
+                'demo-loose': 'home/notes.txt',
+                'demo-cache': 'home/.cache/notes/plan.md',
+                'demo-database': 'home/state.db',
+            }
+            for name in (*sessions, 'demo-unused', 'demo-clone'):
+                for relative in (*provisioned, 'home/.npm/pkg.tgz', 'home/.cache/uv/a.gz',
+                                 *([sessions[name]] if name in sessions else [])):
+                    (root / name / relative).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name / relative).write_text('x', encoding='utf-8')
+            _init_git_worktree(root / 'demo-clone' / 'home' / 'git' / 'repo')
+            with (
+                mock.patch.object(disk_hygiene, 'load_hub_sessions', return_value=[]),
+                mock.patch.object(disk_hygiene, 'scan_open_paths', return_value=(set(), True)),
+            ):
+                result = disk_hygiene.run_hygiene(
+                    apply=True, home=home, include_docker=False, mount_path=home, managed_root=root,
+                )
+            self.assertFalse((root / 'demo-unused').exists())
+            self.assertTrue((root / 'demo-clone' / 'home' / '.npm' / 'pkg.tgz').exists())
+            log = Path(result['log_path']).read_text(encoding='utf-8')
+            for name, relative in sessions.items():
+                with self.subTest(name=name):
+                    self.assertTrue((root / name / relative).exists())
+                    self.assertTrue((root / name / 'credentials.json').exists())
+                    self.assertFalse((root / name / 'home/.npm').exists())
+                    self.assertFalse((root / name / 'home/.cache/uv').exists())
+                    self.assertIn(f"KEPT managed_engines {root / name} ('data_file:{relative}')", log)
+
+    def test_engine_cache_cleanup_does_not_follow_links_out_of_the_engine(self):
+        for link in ('home', 'home/.cache', 'home/.cache/uv'):
+            with self.subTest(link=link), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp).resolve()
+                shared, engine = home / 'shared', home / 'engines' / 'demo-old'
+                target = shared / Path('home/.cache/uv').relative_to(link)
+                target.mkdir(parents=True)
+                (target / 'a.gz').write_text('x', encoding='utf-8')
+                (engine / link).parent.mkdir(parents=True)
+                (engine / link).symlink_to(shared)
+                (engine / 'state.db').write_text('x', encoding='utf-8')
+                with mock.patch.object(disk_hygiene, 'plan_managed_engines_retention',
+                                       return_value=[(engine, 'managed_engines', 'superseded')]):
+                    self._apply_to_idle_projects(home)
+                self.assertTrue((engine / 'state.db').exists())
+                self.assertTrue((target / 'a.gz').exists())
+
+    def test_log_survives_a_name_that_is_not_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            build = home / 'work' / os.fsdecode(b'caf\xe9') / 'build'
+            build.mkdir(parents=True)
+            (build / 'export.db3').write_text('x', encoding='utf-8')
+            result = self._apply_to_idle_projects(home)
+            self.assertTrue((build / 'export.db3').exists())
+            self.assertIn('data_file:export.db3', Path(result['log_path']).read_text(encoding='utf-8'))
+
+    def test_unreadable_build_output_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp).resolve() / 'build'
+            (build / 'locked').mkdir(parents=True)
+            (build / 'locked').chmod(0)
+            try:
+                self.assertEqual(disk_hygiene._data_file_in(build), 'unreadable_directory')
+            finally:
+                (build / 'locked').chmod(0o700)
 
     def test_missing_git_index_means_tracked_files_are_unknown(self):
         with tempfile.TemporaryDirectory() as tmp:
