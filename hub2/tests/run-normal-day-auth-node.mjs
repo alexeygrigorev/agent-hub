@@ -42,6 +42,24 @@ async function test(name,fn){try{await fn();results.push({name,passed:true});}ca
 try{
 base = fixture.origin;
  await test('OIDC callback requires browser-bound one-use state',async()=>{const l=await login();assert.equal((await call(l.path)).status,400);const good=await call(l.path,'GET',undefined,{Cookie:l.cookie});assert.equal(good.status,303);assert.equal((await call(l.path,'GET',undefined,{Cookie:l.cookie})).status,400);});
+ await test('callback failures produce fixed server diagnostics and a generic public error',async()=>{
+  const logs=[],warn=console.warn;
+  console.warn=(...args)=>logs.push(args);
+  try{
+   const exchange=await login();
+   const rejected=await call(exchange.path.replace('fixture-code','sensitive-fixture-code'),'GET',undefined,{Cookie:exchange.cookie});
+   assert.equal(rejected.status,400);
+   assert.deepEqual(await rejected.json(),{error:'authentication_failed'});
+   const unknown=await login({email:'sensitive-fixture@example.test'});
+   const refused=await call(unknown.path,'GET',undefined,{Cookie:unknown.cookie});
+   assert.equal(refused.status,400);
+   assert.deepEqual(await refused.json(),{error:'authentication_failed'});
+   assert.deepEqual(logs,[
+    ['[hub2] OAuth callback failed',JSON.stringify({stage:'token_exchange',reason:'provider_request_refused',provider_status:400})],
+    ['[hub2] OAuth callback failed',JSON.stringify({stage:'identity_token',reason:'email_not_allowlisted'})],
+   ]);
+  }finally{console.warn=warn;}
+ });
  await test('configured callback origin works when proxy request host differs',async()=>{const returnTo='/device?user_code=fixture-code',l=await login({},false,returnTo,true);assert.equal(l.redirectUri,'https://hub.fixture/auth/callback');const callback=await call(l.path,'GET',undefined,{Cookie:l.cookie});assert.equal(callback.status,303);assert.equal(callback.headers.get('Location'),returnTo);});
  await test('callback return targets reject controls and stay same origin',async()=>{for(const target of['/\t/evil.example','/%09/evil.example','/%2509/evil.example','//evil.example','/%5c/evil.example','/\r\nLocation: https://evil.invalid'])assert.equal((await call('/auth/login?return_to='+encodeURIComponent(target))).status,400,'unsafe return target must be rejected');const path='/intakes?project=owner%2Frepo#details',l=await login({},false,path),r=await call(l.path,'GET',undefined,{Cookie:l.cookie});assert.equal(r.status,303);assert.equal(r.headers.get('Location'),path);assert.equal(new URL(r.headers.get('Location'),'https://hub.fixture').origin,'https://hub.fixture');});
  for(const[name,patch,invalid]of[['issuer',{iss:'https://evil.invalid'},false],['audience',{aud:'other-client'},false],['nonce',{nonce:'forged'},false],['email',{email:'unlisted@example.test'},false],['signature',{},true],['expired',{exp:Math.floor(Date.now()/1000)-1},false]])await test('reject wrong '+name,async()=>{const l=await login(patch,invalid);assert.equal((await call(l.path,'GET',undefined,{Cookie:l.cookie})).status,400);});
