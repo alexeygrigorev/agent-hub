@@ -222,6 +222,7 @@ class DiskHygieneTests(unittest.TestCase):
             (wt / 'node_modules' / 'pkg' / 'index.js').write_bytes(b'y' * 2048)
             (wt / 'target' / 'debug').mkdir(parents=True)
             (wt / 'target' / 'debug' / 'app').write_bytes(b'z' * 8192)
+            (wt / 'target' / 'CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n', encoding='utf-8')
             (wt / '__pycache__').mkdir()
             (wt / '__pycache__' / 'a.pyc').write_bytes(b'p' * 512)
             # Tracked build/ file must NEVER be deleted
@@ -267,6 +268,126 @@ class DiskHygieneTests(unittest.TestCase):
             self.assertEqual((wt / 'tracked.py').read_text(encoding='utf-8'), 'print(2)\n')
             self.assertGreater(applied['categories_bytes']['venv'], 0)
             self.assertGreater(applied['categories_bytes']['rust_target'], 0)
+
+    def _apply_to_idle_projects(self, home: Path) -> dict:
+        """Run the project-directory pass with every file far past the idle limit."""
+        with (
+            mock.patch.object(disk_hygiene, 'load_hub_sessions', return_value=None),
+            mock.patch.object(disk_hygiene, 'scan_open_paths', return_value=(set(), True)),
+        ):
+            return disk_hygiene.run_hygiene(
+                apply=True, home=home, include_docker=False, now_s=time.time() + 10 * 86400, mount_path=home,
+            )
+
+    def test_keeps_tracked_paths_of_every_category_in_a_checkout_below_a_plain_directory(self):
+        # Hub tasks use ~/work/<task>/website: the task directory itself is not a repository.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            checkout = home / 'work' / 'task' / 'website'
+            _init_git_worktree(checkout)
+            kept = []
+            for name in disk_hygiene.ARTIFACT_CATEGORIES:
+                directory = checkout / 'scripts' / name
+                directory.mkdir(parents=True)
+                (directory / 'kept.py').write_text('kept\n', encoding='utf-8')
+                kept.append(directory / 'kept.py')
+            (checkout / 'scripts' / 'Cargo.toml').write_text('[package]\n', encoding='utf-8')
+            subprocess.run(['git', 'add', '-f', 'scripts'], cwd=checkout, check=True)
+            untracked = checkout / 'node_modules'
+            untracked.mkdir()
+            (untracked / 'a.js').write_text('x', encoding='utf-8')
+            result = self._apply_to_idle_projects(home)
+            self.assertEqual([path for path in kept if not path.exists()], [])
+            self.assertFalse(untracked.exists())
+            self.assertIn(
+                {'path': str(checkout / 'scripts' / 'target'), 'reason': 'git_tracked_or_unknown'}, result['skipped'],
+            )
+
+    def test_keeps_artifacts_when_git_cannot_answer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            # A linked worktree whose parent clone was removed.
+            orphan = home / 'work' / 'orphan'
+            (orphan / 'build').mkdir(parents=True)
+            (orphan / 'build' / 'a.txt').write_text('x', encoding='utf-8')
+            (orphan / '.git').write_text(f'gitdir: {home}/gone/.git/worktrees/orphan\n', encoding='utf-8')
+            # An unusable .git must not make git answer for an outer repository.
+            outer = home / 'work' / 'outer'
+            _init_git_worktree(outer)
+            broken = outer / 'nested'
+            (broken / '.git').mkdir(parents=True)
+            (broken / 'build').mkdir()
+            (broken / 'build' / 'a.txt').write_text('x', encoding='utf-8')
+            self._apply_to_idle_projects(home)
+            self.assertTrue((orphan / 'build' / 'a.txt').exists())
+            self.assertTrue((broken / 'build' / 'a.txt').exists())
+
+            healthy = home / 'work' / 'healthy'
+            _init_git_worktree(healthy)
+            (healthy / 'build').mkdir()
+            (healthy / 'build' / 'a.txt').write_text('x', encoding='utf-8')
+            real_run = subprocess.run
+
+            def git_times_out(command, *args, **kwargs):
+                if command[0] == 'git':
+                    raise subprocess.TimeoutExpired(command, 10)
+                return real_run(command, *args, **kwargs)
+
+            with mock.patch.object(disk_hygiene.subprocess, 'run', side_effect=git_times_out):
+                self._apply_to_idle_projects(home)
+            self.assertTrue((healthy / 'build' / 'a.txt').exists())
+            self._apply_to_idle_projects(home)
+            self.assertFalse((healthy / 'build').exists())
+
+    def test_keeps_a_repository_inside_an_ignored_artifact_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            project = home / 'work' / 'project'
+            _init_git_worktree(project)
+            (project / '.gitignore').write_text('build/\n', encoding='utf-8')
+            _init_git_worktree(project / 'build' / 'site')
+            self._apply_to_idle_projects(home)
+            self.assertTrue((project / 'build' / 'site' / 'tracked.py').exists())
+
+    def test_target_is_rust_output_only_with_evidence_of_a_rust_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            work = home / 'work'
+            for name in ('plain', 'cargo', 'tagged'):
+                (work / name / 'target').mkdir(parents=True)
+                (work / name / 'target' / 'a.bin').write_text('x', encoding='utf-8')
+            (work / 'cargo' / 'Cargo.toml').write_text('[package]\n', encoding='utf-8')
+            (work / 'tagged' / 'target' / 'CACHEDIR.TAG').write_text('Signature: x\n', encoding='utf-8')
+            self._apply_to_idle_projects(home)
+            self.assertTrue((work / 'plain' / 'target' / 'a.bin').exists())
+            self.assertFalse((work / 'cargo' / 'target').exists())
+            self.assertFalse((work / 'tagged' / 'target').exists())
+
+    def test_managed_engine_with_tracked_files_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            engine = home / 'engines' / 'demo-old'
+            _init_git_worktree(engine)
+            with mock.patch.object(disk_hygiene, 'plan_managed_engines_retention',
+                                   return_value=[(engine, 'managed_engines', 'superseded')]):
+                self._apply_to_idle_projects(home)
+            self.assertTrue((engine / 'tracked.py').exists())
+
+    def test_data_artifacts_skip_scratch_when_git_cannot_answer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp).resolve()
+            session = '3ab391e2-ff31-48ed-8e0c-eb0397eb29ec'
+            workspace = data / 'orphan'
+            (workspace / '.local' / 'tmp' / f'hub2-{session}').mkdir(parents=True)
+            (workspace / '.git').write_text(f'gitdir: {data}/gone\n', encoding='utf-8')
+            now = time.time()
+            row = {
+                'id': 'native-id', 'tag': f'task-hub2-{session}', 'workspace': str(workspace),
+                'state': 'exited', 'worker_alive': False, 'containment_empty': True,
+                'labels': {'hub.managed': 'true', 'hub.session': session},
+                'updated_at_ms': int((now - 30 * 3600) * 1000),
+            }
+            self.assertEqual(list(disk_hygiene.data_artifacts(data, [row], now)), [])
 
     def test_skips_active_recent_open_and_denylisted_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -412,6 +533,37 @@ class DiskHygieneTests(unittest.TestCase):
             self.assertFalse(wt_merged.exists())
             self.assertTrue(wt_unpushed.exists())
             self.assertGreater(res['categories_bytes']['stale_worktrees'], 0)
+
+    def test_keeps_merged_clean_worktree_that_holds_ignored_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            repo = home / 'git' / 'demo-repo'
+            _init_git_worktree(repo)
+            subprocess.run(['git', 'branch', '-M', 'main'], cwd=repo, check=True)
+            (repo / '.git' / 'info' / 'exclude').write_text('.local/\n.tmp/\n.venv/\n', encoding='utf-8')
+            cases = {
+                'sqlite': '.tmp/local.sqlite3', 'dump': '.tmp/site.dump', 'media': '.tmp/talk.mp3',
+                'archive': '.tmp/export.tar.gz', 'secret': '.tmp/.env',
+                'cache': '.venv/lib/sample.zip', 'text': '.tmp/notes.txt',
+            }
+            worktrees = {}
+            for name, relative in cases.items():
+                worktrees[name] = repo / '.local' / 'hub-worktrees' / name
+                subprocess.run(['git', 'worktree', 'add', '-q', '--detach', str(worktrees[name])], cwd=repo, check=True)
+                data = worktrees[name] / relative
+                data.parent.mkdir(parents=True)
+                data.write_text('x', encoding='utf-8')
+            worktrees['repository'] = repo / '.local' / 'hub-worktrees' / 'repository'
+            subprocess.run(['git', 'worktree', 'add', '-q', '--detach', str(worktrees['repository'])], cwd=repo, check=True)
+            _init_git_worktree(worktrees['repository'] / '.tmp' / 'clone')
+
+            result = self._apply_to_idle_projects(home)
+
+            self.assertEqual({name for name, path in worktrees.items() if not path.exists()}, {'cache', 'text'})
+            reason = 'ignored_data:.tmp/local.sqlite3'
+            self.assertIn({'path': str(worktrees['sqlite']), 'reason': reason}, result['skipped'])
+            log = Path(result['log_path']).read_text(encoding='utf-8')
+            self.assertIn(f"KEPT stale_worktrees {worktrees['sqlite']} ('{reason}')", log)
 
     def _fake_oncall(self, tmp, rc=0):
         fake = Path(tmp) / 'oncall-send'
