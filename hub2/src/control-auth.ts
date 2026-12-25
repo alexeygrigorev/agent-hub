@@ -2,6 +2,7 @@ import { MeteredDb } from './db';
 import { randomToken, sha256Hex } from './crypto';
 import { bodyObject, boundedText, hasScope, json } from './http';
 import {
+  BrowserAuthError,
   allowlisted,
   authCookie,
   authError,
@@ -108,6 +109,8 @@ export class ControlAuth {
   async fetch(r: Request): Promise<Response | undefined> {
     const path = new URL(r.url).pathname;
     if (!path.startsWith('/_auth/')) return;
+    let callbackStage: 'state' | 'token_exchange' | 'identity_token' | 'session_issuance' | undefined =
+      path === '/_auth/public/auth/callback' && r.method === 'GET' ? 'state' : undefined;
     try {
       if (path === '/_auth/me' && r.method === 'GET') {
         // Resolve the credential itself so profile data never comes from caller
@@ -163,7 +166,8 @@ export class ControlAuth {
       if (r.method === 'POST' && !this.sameOrigin(r)) return authError('csrf_refused', 403);
       if (publicPath === '/device' && r.method === 'GET') return await this.devicePage(r);
       if (publicPath === '/auth/login' && r.method === 'GET') return await this.login(r);
-      if (publicPath === '/auth/callback' && r.method === 'GET') return await this.callback(r);
+      if (publicPath === '/auth/callback' && r.method === 'GET')
+        return await this.callback(r, stage => { callbackStage = stage; });
       if (publicPath === '/auth/session' && r.method === 'GET') {
         const auth = await this.cookie(r);
         return auth
@@ -191,7 +195,15 @@ export class ControlAuth {
       if (publicPath === '/api/token/refresh' && r.method === 'POST') return await this.refresh(r);
       if (publicPath === '/api/token/revoke' && r.method === 'POST') return await this.revoke(r);
       return authError('auth_route_not_found', 404);
-    } catch {
+    } catch (error) {
+      if (callbackStage) {
+        const classified = error instanceof BrowserAuthError ? error : undefined;
+        console.warn('[hub2] OAuth callback failed', JSON.stringify({
+          stage: callbackStage,
+          reason: classified?.reason ?? 'unexpected_error',
+          provider_status: classified?.providerStatus,
+        }));
+      }
       return authError('authentication_failed', 400);
     }
   }
@@ -254,7 +266,10 @@ export class ControlAuth {
       },
     });
   }
-  private async callback(r: Request): Promise<Response> {
+  private async callback(
+    r: Request,
+    markStage: (stage: 'token_exchange' | 'identity_token' | 'session_issuance') => void,
+  ): Promise<Response> {
     const url = new URL(r.url),
       state = url.searchParams.get('state'),
       code = url.searchParams.get('code'),
@@ -277,6 +292,7 @@ export class ControlAuth {
       return x;
     });
     if (!row) return authError('login_state_expired_or_consumed');
+    markStage('token_exchange');
     const tokens = await boundedJson(
       this.env.AUTH_BASE_URL + '/oauth2/token',
       {
@@ -292,8 +308,10 @@ export class ControlAuth {
       },
       32768,
     );
-    const identity = await identityToken(this.env, tokens.id_token, row.nonce),
-      issued = await this.preparedIssue('human:' + identity.sub, identity.email, 'browser', true);
+    markStage('identity_token');
+    const identity = await identityToken(this.env, tokens?.id_token, row.nonce);
+    markStage('session_issuance');
+    const issued = await this.preparedIssue('human:' + identity.sub, identity.email, 'browser', true);
     this.db.transaction(this.ctx, issued.persist);
     const headers = new Headers({ ...noStore, Location: row.return_to });
     headers.append('Set-Cookie', authCookie('hub2_session', issued.tokens.access_token, 43200));
@@ -493,7 +511,7 @@ export class ControlAuth {
     client: string,
     browser = false,
   ): Promise<{ tokens: any; persist: () => void }> {
-    if (!allowlisted(this.env, email)) throw new Error('principal_not_authorized');
+    if (!allowlisted(this.env, email)) throw new BrowserAuthError('principal_not_authorized');
     const token = randomToken(),
       refresh = randomToken(),
       csrf = randomToken(),
