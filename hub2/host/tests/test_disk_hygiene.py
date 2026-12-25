@@ -667,14 +667,15 @@ class DiskHygieneTests(unittest.TestCase):
                 'demo-opencode': 'home/.local/share/opencode/storage/session/s.json',
                 'demo-codex': 'home/.codex/archived_sessions/s.json',
                 'demo-loose': 'home/notes.txt',
-                'demo-clone': 'home/git/repo/.git/HEAD',
+                'demo-cache': 'home/.cache/notes/plan.md',
                 'demo-database': 'home/state.db',
             }
-            for name in (*sessions, 'demo-unused'):
+            for name in (*sessions, 'demo-unused', 'demo-clone'):
                 for relative in (*provisioned, 'home/.npm/pkg.tgz', 'home/.cache/uv/a.gz',
                                  *([sessions[name]] if name in sessions else [])):
                     (root / name / relative).parent.mkdir(parents=True, exist_ok=True)
                     (root / name / relative).write_text('x', encoding='utf-8')
+            _init_git_worktree(root / 'demo-clone' / 'home' / 'git' / 'repo')
             with (
                 mock.patch.object(disk_hygiene, 'load_hub_sessions', return_value=[]),
                 mock.patch.object(disk_hygiene, 'scan_open_paths', return_value=(set(), True)),
@@ -683,6 +684,7 @@ class DiskHygieneTests(unittest.TestCase):
                     apply=True, home=home, include_docker=False, mount_path=home, managed_root=root,
                 )
             self.assertFalse((root / 'demo-unused').exists())
+            self.assertTrue((root / 'demo-clone' / 'home' / '.npm' / 'pkg.tgz').exists())
             log = Path(result['log_path']).read_text(encoding='utf-8')
             for name, relative in sessions.items():
                 with self.subTest(name=name):

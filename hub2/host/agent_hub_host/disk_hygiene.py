@@ -391,7 +391,8 @@ def _data_file_in(directory: Path, *, skip: Iterable[str] = (), data_dirs: tuple
 # Written by provisioning or installed from a package, so engines have them unused.
 # Anything else in an engine's home is work or session history, whatever its format.
 ENGINE_SKIP = (
-    'credentials.json', 'credential-state.json', 'bundle.json', 'engine', 'home/.cache', 'home/.npm',
+    'credentials.json', 'credential-state.json', 'bundle.json', 'engine',
+    'home/.cache/uv', 'home/.cache/pip', 'home/.npm',
     'home/.claude.json', 'home/.claude/.claude.json', 'home/.claude/.credentials.json', 'home/.claude/settings.json',
     'home/.codex/auth.json', 'home/.codex/config.toml', 'home/.codex/hooks.json',
     'home/.config/agent-hub/v2.json', 'home/.config/goz/config.json', 'home/.config/opencode/opencode.json',
@@ -399,7 +400,7 @@ ENGINE_SKIP = (
     'home/.gemini/antigravity-cli/antigravity-oauth-token', 'home/.gemini/antigravity-cli/cache/onboarding.json',
     'home/.local/bin/zcodex', 'home/.local/share/opencode-hub/device-auth.json', 'home/.local/share/opencode/auth.json',
     'home/.local/share/zcode/zcode.cjs', 'home/.zcode/cli/config.json', 'home/.zcode/v2/credentials.json',
-    'home/.zcode/v2/provider_config.json', 'home/.zcodex/config.toml',
+    'home/.zcode/v2/provider_config.json', 'home/.zcodex/config.toml', 'home/.zcodex/hooks.json',
 )
 
 
@@ -980,15 +981,15 @@ def run_hygiene(
             if eng_path in opened or eng_path.resolve(strict=False) in opened_resolved:
                 skipped.append({'path': str(eng_path), 'reason': 'live_process_open'})
                 continue
+            if _may_hold_tracked_files(eng_path):
+                skipped.append({'path': str(eng_path), 'reason': 'git_tracked_or_unknown'})
+                continue
             # Package caches hold archives by design; a whole engine may hold session history.
             if not reason.startswith('managed_engine_cache:') and (
                 data := _data_file_in(eng_path, skip=ENGINE_SKIP, data_dirs=('home/',))
             ):
                 skipped.append({'path': str(eng_path), 'category': cat, 'reason': f'{DATA_FILE}:{data}'})
                 engine_candidates.extend(_engine_caches(eng_path, deny))  # this loop reaches them next
-                continue
-            if _may_hold_tracked_files(eng_path):
-                skipped.append({'path': str(eng_path), 'reason': 'git_tracked_or_unknown'})
                 continue
             size = dir_size_bytes(eng_path)
             if size == 0:
