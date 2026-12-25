@@ -1873,18 +1873,30 @@ class HostTests(unittest.TestCase):
 
     def test_legacy_census_failure_retains_original_state_and_no_receipt(self):
         self.insert_orphan_launch(state='aborting')
-        for raw in ('null', '{"sessions":[]}', '[{"id":"short"}]'):
-            with self.subTest(raw=raw), patch.object(self.bridge.launcher, 'runner',
-                    return_value=subprocess.CompletedProcess(['a'], 0, raw, '')):
+        from agent_hub_host import launch_reaper
+
+        def check_invalid_census(raw):
+            # Keep each response installed until the asynchronous reader exits.
+            # Disable backoff only here so every malformed case gets a fresh read.
+            with patch.object(launch_reaper, 'CENSUS_RETRY_SECONDS', 0), patch.object(
+                    self.bridge.launcher, 'runner',
+                    return_value=subprocess.CompletedProcess(['a'], 0, raw, '')) as runner:
                 self.bridge.reconcile()
-                self.assertEqual(self.journal.db.execute('SELECT state FROM launches').fetchone()[0], 'aborting')
-                self.assertEqual(self.journal.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
-        from agent_hub_host.native_inventory import collect_native_inventory
-        row={'id':'11111111-1111-4111-8111-111111111111','tag':'other','workspace':str(self.root),'schema_version':1}
-        with patch('agent_hub_host.native_inventory.MAX_CENSUS_ROWS',0), patch.object(self.bridge.launcher,'runner',
-                return_value=subprocess.CompletedProcess(['a'],0,json.dumps([row]),'')):
-            self.bridge.reconcile()
-        self.assertEqual(self.journal.db.execute('SELECT state FROM launches').fetchone()[0], 'aborting')
+                worker = launch_reaper.observation_thread(self.bridge)
+                self.assertIsNotNone(worker)
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+                runner.assert_called_once()
+            self.assertEqual(self.journal.db.execute('SELECT state FROM launches').fetchone()[0], 'aborting')
+            self.assertEqual(self.journal.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
+
+        for raw in ('null', '{"sessions":[]}', '[{"id":"short"}]'):
+            with self.subTest(raw=raw):
+                check_invalid_census(raw)
+        row = {'id': '11111111-1111-4111-8111-111111111111', 'tag': 'other',
+               'workspace': str(self.root), 'schema_version': 1}
+        with patch('agent_hub_host.native_inventory.MAX_CENSUS_ROWS', 0):
+            check_invalid_census(json.dumps([row]))
 
     def test_legacy_failure_receipt_and_terminal_journal_commit_together(self):
         self.insert_orphan_launch(state='aborting')
