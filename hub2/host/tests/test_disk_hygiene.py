@@ -659,12 +659,15 @@ class DiskHygieneTests(unittest.TestCase):
             (root / 'demo-new').mkdir(parents=True)
             (root / 'state.json').write_text('[{"label": "demo", "revision": "new"}]', encoding='utf-8')
             provisioned = ('credentials.json', 'credential-state.json', 'bundle.json', 'engine/logo.png',
-                           'home/.gemini/antigravity-cli/token.json', 'home/.local/share/opencode/auth.json')
+                           'home/.gemini/antigravity-cli/antigravity-oauth-token', 'home/.codex/auth.json',
+                           'home/.zcode/v2/credentials.json', 'home/.local/share/opencode/auth.json')
             sessions = {
                 'demo-claude': 'home/.claude/projects/p/s.jsonl',
                 'demo-gemini': 'home/.gemini/tmp/h/chats/session-1.json',
                 'demo-opencode': 'home/.local/share/opencode/storage/session/s.json',
-                'demo-work': 'home/work/task/notes.txt',
+                'demo-codex': 'home/.codex/archived_sessions/s.json',
+                'demo-loose': 'home/notes.txt',
+                'demo-clone': 'home/git/repo/.git/HEAD',
                 'demo-database': 'home/state.db',
             }
             for name in (*sessions, 'demo-unused'):
@@ -688,6 +691,23 @@ class DiskHygieneTests(unittest.TestCase):
                     self.assertFalse((root / name / 'home/.npm').exists())
                     self.assertFalse((root / name / 'home/.cache/uv').exists())
                     self.assertIn(f"KEPT managed_engines {root / name} ('data_file:{relative}')", log)
+
+    def test_engine_cache_cleanup_does_not_follow_links_out_of_the_engine(self):
+        for link in ('home', 'home/.cache', 'home/.cache/uv'):
+            with self.subTest(link=link), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp).resolve()
+                shared, engine = home / 'shared', home / 'engines' / 'demo-old'
+                target = shared / Path('home/.cache/uv').relative_to(link)
+                target.mkdir(parents=True)
+                (target / 'a.gz').write_text('x', encoding='utf-8')
+                (engine / link).parent.mkdir(parents=True)
+                (engine / link).symlink_to(shared)
+                (engine / 'state.db').write_text('x', encoding='utf-8')
+                with mock.patch.object(disk_hygiene, 'plan_managed_engines_retention',
+                                       return_value=[(engine, 'managed_engines', 'superseded')]):
+                    self._apply_to_idle_projects(home)
+                self.assertTrue((engine / 'state.db').exists())
+                self.assertTrue((target / 'a.gz').exists())
 
     def test_log_survives_a_name_that_is_not_utf8(self):
         with tempfile.TemporaryDirectory() as tmp:

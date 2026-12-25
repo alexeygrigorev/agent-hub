@@ -388,13 +388,18 @@ def _data_file_in(directory: Path, *, skip: Iterable[str] = (), data_dirs: tuple
     return 'unreadable_directory' if unreadable else None
 
 
-# Written by provisioning or installed from a package, so every engine has them.
-ENGINE_SKIP = ('credentials.json', 'credential-state.json', 'bundle.json', 'engine', 'home/.cache', 'home/.npm')
-# Session history and work, also kept in formats such as plain JSON.
-ENGINE_DATA_DIRS = (
-    'home/.claude/projects/', 'home/.claude/sessions/', 'home/.codex/sessions/', 'home/.gemini/tmp/',
-    'home/.gemini/antigravity-cli/brain/', 'home/.gemini/antigravity-cli/conversations/',
-    'home/.local/share/opencode/storage/', 'home/.zcode/', 'home/git/', 'home/work/', 'home/tmp/',
+# Written by provisioning or installed from a package, so engines have them unused.
+# Anything else in an engine's home is work or session history, whatever its format.
+ENGINE_SKIP = (
+    'credentials.json', 'credential-state.json', 'bundle.json', 'engine', 'home/.cache', 'home/.npm',
+    'home/.claude.json', 'home/.claude/.claude.json', 'home/.claude/.credentials.json', 'home/.claude/settings.json',
+    'home/.codex/auth.json', 'home/.codex/config.toml', 'home/.codex/hooks.json',
+    'home/.config/agent-hub/v2.json', 'home/.config/goz/config.json', 'home/.config/opencode/opencode.json',
+    'home/.gemini/oauth_creds.json', 'home/.gemini/settings.json',
+    'home/.gemini/antigravity-cli/antigravity-oauth-token', 'home/.gemini/antigravity-cli/cache/onboarding.json',
+    'home/.local/bin/zcodex', 'home/.local/share/opencode-hub/device-auth.json', 'home/.local/share/opencode/auth.json',
+    'home/.local/share/zcode/zcode.cjs', 'home/.zcode/cli/config.json', 'home/.zcode/v2/credentials.json',
+    'home/.zcode/v2/provider_config.json', 'home/.zcodex/config.toml',
 )
 
 
@@ -722,7 +727,9 @@ def _engine_caches(engine: Path, denylist: Iterable[Path]) -> list[tuple[Path, s
     caches = []
     for rel in (Path('.cache/uv'), Path('.cache/pip'), Path('.npm')):
         cache_dir = engine / 'home' / rel
-        if cache_dir.is_dir() and not cache_dir.is_symlink() and not is_denylisted(cache_dir, denylist):
+        # A link anywhere in the path would lead cleanup out of the engine.
+        inside = os.path.realpath(cache_dir) == os.path.join(os.path.realpath(engine), 'home', rel)
+        if inside and cache_dir.is_dir() and not is_denylisted(cache_dir, denylist):
             caches.append((cache_dir, 'managed_engines', f'managed_engine_cache:{rel}'))
     return caches
 
@@ -973,15 +980,15 @@ def run_hygiene(
             if eng_path in opened or eng_path.resolve(strict=False) in opened_resolved:
                 skipped.append({'path': str(eng_path), 'reason': 'live_process_open'})
                 continue
-            if _may_hold_tracked_files(eng_path):
-                skipped.append({'path': str(eng_path), 'reason': 'git_tracked_or_unknown'})
-                continue
             # Package caches hold archives by design; a whole engine may hold session history.
             if not reason.startswith('managed_engine_cache:') and (
-                data := _data_file_in(eng_path, skip=ENGINE_SKIP, data_dirs=ENGINE_DATA_DIRS)
+                data := _data_file_in(eng_path, skip=ENGINE_SKIP, data_dirs=('home/',))
             ):
                 skipped.append({'path': str(eng_path), 'category': cat, 'reason': f'{DATA_FILE}:{data}'})
                 engine_candidates.extend(_engine_caches(eng_path, deny))  # this loop reaches them next
+                continue
+            if _may_hold_tracked_files(eng_path):
+                skipped.append({'path': str(eng_path), 'reason': 'git_tracked_or_unknown'})
                 continue
             size = dir_size_bytes(eng_path)
             if size == 0:
