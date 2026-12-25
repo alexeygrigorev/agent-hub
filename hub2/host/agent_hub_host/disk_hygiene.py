@@ -326,6 +326,36 @@ def discover_project_dirs(home: Path) -> list[Path]:
     return sorted(found.values())
 
 
+IGNORED_DATA = 'ignored_data'
+IGNORED_DATA_SUFFIXES = (
+    '-journal', '.rdb', '.dmp', '.pgdump', '.rar', '.lz4', '.tbz2', '.txz',
+    '.mp3', '.m4a', '.flac', '.ogg', '.opus', '.mov', '.avi',
+)
+# Contents of these come from a package manager or interpreter. build/, dist/ and
+# target/ stay out: an export or a database can be written there.
+REGENERATED_DIR_NAMES = frozenset(
+    name for name, category in ARTIFACT_CATEGORIES.items() if category in ('venv', 'node_modules', 'python_cache')
+)
+
+
+def _ignored_data(wt: Path) -> str | None:
+    """Name one git-ignored data file or nested repository in wt; git status shows neither."""
+    listing = subprocess.run(
+        ['git', '-C', str(wt), 'ls-files', '-z', '--others', '--ignored', '--exclude-standard'],
+        capture_output=True, timeout=30, check=True,
+    )
+    for raw in listing.stdout.split(b'\0'):
+        name = os.fsdecode(raw)
+        if name.endswith('/'):  # git lists a nested repository as a directory
+            return name
+        if name and REGENERATED_DIR_NAMES.isdisjoint(Path(name).parts[:-1]) and (
+            is_denylisted(wt / name, ())
+            or name.lower().endswith(DATA_PROTECTED_SUFFIXES + IGNORED_DATA_SUFFIXES)
+        ):
+            return name
+    return None
+
+
 def is_worktree_safe_to_prune(wt: Path) -> tuple[bool, str]:
     """Return (True, reason) only for clean, linked git worktrees with no unpushed/unmerged work."""
     try:
@@ -375,6 +405,8 @@ def is_worktree_safe_to_prune(wt: Path) -> tuple[bool, str]:
                 return False, 'unpushed_or_unmerged_work'
             return False, 'not_merged_to_default_branch'
 
+        if data := _ignored_data(wt):
+            return False, f'{IGNORED_DATA}:{data}'
         return True, 'merged_clean_worktree'
     except (OSError, subprocess.SubprocessError):
         return False, 'git_check_failed'
@@ -545,29 +577,42 @@ def _is_git_repo(path: Path) -> bool:
         return False
 
 
-def _is_git_tracked(worktree: Path, relpath: Path) -> bool:
-    """Return True (fail closed) if git tracks anything at relpath or if git fails."""
-    try:
-        proc = subprocess.run(
-            ['git', '-C', str(worktree), 'ls-files', '--error-unmatch', str(relpath)],
-            capture_output=True, text=True, timeout=10, check=False,
-        )
-        if proc.returncode == 0:
+def _enclosing_git_roots(path: Path) -> list[Path]:
+    return [parent for parent in path.resolve(strict=False).parents if os.path.lexists(parent / '.git')]
+
+
+def _may_hold_tracked_files(path: Path) -> bool:
+    """Return True if path holds git-tracked files, or if git cannot tell."""
+    path = path.resolve(strict=False)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env['GIT_LITERAL_PATHSPECS'] = '1'
+    for root in _enclosing_git_roots(path):
+        # Without the ceiling, git skips an unusable .git and answers for an outer repository.
+        env['GIT_CEILING_DIRECTORIES'] = str(root.parent)
+        try:
+            proc = subprocess.run(
+                ['git', '-C', str(root), 'ls-files', '-z', '--', str(path.relative_to(root))],
+                capture_output=True, timeout=10, check=False, env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
             return True
-        proc2 = subprocess.run(
-            ['git', '-C', str(worktree), 'ls-files', '--', str(relpath)],
-            capture_output=True, text=True, timeout=10, check=False,
-        )
-        if proc2.returncode != 0 or proc2.stdout.strip():
+        if proc.returncode != 0 or proc.stdout:
             return True
-        return False
-    except (OSError, subprocess.SubprocessError):
-        return True
+
+    # A repository inside path has its own tracked files, which outer ones do not list.
+    unreadable: list[OSError] = []
+    for _, dirs, files in os.walk(path, onerror=unreadable.append):
+        if '.git' in dirs or '.git' in files:
+            return True
+    return bool(unreadable)
+
+
+def _is_rust_target(path: Path) -> bool:
+    return (path.parent / 'Cargo.toml').is_file() or (path / 'CACHEDIR.TAG').is_file()
 
 
 def find_rebuildable_artifacts(worktree: Path, denylist: Iterable[Path], *, max_depth: int = 4) -> list[tuple[Path, str]]:
-    """Find allowlisted untracked/ignored artifact dirs inside worktree."""
-    in_git = _is_git_repo(worktree)
+    """Find artifact dirs inside worktree by name; callers must still rule out tracked files."""
     results: list[tuple[Path, str]] = []
     stack: list[tuple[Path, int]] = [(worktree, 0)]
     while stack:
@@ -587,11 +632,7 @@ def find_rebuildable_artifacts(worktree: Path, denylist: Iterable[Path], *, max_
             if is_denylisted(p, denylist):
                 continue
             if name in ARTIFACT_CATEGORIES:
-                try:
-                    rel = p.relative_to(worktree)
-                except ValueError:
-                    continue
-                if not in_git or not _is_git_tracked(worktree, rel):
+                if name != 'target' or _is_rust_target(p):
                     results.append((p, ARTIFACT_CATEGORIES[name]))
                 continue
             if depth + 1 < max_depth:
@@ -771,6 +812,8 @@ def run_hygiene(
                         'reason': prune_reason,
                     })
                     continue
+                if prune_reason.startswith(IGNORED_DATA):
+                    skipped.append({'path': str(wt), 'reason': prune_reason})
 
             if not artifacts_allowed:
                 continue
@@ -787,6 +830,9 @@ def run_hygiene(
                 continue
 
             for art_path, cat in find_rebuildable_artifacts(wt, deny):
+                if _may_hold_tracked_files(art_path):
+                    skipped.append({'path': str(art_path), 'reason': 'git_tracked_or_unknown'})
+                    continue
                 size = dir_size_bytes(art_path)
                 status = 'WOULD_REMOVE'
                 if apply:
@@ -815,6 +861,9 @@ def run_hygiene(
                 if not art_ok:
                     skipped.append({'path': str(art_path), 'reason': art_reason})
                     continue
+                if _may_hold_tracked_files(art_path):
+                    skipped.append({'path': str(art_path), 'reason': 'git_tracked_or_unknown'})
+                    continue
                 size = dir_size_bytes(art_path)
                 status = 'WOULD_REMOVE'
                 if apply:
@@ -833,6 +882,9 @@ def run_hygiene(
         for eng_path, cat, reason in engine_candidates:
             if eng_path in opened or eng_path.resolve(strict=False) in opened_resolved:
                 skipped.append({'path': str(eng_path), 'reason': 'live_process_open'})
+                continue
+            if _may_hold_tracked_files(eng_path):
+                skipped.append({'path': str(eng_path), 'reason': 'git_tracked_or_unknown'})
                 continue
             size = dir_size_bytes(eng_path)
             if size == 0:
@@ -873,6 +925,7 @@ def run_hygiene(
         f"{ts} mode={mode_str} df_before_free_gb={df_before.free / (1024 ** 3):.2f} "
         f"df_after_free_gb={df_after.free / (1024 ** 3):.2f} actions={len(actions)} skipped={len(skipped)}",
         *[f"  {a['status']} {a['category']} {a['bytes']}B {a['path']} ({a['reason']})" for a in actions],
+        *[f"  KEPT stale_worktrees {s['path']} ({s['reason']!r})" for s in skipped if s['reason'].startswith(IGNORED_DATA)],
         daily_line,
     ]
     try:
@@ -1065,9 +1118,8 @@ def data_artifacts(mount: Path, sessions: list[dict[str, Any]], now_s: float):
             path = workspace / '.local' / 'tmp' / f'hub2-{session_id}'
             if not path.is_dir() or path.resolve() != path:
                 continue
-            if _is_git_repo(workspace) and (
-                _is_git_tracked(workspace, path.relative_to(workspace))
-                or not is_ignored_data_artifact(workspace, path)
+            if _may_hold_tracked_files(path) or (
+                _enclosing_git_roots(path) and not is_ignored_data_artifact(workspace, path)
             ):
                 continue
             yield row, workspace, path
