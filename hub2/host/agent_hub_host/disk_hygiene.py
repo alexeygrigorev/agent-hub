@@ -327,15 +327,42 @@ def discover_project_dirs(home: Path) -> list[Path]:
 
 
 IGNORED_DATA = 'ignored_data'
-IGNORED_DATA_SUFFIXES = (
-    '-journal', '.rdb', '.dmp', '.pgdump', '.duckdb', '.parquet', '.csv', '.rar', '.lz4', '.tbz2', '.txz',
+DATA_FILE = 'data_file'
+EXTRA_DATA_SUFFIXES = (
+    '-journal', '.rdb', '.dmp', '.pgdump', '.duckdb', '.parquet', '.csv', '.jsonl', '.rar', '.lz4', '.tbz2', '.txz',
     '.mp3', '.m4a', '.flac', '.ogg', '.opus', '.mov', '.avi', '.jpg', '.jpeg', '.png', '.gif', '.webp',
 )
+BUILD_OUTPUT = ('build_dist', 'rust_target')
 # Contents of these come from a package manager or interpreter. build/, dist/ and
 # target/ stay out: an export or a database can be written there.
 REGENERATED_DIR_NAMES = frozenset(
     name for name, category in ARTIFACT_CATEGORIES.items() if category in ('venv', 'node_modules', 'python_cache')
 )
+
+
+def _is_data_path(relative: Path) -> bool:
+    """Tell by name whether a file is data that no build or install recreates."""
+    if not REGENERATED_DIR_NAMES.isdisjoint(relative.parts[:-1]):
+        return False
+    parts = [part.lower() for part in relative.parts]
+    data_dirs = DATA_PROTECTED_NAMES - PROTECTED_DIR_NAMES | {'recordings'}
+    return (
+        parts[-1].startswith(('credentials', '.env'))
+        or parts[-1].endswith(PROTECTED_FILE_SUFFIXES + DATA_PROTECTED_SUFFIXES + EXTRA_DATA_SUFFIXES)
+        or not data_dirs.isdisjoint(parts)
+    )
+
+
+def _data_file_in(directory: Path) -> str | None:
+    """Name one data file below directory, or report that it cannot be read in full."""
+    unreadable: list[OSError] = []
+    for parent, dirs, files in os.walk(directory, onerror=unreadable.append):
+        dirs[:] = [name for name in dirs if name not in REGENERATED_DIR_NAMES]
+        for name in files:
+            relative = Path(parent, name).relative_to(directory)
+            if _is_data_path(relative) and not os.path.islink(os.path.join(parent, name)):
+                return str(relative)
+    return 'unreadable_directory' if unreadable else None
 
 
 def _ignored_data(wt: Path) -> str | None:
@@ -346,16 +373,11 @@ def _ignored_data(wt: Path) -> str | None:
     )
     if listing.stderr:  # git exits 0 when it cannot open a directory
         return 'unreadable_directory'
-    data_dirs = DATA_PROTECTED_NAMES - PROTECTED_DIR_NAMES | {'recordings'}
     for raw in listing.stdout.split(b'\0'):
         name = os.fsdecode(raw)
         if name.endswith('/'):  # git lists a nested repository as a directory
             return name
-        if name and REGENERATED_DIR_NAMES.isdisjoint(Path(name).parts[:-1]) and (
-            is_denylisted(wt / name, ())
-            or not data_dirs.isdisjoint(Path(name.lower()).parts)
-            or name.lower().endswith(DATA_PROTECTED_SUFFIXES + IGNORED_DATA_SUFFIXES)
-        ):
+        if name and _is_data_path(Path(name)):
             return name
     return None
 
@@ -859,6 +881,9 @@ def run_hygiene(
                 if _may_hold_tracked_files(art_path):
                     skipped.append({'path': str(art_path), 'reason': 'git_tracked_or_unknown'})
                     continue
+                if cat in BUILD_OUTPUT and (data := _data_file_in(art_path)):
+                    skipped.append({'path': str(art_path), 'category': cat, 'reason': f'{DATA_FILE}:{data}'})
+                    continue
                 size = dir_size_bytes(art_path)
                 status = 'WOULD_REMOVE'
                 if apply:
@@ -890,6 +915,9 @@ def run_hygiene(
                 if _may_hold_tracked_files(art_path):
                     skipped.append({'path': str(art_path), 'reason': 'git_tracked_or_unknown'})
                     continue
+                if cat in BUILD_OUTPUT and (data := _data_file_in(art_path)):
+                    skipped.append({'path': str(art_path), 'category': cat, 'reason': f'{DATA_FILE}:{data}'})
+                    continue
                 size = dir_size_bytes(art_path)
                 status = 'WOULD_REMOVE'
                 if apply:
@@ -911,6 +939,10 @@ def run_hygiene(
                 continue
             if _may_hold_tracked_files(eng_path):
                 skipped.append({'path': str(eng_path), 'reason': 'git_tracked_or_unknown'})
+                continue
+            # Package caches hold archives by design; a whole engine may hold session history.
+            if not reason.startswith('managed_engine_cache:') and (data := _data_file_in(eng_path)):
+                skipped.append({'path': str(eng_path), 'category': cat, 'reason': f'{DATA_FILE}:{data}'})
                 continue
             size = dir_size_bytes(eng_path)
             if size == 0:
@@ -951,7 +983,8 @@ def run_hygiene(
         f"{ts} mode={mode_str} df_before_free_gb={df_before.free / (1024 ** 3):.2f} "
         f"df_after_free_gb={df_after.free / (1024 ** 3):.2f} actions={len(actions)} skipped={len(skipped)}",
         *[f"  {a['status']} {a['category']} {a['bytes']}B {a['path']} ({a['reason']})" for a in actions],
-        *[f"  KEPT stale_worktrees {s['path']} ({s['reason']!r})" for s in skipped if s['reason'].startswith(IGNORED_DATA)],
+        *[f"  KEPT {s.get('category', 'stale_worktrees')} {s['path']} ({s['reason']!r})" for s in skipped
+          if s['reason'].startswith((IGNORED_DATA, DATA_FILE, 'git_check_failed'))],
         daily_line,
     ]
     try:

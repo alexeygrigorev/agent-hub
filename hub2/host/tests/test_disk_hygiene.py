@@ -607,6 +607,78 @@ class DiskHygieneTests(unittest.TestCase):
                 self._apply_to_idle_projects(home)
             self.assertTrue((worktree / 'build' / 'export.sqlite3').exists())
 
+    def test_keeps_build_output_that_holds_data_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            repo = home / 'git' / 'demo-repo'
+            _init_git_worktree(repo)
+            subprocess.run(['git', 'branch', '-M', 'main'], cwd=repo, check=True)
+            unmerged = repo / '.local' / 'hub-worktrees' / 'unmerged'
+            subprocess.run(['git', 'worktree', 'add', '-q', '-b', 'work', str(unmerged)], cwd=repo, check=True)
+            subprocess.run(['git', 'commit', '-q', '--allow-empty', '-m', 'work'], cwd=unmerged, check=True)
+            checkout = home / 'work' / 'bundle' / 'checkout'
+            _init_git_worktree(checkout)
+            nested = checkout / '.local' / 'hub-worktrees' / 'nested'
+            subprocess.run(['git', 'worktree', 'add', '-q', '--detach', str(nested)], cwd=checkout, check=True)
+            kept = {
+                unmerged / 'build': 'export.sqlite3', nested / 'dist': 'site.dump',
+                checkout / 'target': 'talk.mp4', home / 'work' / 'plain' / '.next': 'pgdata/base/1',
+                home / 'work' / 'plain' / 'build': 'metrics.jsonl',
+            }
+            removed = {
+                home / 'work' / 'other' / 'build': 'app.js',
+                home / 'work' / 'other' / 'dist': 'node_modules/pkg/sample.zip',
+                home / 'work' / 'other' / '.venv': 'lib/sample.sqlite3',
+            }
+            for directory, name in (kept | removed).items():
+                (directory / name).parent.mkdir(parents=True)
+                (directory / name).write_text('x', encoding='utf-8')
+            (checkout / 'Cargo.toml').write_text('[package]\n', encoding='utf-8')
+            now = time.time() + 10 * 86400
+            sessions = [{'workspace': str(path), 'state': 'completed', 'updated_at': now - 5 * 86400}
+                        for path in (unmerged, nested)]
+            with (
+                mock.patch.object(disk_hygiene, 'load_hub_sessions', return_value=sessions),
+                mock.patch.object(disk_hygiene, 'scan_open_paths', return_value=(set(), True)),
+            ):
+                result = disk_hygiene.run_hygiene(
+                    apply=True, home=home, include_docker=False, now_s=now, mount_path=home,
+                )
+            self.assertEqual([str(path) for path, name in kept.items() if not (path / name).exists()], [])
+            self.assertEqual([str(path) for path in removed if path.exists()], [])
+            log = Path(result['log_path']).read_text(encoding='utf-8')
+            for path, name in kept.items():
+                category = disk_hygiene.ARTIFACT_CATEGORIES[path.name]
+                self.assertIn(f"KEPT {category} {path} ('data_file:{name}')", log)
+
+    def test_keeps_superseded_engine_with_session_data_but_cleans_its_caches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            engine, empty, cache = (home / 'engines' / name for name in ('demo-old', 'demo-empty', 'demo-new/home/.npm'))
+            for path in (engine / 'home' / 'opencode.db', empty / 'bin' / 'engine', cache / 'pkg.tgz'):
+                path.parent.mkdir(parents=True)
+                path.write_text('x', encoding='utf-8')
+            candidates = [
+                (engine, 'managed_engines', 'superseded_managed_engine_unreferenced'),
+                (empty, 'managed_engines', 'superseded_managed_engine_unreferenced'),
+                (cache, 'managed_engines', 'managed_engine_cache:.npm'),
+            ]
+            with mock.patch.object(disk_hygiene, 'plan_managed_engines_retention', return_value=candidates):
+                result = self._apply_to_idle_projects(home)
+            self.assertEqual([path.exists() for path in (engine, empty, cache)], [True, False, False])
+            log = Path(result['log_path']).read_text(encoding='utf-8')
+            self.assertIn(f"KEPT managed_engines {engine} ('data_file:home/opencode.db')", log)
+
+    def test_unreadable_build_output_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp).resolve() / 'build'
+            (build / 'locked').mkdir(parents=True)
+            (build / 'locked').chmod(0)
+            try:
+                self.assertEqual(disk_hygiene._data_file_in(build), 'unreadable_directory')
+            finally:
+                (build / 'locked').chmod(0o700)
+
     def test_missing_git_index_means_tracked_files_are_unknown(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()
