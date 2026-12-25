@@ -614,10 +614,13 @@ def _may_hold_tracked_files(path: Path) -> bool:
         if '.git' in dirs:
             return True
         # uv marks its source cache with an empty .git file.
-        if '.git' in files and not (
-            os.path.basename(parent).startswith('sdists-v') and os.path.getsize(os.path.join(parent, '.git')) == 0
-        ):
-            return True
+        if '.git' in files:
+            try:
+                empty = os.lstat(os.path.join(parent, '.git')).st_size == 0
+            except OSError:
+                return True
+            if not (empty and os.path.basename(parent).startswith('sdists-v')):
+                return True
     return bool(unreadable)
 
 
@@ -833,7 +836,7 @@ def run_hygiene(
                         'reason': prune_reason,
                     })
                     continue
-                if prune_reason.startswith(IGNORED_DATA):
+                if prune_reason.startswith((IGNORED_DATA, 'git_check_failed')):
                     # Artifact cleanup would delete data that sits in build/ or dist/.
                     skipped.append({'path': str(wt), 'reason': prune_reason})
                     continue
