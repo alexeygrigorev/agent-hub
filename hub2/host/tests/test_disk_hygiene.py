@@ -540,10 +540,12 @@ class DiskHygieneTests(unittest.TestCase):
             repo = home / 'git' / 'demo-repo'
             _init_git_worktree(repo)
             subprocess.run(['git', 'branch', '-M', 'main'], cwd=repo, check=True)
-            (repo / '.git' / 'info' / 'exclude').write_text('.local/\n.tmp/\n.venv/\n', encoding='utf-8')
+            (repo / '.git' / 'info' / 'exclude').write_text('.local/\n.tmp/\n.venv/\nbuild/\n', encoding='utf-8')
             cases = {
                 'sqlite': '.tmp/local.sqlite3', 'dump': '.tmp/site.dump', 'media': '.tmp/talk.mp3',
                 'archive': '.tmp/export.tar.gz', 'secret': '.tmp/.env',
+                'build output': 'build/export.sqlite3', 'postgres': '.tmp/pgdata/base/1/1259',
+                'image': '.tmp/shot.jpg', 'duckdb': '.tmp/local.duckdb',
                 'cache': '.venv/lib/sample.zip', 'text': '.tmp/notes.txt',
             }
             worktrees = {}
@@ -560,10 +562,58 @@ class DiskHygieneTests(unittest.TestCase):
             result = self._apply_to_idle_projects(home)
 
             self.assertEqual({name for name, path in worktrees.items() if not path.exists()}, {'cache', 'text'})
+            self.assertTrue((worktrees['build output'] / 'build' / 'export.sqlite3').exists())
             reason = 'ignored_data:.tmp/local.sqlite3'
             self.assertIn({'path': str(worktrees['sqlite']), 'reason': reason}, result['skipped'])
             log = Path(result['log_path']).read_text(encoding='utf-8')
             self.assertIn(f"KEPT stale_worktrees {worktrees['sqlite']} ('{reason}')", log)
+
+    def test_keeps_merged_worktree_with_unreadable_or_hidden_untracked_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            repo = home / 'git' / 'demo-repo'
+            _init_git_worktree(repo)
+            subprocess.run(['git', 'branch', '-M', 'main'], cwd=repo, check=True)
+            subprocess.run(['git', 'config', 'status.showUntrackedFiles', 'no'], cwd=repo, check=True)
+            (repo / '.git' / 'info' / 'exclude').write_text('.tmp/\n', encoding='utf-8')
+            unreadable, hidden = (repo / '.local' / 'hub-worktrees' / name for name in ('unreadable', 'hidden'))
+            for path in (unreadable, hidden):
+                subprocess.run(['git', 'worktree', 'add', '-q', '--detach', str(path)], cwd=repo, check=True)
+            (hidden / 'notes.txt').write_text('x', encoding='utf-8')
+            locked = unreadable / '.tmp' / 'locked'
+            locked.mkdir(parents=True)
+            locked.chmod(0)
+            try:
+                self._apply_to_idle_projects(home)
+                self.assertTrue((unreadable / '.git').exists())
+                self.assertTrue((hidden / 'notes.txt').exists())
+                self.assertFalse(disk_hygiene._safe_remove_dir(unreadable / '.tmp'))
+            finally:
+                if locked.exists():
+                    locked.chmod(0o700)
+
+    def test_missing_git_index_means_tracked_files_are_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            project = home / 'work' / 'project'
+            _init_git_worktree(project)
+            (project / 'build').mkdir()
+            (project / 'build' / 'kept.txt').write_text('kept', encoding='utf-8')
+            subprocess.run(['git', 'add', 'build'], cwd=project, check=True)
+            subprocess.run(['git', 'commit', '-q', '-m', 'build'], cwd=project, check=True)
+            (project / '.git' / 'index').unlink()
+            self._apply_to_idle_projects(home)
+            self.assertTrue((project / 'build' / 'kept.txt').exists())
+
+    def test_uv_source_cache_marker_is_not_a_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp).resolve() / 'uv'
+            (cache / 'sdists-v9').mkdir(parents=True)
+            (cache / 'sdists-v9' / '.git').touch()
+            self.assertFalse(disk_hygiene._may_hold_tracked_files(cache))
+            (cache / 'other').mkdir()
+            (cache / 'other' / '.git').touch()
+            self.assertTrue(disk_hygiene._may_hold_tracked_files(cache))
 
     def _fake_oncall(self, tmp, rc=0):
         fake = Path(tmp) / 'oncall-send'

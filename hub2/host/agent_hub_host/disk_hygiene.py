@@ -328,8 +328,8 @@ def discover_project_dirs(home: Path) -> list[Path]:
 
 IGNORED_DATA = 'ignored_data'
 IGNORED_DATA_SUFFIXES = (
-    '-journal', '.rdb', '.dmp', '.pgdump', '.rar', '.lz4', '.tbz2', '.txz',
-    '.mp3', '.m4a', '.flac', '.ogg', '.opus', '.mov', '.avi',
+    '-journal', '.rdb', '.dmp', '.pgdump', '.duckdb', '.parquet', '.csv', '.rar', '.lz4', '.tbz2', '.txz',
+    '.mp3', '.m4a', '.flac', '.ogg', '.opus', '.mov', '.avi', '.jpg', '.jpeg', '.png', '.gif', '.webp',
 )
 # Contents of these come from a package manager or interpreter. build/, dist/ and
 # target/ stay out: an export or a database can be written there.
@@ -344,12 +344,16 @@ def _ignored_data(wt: Path) -> str | None:
         ['git', '-C', str(wt), 'ls-files', '-z', '--others', '--ignored', '--exclude-standard'],
         capture_output=True, timeout=30, check=True,
     )
+    if listing.stderr:  # git exits 0 when it cannot open a directory
+        return 'unreadable_directory'
+    data_dirs = DATA_PROTECTED_NAMES - PROTECTED_DIR_NAMES | {'recordings'}
     for raw in listing.stdout.split(b'\0'):
         name = os.fsdecode(raw)
         if name.endswith('/'):  # git lists a nested repository as a directory
             return name
         if name and REGENERATED_DIR_NAMES.isdisjoint(Path(name).parts[:-1]) and (
             is_denylisted(wt / name, ())
+            or not data_dirs.isdisjoint(Path(name.lower()).parts)
             or name.lower().endswith(DATA_PROTECTED_SUFFIXES + IGNORED_DATA_SUFFIXES)
         ):
             return name
@@ -379,7 +383,7 @@ def is_worktree_safe_to_prune(wt: Path) -> tuple[bool, str]:
             return False, 'main_checkout_not_linked_worktree'
 
         status = subprocess.run(
-            ['git', '-C', str(wt), 'status', '--porcelain'],
+            ['git', '-C', str(wt), 'status', '--porcelain', '--untracked-files=normal'],
             capture_output=True, text=True, timeout=15, check=False,
         )
         if status.returncode != 0 or status.stdout.strip():
@@ -590,19 +594,29 @@ def _may_hold_tracked_files(path: Path) -> bool:
         # Without the ceiling, git skips an unusable .git and answers for an outer repository.
         env['GIT_CEILING_DIRECTORIES'] = str(root.parent)
         try:
-            proc = subprocess.run(
+            tracked = subprocess.run(
                 ['git', '-C', str(root), 'ls-files', '-z', '--', str(path.relative_to(root))],
-                capture_output=True, timeout=10, check=False, env=env,
+                capture_output=True, timeout=10, check=True, env=env,
+            )
+            index = subprocess.run(
+                ['git', '-C', str(root), 'rev-parse', '--git-path', 'index'],
+                capture_output=True, timeout=10, check=True, env=env,
             )
         except (OSError, subprocess.SubprocessError):
             return True
-        if proc.returncode != 0 or proc.stdout:
+        # Without an index git lists nothing and still succeeds.
+        if tracked.stdout or not (root / os.fsdecode(index.stdout.rstrip(b'\n'))).is_file():
             return True
 
     # A repository inside path has its own tracked files, which outer ones do not list.
     unreadable: list[OSError] = []
-    for _, dirs, files in os.walk(path, onerror=unreadable.append):
-        if '.git' in dirs or '.git' in files:
+    for parent, dirs, files in os.walk(path, onerror=unreadable.append):
+        if '.git' in dirs:
+            return True
+        # uv marks its source cache with an empty .git file.
+        if '.git' in files and not (
+            os.path.basename(parent).startswith('sdists-v') and os.path.getsize(os.path.join(parent, '.git')) == 0
+        ):
             return True
     return bool(unreadable)
 
@@ -611,8 +625,14 @@ def _is_rust_target(path: Path) -> bool:
     return (path.parent / 'Cargo.toml').is_file() or (path / 'CACHEDIR.TAG').is_file()
 
 
-def find_rebuildable_artifacts(worktree: Path, denylist: Iterable[Path], *, max_depth: int = 4) -> list[tuple[Path, str]]:
-    """Find artifact dirs inside worktree by name; callers must still rule out tracked files."""
+def find_rebuildable_artifacts(
+    worktree: Path, denylist: Iterable[Path], *, separate: Iterable[Path] = (), max_depth: int = 4,
+) -> list[tuple[Path, str]]:
+    """Find artifact dirs inside worktree by name; callers must still rule out tracked files.
+
+    Worktrees in separate are not entered: they get their own pass with their own checks.
+    """
+    separate = set(separate)
     results: list[tuple[Path, str]] = []
     stack: list[tuple[Path, int]] = [(worktree, 0)]
     while stack:
@@ -629,7 +649,7 @@ def find_rebuildable_artifacts(worktree: Path, denylist: Iterable[Path], *, max_
             if name in PROTECTED_DIR_NAMES:
                 continue
             p = Path(entry.path)
-            if is_denylisted(p, denylist):
+            if p in separate or is_denylisted(p, denylist):
                 continue
             if name in ARTIFACT_CATEGORIES:
                 if name != 'target' or _is_rust_target(p):
@@ -697,7 +717,7 @@ def _safe_remove_dir(path: Path) -> bool:
         try:
             os.chmod(p, 0o700)
             func(p)
-        except OSError:
+        except (OSError, TypeError):  # rmtree also reports os.open, which needs flags
             pass
     try:
         shutil.rmtree(path, onerror=_onerror)
@@ -763,6 +783,7 @@ def run_hygiene(
     )
     worktrees = sorted([*worktrees, *nested_worktrees])
     wt_resolved_set = {w.resolve(strict=False) for w in worktrees}
+    separate = wt_resolved_set.union(worktrees)
     project_dirs = [p for p in discover_project_dirs(home) if p.resolve(strict=False) not in wt_resolved_set] if artifacts_allowed else []
 
     engine_candidates = plan_managed_engines_retention(managed_root, sessions, deny) if artifacts_allowed else []
@@ -813,7 +834,9 @@ def run_hygiene(
                     })
                     continue
                 if prune_reason.startswith(IGNORED_DATA):
+                    # Artifact cleanup would delete data that sits in build/ or dist/.
                     skipped.append({'path': str(wt), 'reason': prune_reason})
+                    continue
 
             if not artifacts_allowed:
                 continue
@@ -829,7 +852,7 @@ def run_hygiene(
                 skipped.append({'path': str(wt), 'reason': 'nested_worktree_git_check_failed'})
                 continue
 
-            for art_path, cat in find_rebuildable_artifacts(wt, deny):
+            for art_path, cat in find_rebuildable_artifacts(wt, deny, separate=separate):
                 if _may_hold_tracked_files(art_path):
                     skipped.append({'path': str(art_path), 'reason': 'git_tracked_or_unknown'})
                     continue
@@ -856,7 +879,7 @@ def run_hygiene(
             if proj in opened or proj_resolved in opened_resolved:
                 skipped.append({'path': str(proj), 'reason': 'live_process_open'})
                 continue
-            for art_path, cat in find_rebuildable_artifacts(proj, deny):
+            for art_path, cat in find_rebuildable_artifacts(proj, deny, separate=separate):
                 art_ok, art_reason = _dir_newest_mtime_idle_ok(art_path, now_s=now_s, min_idle_hours=min_idle_hours)
                 if not art_ok:
                     skipped.append({'path': str(art_path), 'reason': art_reason})
