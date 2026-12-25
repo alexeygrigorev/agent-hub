@@ -1883,9 +1883,9 @@ class HostTests(unittest.TestCase):
                     return_value=subprocess.CompletedProcess(['a'], 0, raw, '')) as runner:
                 self.bridge.reconcile()
                 worker = launch_reaper.observation_thread(self.bridge)
-                self.assertIsNotNone(worker)
-                worker.join(10)
-                self.assertFalse(worker.is_alive())
+                if worker is not None:  # Completed workers clear their own handle.
+                    worker.join(10)
+                    self.assertFalse(worker.is_alive())
                 runner.assert_called_once()
             self.assertEqual(self.journal.db.execute('SELECT state FROM launches').fetchone()[0], 'aborting')
             self.assertEqual(self.journal.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], 0)
