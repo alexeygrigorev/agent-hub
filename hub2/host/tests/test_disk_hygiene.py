@@ -1,5 +1,6 @@
 """Tests for agent_hub_host.disk_hygiene (AC1 & AC5)."""
 import json
+import os
 import subprocess
 import tempfile
 import time
@@ -651,23 +652,52 @@ class DiskHygieneTests(unittest.TestCase):
                 category = disk_hygiene.ARTIFACT_CATEGORIES[path.name]
                 self.assertIn(f"KEPT {category} {path} ('data_file:{name}')", log)
 
-    def test_keeps_superseded_engine_with_session_data_but_cleans_its_caches(self):
+    def test_superseded_engine_keeps_session_data_and_loses_only_caches(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()
-            engine, empty, cache = (home / 'engines' / name for name in ('demo-old', 'demo-empty', 'demo-new/home/.npm'))
-            for path in (engine / 'home' / 'opencode.db', empty / 'bin' / 'engine', cache / 'pkg.tgz'):
-                path.parent.mkdir(parents=True)
-                path.write_text('x', encoding='utf-8')
-            candidates = [
-                (engine, 'managed_engines', 'superseded_managed_engine_unreferenced'),
-                (empty, 'managed_engines', 'superseded_managed_engine_unreferenced'),
-                (cache, 'managed_engines', 'managed_engine_cache:.npm'),
-            ]
-            with mock.patch.object(disk_hygiene, 'plan_managed_engines_retention', return_value=candidates):
-                result = self._apply_to_idle_projects(home)
-            self.assertEqual([path.exists() for path in (engine, empty, cache)], [True, False, False])
+            root = home / 'engines'
+            (root / 'demo-new').mkdir(parents=True)
+            (root / 'state.json').write_text('[{"label": "demo", "revision": "new"}]', encoding='utf-8')
+            provisioned = ('credentials.json', 'credential-state.json', 'bundle.json', 'engine/logo.png',
+                           'home/.gemini/antigravity-cli/token.json', 'home/.local/share/opencode/auth.json')
+            sessions = {
+                'demo-claude': 'home/.claude/projects/p/s.jsonl',
+                'demo-gemini': 'home/.gemini/tmp/h/chats/session-1.json',
+                'demo-opencode': 'home/.local/share/opencode/storage/session/s.json',
+                'demo-work': 'home/work/task/notes.txt',
+                'demo-database': 'home/state.db',
+            }
+            for name in (*sessions, 'demo-unused'):
+                for relative in (*provisioned, 'home/.npm/pkg.tgz', 'home/.cache/uv/a.gz',
+                                 *([sessions[name]] if name in sessions else [])):
+                    (root / name / relative).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name / relative).write_text('x', encoding='utf-8')
+            with (
+                mock.patch.object(disk_hygiene, 'load_hub_sessions', return_value=[]),
+                mock.patch.object(disk_hygiene, 'scan_open_paths', return_value=(set(), True)),
+            ):
+                result = disk_hygiene.run_hygiene(
+                    apply=True, home=home, include_docker=False, mount_path=home, managed_root=root,
+                )
+            self.assertFalse((root / 'demo-unused').exists())
             log = Path(result['log_path']).read_text(encoding='utf-8')
-            self.assertIn(f"KEPT managed_engines {engine} ('data_file:home/opencode.db')", log)
+            for name, relative in sessions.items():
+                with self.subTest(name=name):
+                    self.assertTrue((root / name / relative).exists())
+                    self.assertTrue((root / name / 'credentials.json').exists())
+                    self.assertFalse((root / name / 'home/.npm').exists())
+                    self.assertFalse((root / name / 'home/.cache/uv').exists())
+                    self.assertIn(f"KEPT managed_engines {root / name} ('data_file:{relative}')", log)
+
+    def test_log_survives_a_name_that_is_not_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            build = home / 'work' / os.fsdecode(b'caf\xe9') / 'build'
+            build.mkdir(parents=True)
+            (build / 'export.db3').write_text('x', encoding='utf-8')
+            result = self._apply_to_idle_projects(home)
+            self.assertTrue((build / 'export.db3').exists())
+            self.assertIn('data_file:export.db3', Path(result['log_path']).read_text(encoding='utf-8'))
 
     def test_unreadable_build_output_is_kept(self):
         with tempfile.TemporaryDirectory() as tmp:

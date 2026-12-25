@@ -326,10 +326,20 @@ def discover_project_dirs(home: Path) -> list[Path]:
     return sorted(found.values())
 
 
+DATA_PROTECTED_NAMES = PROTECTED_DIR_NAMES | {
+    'archive', 'backup', 'backups', 'postgres', 'pgdata', 'pg_version',
+    'pg_control', 'pg_wal', 'pg_xlog', 'pg_tblspc', 'backup_label',
+}
+DATA_PROTECTED_SUFFIXES = (
+    '.dump', '.sql', '.gz', '.tgz', '.tar', '.zip', '.xz', '.bz2', '.zst', '.7z',
+    '.bak', '.backup', '.gpg',
+)
+
 IGNORED_DATA = 'ignored_data'
 DATA_FILE = 'data_file'
 EXTRA_DATA_SUFFIXES = (
     '-journal', '.rdb', '.dmp', '.pgdump', '.duckdb', '.parquet', '.csv', '.jsonl', '.rar', '.lz4', '.tbz2', '.txz',
+    '.db3', '.ndjson', '.tsv', '.xlsx', '.arrow', '.npy', '.pkl', '.safetensors', '.m4v', '.aac', '.tiff', '.heic',
     '.mp3', '.m4a', '.flac', '.ogg', '.opus', '.mov', '.avi', '.jpg', '.jpeg', '.png', '.gif', '.webp',
 )
 BUILD_OUTPUT = ('build_dist', 'rust_target')
@@ -340,29 +350,52 @@ REGENERATED_DIR_NAMES = frozenset(
 )
 
 
-def _is_data_path(relative: Path) -> bool:
+DATA_NAME_PREFIXES = ('credentials', '.env')
+DATA_SUFFIXES = PROTECTED_FILE_SUFFIXES + DATA_PROTECTED_SUFFIXES + EXTRA_DATA_SUFFIXES
+DATA_DIR_NAMES = DATA_PROTECTED_NAMES - PROTECTED_DIR_NAMES | {'recordings'}
+
+
+def _is_data_path(relative: str) -> bool:
     """Tell by name whether a file is data that no build or install recreates."""
-    if not REGENERATED_DIR_NAMES.isdisjoint(relative.parts[:-1]):
+    parts = relative.split('/')
+    if not REGENERATED_DIR_NAMES.isdisjoint(parts[:-1]):
         return False
-    parts = [part.lower() for part in relative.parts]
-    data_dirs = DATA_PROTECTED_NAMES - PROTECTED_DIR_NAMES | {'recordings'}
+    parts = relative.lower().split('/')
     return (
-        parts[-1].startswith(('credentials', '.env'))
-        or parts[-1].endswith(PROTECTED_FILE_SUFFIXES + DATA_PROTECTED_SUFFIXES + EXTRA_DATA_SUFFIXES)
-        or not data_dirs.isdisjoint(parts)
+        parts[-1].startswith(DATA_NAME_PREFIXES)
+        or parts[-1].endswith(DATA_SUFFIXES)
+        or not DATA_DIR_NAMES.isdisjoint(parts)
     )
 
 
-def _data_file_in(directory: Path) -> str | None:
-    """Name one data file below directory, or report that it cannot be read in full."""
+def _data_file_in(directory: Path, *, skip: Iterable[str] = (), data_dirs: tuple[str, ...] = ()) -> str | None:
+    """Name one data file below directory, or report that it cannot be read in full.
+
+    skip and data_dirs are relative paths: never searched, and data whatever the file name.
+    """
+    skip = frozenset(skip)
     unreadable: list[OSError] = []
     for parent, dirs, files in os.walk(directory, onerror=unreadable.append):
-        dirs[:] = [name for name in dirs if name not in REGENERATED_DIR_NAMES]
+        base = os.path.relpath(parent, directory)
+        prefix = '' if base == '.' else base + '/'
+        dirs[:] = [name for name in dirs if name not in REGENERATED_DIR_NAMES and prefix + name not in skip]
         for name in files:
-            relative = Path(parent, name).relative_to(directory)
-            if _is_data_path(relative) and not os.path.islink(os.path.join(parent, name)):
-                return str(relative)
+            relative = prefix + name
+            if relative not in skip and (relative.startswith(data_dirs) or _is_data_path(relative)) and (
+                not os.path.islink(os.path.join(parent, name))
+            ):
+                return relative
     return 'unreadable_directory' if unreadable else None
+
+
+# Written by provisioning or installed from a package, so every engine has them.
+ENGINE_SKIP = ('credentials.json', 'credential-state.json', 'bundle.json', 'engine', 'home/.cache', 'home/.npm')
+# Session history and work, also kept in formats such as plain JSON.
+ENGINE_DATA_DIRS = (
+    'home/.claude/projects/', 'home/.claude/sessions/', 'home/.codex/sessions/', 'home/.gemini/tmp/',
+    'home/.gemini/antigravity-cli/brain/', 'home/.gemini/antigravity-cli/conversations/',
+    'home/.local/share/opencode/storage/', 'home/.zcode/', 'home/git/', 'home/work/', 'home/tmp/',
+)
 
 
 def _ignored_data(wt: Path) -> str | None:
@@ -377,7 +410,7 @@ def _ignored_data(wt: Path) -> str | None:
         name = os.fsdecode(raw)
         if name.endswith('/'):  # git lists a nested repository as a directory
             return name
-        if name and _is_data_path(Path(name)):
+        if name and _is_data_path(name):
             return name
     return None
 
@@ -685,6 +718,15 @@ def find_rebuildable_artifacts(
     return sorted(results, key=lambda x: str(x[0]))
 
 
+def _engine_caches(engine: Path, denylist: Iterable[Path]) -> list[tuple[Path, str, str]]:
+    caches = []
+    for rel in (Path('.cache/uv'), Path('.cache/pip'), Path('.npm')):
+        cache_dir = engine / 'home' / rel
+        if cache_dir.is_dir() and not cache_dir.is_symlink() and not is_denylisted(cache_dir, denylist):
+            caches.append((cache_dir, 'managed_engines', f'managed_engine_cache:{rel}'))
+    return caches
+
+
 def plan_managed_engines_retention(
     managed_root: Path,
     sessions: list[dict[str, Any]] | None,
@@ -727,13 +769,7 @@ def plan_managed_engines_retention(
     for entry in sorted(managed_root.iterdir()):
         if entry.resolve(strict=False) in queued_parents:
             continue
-        home_dir = entry / 'home'
-        if not home_dir.is_dir():
-            continue
-        for rel in (Path('.cache/uv'), Path('.cache/pip'), Path('.npm')):
-            cache_dir = home_dir / rel
-            if cache_dir.is_dir() and not cache_dir.is_symlink() and not is_denylisted(cache_dir, denylist):
-                candidates.append((cache_dir, 'managed_engines', f'managed_engine_cache:{rel}'))
+        candidates.extend(_engine_caches(entry, denylist))
     return candidates
 
 
@@ -941,8 +977,11 @@ def run_hygiene(
                 skipped.append({'path': str(eng_path), 'reason': 'git_tracked_or_unknown'})
                 continue
             # Package caches hold archives by design; a whole engine may hold session history.
-            if not reason.startswith('managed_engine_cache:') and (data := _data_file_in(eng_path)):
+            if not reason.startswith('managed_engine_cache:') and (
+                data := _data_file_in(eng_path, skip=ENGINE_SKIP, data_dirs=ENGINE_DATA_DIRS)
+            ):
                 skipped.append({'path': str(eng_path), 'category': cat, 'reason': f'{DATA_FILE}:{data}'})
+                engine_candidates.extend(_engine_caches(eng_path, deny))  # this loop reaches them next
                 continue
             size = dir_size_bytes(eng_path)
             if size == 0:
@@ -988,7 +1027,7 @@ def run_hygiene(
         daily_line,
     ]
     try:
-        with open(log_path, 'a', encoding='utf-8') as fh:
+        with open(log_path, 'a', encoding='utf-8', errors='backslashreplace') as fh:
             fh.write('\n'.join(log_lines) + '\n')
     except OSError:
         runtime = os.environ.get('XDG_RUNTIME_DIR')
@@ -997,7 +1036,7 @@ def run_hygiene(
         try:
             fallback_dir.mkdir(parents=True, exist_ok=True)
             log_path = fallback_dir / 'hygiene.log'
-            with open(log_path, 'a', encoding='utf-8') as fh:
+            with open(log_path, 'a', encoding='utf-8', errors='backslashreplace') as fh:
                 fh.write('\n'.join(log_lines) + '\n')
         except OSError:
             pass
@@ -1198,16 +1237,6 @@ def hub_session_finished(row: dict[str, Any], workspace: Path) -> bool:
                 and Path(session['workspace']).resolve() == workspace)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
         return False
-
-
-DATA_PROTECTED_NAMES = PROTECTED_DIR_NAMES | {
-    'archive', 'backup', 'backups', 'postgres', 'pgdata', 'pg_version',
-    'pg_control', 'pg_wal', 'pg_xlog', 'pg_tblspc', 'backup_label',
-}
-DATA_PROTECTED_SUFFIXES = (
-    '.dump', '.sql', '.gz', '.tgz', '.tar', '.zip', '.xz', '.bz2', '.zst', '.7z',
-    '.bak', '.backup', '.gpg',
-)
 
 
 def safe_artifact_tree(path: Path, device: int, mounts: set[Path], older_than: float) -> bool:
