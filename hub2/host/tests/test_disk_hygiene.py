@@ -592,6 +592,21 @@ class DiskHygieneTests(unittest.TestCase):
                 if locked.exists():
                     locked.chmod(0o700)
 
+    def test_no_artifact_cleanup_when_the_ignored_data_check_times_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            repo = home / 'git' / 'demo-repo'
+            _init_git_worktree(repo)
+            subprocess.run(['git', 'branch', '-M', 'main'], cwd=repo, check=True)
+            (repo / '.git' / 'info' / 'exclude').write_text('build/\n', encoding='utf-8')
+            worktree = repo / '.local' / 'hub-worktrees' / 'slow'
+            subprocess.run(['git', 'worktree', 'add', '-q', '--detach', str(worktree)], cwd=repo, check=True)
+            (worktree / 'build').mkdir()
+            (worktree / 'build' / 'export.sqlite3').write_text('x', encoding='utf-8')
+            with mock.patch.object(disk_hygiene, '_ignored_data', side_effect=subprocess.TimeoutExpired('git', 30)):
+                self._apply_to_idle_projects(home)
+            self.assertTrue((worktree / 'build' / 'export.sqlite3').exists())
+
     def test_missing_git_index_means_tracked_files_are_unknown(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()
@@ -611,6 +626,10 @@ class DiskHygieneTests(unittest.TestCase):
             (cache / 'sdists-v9').mkdir(parents=True)
             (cache / 'sdists-v9' / '.git').touch()
             self.assertFalse(disk_hygiene._may_hold_tracked_files(cache))
+            (cache / 'sdists-v8').mkdir()
+            (cache / 'sdists-v8' / '.git').symlink_to(cache / 'gone')
+            self.assertTrue(disk_hygiene._may_hold_tracked_files(cache))
+            (cache / 'sdists-v8' / '.git').unlink()
             (cache / 'other').mkdir()
             (cache / 'other' / '.git').touch()
             self.assertTrue(disk_hygiene._may_hold_tracked_files(cache))
