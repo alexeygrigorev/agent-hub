@@ -6,7 +6,7 @@ import {listProjectIntakes} from './intake-list';
 import {buildIntakeStats} from './intake-stats';
 import {buildProjectFunnel, FUNNEL_WINDOWS, startToMergeSamples, type FunnelWindow} from './outcome-funnel';
 import {boundWorkspace,checkoutWorkspace,mergeWorkspaceBinding,unwrapHubWorktreePath,type WorkspaceBinding} from './workspace-binding';
-import { MeteredDb, initializeSchema } from './db';
+import { MeteredDb, initializeSchema, schemaMigrationCeiling } from './db';
 import { hostSupportsEngineMode, DESKTOP_BROWSER_CAPABILITIES, isDesktopBrowserIntake } from './routing-pool';
 import { continuationRouteEnabled } from './continuation-policy';
 import { SqlReceiptMeter, SQL_PROBE_HEADER, wrapSqlNamespaces } from './sql-receipt';
@@ -207,15 +207,16 @@ export class ProjectDO {
       active: scheduleId => this.scheduleHasActiveSession(scheduleId),
       occurrence: record => this.scheduleOccurrence(record),
     });
-    this.ready = initializeSchema(ctx, this.db, 4, SCHEMA, [], async () => {
-      // Additive and rollback-compatible with v4. Existing projects also need
-      // this index before scheduleNext checks up to 100 idle intakes.
-      this.db.run("CREATE INDEX IF NOT EXISTS dispatch_sagas_live_intake ON dispatch_sagas(intake_id) WHERE state<>'complete'");
+    // v4 is the oldest supported snapshot. Some v4 projects already carry
+    // this additive index from incident recovery.
+    this.ready = initializeSchema(ctx, this.db, 5, SCHEMA, [[], [], [], [
+      "CREATE INDEX IF NOT EXISTS dispatch_sagas_live_intake ON dispatch_sagas(intake_id) WHERE state<>'complete'",
+    ]], async () => {
       this.reopenRetiredUnverifiedIntakes();
       await this.retryPendingIntakeRoutes();
       await this.scheduleNext();
       this.constructorMs = performance.now() - started;
-    },4);
+    }, 4, schemaMigrationCeiling(env.HUB2_SCHEMA_MIGRATIONS, 4, 5));
   }
 
   async fetch(request: Request): Promise<Response> {
