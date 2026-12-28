@@ -28,7 +28,7 @@ if [ -e "$companion" ] || [ -L "$companion" ]; then
   fi
 fi
 mkdir -p "$dest" "$HOME/bin" "$HOME/.config/systemd/user"
-install -m755 "$here/lib/session-ctl.sh" "$here/lib/watchdog.sh" "$dest/"
+install -m755 "$here/lib/session-ctl.sh" "$here/lib/watchdog.sh" "$here/lib/recovery_checks.py" "$dest/"
 install -m755 "$here/lib/oncall-health.py" "$dest/"
 install -m644 "$here"/systemd/oncall-health.{service,timer} "$HOME/.config/systemd/user/"
 install -m755 "$here/lib/session-ctl.sh" "$companion"

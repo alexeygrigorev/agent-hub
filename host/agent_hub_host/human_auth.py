@@ -252,6 +252,9 @@ def human_status():
     for key in ("sub", "email", "actor", "kind", "isAdmin", "scopes", "label", "client_name"):
         if key in me and isinstance(me[key], (str, bool, list)):
             safe[key] = me[key]
+    expiry = me.get("refresh_expires_at")
+    if type(expiry) is int and expiry > 0:
+        safe["refresh_expires_at"] = expiry
     label = cfg.get("client_name")
     if label and "label" not in safe:
         safe["label"] = label
