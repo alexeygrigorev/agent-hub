@@ -206,6 +206,14 @@ test('standing-role real-down alerts once after the 5-minute grace window and cl
     assert.equal(alerts[0].body.depth, 0);
     assert.ok(alerts[0].body.depth <= alerts[0].body.max_continuations);
 
+    // The standing-role owner handles recovery. An overdue ordinary retry
+    // must not keep rearming the project alarm after the grace alert.
+    f.db().run("UPDATE dispatch_sagas SET updated_at=? WHERE intake_id=?", Date.now() - 120_000, id);
+    for (let pass = 0; pass < 2; pass++) {
+      await f.project.alarm();
+      const scheduled = f.db().one('SELECT due FROM hub2_alarm WHERE singleton=1');
+      assert.ok(scheduled?.due == null || scheduled.due > Date.now(), 'stale retry deadline rearmed');
+    }
     // Re-running alarm does not duplicate the alert
     await f.project.alarm();
     assert.equal(events(f, id).filter(e => e.kind === 'developer_alert_raised').length, 1);

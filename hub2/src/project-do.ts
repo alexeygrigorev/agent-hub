@@ -101,6 +101,7 @@ const FAILED_RETRY_CANDIDATES = `SELECT i.id, i.project, i.status, i.session_id,
     AND json_extract(i.final_evidence_json,'$.completion.controlled') IS NOT 1
     AND json_extract(i.final_evidence_json,'$.stop_requested') IS NOT 1
     AND COALESCE(json_extract(i.final_evidence_json,'$.reason'),'')<>'stop_confirmed'
+    AND json_type(i.final_evidence_json,'$.standing_role_down') IS NULL
     AND json_extract(i.final_evidence_json,'$.auto_retry.state') IS NULL`;
 // The scan keeps the earliest-due candidates; the pass writes terminal
 // markers (bound spent, hard blocker) as soon as a row is scanned, so the
@@ -4294,11 +4295,13 @@ if (url.pathname === '/api/intakes/funnel') {
     const rows = this.db.all<IntakeRow>(`SELECT * FROM intakes WHERE status IN ('open','failed') ORDER BY updated_at DESC LIMIT 100`);
     for (const row of rows) {
       if (!codeTask(this.parse(row.source_json))) continue;
-      if (!this.intakeIdle(row.id)) continue;
       const marker = readUnmergedSweepMarker(row.final_evidence_json);
       const next = !marker ? now : marker.at + UNMERGED_SWEEP_INTERVAL_MS;
+      // A later throttle cannot improve the earliest idle deadline.
+      if (due !== undefined && next >= due) continue;
+      if (!this.intakeIdle(row.id)) continue;
       if (next <= now) return now;
-      due = due === undefined ? next : Math.min(due, next);
+      due = next;
     }
     return due;
   }
