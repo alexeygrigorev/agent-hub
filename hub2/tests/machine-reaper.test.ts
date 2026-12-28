@@ -1256,7 +1256,7 @@ test('latest schema preserves pending version-six commands and adds capture mode
  assert.equal(listed.status,200);assert.equal((await listed.json() as any).commands[0].id,created.command_id);
  const row=f.database.prepare('SELECT * FROM session_commands WHERE id=?').get(created.command_id) as any;
  assert.equal(row.capture_mode,null);assert.equal(row.state,'pending');
- assert.equal((f.database.prepare('SELECT version FROM hub2_schema').get() as any).version,10);
+ assert.equal((f.database.prepare('SELECT version FROM hub2_schema').get() as any).version,11);
 });
 
 
@@ -2961,4 +2961,30 @@ test('an older host binding stays pending with an explicit missing-telemetry war
     containment_empty:false,operation_id:operation,epoch,first_activity_source:'agent_output'}]})).status,200);
  assert.equal((await status()).sessions[0].state,'running');
  assert.equal((await status()).sessions[0].startup_warning,undefined);
+});
+
+for(const preinstalled of [false,true])test('v10 command dispatch excludes terminal history, preinstalled='+preinstalled,async()=>{
+ const f=fixture();
+ await startClaimed(f,'dispatch-index',null);
+ if(!preinstalled)f.database.exec('DROP INDEX command_dispatch_live');
+ f.database.exec(`UPDATE hub2_schema SET version=10;
+  WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
+  INSERT INTO session_commands(id,session_id,machine_id,epoch,request_key,request_digest,kind,state,created_at,updated_at)
+  SELECT i,'old','h1',1,i,'digest','stop','acked',i,i FROM n`);
+ f.restart();
+ await (f.machine as any).ready;
+ assert.equal(f.database.prepare('SELECT version FROM hub2_schema').get()!.version,11);
+ const plans:string[]=[];
+ f.onSql((q,args)=>{
+  if(q.includes('SELECT c.* FROM session_commands')) {
+   const rows=f.database.prepare('EXPLAIN QUERY PLAN '+q).all(...args as any[]);
+   plans.push(rows.map(row=>row.detail).join(' '));
+  }
+ });
+ for(const stop_only of [false,true]){
+  await (f.machine as any).sendPendingCommands({deserializeAttachment:()=>({stop_only})},'h1');
+ }
+ assert.equal(plans.length,2);
+ for(const plan of plans)assert.match(plan,/SEARCH c USING INDEX command_dispatch_live/);
+ f.database.close();
 });

@@ -78,8 +78,7 @@ test('the completion contract orders the exit path: push plus exit_git_state', (
 
 const admin = { id: 'human:admin', kind: 'operator', scopes: ['operator:admin'] };
 
-function fixture() {
-  const sql = new DatabaseSync(':memory:');
+function fixture(sql = new DatabaseSync(':memory:'), mode = 'apply') {
   let alarm: number | null = null;
   const storageValues = new Map<string, unknown>();
   const ctx: any = { id: { toString: () => 'synthetic-project' }, storage: { sql: { exec(q: string, ...a: any[]) { const p = sql.prepare(q); const rows = p.columns().length ? p.all(...a) : (p.run(...a), []); return { toArray: () => rows }; } }, transactionSync(fn: any) { sql.exec('BEGIN'); try { const r = fn(); sql.exec('COMMIT'); return r; } catch (e) { sql.exec('ROLLBACK'); throw e; } }, async getAlarm() { return alarm; }, async setAlarm(at: number) { alarm = at; }, async deleteAlarm() { alarm = null; }, async get(k: string) { return storageValues.get(k); }, async put(k: string, v: unknown) { storageValues.set(k, v); }, async delete(k: string) { return storageValues.delete(k); } }, blockConcurrencyWhile: (f: any) => Promise.resolve(f()) };
@@ -89,7 +88,7 @@ function fixture() {
   const CONTROL = { idFromName: (id: any) => id, get: () => ({ fetch: async (input: string | Request, init?: RequestInit) => { const request = requestOf(input, init), path = new URL(request.url).pathname; if (path === '/_routing-policy') return Response.json({ version: 1, candidates: [] }); if (path === '/api/directory') return Response.json({ items: [{ id: 'h1' }], next: null }); return Response.json({ registered: true, accepted: true }); } }) };
   const MACHINES = { idFromName: (id: any) => id, get: () => ({ fetch: async () => Response.json({ state: 'offered' }) }) };
   const unused = { idFromName: (id: any) => id, get: () => ({ fetch: async () => Response.json({ ok: true }) }) };
-  const env: any = { CONTROL, PROJECTS: unused, MACHINES, ACCOUNTS: unused, MAILBOXES: unused };
+  const env: any = { HUB2_SCHEMA_MIGRATIONS: mode, CONTROL, PROJECTS: unused, MACHINES, ACCOUNTS: unused, MAILBOXES: unused };
   const control = new ControlDO(collectorContext, env);
   void control;
   void MachineDO;
@@ -142,4 +141,35 @@ test('a pr_resolution with a real reason satisfies the merge gate at acceptance'
   const body = await state.json() as any;
   assert.equal(body.merge_gate.ok, true);
   assert.equal(body.unmerged.resolutions.length, 1);
+});
+
+test('idle checks search only live dispatches on an existing v4 project', async () => {
+  const { sql, call } = fixture(new DatabaseSync(':memory:'), 'defer');
+  await call('/');
+  assert.equal(sql.prepare('SELECT version FROM hub2_schema').get()!.version, 4);
+  sql.exec(`
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<12675)
+    INSERT INTO dispatch_sagas(operation_id,request_digest,request_key,intake_id,session_id,
+      machine_id,attempt_operation_id,launch_spec_json,state,attempt,created_at,updated_at)
+    SELECT i,'digest',i,i,i,'machine',i,'{}','complete',1,0,0 FROM n`);
+  await fixture(sql).call('/');
+  const query = "SELECT 1 FROM dispatch_sagas WHERE intake_id=? AND state<>'complete' LIMIT 1";
+  const plan = sql.prepare('EXPLAIN QUERY PLAN ' + query).all('1');
+  assert.match(String(plan[0].detail), /SEARCH dispatch_sagas USING (?:COVERING )?INDEX dispatch_sagas_live_intake/);
+  const check = sql.prepare(query);
+  assert.equal(check.get('1'), undefined);
+  sql.exec("UPDATE dispatch_sagas SET state='staged' WHERE operation_id='1'");
+  assert.ok(check.get('1'));
+  sql.exec("UPDATE dispatch_sagas SET state='complete' WHERE operation_id='1'");
+  assert.equal(check.get('1'), undefined);
+  assert.equal(sql.prepare('SELECT version FROM hub2_schema').get()!.version, 5);
+});
+
+test('v5 accepts a v4 project with the recovery index already installed', async () => {
+  const { sql, call } = fixture(new DatabaseSync(':memory:'), 'defer');
+  await call('/');
+  sql.exec("CREATE INDEX dispatch_sagas_live_intake ON dispatch_sagas(intake_id) WHERE state<>'complete'");
+  await fixture(sql).call('/');
+  assert.equal(sql.prepare('SELECT version FROM hub2_schema').get()!.version, 5);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='dispatch_sagas_live_intake'").get()!.n, 1);
 });

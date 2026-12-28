@@ -519,6 +519,10 @@ const AUTH_FALLBACK_REASONS=new Set(['provider_auth_failed','provider_unauthoriz
   'credential_missing','refresh_refused','refresh_invalid','refresh_in_progress','refresh_outcome_uncertain','generation_conflict',
   'host_not_approved']);
 
+// Match both branches of sendPendingCommands, excluding terminal history.
+const COMMAND_DISPATCH_INDEX = [
+  "CREATE INDEX IF NOT EXISTS command_dispatch_live ON session_commands(machine_id,created_at) WHERE state='pending' OR (kind='wake_send' AND state='wake_pending')",
+];
 const ENGINE_UPDATE_JOBS_SCHEMA = [
   'CREATE TABLE IF NOT EXISTS engine_update_jobs(id TEXT PRIMARY KEY,engine TEXT NOT NULL,binary TEXT NOT NULL,version_command TEXT NOT NULL,update_command TEXT NOT NULL,state TEXT NOT NULL,old_version TEXT,new_version TEXT,exit_code INTEGER,error TEXT,output TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL) WITHOUT ROWID',
 ];
@@ -551,11 +555,11 @@ export class MachineDO {
       command:w=>{const c=this.db.one<CommandRow>('SELECT * FROM session_commands WHERE id=? AND session_id=? AND epoch=?',w.command_id,w.session_id,w.epoch);return c?{state:c.state==='wake_pending'?'pending':c.state==='wake_failed'?'failed':c.state,result:this.parse(c.result_json) as JsonRecord,updated_at:c.updated_at}:undefined;},
       missed:async w=>{this.wakeNotification(w);},
     });
-    this.ready=initializeSchema(ctx, this.db, 10, [...LATEST_SCHEMA, ...ENGINE_UPDATE_JOBS_SCHEMA], [[SCHEMA[0]],COMPACT_KEYS,['ALTER TABLE machine_capabilities ADD COLUMN resources_json TEXT'],MACHINE_ACTIVE_MIGRATION,[
+    this.ready=initializeSchema(ctx, this.db, 11, [...LATEST_SCHEMA, ...ENGINE_UPDATE_JOBS_SCHEMA], [[SCHEMA[0]],COMPACT_KEYS,['ALTER TABLE machine_capabilities ADD COLUMN resources_json TEXT'],MACHINE_ACTIVE_MIGRATION,[
       'CREATE TABLE IF NOT EXISTS machine_liveness(singleton INTEGER PRIMARY KEY CHECK(singleton=1),observed_at INTEGER NOT NULL)',
       'CREATE TABLE IF NOT EXISTS native_sessions(session_id TEXT PRIMARY KEY,native_id TEXT,phase TEXT NOT NULL,last_activity_at INTEGER,exit_code INTEGER,containment_empty INTEGER NOT NULL,observed_at INTEGER NOT NULL) WITHOUT ROWID',
       'DROP TABLE IF EXISTS machine_active','ALTER TABLE machine_capabilities DROP COLUMN resources_json','ALTER TABLE machines DROP COLUMN active_session_id',
-    ],['ALTER TABLE session_commands ADD COLUMN capture_mode TEXT'],NATIVE_INVENTORY_SCHEMA,NATIVE_COMMAND_SCHEMA,ENGINE_UPDATE_JOBS_SCHEMA],async()=>{for(const sql of READ_PATH_INDEXES){try{this.db.run(sql);}catch(caught){console.error('[hub2] read-path index skipped',sql.split(' ')[5],caught instanceof Error?caught.message:'');}}await this.wakes.load();await this.scheduleNext();},6,schemaMigrationCeiling(env.HUB2_SCHEMA_MIGRATIONS,8,10));
+    ],['ALTER TABLE session_commands ADD COLUMN capture_mode TEXT'],NATIVE_INVENTORY_SCHEMA,NATIVE_COMMAND_SCHEMA,ENGINE_UPDATE_JOBS_SCHEMA,COMMAND_DISPATCH_INDEX],async()=>{for(const sql of READ_PATH_INDEXES){try{this.db.run(sql);}catch(caught){console.error('[hub2] read-path index skipped',sql.split(' ')[5],caught instanceof Error?caught.message:'');}}await this.wakes.load();await this.scheduleNext();},6,schemaMigrationCeiling(env.HUB2_SCHEMA_MIGRATIONS,8,11));
     this.constructorMs = performance.now() - started;
   }
 
