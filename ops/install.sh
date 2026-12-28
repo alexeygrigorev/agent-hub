@@ -29,6 +29,8 @@ if [ -e "$companion" ] || [ -L "$companion" ]; then
 fi
 mkdir -p "$dest" "$HOME/bin" "$HOME/.config/systemd/user"
 install -m755 "$here/lib/session-ctl.sh" "$here/lib/watchdog.sh" "$dest/"
+install -m755 "$here/lib/oncall-health.py" "$dest/"
+install -m644 "$here"/systemd/oncall-health.{service,timer} "$HOME/.config/systemd/user/"
 install -m755 "$here/lib/session-ctl.sh" "$companion"
 # Mails dev@ for intakes Hub could not recover itself (developer_alert_raised).
 install -m755 "$here/../scripts/hub-intake-recovery-alerts.py" "$dest/"
@@ -57,6 +59,7 @@ done
 systemctl --user set-environment PATH="$dest/guard-bin:$(systemctl --user show-environment | sed -n 's/^PATH=//p')" BASH_ENV="$dest/guard-bin/env.sh" || true
 systemctl --user daemon-reload
 systemctl --user enable --now ops-watchdog.timer
+systemctl --user enable --now oncall-health.timer
 systemctl --user enable --now hub-intake-recovery-alerts.timer
 systemctl --user enable --now hub-disk-hygiene.timer
 systemctl --user enable --now hub-disk-alert.timer
