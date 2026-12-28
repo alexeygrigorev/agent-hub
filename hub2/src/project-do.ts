@@ -6,7 +6,7 @@ import {listProjectIntakes} from './intake-list';
 import {buildIntakeStats} from './intake-stats';
 import {buildProjectFunnel, FUNNEL_WINDOWS, startToMergeSamples, type FunnelWindow} from './outcome-funnel';
 import {boundWorkspace,checkoutWorkspace,mergeWorkspaceBinding,unwrapHubWorktreePath,type WorkspaceBinding} from './workspace-binding';
-import { MeteredDb, initializeSchema } from './db';
+import { MeteredDb, initializeSchema, schemaMigrationCeiling } from './db';
 import { hostSupportsEngineMode, DESKTOP_BROWSER_CAPABILITIES, isDesktopBrowserIntake } from './routing-pool';
 import { continuationRouteEnabled } from './continuation-policy';
 import { SqlReceiptMeter, SQL_PROBE_HEADER, wrapSqlNamespaces } from './sql-receipt';
@@ -101,6 +101,7 @@ const FAILED_RETRY_CANDIDATES = `SELECT i.id, i.project, i.status, i.session_id,
     AND json_extract(i.final_evidence_json,'$.completion.controlled') IS NOT 1
     AND json_extract(i.final_evidence_json,'$.stop_requested') IS NOT 1
     AND COALESCE(json_extract(i.final_evidence_json,'$.reason'),'')<>'stop_confirmed'
+    AND json_type(i.final_evidence_json,'$.standing_role_down') IS NULL
     AND json_extract(i.final_evidence_json,'$.auto_retry.state') IS NULL`;
 // The scan keeps the earliest-due candidates; the pass writes terminal
 // markers (bound spent, hard blocker) as soon as a row is scanned, so the
@@ -207,12 +208,16 @@ export class ProjectDO {
       active: scheduleId => this.scheduleHasActiveSession(scheduleId),
       occurrence: record => this.scheduleOccurrence(record),
     });
-    this.ready = initializeSchema(ctx, this.db, 4, SCHEMA, [], async () => {
+    // v4 is the oldest supported snapshot. Some v4 projects already carry
+    // this additive index from incident recovery.
+    this.ready = initializeSchema(ctx, this.db, 5, SCHEMA, [[], [], [], [
+      "CREATE INDEX IF NOT EXISTS dispatch_sagas_live_intake ON dispatch_sagas(intake_id) WHERE state<>'complete'",
+    ]], async () => {
       this.reopenRetiredUnverifiedIntakes();
       await this.retryPendingIntakeRoutes();
       await this.scheduleNext();
       this.constructorMs = performance.now() - started;
-    },4);
+    }, 4, schemaMigrationCeiling(env.HUB2_SCHEMA_MIGRATIONS, 4, 5));
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -4239,9 +4244,9 @@ if (url.pathname === '/api/intakes/funnel') {
     for (const row of rows) {
       if (swept >= UNMERGED_SWEEP_MAX_FINDINGS_PER_INTAKE) break;
       if (!codeTask(this.parse(row.source_json))) continue;
+      if (!unmergedSweepDue(readUnmergedSweepMarker(row.final_evidence_json), now)) continue;
       // A live dispatch owns the intake: only idle intakes are stale leftovers.
       if (!this.intakeIdle(row.id)) continue;
-      if (!unmergedSweepDue(readUnmergedSweepMarker(row.final_evidence_json), now)) continue;
       const findings: string[] = [];
       const gitState = this.latestExitGitState(row.id);
       if (gitState) {
@@ -4290,11 +4295,13 @@ if (url.pathname === '/api/intakes/funnel') {
     const rows = this.db.all<IntakeRow>(`SELECT * FROM intakes WHERE status IN ('open','failed') ORDER BY updated_at DESC LIMIT 100`);
     for (const row of rows) {
       if (!codeTask(this.parse(row.source_json))) continue;
-      if (!this.intakeIdle(row.id)) continue;
       const marker = readUnmergedSweepMarker(row.final_evidence_json);
       const next = !marker ? now : marker.at + UNMERGED_SWEEP_INTERVAL_MS;
+      // A later throttle cannot improve the earliest idle deadline.
+      if (due !== undefined && next >= due) continue;
+      if (!this.intakeIdle(row.id)) continue;
       if (next <= now) return now;
-      due = due === undefined ? next : Math.min(due, next);
+      due = next;
     }
     return due;
   }

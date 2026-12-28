@@ -1258,7 +1258,7 @@ test('a lost central draw response replays the same draw before creating a saga'
  assert.equal((await f.call('/api/intakes/'+own.id+'/start','POST',start)).status,200);
  assert.equal(f.collectorSql.prepare('SELECT total_picks FROM picker_alert_counters').get()!.total_picks,1);
  assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name='picker_outbox'").get()!.n,0);
- assert.equal(f.sql.prepare('SELECT version FROM hub2_schema').get()!.version,4);
+ assert.equal(f.sql.prepare('SELECT version FROM hub2_schema').get()!.version,5);
 });
 
 
