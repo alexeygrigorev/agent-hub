@@ -208,6 +208,9 @@ export class ProjectDO {
       occurrence: record => this.scheduleOccurrence(record),
     });
     this.ready = initializeSchema(ctx, this.db, 4, SCHEMA, [], async () => {
+      // Additive and rollback-compatible with v4. Existing projects also need
+      // this index before scheduleNext checks up to 100 idle intakes.
+      this.db.run("CREATE INDEX IF NOT EXISTS dispatch_sagas_live_intake ON dispatch_sagas(intake_id) WHERE state<>'complete'");
       this.reopenRetiredUnverifiedIntakes();
       await this.retryPendingIntakeRoutes();
       await this.scheduleNext();
@@ -4239,9 +4242,9 @@ if (url.pathname === '/api/intakes/funnel') {
     for (const row of rows) {
       if (swept >= UNMERGED_SWEEP_MAX_FINDINGS_PER_INTAKE) break;
       if (!codeTask(this.parse(row.source_json))) continue;
+      if (!unmergedSweepDue(readUnmergedSweepMarker(row.final_evidence_json), now)) continue;
       // A live dispatch owns the intake: only idle intakes are stale leftovers.
       if (!this.intakeIdle(row.id)) continue;
-      if (!unmergedSweepDue(readUnmergedSweepMarker(row.final_evidence_json), now)) continue;
       const findings: string[] = [];
       const gitState = this.latestExitGitState(row.id);
       if (gitState) {

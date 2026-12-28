@@ -78,8 +78,7 @@ test('the completion contract orders the exit path: push plus exit_git_state', (
 
 const admin = { id: 'human:admin', kind: 'operator', scopes: ['operator:admin'] };
 
-function fixture() {
-  const sql = new DatabaseSync(':memory:');
+function fixture(sql = new DatabaseSync(':memory:')) {
   let alarm: number | null = null;
   const storageValues = new Map<string, unknown>();
   const ctx: any = { id: { toString: () => 'synthetic-project' }, storage: { sql: { exec(q: string, ...a: any[]) { const p = sql.prepare(q); const rows = p.columns().length ? p.all(...a) : (p.run(...a), []); return { toArray: () => rows }; } }, transactionSync(fn: any) { sql.exec('BEGIN'); try { const r = fn(); sql.exec('COMMIT'); return r; } catch (e) { sql.exec('ROLLBACK'); throw e; } }, async getAlarm() { return alarm; }, async setAlarm(at: number) { alarm = at; }, async deleteAlarm() { alarm = null; }, async get(k: string) { return storageValues.get(k); }, async put(k: string, v: unknown) { storageValues.set(k, v); }, async delete(k: string) { return storageValues.delete(k); } }, blockConcurrencyWhile: (f: any) => Promise.resolve(f()) };
@@ -142,4 +141,25 @@ test('a pr_resolution with a real reason satisfies the merge gate at acceptance'
   const body = await state.json() as any;
   assert.equal(body.merge_gate.ok, true);
   assert.equal(body.unmerged.resolutions.length, 1);
+});
+
+test('idle checks search only live dispatches on an existing v4 project', async () => {
+  const { sql, call } = fixture();
+  await call('/');
+  sql.exec(`DROP INDEX IF EXISTS dispatch_sagas_live_intake;
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<12675)
+    INSERT INTO dispatch_sagas(operation_id,request_digest,request_key,intake_id,session_id,
+      machine_id,attempt_operation_id,launch_spec_json,state,attempt,created_at,updated_at)
+    SELECT i,'digest',i,i,i,'machine',i,'{}','complete',1,0,0 FROM n`);
+  await fixture(sql).call('/');
+  const query = "SELECT 1 FROM dispatch_sagas WHERE intake_id=? AND state<>'complete' LIMIT 1";
+  const plan = sql.prepare('EXPLAIN QUERY PLAN ' + query).all('1');
+  assert.match(String(plan[0].detail), /SEARCH dispatch_sagas USING (?:COVERING )?INDEX dispatch_sagas_live_intake/);
+  const check = sql.prepare(query);
+  assert.equal(check.get('1'), undefined);
+  sql.exec("UPDATE dispatch_sagas SET state='staged' WHERE operation_id='1'");
+  assert.ok(check.get('1'));
+  sql.exec("UPDATE dispatch_sagas SET state='complete' WHERE operation_id='1'");
+  assert.equal(check.get('1'), undefined);
+  assert.equal(sql.prepare('SELECT version FROM hub2_schema').get()!.version, 4);
 });
