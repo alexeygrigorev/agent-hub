@@ -26,6 +26,18 @@ publishes it as `remaining: 0` and never treats it as missing. A Go account
 re-probe after 3 seconds with a 20-second timeout, so one transient failure does not
 drop it from a five-minute publish.
 
+OpenCode credential export must run with `--standalone` (in `quse`) and without
+ambient `OPENCODE_SERVER*` variables (stripped by both `quse` and
+`hub quota publish`), otherwise `opencode auth export opencode` connects to any
+running `opencode serve --service` daemon (such as an empty `opencode-orin`
+store) and returns `[]` (`no-credentials` -> `quota_error`) even when local
+`opencode.db` holds valid credentials. On RMTHZ (2026-12-30), `shared-go`
+carries an unexpired active OAuth row (`expires=2027-01-01T10:47:02Z`), while
+`go-orin`'s `orin@datatalks.club` OAuth row in default `opencode.db` expired
+`2026-12-19T19:10:56Z` (and `~/.local/share/opencode-orin/opencode/opencode.db`
+has 0 rows), so `go-orin` returns `HTTP Error 401: Unauthorized` (`quota_error`)
+until re-authenticated.
+
 Each successful `grok` publication also mirrors the same measured remaining
 percentage (0 on an explicit provider limit) to `PUT /api/quota/grokbot` with
 source `hub-quota-publish:grok` and ten minutes of validity (bounded by the

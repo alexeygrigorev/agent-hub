@@ -362,6 +362,32 @@ class ZeroQuotaGoAccountTests(unittest.TestCase):
             'R', (), {'returncode': 0, 'stdout': json.dumps({'go': {'status': 'unsupported', 'error': 'unsupported'}})})())
         self.assertEqual(unsupported, [['quse', '--json']])
 
+    def test_read_quse_strips_opencode_server_env(self):
+        import json
+        from unittest import mock
+        seen_envs = []
+
+        def runner(argv, **kwargs):
+            seen_envs.append((argv, kwargs.get('env') or {}))
+            if argv == ['quse', '--json']:
+                payload = {'go': {'status': 'error', 'error': 'no-credentials'}}
+            else:
+                payload = {argv[1]: {'status': 'ok', 'windows': {'5h': {'percent_remaining': 50.0}}}}
+            return type('R', (), {'returncode': 0, 'stdout': json.dumps(payload)})()
+
+        with mock.patch.dict('os.environ', {
+            'OPENCODE_SERVER': 'http://127.0.0.1:4096',
+            'OPENCODE_SERVER_URL': 'http://127.0.0.1:4096',
+            'OPENCODE_SERVER_PASSWORD': 'secret',
+            'PATH': '/usr/bin',
+        }, clear=False):
+            qp.read_quse(opencode_accounts={}, runner=runner, sleep=lambda s: None)
+        self.assertEqual(len(seen_envs), 2)
+        for _, env in seen_envs:
+            self.assertNotIn('OPENCODE_SERVER', env)
+            self.assertNotIn('OPENCODE_SERVER_URL', env)
+            self.assertNotIn('OPENCODE_SERVER_PASSWORD', env)
+
 
 def test_managed_claude_fallback_is_scoped_and_preserves_exhaustion(tmp_path, monkeypatch):
     import json

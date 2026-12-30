@@ -37,6 +37,7 @@ QUSE_TIMEOUT = 90
 GO_PERMANENT_ERRORS = frozenset(('unsupported',))
 GO_RETRY_DELAY = 3
 GO_RETRY_TIMEOUT = 20
+_OPENCODE_SERVER_ENV = ('OPENCODE_SERVER', 'OPENCODE_SERVER_URL', 'OPENCODE_SERVER_PASSWORD')
 # GrokBot's <1% export (GET /api/quota/grokbot, read by Dapier) mirrors the measured `grok`
 # pool on every publish. Two five-minute publisher cycles of validity: one late run keeps it
 # fresh, a stopped publisher lets it go stale (never below_threshold) within ten minutes.
@@ -112,9 +113,17 @@ def _managed_claude_quse(runner):
     return None
 
 
+def _quse_run_kwargs(timeout):
+    """Return subprocess kwargs for `quse`, stripping ambient OpenCode server overrides."""
+    kwargs = {'capture_output': True, 'text': True, 'timeout': timeout}
+    if any(key in os.environ for key in _OPENCODE_SERVER_ENV):
+        kwargs['env'] = {k: v for k, v in os.environ.items() if k not in _OPENCODE_SERVER_ENV}
+    return kwargs
+
+
 def read_quse(opencode_accounts=None, runner=subprocess.run, sleep=time.sleep):
     try:
-        done = runner(['quse', '--json'], capture_output=True, text=True, timeout=QUSE_TIMEOUT)
+        done = runner(['quse', '--json'], **_quse_run_kwargs(QUSE_TIMEOUT))
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError(f'quse failed: {type(exc).__name__}') from None
     if done.returncode:
@@ -157,7 +166,7 @@ def _go_retryable(entry):
 
 def _read_single_quse(key, runner):
     try:
-        done = runner(['quse', key, '--json'], capture_output=True, text=True, timeout=GO_RETRY_TIMEOUT)
+        done = runner(['quse', key, '--json'], **_quse_run_kwargs(GO_RETRY_TIMEOUT))
     except (OSError, subprocess.TimeoutExpired):
         return {'status': 'unavailable'}
     if done.returncode:
