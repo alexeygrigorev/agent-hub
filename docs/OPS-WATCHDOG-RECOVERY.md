@@ -48,6 +48,13 @@ file. A file edited since the process started is reported as unverifiable.
 Only the slot number and equality verdict cross the SSH connection. The
 expected additional admin set is declared in `ops/lib/recovery_checks.py`;
 update that expectation alongside any approved deployment-config change.
+A slot loads the `.dev.vars` frozen in its own release checkout, so a
+canonical config edit only reaches the serving slot when a deploy stages
+that slot fresh from the canonical file. Rollback therefore syncs the
+restored canonical file into the previous slot's checkout (stopping it
+first if it is running with a differing file) before starting it;
+otherwise a rollback would resurrect the previous slot's superseded
+config and this check would alternate OPEN/RECOVERED with the slot.
 
 Read-only live probes can be run with
 `python3 ops/lib/recovery_checks.py --read-only`. Run state-machine tests with
