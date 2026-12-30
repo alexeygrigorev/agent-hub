@@ -130,6 +130,11 @@ if args[:2]==['sessions','show']:
  ended=root/'ended.json'
  if ended.exists() and args[2] in json.loads(ended.read_text()):
   print(json.dumps({'session':json.loads(ended.read_text())[args[2]]}));sys.exit(0)
+ if os.environ.get('FAKE_PUBLIC_STARTUP')=='1':
+  if not (root/'pending-claim').exists():
+   (root/'pending-claim').touch();s.update(state='pending',dispatch_state='claimed',native_id=None)
+  elif not (root/'pending-bound').exists():
+   (root/'pending-bound').touch();s.update(state='pending',dispatch_state='native_bound')
  if os.environ.get('FAKE_FIRST_SHOW_CLAIMED')=='1' and not (root/'claimed').exists():
   (root/'claimed').touch();s.update(state='claimed',native_id=None)
  if (root/'dispatch.json').exists() and args[2]!=s['id']:
@@ -251,7 +256,7 @@ class ManagedOps(unittest.TestCase):
   self.ctl(extra={'FAKE_QUOTA':pools(50,0,0),'ONCALL_ENGINE':'claude'});self.assertEqual(self.opt(self.start_args(),'--engine'),'go');self.assertEqual(self.count('start'),1)
   self.assert_no_native_mutations()
  def test_watchdog_pending_hub_start_is_not_a_failure(self):
-  self.ctl();p=self.fake/'session.json';s=json.loads(p.read_text());s['state']='starting';p.write_text(json.dumps(s))
+  self.ctl();p=self.fake/'session.json';s=json.loads(p.read_text());s['state']='pending';s['dispatch_state']='native_bound';p.write_text(json.dumps(s))
   out=self.ctl('check');self.assertIn('managed start pending in Hub',out);self.assertNotIn('recovery FAILED',out)
   self.assertFalse((self.home/'tmp/agent-reports/oncall/inbox').exists() and any(x.name.startswith('watchdog-') for x in (self.home/'tmp/agent-reports/oncall/inbox').iterdir()))
   (self.state()/'last_start').write_text(str(int(time.time())-7200))
@@ -328,6 +333,11 @@ class ManagedOps(unittest.TestCase):
   self.assertEqual(self.count('start'),1);self.assertEqual(self.count('stop'),0)
   send=next(a for a in self.calls() if a[:2]==['sessions','send'])
   self.assertEqual(self.opt(send,'--key'),row['key']+'-brief')
+  self.assert_no_native_mutations()
+ def test_oncall_start_waits_for_public_pending_through_first_activity(self):
+  self.ctl(extra={'FAKE_PUBLIC_STARTUP':'1'})
+  self.assertTrue(self.record()['brief_sent'])
+  self.assertEqual(self.count('start'),1);self.assertEqual(self.count('send'),1)
   self.assert_no_native_mutations()
  def test_oncall_start_waits_for_claimed_hub_session(self):
   self.ctl(extra={'FAKE_FIRST_SHOW_CLAIMED':'1'})
