@@ -1,7 +1,12 @@
 # agent-hub-vm host telemetry (node_exporter -> VictoriaMetrics)
 
 Chunk 6 (GAP-13, `t4280u`): close the host telemetry blind spot on the GCP
-Hub VM (`agent-hub-vm.dtcdev.click`).
+Hub VM.
+
+The Hub server moved to contabo-b on 30 December 2026. contabo-b is covered by
+its fleet `node_exporter` (`HUB_HOST_TELEMETRY=external`), so the Hub installer
+adds none there. The setup below still reports on the idle GCP VM, at
+`35.198.99.237`, until that VM is deleted.
 
 ## Agent-hub side (this repo, deployed via the normal CI -> VM flow)
 

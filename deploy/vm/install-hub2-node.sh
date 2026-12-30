@@ -751,6 +751,9 @@ install -m 750 "$VM_DIR/hub2-dns-update.sh" /usr/local/sbin/hub2-dns-update.sh
 install -m 644 "$VM_DIR/agent-hub-dns-update.service" /etc/systemd/system/agent-hub-dns-update.service
 systemctl enable agent-hub-dns-update.service
 
+if [[ -e /etc/agent-hub/host.env && ! -r /etc/agent-hub/host.env ]]; then
+  fail 'cannot read /etc/agent-hub/host.env'
+fi
 if grep -Fxq 'HUB_HOST_TELEMETRY=external' /etc/agent-hub/host.env 2>/dev/null; then
   echo "== host telemetry managed externally"
 else

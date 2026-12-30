@@ -58,7 +58,7 @@ assert "uri replace /node-metrics /metrics" in site, "missing metrics path rewri
 assert ":9100" not in site.replace("127.0.0.1:9100", ""), "no public :9100 listener may be exposed"
 
 installer = Path(sys.argv[2]).read_text()
-start = installer.rindex('\nif ', 0, installer.index('echo "== host telemetry managed externally"'))
+start = installer.index('\nif [[ -e /etc/agent-hub/host.env')
 end = installer.index('\n\nif [[ -n "$STAGE_SLOT" ]]', start)
 block = installer[start:end]
 scratch = Path(sys.argv[3]) / '.local/tmp'
@@ -73,6 +73,7 @@ with tempfile.TemporaryDirectory(prefix='hub-telemetry-', dir=scratch) as tempor
     block = block.replace('/usr/local/bin/node_exporter', str(exporter))
     stubs = '''
 DEPLOY_DIR=fixture
+fail() { echo "ERROR: $*" >&2; exit 1; }
 curl() { exit 1; }
 id() { return 1; }
 useradd() { echo useradd; }
@@ -95,6 +96,12 @@ systemctl() { echo "systemctl $*"; }
                               'systemctl enable agent-hub-node-exporter.service',
                               'systemctl restart agent-hub-node-exporter.service'):
                 assert operation in result.stdout, result.stdout
+    # An unreadable setting must stop the install, never fall through to it.
+    host_env.unlink()
+    unreadable = block.replace(f'! -r {host_env}', f'! -r {work}/missing')
+    host_env.write_text('HUB_HOST_TELEMETRY=external\n')
+    result = subprocess.run(['bash', '-euc', stubs + unreadable], text=True, capture_output=True)
+    assert result.returncode == 1 and 'cannot read' in result.stderr and result.stdout == '', result
 PY
 
 pass 'node_exporter installer, unit and caddy handle are pinned and loopback-only'

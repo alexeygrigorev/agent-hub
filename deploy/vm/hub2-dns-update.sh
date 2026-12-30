@@ -12,6 +12,13 @@ RECORD_TTL="${RECORD_TTL:-300}"
 FORCE=0
 [ "${1:-}" = "--force" ] && FORCE=1
 
+# Load the settings first so a direct run sees the same override as the unit.
+ENV_FILE=/etc/agent-hub/dns-updater.env
+if [ -f "$ENV_FILE" ]; then
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+fi
+
 if [[ -v HUB_EXTERNAL_IP ]]; then
   ipv4_octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
   if [[ ! "$HUB_EXTERNAL_IP" =~ ^(${ipv4_octet}\.){3}${ipv4_octet}$ ]]; then
@@ -35,12 +42,10 @@ if [ "$FORCE" != 1 ] && [ -n "$CURRENT_DNS" ] && [ "$CURRENT_DNS" = "$EXTERNAL_I
   exit 0
 fi
 
-if [ ! -f /etc/agent-hub/dns-updater.env ]; then
+if [ ! -f "$ENV_FILE" ]; then
   echo "hub2-dns-update: WARNING no /etc/agent-hub/dns-updater.env; skipping Route53 update (IP $EXTERNAL_IP, DNS '${CURRENT_DNS:-none}')" >&2
   exit 0
 fi
-# shellcheck disable=SC1091
-. /etc/agent-hub/dns-updater.env
 : "${AWS_ACCESS_KEY_ID:?missing in /etc/agent-hub/dns-updater.env}"
 : "${AWS_SECRET_ACCESS_KEY:?missing in /etc/agent-hub/dns-updater.env}"
 
