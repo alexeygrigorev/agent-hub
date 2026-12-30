@@ -1,8 +1,10 @@
 # Node VM deployment (agent-hub port, 2026-11-07)
 
-Agent Hub (hub2) runs as a **plain Node.js server** on the GCP VM in project
-`dtcdev-click`, with the databases as **SQLite files on the machine**.
-Traefik on contabo-b terminates public HTTPS for `hub.dtcdev.click`.
+Agent Hub (hub2) runs as a **plain Node.js server** on contabo-b
+(169.58.124.141), with the databases as **SQLite files on the machine**. It
+moved there from the GCP VM on 30 December 2026. "VM" below means the Hub
+server host. Traefik on contabo-b terminates public HTTPS for
+`hub.dtcdev.click`.
 
 Previous runbooks: `docs/GCP-PORT.md` (wrangler-era VM port, superseded) and
 the Cloudflare deploy docs (superseded). The pre-Node snapshot is the repo
@@ -12,9 +14,9 @@ state at the `pre-gcp-port-20261107` tag lineage.
 
 ```
 browser/host ──HTTPS──> Traefik on contabo-b (hub.dtcdev.click)
-                            │  origin: agent-hub-vm.dtcdev.click:80, http-only
+                            │  http, Docker bridge only
                             ▼
-                        caddy (VM :80)
+                        host caddy (10.0.1.1:18787)
                             ▼  reverse proxy
                         Hub2 deployment slot (loopback 8791/8792 after the
                         first handoff from the legacy 8787 unit)
@@ -38,7 +40,7 @@ for the slot handoff, queue, and canary evidence.
 | --- | --- | --- |
 | Route53 `agent-hub-vm` A record | aws-infra `sandbox/agent-hub` (terraform, us-east-1 state) | terraform |
 | Public HTTPS edge | Traefik on contabo-b | |
-| VM service, secrets, caddy, backups | GCP VM `agent-hub`, `/opt/agent-hub` checkout | `deploy/vm/install-hub2-node.sh` |
+| VM service, secrets, caddy, backups | contabo-b, `/opt/agent-hub` checkout | `deploy/vm/install-hub2-node.sh` |
 | Deploy from CI | GitHub `deploy.yml` `production` environment | SSH key `AGENT_HUB_VM_DEPLOY_KEY` |
 
 Caddy ownership is split. The shared `/etc/caddy/Caddyfile` is owned by the
@@ -59,11 +61,10 @@ npm ci + install + restart` over SSH, then verify
 
 ## Running on contabo-b
 
-CloudFront was deleted on 30 December 2026. Traefik on contabo-b forwards to
-the GCP VM until the Hub server move planned for 30 December 2026. After
-the move, Traefik will forward to `10.0.1.1:18787`, where host Caddy will
-proxy to the Hub on loopback (`8787` for the legacy unit or `8791`/`8792`
-for slots). The GCP VM remains the rollback target.
+CloudFront was deleted and the server moved here on 30 December 2026. Traefik
+forwards to host Caddy at `10.0.1.1:18787`, which proxies to the Hub on
+loopback (`8787` for the legacy unit or `8791`/`8792` for slots). These host
+settings must exist before the first deploy to a host like this:
 
 - Set `Environment=HUB_SITE_ADDRESS=:18787` in the `[Service]` section of
   a `caddy.service` drop-in. Set `default_bind 10.0.1.1` in the shared Caddyfile, leaving
@@ -75,6 +76,15 @@ for slots). The GCP VM remains the rollback target.
   `X-Forwarded-Host`.
 - Set `HUB_EXTERNAL_IP=169.58.124.141` in `/etc/agent-hub/dns-updater.env`
   for the DNS updater. It validates the IPv4 override before using it.
+  Only one host may run `agent-hub-dns-update.service`, or each boot moves the
+  record to itself. It is disabled on the GCP VM.
+- The installed `/etc/caddy/sites/hub.caddy` must already use the
+  `HUB_SITE_ADDRESS` placeholder. A deploy snapshots that file for rollback, and
+  a literal `:80` could not be reloaded next to Traefik.
+
+The GCP VM is idle: its Hub units are stopped and disabled, and its data is
+from 30 December 2026, 09:15 UTC. Never start a Hub there. A second Hub on old
+data would act with live credentials.
 
 ## The Node runtime (hub2/node)
 
@@ -241,14 +251,13 @@ differ. The script warns and skips the update without
 `/etc/agent-hub/dns-updater.env`, which holds the scoped IAM user
 `agent-hub-vm-dns` keys (only `route53:ChangeResourceRecordSets` on record
 `agent-hub-vm.dtcdev.click` A in zone `Z05963572WVWFHDQZH5NE`); that env file
-is provisioned on the VM out of band and never lives in Git. On GCP,
-`sudo /usr/local/sbin/hub2-dns-update.sh --force` verifies the credential
-path. On contabo-b, the systemd unit loads the IPv4 override from the env file.
+is provisioned on the VM out of band and never lives in Git. Run
+`sudo /usr/local/sbin/hub2-dns-update.sh --force` to verify the credential path.
 
 ## Dapier dev-alert direct ingest
 
 `POST https://hub.dtcdev.click/webhooks/oncall` is served by this Hub2 Node
-service on the GCP VM. It stores each authenticated alert in the ControlDO
+service. It stores each authenticated alert in the ControlDO
 SQLite database before returning success. Dapier posts every dev@ event to
 this endpoint and wakes Developer for mail selected by its classifier. A
 stable `X-Delivery-Id` makes Dapier retries idempotent.

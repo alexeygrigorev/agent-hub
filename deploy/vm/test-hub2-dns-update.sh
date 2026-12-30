@@ -56,6 +56,15 @@ dig() { echo dig >> "$CALLS"; echo 192.0.2.1; }
     assert calls.read_text().splitlines() == ['dig', 'upsert']
     assert '<Value>203.0.113.255</Value>' in change.read_text()
 
+    # A direct run has only the settings file, not the unit's environment.
+    base = env_file.read_text()
+    env_file.write_text(base + 'HUB_EXTERNAL_IP=198.51.100.7\n')
+    result = run(None)
+    assert result.returncode == 0, result.stderr
+    assert calls.read_text().splitlines() == ['dig', 'upsert']
+    assert '<Value>198.51.100.7</Value>' in change.read_text()
+    env_file.write_text(base)
+
     for bad in ('', '256.0.0.1', '1234.0.0.1', '192.00.2.1', '192.0.2',
                 '192.0.2.1/32', '192.0.2.1\n', '::1', 'example.com'):
         result = run(bad)

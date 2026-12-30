@@ -7,7 +7,7 @@ its deleted export API/operator credential returned HTTP 401 after Hub2 cutover.
 The older Hub1 instructions below are historical and must not be reinstalled.
 
 `hub.dtcdev.click/health` returns `{"ok":true,"service":"hub2"}`. Traefik on
-contabo-b forwards to Caddy on the GCP VM. Caddy proxies to the loopback Hub
+contabo-b forwards to Caddy on the same host. Caddy proxies to the loopback Hub
 service, which runs Node with
 `--data-dir /var/lib/agent-hub/hub2-db`. Read-only inspection confirmed the
 active service and `CONTROL-global-7d0fe8fd2c.sqlite` plus WAL/SHM there.
@@ -57,11 +57,10 @@ All manual verification suppresses mail; scheduled real failures retain alerts.
 
 ## Running on contabo-b
 
-CloudFront was deleted on 30 December 2026. The Hub server move to contabo-b
-is planned for 30 December 2026. After the move, Traefik will forward to host
-Caddy at `10.0.1.1:18787`. The SQLite path and local backup directories stay
-the same. At cutover, point the RMTHZ pull's `VM_HOST` at the active Hub host
-and verify a completed off-host copy there.
+The Hub server moved to contabo-b on 30 December 2026. The SQLite path and
+local backup directories stayed the same. The RMTHZ pull's `VM_HOST` and
+`SSH_KEY` point at contabo-b. The archives do not contain the credential key
+from `/opt/agent-hub/.dev.vars`; a restored database is unusable without it.
 
 Set `Environment=HUB_SITE_ADDRESS=:18787` in the `caddy.service` drop-in, with
 `default_bind` in the shared Caddyfile. Put the exact line
