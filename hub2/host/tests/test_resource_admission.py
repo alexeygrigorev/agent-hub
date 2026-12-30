@@ -1266,3 +1266,46 @@ class AdmissionFactsTests(unittest.TestCase):
                 with patch.object(resource_admission, '_process_alive', return_value=True):
                     charges = resource_admission._uncovered_charges(journal.db, census, 'operation-new', now)
         self.assertEqual(charges, ALLOWANCE)
+
+
+class MinAvailablePctAndHygieneHookTests(unittest.TestCase):
+    GIB = 1024**3
+
+    def test_effective_floor_uses_percentage_when_configured_above_two_gib(self):
+        # 64 GiB host with 10% floor -> 6.4 GiB effective floor (above 2 GiB default).
+        total = 64 * self.GIB
+        floor = resource_admission.effective_reserved_floor_bytes({'min_available_ram_pct': 10}, total)
+        self.assertEqual(floor, int(total * 0.10))
+        # 16 GiB host with 10% -> 1.6 GiB < 2 GiB default, so 2 GiB wins.
+        self.assertEqual(
+            resource_admission.effective_reserved_floor_bytes({'min_available_ram_pct': 10}, 16 * self.GIB),
+            2 * self.GIB,
+        )
+        # Unconfigured -> unchanged 2 GiB default.
+        self.assertEqual(resource_admission.effective_reserved_floor_bytes({}, total), 2 * self.GIB)
+
+    def test_invalid_min_available_ram_pct_refuses(self):
+        for bad in (0, -5, 51, True, '10'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                resource_admission.min_available_ram_pct({'min_available_ram_pct': bad})
+
+    def test_ram_refusal_triggers_session_hygiene_once_per_cooldown(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        journal = Journal(Path(temp.name) / 'journal.sqlite')
+        self.addCleanup(journal.db.close)
+        launching_row(journal, 'op-1', 's-1')
+        bridge = admit_bridge(journal, config={'min_available_ram_pct': 10})
+        triggers = []
+        resource_admission._LAST_SESSION_HYGIENE_TRIGGER_MONO = 0.0
+        # 64 GiB host, 7 GiB available, 1.5 GiB allowance -> 5.5 GiB remaining < 6.4 GiB (10% floor).
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, 'host_launch_queue_full'):
+                resource_admission.admit_dispatch(
+                    bridge, 'op-1', 's-1', 1, {'memory_mb': 1500, 'pids': 256},
+                    census=((), time.monotonic()),
+                    sample=lambda deadline: (7 * self.GIB, 64 * self.GIB),
+                    session_hygiene_trigger_fn=lambda: triggers.append(1),
+                )
+        self.assertEqual(len(triggers), 1)
+
