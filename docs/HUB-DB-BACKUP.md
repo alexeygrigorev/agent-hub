@@ -6,9 +6,9 @@ Root cause: RMTHZ still exported the retired Hub1 Cloudflare Durable Object;
 its deleted export API/operator credential returned HTTP 401 after Hub2 cutover.
 The older Hub1 instructions below are historical and must not be reinstalled.
 
-`hub.dtcdev.click/health` returns `{"ok":true,"service":"hub2"}`. CloudFront
-forwards to `agent-hub-vm.dtcdev.click`, Caddy proxies localhost:8787, and
-`agent-hub-hub2.service` runs Node with
+`hub.dtcdev.click/health` returns `{"ok":true,"service":"hub2"}`. Traefik on
+contabo-b forwards to Caddy on the GCP VM. Caddy proxies to the loopback Hub
+service, which runs Node with
 `--data-dir /var/lib/agent-hub/hub2-db`. Read-only inspection confirmed the
 active service and `CONTROL-global-7d0fe8fd2c.sqlite` plus WAL/SHM there.
 
@@ -54,6 +54,20 @@ across all four trees (two on VM, RMTHZ, Storagebox), each mode 600.
 Independent restores from RMTHZ and Storagebox both passed: 1 database,
 20 tables, 89 rows, integrity OK and exact manifest counts.
 All manual verification suppresses mail; scheduled real failures retain alerts.
+
+## Running on contabo-b
+
+CloudFront was deleted on 30 December 2026. The Hub server move to contabo-b
+is planned for 30 December 2026. After the move, Traefik will forward to host
+Caddy at `10.0.1.1:18787`. The SQLite path and local backup directories stay
+the same. At cutover, point the RMTHZ pull's `VM_HOST` at the active Hub host
+and verify a completed off-host copy there.
+
+Set `Environment=HUB_SITE_ADDRESS=:18787` in the `caddy.service` drop-in, with
+`default_bind` in the shared Caddyfile. Put the exact line
+`HUB_HOST_TELEMETRY=external` in `/etc/agent-hub/host.env` to keep using the
+fleet node_exporter on port 9100. Set `HUB_EXTERNAL_IP=169.58.124.141` in
+`/etc/agent-hub/dns-updater.env`. See the [deployment runbook](NODE-VM-DEPLOY.md#running-on-contabo-b).
 
 ## 2026-11-10 false FAIL investigation (intake 341ccbcc)
 
