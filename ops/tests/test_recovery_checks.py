@@ -86,6 +86,34 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(checks.members(result), checks.EXPECTED_ADDITIONAL_ADMINS)
         self.assertNotEqual(checks.members(result + ",other@datatalks.club"), checks.EXPECTED_ADDITIONAL_ADMINS)
 
+    def test_response_includes_exit_code_and_sanitized_stderr(self):
+        completed = Mock(returncode=1, stderr="Session HTTP request failed\nwith status 409\x07", stdout="")
+        with self.assertRaisesRegex(ValueError, r"command failed \(exit 1\): Session HTTP request failed with status 409"):
+            checks.response(completed)
+
+    def test_sweep_retries_transient_census_failure_without_opening_incident(self):
+        self.backend.sessions.side_effect = [
+            ValueError("command failed (exit 1): 409 native_inventory_changed"),
+            {"sessions": []},
+        ]
+        sleeps = []
+        with patch.object(checks, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "[]"
+            checks.sweep(self.state, self.backend, 100, sleep=sleeps.append)
+        self.assertEqual(sleeps, [2])
+        self.send.assert_not_called()
+
+    def test_sweep_opens_watchdog_census_with_detail_after_retries(self):
+        self.backend.sessions.side_effect = ValueError("command failed (exit 1): 409 native_inventory_changed")
+        sleeps = []
+        checks.sweep(self.state, self.backend, 100, sleep=sleeps.append)
+        self.assertEqual(sleeps, [2, 4])
+        self.assertEqual(self.send.call_count, 1)
+        key, phase, detail = self.send.call_args.args
+        self.assertEqual((key, phase), ("watchdog-census", "OPEN"))
+        self.assertIn("409 native_inventory_changed", detail)
+
 
 if __name__ == "__main__":
     unittest.main()

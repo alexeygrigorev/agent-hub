@@ -31,9 +31,16 @@ def run(*argv, timeout=20, input=None):
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, input=input)
 
 
+def _sanitize_detail(text, limit=180):
+    cleaned = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(text or "")).split())
+    return cleaned[:limit]
+
+
 def response(result):
     if result.returncode:
-        raise ValueError("command failed")
+        detail = _sanitize_detail(result.stderr or result.stdout)
+        suffix = f": {detail}" if detail else ""
+        raise ValueError(f"command failed (exit {result.returncode}){suffix}")
     return json.loads(result.stdout)
 
 
@@ -308,16 +315,28 @@ def sweep_one(state, backend, item, record, now, window):
     return False
 
 
-def sweep(state, backend, now, window=STALL):
+def sweep(state, backend, now, window=STALL, sleep=time.sleep):
     records = state.data.setdefault("sessions", {})
-    try:
-        items = backend.sessions()
-        if not isinstance(items, list):
-            items = items["sessions"]
-        state.incident("watchdog-census", "RECOVERED", "Hub session census is available.")
-    except (OSError, subprocess.SubprocessError, KeyError, ValueError):
-        state.incident("watchdog-census", "OPEN", "Watchdog cannot read the Hub session census.")
+    items = None
+    last_error = None
+    for attempt in range(3):
+        try:
+            items = backend.sessions()
+            if not isinstance(items, list):
+                items = items["sessions"]
+            break
+        except (OSError, subprocess.SubprocessError, KeyError, ValueError) as exc:
+            last_error = exc
+            if attempt < 2:
+                sleep(2 * (attempt + 1))
+    if items is None:
+        detail = _sanitize_detail(str(last_error)) if last_error is not None else ""
+        if detail:
+            print(f"watchdog-census: {detail}", file=sys.stderr, flush=True)
+        suffix = f" ({detail})" if detail else ""
+        state.incident("watchdog-census", "OPEN", f"Watchdog cannot read the Hub session census{suffix}.")
         return
+    state.incident("watchdog-census", "RECOVERED", "Hub session census is available.")
     try:
         local_rows = response(run("a", "list", "--running", "--json"))
         local = {item["id"]: item for item in local_rows

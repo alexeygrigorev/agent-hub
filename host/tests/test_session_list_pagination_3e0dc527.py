@@ -48,9 +48,11 @@ def test_list_restarts_on_http_409_native_inventory_changed_and_bounds_restarts(
     for _ in range(sc.LIST_PAGINATION_RESTARTS + 1):
         always_409.append({'sessions': [{'id': 's1'}], 'next_cursor': 'ni1.stale'})
         always_409.append(sc.SessionHTTPError(409, code='native_inventory_changed'))
-    with patch.object(sc, 'request', side_effect=always_409) as transport:
+    with patch.object(sc, 'request', side_effect=always_409) as transport, \
+            patch.object(sc.time, 'sleep') as sleep:
         with pytest.raises(sc.SessionHTTPError) as caught:
             sc.execute(parse('list', '--json'))
     assert caught.value.status == 409
     assert caught.value.code == 'native_inventory_changed'
     assert transport.call_count == 2 * (sc.LIST_PAGINATION_RESTARTS + 1)
+    assert sleep.call_count == sc.LIST_PAGINATION_RESTARTS

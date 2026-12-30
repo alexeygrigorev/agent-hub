@@ -1325,6 +1325,7 @@ def _execute(args):
                 )
                 if not inventory_changed or _walk_attempt >= LIST_PAGINATION_RESTARTS:
                     raise
+                time.sleep(min(0.3, 0.05 * (_walk_attempt + 1)))
                 continue
             result = dict(first_page or {})
             result['sessions'] = seen
