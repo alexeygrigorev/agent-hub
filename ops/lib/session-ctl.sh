@@ -1091,7 +1091,8 @@ REBOUND_INBOX_GRACE=600
 # Hub2 records a clean native exit as completed-awaiting-review. The review
 # status does not keep the worker alive or replace our qualified STOP check.
 TERMINAL_STATES=('failed','stopped','completed','completed-awaiting-review','expired')
-PENDING_START_STATES=('queued','offered','claimed','starting')
+# Hub2's public session row stays pending through native bind and first activity.
+PENDING_START_STATES=('pending','queued','offered','claimed','starting')
 class Unknown(Exception):pass
 class SessionMissing(Unknown):pass
 class StartReplay(Unknown):pass
