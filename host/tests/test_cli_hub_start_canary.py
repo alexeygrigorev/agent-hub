@@ -4874,6 +4874,65 @@ class AdmissionTests(unittest.TestCase):
             c.admit_past_young_holds(time.monotonic() + 0.2)
         self.assertIs(caught.exception, churn)
 
+    def test_resident_vanished_refusals_repeat_fresh_admission_with_bounded_retries(self):
+        mod = self.mod()
+        vanished = mod.StageFailure("admission", "resident_measurement_unknown",
+                                    admission_diagnostic={"category": "resident_vanished"})
+        c = mod.Canary("full", "adm-test")
+        c.poll = 0.001
+        calls = self.scripted_admit(c, [vanished, vanished, None])
+        c.admit_past_young_holds(time.monotonic() + 5)
+        self.assertEqual(len(calls), 3)
+
+        # Persistent ENOENT stops after RESIDENT_VANISHED_MAX_RETRIES rather than spinning to the deadline.
+        c = mod.Canary("full", "adm-test")
+        c.poll = 0.001
+        calls = self.scripted_admit(c, [vanished])
+        with self.assertRaises(mod.StageFailure) as caught:
+            c.admit_past_young_holds(time.monotonic() + 5)
+        self.assertIs(caught.exception, vanished)
+        self.assertEqual(len(calls), mod.RESIDENT_VANISHED_MAX_RETRIES + 1)
+
+        # Plain resident_measurement_unknown (no resident_vanished diagnostic) is never retried.
+        plain = mod.StageFailure("admission", "resident_measurement_unknown")
+        c = mod.Canary("full", "adm-test")
+        c.poll = 0.001
+        calls = self.scripted_admit(c, [plain, None])
+        with self.assertRaises(mod.StageFailure) as caught:
+            c.admit_past_young_holds(time.monotonic() + 5)
+        self.assertIs(caught.exception, plain)
+        self.assertEqual(len(calls), 1)
+
+    def test_mid_admission_proc_or_cgroup_vanish_emits_resident_vanished_diagnostic(self):
+        mod = self.mod()
+        group = "/user.slice/vanish.scope"
+        # 1) Process exits between census and sample_coordinator (ENOENT on /proc/<pid>/stat or cgroup dir).
+        row = self.worker_row(1, 7105, group)
+        c = self.coordinator_world([row], [self.current_census(1, 7105, group)], mem=64 * GIB)
+        self.hook_sampler(c, 1, lambda: shutil.rmtree(self.tmp / "proc/7105"))
+        self.assertEqual(self.diagnostic_hold(c, "resident_measurement_unknown"), {"category": "resident_vanished"})
+
+        # 2) Cgroup directory is torn down mid-admission (ENOENT on cgroup scope).
+        c = self.coordinator_world([row], [self.current_census(1, 7105, group)], mem=64 * GIB)
+        self.hook_sampler(c, 1, lambda: shutil.rmtree(self.tmp / "cgroup/user.slice/vanish.scope"))
+        self.assertEqual(self.diagnostic_hold(c, "resident_measurement_unknown"), {"category": "resident_vanished"})
+
+        # 3) Non-vanish measurement fault (malformed RssAnon) does NOT emit resident_vanished.
+        c = self.coordinator_world([row], [self.current_census(1, 7105, group)], mem=64 * GIB)
+        self.hook_sampler(c, 1, lambda: (self.tmp / "proc/7105/status").write_text("Name:\tw\n"))
+        with self.assertRaises(mod.StageFailure) as caught:
+            c.admit()
+        self.assertEqual((caught.exception.stage, caught.exception.reason), ("admission", "resident_measurement_unknown"))
+        self.assertIsNone(caught.exception.admission_diagnostic)
+
+        # 4) select_current_workload ENOENT between workload_pid_absent and /proc/<pid>/cgroup read.
+        c = self.coordinator_world([row], [self.current_census(1, 7105, group)], mem=64 * GIB)
+        (self.tmp / "proc/7105/cgroup").unlink()
+        with self.assertRaises(mod.StageFailure) as caught:
+            c.select_current_workload(self.current_census(1, 7105, group), 7105)
+        self.assertEqual((caught.exception.stage, caught.exception.reason), ("admission", "resident_measurement_unknown"))
+        self.assertEqual(caught.exception.admission_diagnostic, {"category": "resident_vanished"})
+
     def test_other_admission_refusals_are_not_repeated(self):
         mod = self.mod()
         refusals = [
