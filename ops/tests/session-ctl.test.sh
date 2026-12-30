@@ -674,10 +674,10 @@ class ManagedOps(unittest.TestCase):
   self.ctl();old=self.record();p=self.fake/'session.json';s=json.loads(p.read_text());s['state']='stopped';s['stop_confirmed']=False;p.write_text(json.dumps(s))
   self.ctl('check',success=False,extra={'FAKE_STOP_FAIL':'1'})
   self.assertEqual(self.count('stop'),1);self.assertEqual(self.count('start'),1);self.assertEqual(self.record()['key'],old['key']);self.assertFalse(self.record()['retired'])
- def test_exit_before_first_running_poll_pins_identity_and_requires_stop(self):
+ def test_completed_exit_before_first_running_poll_pins_identity_and_requires_stop(self):
   self.ctl();r=self.record();r.update(binding=None,brief_sent=False)
   (self.state()/'managed/current.json').write_text(json.dumps(r))
-  p=self.fake/'session.json';s=json.loads(p.read_text());s.update(state='failed',stop_confirmed=False);p.write_text(json.dumps(s))
+  p=self.fake/'session.json';s=json.loads(p.read_text());s.update(state='completed-awaiting-review',stop_confirmed=False);p.write_text(json.dumps(s))
   self.ctl('check',success=False,extra={'FAKE_FOREIGN':'epoch'})
   self.assertIsNone(self.record()['binding']);self.assertEqual(self.count('stop'),0)
   self.ctl('check',success=False,extra={'FAKE_STOP_FAIL':'1'})
