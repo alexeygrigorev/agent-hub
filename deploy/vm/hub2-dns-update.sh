@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Keep agent-hub-vm.dtcdev.click pointing at this VM's current external IP.
-# Runs at boot (agent-hub-dns-update.service): the VM IP is ephemeral on GCP,
-# and the CloudFront origin uses this DNS name, so a Route53 UPSERT after a
-# stop/start restores the whole edge path. Credentials live in
+# Keep agent-hub-vm.dtcdev.click pointing at this host's external IP.
+# Runs at boot (agent-hub-dns-update.service). Non-GCP hosts can provide
+# HUB_EXTERNAL_IP in the unit's environment file. Credentials live in
 # /etc/agent-hub/dns-updater.env (IAM user agent-hub-vm-dns, scoped to this
 # one A record); without that file the script degrades to a no-op warning.
 set -euo pipefail
@@ -13,8 +12,17 @@ RECORD_TTL="${RECORD_TTL:-300}"
 FORCE=0
 [ "${1:-}" = "--force" ] && FORCE=1
 
-EXTERNAL_IP="$(curl -fsS --retry 5 --retry-delay 2 -H 'Metadata-Flavor: Google' \
-  http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip)"
+if [[ -v HUB_EXTERNAL_IP ]]; then
+  ipv4_octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+  if [[ ! "$HUB_EXTERNAL_IP" =~ ^(${ipv4_octet}\.){3}${ipv4_octet}$ ]]; then
+    echo "hub2-dns-update: HUB_EXTERNAL_IP must be a valid IPv4 address" >&2
+    exit 1
+  fi
+  EXTERNAL_IP="$HUB_EXTERNAL_IP"
+else
+  EXTERNAL_IP="$(curl -fsS --retry 5 --retry-delay 2 -H 'Metadata-Flavor: Google' \
+    http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip)"
+fi
 CURRENT_DNS="$(dig +short "@8.8.8.8" "$RECORD_NAME" A 2>/dev/null | grep -E '^[0-9.]+$' | head -1 || true)"
 
 if [ -z "$EXTERNAL_IP" ]; then

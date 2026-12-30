@@ -105,6 +105,8 @@ start_public_probe
 test -f "$FIXTURE/slow-done"
 switch_slots 8787 8791 "$ROOT/deploy/hub.caddy"
 finish_public_probe
+grep -Fxq '{$HUB_SITE_ADDRESS::80} {' "$CADDY_SITE"
+grep -Fq 'reverse_proxy 127.0.0.1:9100' "$CADDY_SITE"
 [[ "$(head -1 "$FIXTURE/probe-limits")" == 45 ]]
 [[ "$(tail -1 "$FIXTURE/probe-limits")" == 90 ]]
 [[ "$(active_port)" == 8791 ]]

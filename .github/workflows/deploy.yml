@@ -67,6 +67,7 @@ jobs:
           bash deploy/vm/test-deploy-guard.sh
           bash deploy/vm/test-slot-switch.sh
           bash deploy/vm/test-node-exporter.sh
+          bash deploy/vm/test-hub2-dns-update.sh
           bash -n deploy/vm/test-hub-only-installer.sh
           bash deploy/vm/test-hub-only-installer.sh
           bash deploy/vm/test-hub-site-ownership.sh
