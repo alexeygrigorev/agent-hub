@@ -54,38 +54,91 @@ def default_branch(repository: str, runner: Callable = subprocess.run,
     working; the observation then records which branch it could not determine
     so Hub fails closed instead of checking the wrong one.
     """
-    repo = _gh(runner, ['api', f'repos/{repository}'])
+    failures: list[str] = []
+    repo = _gh(runner, ['api', f'repos/{repository}'], failures)
     if isinstance(repo, dict):
         name = repo.get('default_branch')
         if isinstance(name, str) and BRANCH.fullmatch(name):
             return name, None
+    if repo is not None:
+        failures.append('repository metadata has no valid default_branch')
     for candidate in ('main', 'master'):
         branch = _gh(runner, ['api', f'repos/{repository}/branches/{candidate}'])
         if isinstance(branch, dict):
             return candidate, None
     if isinstance(pr_base, str) and BRANCH.fullmatch(pr_base):
         return pr_base, None
-    return 'main', f'default branch of {repository} could not be determined'
+    return 'main', _with_gh_failure(f'default branch of {repository} could not be determined', failures)
 
 
-def _gh(runner: Callable, argv: list):
+def _with_gh_failure(message: str, failures: list[str]) -> str:
+    return f'{message} ({failures[0]})' if failures else message
+
+
+def _gh_failure(proc) -> str:
+    # Journal only fixed diagnostics and numeric codes, since gh output can
+    # contain private paths, URLs, credentials or arbitrary API text.
+    stderr = proc.stderr or ''
+    status = re.search(r'\bHTTP ([45][0-9]{2})\b', stderr)
+    if status:
+        return f'GitHub HTTP {status[1]}'
+    if 'gh auth login' in stderr:
+        return 'gh authentication is unavailable'
+    for marker, reason in (
+        ('no such host', 'DNS lookup failed'),
+        ('connection refused', 'connection refused'),
+        ('i/o timeout', 'network timeout'),
+        ('x509:', 'TLS certificate verification failed'),
+    ):
+        if marker in stderr.lower():
+            return f'gh {reason}'
+    return f'gh exited with code {proc.returncode}'
+
+
+def _gh(runner: Callable, argv: list, failures: Optional[list[str]] = None):
+    executable = 'gh'
     try:
         extra = {}
         if runner is subprocess.run:
-            from .git_noninteractive import noninteractive_env
-            extra.update(env=noninteractive_env(), stdin=subprocess.DEVNULL)
+            from .git_noninteractive import find_gh, noninteractive_env
+            executable = find_gh() or executable
+            extra.update(env=noninteractive_env(gh_bin=executable), stdin=subprocess.DEVNULL)
         # gh writes UTF-8 JSON; never decode it with the Windows ANSI code page
         # (cp1252 fails on commit messages and patches and reads as "missing").
-        proc = runner(['gh', *argv], capture_output=True, text=True, encoding='utf-8', errors='replace',
+        proc = runner([executable, *argv], capture_output=True, text=True, encoding='utf-8', errors='replace',
                       timeout=GH_TIMEOUT, check=False, **extra)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        if failures is not None:
+            if isinstance(exc, FileNotFoundError):
+                failures.append('gh executable not found')
+            elif isinstance(exc, subprocess.TimeoutExpired):
+                failures.append(f'gh timed out after {GH_TIMEOUT} seconds')
+            elif isinstance(exc, OSError):
+                failures.append(f'could not launch gh (OS error {exc.errno})')
+            else:
+                failures.append('gh subprocess failed')
         return None
     if proc is None or proc.returncode != 0:
+        if failures is not None:
+            failures.append(_gh_failure(proc) if proc is not None else 'gh returned no result')
         return None
     try:
         return json.loads(proc.stdout or '')
     except (TypeError, ValueError):
+        if failures is not None:
+            failures.append('gh returned invalid JSON')
         return None
+
+
+def _read_branch_head(repository: str, branch: str, runner: Callable) -> tuple:
+    failures: list[str] = []
+    result = _gh(runner, ['api', f'repos/{repository}/branches/{branch}'], failures)
+    commit = result.get('commit') if isinstance(result, dict) else None
+    sha = str(commit.get('sha') or '').lower() if isinstance(commit, dict) else ''
+    if SHA.fullmatch(sha):
+        return result, sha, None
+    return result, '', _with_gh_failure(f'{branch} of {repository} could not be read',
+                                        failures or ['branch response has no valid commit SHA'])
 
 
 def _texts(value) -> Iterable[str]:
@@ -194,9 +247,8 @@ def find_landed_commit(repository: str, shas: list, runner: Callable = subproces
     if not candidates:
         return None
     default, _ = default_branch(repository, runner)
-    branch = _gh(runner, ['api', f'repos/{repository}/branches/{default}'])
-    main_sha = str(((branch or {}).get('commit') or {}).get('sha') or '').lower() if isinstance(branch, dict) else ''
-    if not SHA.fullmatch(main_sha):
+    _, main_sha, branch_error = _read_branch_head(repository, default, runner)
+    if branch_error:
         return None
     for sha in candidates:
         compare = _gh(runner, ['api', f'repos/{repository}/compare/{sha.lower()}...{main_sha}'])
@@ -522,10 +574,9 @@ def collect(repository: str, pr: Optional[str], runner: Callable = subprocess.ru
             evidence.update(checks)
         else:
             errors.append('GitHub pull request head SHA is missing or invalid')
-    branch = _gh(runner, ['api', f'repos/{repository}/branches/{default}'])
-    main_sha = str(((branch or {}).get('commit') or {}).get('sha') or '').lower() if isinstance(branch, dict) else ''
-    if not SHA.fullmatch(main_sha):
-        errors.append(f'{default} of {repository} could not be read')
+    _, main_sha, branch_error = _read_branch_head(repository, default, runner)
+    if branch_error:
+        errors.append(branch_error)
     else:
         evidence['main_head_sha'] = main_sha
         evidence['default_head_sha'] = main_sha
@@ -601,10 +652,9 @@ def collect_direct(repository: str, sha: str, runner: Callable = subprocess.run,
             if checks.get('observation_error'):
                 errors.append(checks.pop('observation_error'))
             evidence.update(checks)
-    branch = _gh(runner, ['api', f'repos/{repository}/branches/{default}'])
-    main_sha = str(((branch or {}).get('commit') or {}).get('sha') or '').lower() if isinstance(branch, dict) else ''
-    if not SHA.fullmatch(main_sha):
-        errors.append(f'{default} of {repository} could not be read')
+    branch, main_sha, branch_error = _read_branch_head(repository, default, runner)
+    if branch_error:
+        errors.append(branch_error)
     else:
         evidence['main_head_sha'] = main_sha
         evidence['default_head_sha'] = main_sha
