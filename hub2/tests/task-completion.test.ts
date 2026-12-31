@@ -3317,3 +3317,101 @@ test('AC5: no-output and blocker-recorded exit-0 runs are never marked completed
     assert.equal(completion(f,blockedSchedId).reason,'blocked_permission');
   }finally{f.close();}
 });
+
+test('b224db72: operational/non-code intakes accept without merge_gate_blocked when verifier confirms no_code_changes, while code artifacts stay fail-closed',async()=>{
+  const f=fixture();
+  const OPS_AC=['Daemon and Orin bridge are healthy on DESKTOP-FP4OP26','Live check confirms recovery (t1a)'];
+  const COND_AC=['Live claude quota publication is fresh','Retry path verified or fixed if broken (t1a)'];
+  const verifyWithExtra=async(id:string,sessionId:string,extra:object,keySuffix='')=>{
+    const actor={id:'session:'+sessionId,kind:'agent',resource_id:id,scopes:['intake:append']};
+    const r=await f.call('/api/intakes/'+id+'/events','POST',{key:'verdict-'+sessionId+keySuffix,event:{kind:'acceptance_verification',session_id:sessionId,
+      verdict:'pass',summary:'All criteria verified operationally with no code changes',
+      acceptance:OPS_AC.map(()=>({status:'met',proof:'live operational verification ok'})),...extra}},actor);
+    return r;
+  };
+  try{
+    // 1) dc373b8c-style operational intake created without explicit code_task defaults to non-code and closes cleanly.
+    const opsCreate=await f.call('/api/intakes?project='+f.projectName,'POST',{
+      key:'ops-dc373b8c',title:'Repair Agent Browser Daemon and Orin bridge on DESKTOP-FP4OP26',
+      text:'Repair the Agent Browser Daemon and Orin bridge on DESKTOP-FP4OP26.',acceptance_criteria:OPS_AC});
+    assert.equal(opsCreate.status,201,await opsCreate.clone().text());
+    const opsId=(await json(opsCreate)).intake.id as string;
+    assert.equal(JSON.parse(intakeRow(f,opsId).source_json).code_task,false);
+    await start(f,opsId,'ops-start');
+    const opsW=await run(f,opsId);await claim(f,opsId,opsW.session_id);await finish(f,opsW,0);
+    await f.project.alarm();
+    const opsV=await run(f,opsId);await verify(f,opsId,opsV.session_id,'pass');await finish(f,opsV,0);
+    assert.equal(intakeRow(f,opsId).status,'accepted');
+    assert.equal(gateAlerts(f,opsId).length,0);
+
+    // 2) 4237204f-style conditional intake ("verify publisher recovery or fix retry path") starts as code_task=true,
+    // even has an accidental unrelated direct_main observation whose checks are not green, and accepts when
+    // the independent verifier passes with no_code_changes=true.
+    const condCreate=await f.call('/api/intakes?project='+f.projectName,'POST',{
+      key:'cond-4237204f',title:'claude quota_stale: verify publisher recovery or fix retry path',
+      text:'Verify publisher recovery or fix retry path if still broken.',acceptance_criteria:COND_AC});
+    assert.equal(condCreate.status,201,await condCreate.clone().text());
+    const condId=(await json(condCreate)).intake.id as string;
+    assert.equal(JSON.parse(intakeRow(f,condId).source_json).code_task,true);
+    await start(f,condId,'cond-start');
+    const condW=await run(f,condId);await claim(f,condId,condW.session_id);await finish(f,condW,0);
+    // Unrelated existing commit on main with failed checks (e.g. cited in a diagnostic note, no Hub-Task trailer for condId).
+    const unrelatedSha='d'.repeat(40);
+    assert.equal((await f.call('/api/intakes/'+condId+'/merge-evidence','POST',{key:'unrelated-sha',evidence:{
+      kind:'merge_gate',merge_path:'direct_main',repository:f.projectName,base_ref:'main',default_branch:'main',
+      head_sha:unrelatedSha,checks_head_sha:unrelatedSha,merge_commit_sha:unrelatedSha,main_head_sha:unrelatedSha,
+      checks_state:'failure',checks_total:1,checks_successful:0,checks_pending:0,checks_failed:1,
+      merge_commit_in_main:true,commit_message:'unrelated earlier commit on main',checked_at:'2026-12-31T22:00:00Z'}})).status,201);
+    await f.project.alarm();
+    const condV=await run(f,condId);
+    // Non-boolean no_code_changes is rejected by the verdict schema.
+    const badRes=await verifyWithExtra(condId,condV.session_id,{no_code_changes:'yes'},'-bad');
+    assert.equal(badRes.status,400);
+    assert.equal((await verifyWithExtra(condId,condV.session_id,{no_code_changes:true},'-ok')).status,201);
+    await finish(f,condV,0);
+    assert.equal(intakeRow(f,condId).status,'accepted','operational resolution with no_code_changes=true must accept');
+    assert.equal(gateAlerts(f,condId).length,0,'no merge_gate_blocked alert');
+    assert.equal((await json(await f.call('/api/intakes/'+condId+'/merge-state'))).merge_gate.required,false);
+
+    // 3) Fail-closed: a direct_main commit citing this intake (Hub-Task trailer) with red checks CANNOT be waived by no_code_changes=true.
+    const redCode=await createIntake(f,'fail-closed-cited-sha',true);
+    await start(f,redCode,'red-start');
+    const redW=await run(f,redCode);await claim(f,redCode,redW.session_id);await finish(f,redW,0);
+    const taskSha='e'.repeat(40);
+    assert.equal((await f.call('/api/intakes/'+redCode+'/merge-evidence','POST',{key:'task-sha',evidence:{
+      kind:'merge_gate',merge_path:'direct_main',repository:f.projectName,base_ref:'main',default_branch:'main',
+      head_sha:taskSha,checks_head_sha:taskSha,merge_commit_sha:taskSha,main_head_sha:taskSha,
+      checks_state:'failure',checks_total:1,checks_successful:0,checks_pending:0,checks_failed:1,
+      merge_commit_in_main:true,commit_message:`fix retry path\n\nHub-Task: ${redCode}`,checked_at:'2026-12-31T22:00:00Z'}})).status,201);
+    await f.project.alarm();
+    const redV=await run(f,redCode);
+    assert.equal((await verifyWithExtra(redCode,redV.session_id,{no_code_changes:true})).status,201);
+    await finish(f,redV,0);
+    assert.equal(intakeRow(f,redCode).status,'failed','commit citing this intake with red CI stays blocked');
+    assert.equal(events(f,redCode).find(e=>e.kind==='task_acceptance_verification_failed').body.reason,'verifier_verdict_pass_merge_gate_blocked');
+
+    // 4) Fail-closed: an intake that explicitly orders a PR CANNOT be waived by no_code_changes=true.
+    const prReq=await createIntake(f,'fail-closed-pr-ordered',true,{title:'Open a PR for the retry fix',text:'Create a pull request with the fix.'});
+    await start(f,prReq,'pr-start');
+    const prW=await run(f,prReq);await claim(f,prReq,prW.session_id);await finish(f,prW,0);
+    await f.project.alarm();
+    const prV=await run(f,prReq);
+    assert.equal((await verifyWithExtra(prReq,prV.session_id,{no_code_changes:true})).status,201);
+    await finish(f,prV,0);
+    assert.equal(intakeRow(f,prReq).status,'failed','explicit PR order stays blocked');
+    assert.equal(events(f,prReq).find(e=>e.kind==='task_acceptance_verification_failed').body.reason,'verifier_verdict_pass_merge_gate_blocked');
+
+    // 5) Fail-closed: an intake with a host git_salvage branch CANNOT be waived by no_code_changes=true.
+    const salvaged=await createIntake(f,'fail-closed-salvage',true);
+    await start(f,salvaged,'salv-start');
+    const salvW=await run(f,salvaged);
+    await workerAppend(f,salvaged,{key:'salvage-ev',event:{kind:'host_salvage',git_salvage:{branch:'hub/salvage-1'}}},salvW.session_id);
+    await claim(f,salvaged,salvW.session_id);await finish(f,salvW,0);
+    await f.project.alarm();
+    const salvV=await run(f,salvaged);
+    assert.equal((await verifyWithExtra(salvaged,salvV.session_id,{no_code_changes:true})).status,201);
+    await finish(f,salvV,0);
+    assert.equal(intakeRow(f,salvaged).status,'failed','salvaged git branch stays blocked');
+    assert.equal(events(f,salvaged).find(e=>e.kind==='task_acceptance_verification_failed').body.reason,'verifier_verdict_pass_merge_gate_blocked');
+  }finally{f.close();}
+});

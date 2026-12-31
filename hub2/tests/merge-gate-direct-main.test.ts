@@ -204,3 +204,21 @@ test('t4496u: isNoBranchRepo enables no-branch/direct-to-main for bots-managemen
   assert.deepEqual(r.problems, []);
   assert.equal(r.ok, true);
 });
+
+test('operational/non-code host repair briefs default to non-code while conditional or code-fix briefs stay gated', () => {
+  // dc373b8c-style operational daemon/bridge repair on a host machine.
+  assert.equal(readOnlyBrief('Repair Agent Browser Daemon and Orin bridge on DESKTOP-FP4OP26',
+    'Restart the daemon and verify the Orin bridge responds on DESKTOP-FP4OP26.',
+    ['Daemon and Orin bridge are healthy on DESKTOP-FP4OP26.']), true);
+  assert.equal(readOnlyBrief('Verify publisher recovery on hetzner-aplexer',
+    'Confirm claude quota publisher is fresh.', ['Quota state is fresh.']), true);
+  assert.equal(readOnlyBrief('Non-code operational check', 'Ops-only verification of tunnel health.', ['Report status.']), true);
+  // 4237204f-style conditional brief ("or fix retry path") keeps code_task=true at creation so code changes stay gated.
+  assert.equal(readOnlyBrief(
+    'claude quota_stale: quse HTTP 429 at 20:55Z, retry after 21:40Z - verify publisher recovery or fix retry path',
+    'Verify publisher recovery or fix the retry path if still broken.',
+    ['Live claude quota publication is fresh.']), false);
+  // Code fixes referencing source files or delivery actions stay code_task=true.
+  assert.equal(readOnlyBrief('Repair daemon crash in host/daemon.py', 'Update host/daemon.py to handle reconnects.', ['Tests pass.']), false);
+  assert.equal(readOnlyBrief('Restart service after deploying fix', 'Deploy the fix and restart the daemon.', ['Service healthy.']), false);
+});

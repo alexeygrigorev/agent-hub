@@ -107,7 +107,14 @@ export function readOnlyBrief(title: string, text: string, criteria: string[]): 
     .replace(/\bmain commits?\b/g, ' ')
     .replace(/\btrailer[-\s]?cited\b/g, ' ');
   if (/\b(pull requests?|prs?|merge[ds]?|deploy(?:ed|ment)?|implement|refactor|bug ?fix|commits?)\b/.test(delivery)) return false;
-  return /\b(read[- ]only|research[- ]only|report[- ]only|draft[- ]only|status report|no (?:code|repo(?:sitory)? changes?)|without (?:changing|touching) (?:any )?code|no pr|do(?:es)? not implement|don'?t implement|not implementing|canary|diagnostics?|throwaway|triage|health[- ]check|smoke[- ]test|audit)\b/.test(all);
+  if (/\b(read[- ]only|research[- ]only|report[- ]only|draft[- ]only|non[- ]code|ops[- ]only|operational[- ]only|status report|no (?:code|repo(?:sitory)? changes?)|without (?:changing|touching) (?:any )?code|without code changes?|no pr|do(?:es)? not implement|don'?t implement|not implementing|canary|diagnostics?|throwaway|triage|health[- ]check|smoke[- ]test|audit)\b/.test(all)) return true;
+  // Operational host/service/daemon actions with no code-delivery, fix, or source-file cues
+  // (e.g. "Repair Agent Browser Daemon and Orin bridge on DESKTOP-FP4OP26") default to non-code.
+  // Conditional briefs ("verify publisher recovery or fix retry path") keep code_task=true
+  // because they contain "fix" and may produce code changes.
+  if (/\bfix(?:es|ed|ing)?\b/.test(delivery)) return false;
+  if (/\b[a-z0-9_./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|sh|ps1|yaml|yml|json|toml|sql|css|html)\b/.test(delivery)) return false;
+  return /\b(?:repair|restart|recover|restore|reconnect|reclaim|rotate|re-?pair|verify|check)\b[^.\n]{0,80}\b(?:daemon|bridge|systemd|service|unit|host|machine|tunnel|tailscale|docker|container|disk|quota|credentials?|token|publisher)\b/.test(delivery);
 }
 
 

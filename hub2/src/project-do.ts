@@ -41,7 +41,7 @@ import {buildStartPickerEvidence, normalizeStartPickerEvidence} from './start-pi
 import { isOrchestratorLaunch, sessionPurpose, defaultTimeoutSeconds } from './session-purpose';
 import { defaultSessionMemoryMb, SESSION_MEMORY_CAPABILITY, validSessionMemoryMb } from './session-memory';
 import {inheritedModelConstraints,normalizeModelConstraint,remoteAncestors,type InheritedModelConstraint,type Parent as ConstraintAncestor} from './intake-model-constraints';
-import { codeTask, commitCitesIntake, directMainAllowed, isNoBranchRepo, mergeEvidenceShapeError, mergeGateAll, mergeGaps, prOnlyOrdered, readOnlyBrief } from './merge-gate';
+import { codeTask, commitCitesIntake, directMainAllowed, isDirectMain, isNoBranchRepo, mergeEvidenceShapeError, mergeGateAll, mergeGaps, prOnlyOrdered, readOnlyBrief } from './merge-gate';
 import { githubClient, hubGitHubToken, observeLandedCommit, readSweepMarker, sweepDue, tallyChecks,
   LANDED_SWEEP_MAX_INTAKES_PER_ALARM, LANDED_SWEEP_MIN_INTERVAL_MS, type FetchImpl, type GitHubClient, type LandedSweepMarker } from './landed-close';
 import { completionGitReference, exitGitStateShapeError, prResolutionShapeError, readUnmergedSweepMarker,
@@ -1530,8 +1530,45 @@ if (url.pathname === '/api/intakes/funnel') {
     return seen;
   }
 
+  /** True when the independent verifier may waive the merge gate by attesting
+   * `no_code_changes: true` (operational/conditional intakes that resolved with
+   * zero code changes). Fail-closed: any explicit PR/direct-push order in the
+   * brief, any recorded PR, any dirty/PR exit_git_state, any host git_salvage
+   * branch, or any merge_gate observation of a PR or of a commit citing this
+   * intake keeps the gate mandatory. */
+  private noCodeChangesWaivesGate(intake:IntakeRow):boolean{
+    let criteria:string[]=[];
+    try{const parsed=JSON.parse(intake.acceptance_criteria_json);if(Array.isArray(parsed))criteria=parsed.filter((c:unknown):c is string=>typeof c==='string');}catch{}
+    if(prOnlyOrdered(intake.title,intake.text,criteria)||directMainAllowed(intake.title,intake.text,criteria))return false;
+    if(this.recordedIntakePrs(intake.id).length>0)return false;
+    const gitState=this.latestExitGitState(intake.id);
+    if(gitState&&(gitState.pr_url||unmergedProblems(gitState).length>0))return false;
+    const hasSalvage=!!this.db.one(`SELECT 1 FROM intake_events WHERE task_id=? AND kind='worker_append'
+      AND json_type(body_json,'$.evidence.git_salvage.branch')='text' LIMIT 1`,intake.id);
+    if(hasSalvage)return false;
+    for(const raw of this.mergeEvidenceRecords(intake.id)){
+      const rec=raw as Record<string,unknown>;
+      if(typeof rec.pr_url==='string'&&/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9][0-9]*(?:\?.*)?$/.test(rec.pr_url))return false;
+      if(isDirectMain(rec)&&commitCitesIntake(rec.commit_message,intake.id))return false;
+    }
+    return true;
+  }
+
+  /** True when the latest acceptance verification passed with a verified
+   * `no_code_changes: true` attestation, criteria are unchanged, and no code
+   * artifacts exist on the intake. */
+  private verifiedNoCodeChanges(intake:IntakeRow):boolean{
+    const latest=this.db.one<{kind:string;body_json:string}>(`SELECT kind,body_json FROM intake_events
+      WHERE task_id=? AND actor_id=? AND kind IN ('task_acceptance_verified','task_acceptance_verification_failed')
+      ORDER BY seq DESC LIMIT 1`,intake.id,VERIFICATION_ACTOR);
+    if(!latest||latest.kind!=='task_acceptance_verified')return false;
+    const body=this.parse(latest.body_json) as JsonRecord|null;
+    if(body?.no_code_changes!==true||typeof body.session_id!=='string')return false;
+    return this.verifierCriteriaUnchanged(intake,body.session_id)&&this.noCodeChangesWaivesGate(intake);
+  }
+
   private gateRequired(intake:IntakeRow):boolean{
-    return codeTask(this.parse(intake.source_json))&&!this.reviewOnlyIntake(intake);
+    return codeTask(this.parse(intake.source_json))&&!this.reviewOnlyIntake(intake)&&!this.verifiedNoCodeChanges(intake);
   }
 
   private intakeMergeGate(intake:IntakeRow){
@@ -3302,27 +3339,31 @@ if (url.pathname === '/api/intakes/funnel') {
     const previous=String(route.verification_of_session_id??'');
     const priorVerifier=previous&&previous!==origin?previous:undefined;
     const gaps=[...(verdict?.gaps??[])];
-    let mergeBlocked=false,passed=verdict?.verdict==='pass',lateGate=false;
+    let mergeBlocked=false,passed=verdict?.verdict==='pass',lateGate=false,noCodeWaived=false;
     if(this.gateRequired(intake)){
-      const gate=this.intakeMergeGate(intake);
-      if(!gate.ok){
-        if(passed){
-          passed=false;mergeBlocked=true;
-          gaps.push(...mergeGaps(gate));
-        }else if(verdict&&this.onlyGateGaps(verdict.gaps??[],gate)){
-          // A verifier started under the older prompt can report a failed
-          // gate as a failed verdict. If every gap is a merge-gate problem,
-          // only the gate blocked. Post-finish auto-close releases the
-          // intake on fresh satisfying evidence; the verification record
-          // carries merge_gate_only.
-          mergeBlocked=true;
+      if(passed&&verdict?.no_code_changes===true&&this.noCodeChangesWaivesGate(intake)){
+        noCodeWaived=true;
+      }else{
+        const gate=this.intakeMergeGate(intake);
+        if(!gate.ok){
+          if(passed){
+            passed=false;mergeBlocked=true;
+            gaps.push(...mergeGaps(gate));
+          }else if(verdict&&this.onlyGateGaps(verdict.gaps??[],gate)){
+            // A verifier started under the older prompt can report a failed
+            // gate as a failed verdict. If every gap is a merge-gate problem,
+            // only the gate blocked. Post-finish auto-close releases the
+            // intake on fresh satisfying evidence; the verification record
+            // carries merge_gate_only.
+            mergeBlocked=true;
+          }
+        }else if(verdict&&verdict.verdict==='fail'&&this.onlyGateGaps(verdict.gaps??[],gate)){
+          // Late-evidence race: the verifier failed on a stale red gate, but the
+          // gate holds now and no criterion was ever unmet (every gap is a
+          // Hub-formatted merge-gate gap). Accept at once (post-finish
+          // auto-close) instead of waiting for another evidence POST.
+          passed=true;lateGate=true;
         }
-      }else if(verdict&&verdict.verdict==='fail'&&this.onlyGateGaps(verdict.gaps??[],gate)){
-        // Late-evidence race: the verifier failed on a stale red gate, but the
-        // gate holds now and no criterion was ever unmet (every gap is a
-        // Hub-formatted merge-gate gap). Accept at once (post-finish
-        // auto-close) instead of waiting for another evidence POST.
-        passed=true;lateGate=true;
       }
     }
     // A pass exists only inside an explicit verdict record: the gate reads the
@@ -3380,6 +3421,7 @@ if (url.pathname === '/api/intakes/funnel') {
       passed?'task_acceptance_verified':explicit?'task_acceptance_verification_failed':'task_verifier_unfinished',
       {session_id:saga.session_id,original_session_id:origin,attempt,verdict:passed?'pass':explicit?'fail':'missing',reason,exit_reason:exitReason,
         ...(missing?{cause:missing}:{}),...(gaps.length?{gaps}:{}),...(mergeBlocked?{merge_gate_blocked:true}:{}),
+        ...(noCodeWaived?{no_code_changes:true}:{}),
         ...(lateGate?{late_gate:true,original_verdict:'fail'}:{})},now);
     return record;
   }
@@ -3656,7 +3698,7 @@ if (url.pathname === '/api/intakes/funnel') {
     const verifierSessionId=`${hash.slice(0,8)}-${hash.slice(8,12)}-5${hash.slice(13,16)}-a${hash.slice(17,20)}-${hash.slice(20,32)}`;
     const criteria=this.parse(intake.acceptance_criteria_json);
     const prompt=verificationPrompt(intake.id,verifierSessionId,action.original_session_id,attempt,
-      action.summary??record.summary??'',Array.isArray(criteria)?criteria.map(String):[],codeTask(this.parse(intake.source_json)));
+      action.summary??record.summary??'',Array.isArray(criteria)?criteria.map(String):[],this.gateRequired(intake));
     const originalLaunch=this.parse(origin.launch_spec_json) as JsonRecord;
     const body:JsonRecord={key,workspace:checkoutWorkspace(originalLaunch,this.workspaceBinding(origin)),prompt,purpose:'review',
       timeout_seconds:1800,verification_of_session_id:record.session_id,verification_origin_session_id:action.original_session_id,
