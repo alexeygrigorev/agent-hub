@@ -107,7 +107,25 @@ if args and args[0]=='quota':
  q=os.environ.get('FAKE_QUOTA')
  if not q:sys.exit(1)
  print(q);sys.exit(0)
+if args and args[0]=='models':
+ m=os.environ.get('FAKE_MODELS')
+ if not m:sys.exit(1)
+ print(m);sys.exit(0)
 if args[:2]==['sessions','start']:
+ if os.environ.get('FAKE_STALE_CLI_NOTE')=='1':
+  print("Note: this hub CLI build (aaa) differs from the deployed CLI (bbb); run 'hub update'.",file=sys.stderr)
+ if os.environ.get('FAKE_START_WORKSPACE_400')=='1':
+  # Simulate Hub2 committing picker_draws(operation_id, engine) before workspace-preflight 400.
+  (root/'picker-draw.json').write_text(json.dumps({'key':option('--key'),'engine':option('--engine')}))
+  print('Session HTTP request failed with status 400 (workspace_unavailable)',file=sys.stderr);sys.exit(1)
+ if (root/'picker-draw.json').exists():
+  draw=json.loads((root/'picker-draw.json').read_text())
+  if draw['key']==option('--key') and draw['engine']!=option('--engine'):
+   print('Session HTTP request failed with status 409 (picker_draw_conflict)',file=sys.stderr);sys.exit(1)
+ refused_400={x.strip() for x in os.environ.get('FAKE_START_400_ENGINES','').split(',') if x.strip()}
+ if '--engine' in args and option('--engine') in refused_400:
+  (root/'picker-draw.json').write_text(json.dumps({'key':option('--key'),'engine':option('--engine')}))
+  print('Session HTTP request failed with status 400 (model_family_not_active)',file=sys.stderr);sys.exit(1)
  if os.environ.get('FAKE_START_REJECT')=='1':sys.exit(1)
  if os.environ.get('FAKE_START_ASSIGNED')=='1':print('Session HTTP request failed with status 409 (intake_already_assigned)',file=sys.stderr);sys.exit(1)
  if os.environ.get('FAKE_START_REJECT_ONCE')=='1' and not (root/'start-rejected').exists():
@@ -172,6 +190,16 @@ if args[:2]==['sessions','capture']:
  if os.environ.get('FAKE_ACK')=='hub2':print(json.dumps({'command_wait':{'state':'acked','ack':{'output':(root/'screen.txt').read_text(),'capture':(root/'screen.txt').read_text()}}}));sys.exit(0)
  print(json.dumps({'command_wait':{'state':'acked','ack':{'outcome':'delivered','capture':(root/'screen.txt').read_text()}}}));sys.exit(0)
 if args[:2]==['sessions','stop']:
+ stop_key=option('--key') if '--key' in args else ''
+ unconfirmed_path=root/'stop-unconfirmed-keys.json'
+ unconfirmed_keys=json.loads(unconfirmed_path.read_text()) if unconfirmed_path.exists() else []
+ if os.environ.get('FAKE_STOP_REPLAY_UNCONFIRMED')=='1' and stop_key in unconfirmed_keys:
+  # Hub replays a previously recorded unconfirmed STOP command by request_key
+  # before evaluating whether the session is now terminal.
+  print('stop_pending; command replayed; stop not yet confirmed',file=sys.stderr);sys.exit(1)
+ if os.environ.get('FAKE_STOP_RECORD_UNCONFIRMED')=='1':
+  if stop_key not in unconfirmed_keys:unconfirmed_keys.append(stop_key);unconfirmed_path.write_text(json.dumps(unconfirmed_keys))
+  print('stop_pending; command recorded; stop not yet confirmed',file=sys.stderr);sys.exit(1)
  if os.environ.get('FAKE_STOP_FAIL')=='1':sys.exit(1)
  if os.environ.get('FAKE_STOP_REFUSED')=='1':print('Session HTTP request failed with status 409 (session_not_running)',file=sys.stderr);sys.exit(1)
  if '--reason' not in args or not option('--reason').strip():sys.exit(1) # Hub2 409 stop_reason_required for a recently active session
@@ -839,6 +867,118 @@ class ManagedOps(unittest.TestCase):
   self.assertEqual(seen,[(False,0),(True,1),(False,1),(False,1),(True,2),(False,2)])
  def test_hourly_inbox_instruction_retained(self):
   self.assertIn('Never put DataOps/dapier access in `NEEDS_ALEXEY.md`',(REPO/'ops/oncall/hourly-check.md').read_text())
+ def test_terminal_stop_uses_fresh_key_per_attempt_after_unconfirmed_stop(self):
+  # 2026-12-31 outage bug (a): an unconfirmed <key>-stop during overload stayed
+  # stored in Hub and was replayed forever even after the session failed.
+  self.ctl();old=self.record()
+  # While the session is still running, STOP keeps the deterministic <key>-stop key.
+  self.ctl('restart',success=False,extra={'FAKE_STOP_RECORD_UNCONFIRMED':'1'})
+  self.ctl('restart',success=False,extra={'FAKE_STOP_REPLAY_UNCONFIRMED':'1'})
+  running_stops=[self.opt(a,'--key') for a in self.calls() if a[:2]==['sessions','stop']]
+  self.assertEqual(running_stops,[old['key']+'-stop',old['key']+'-stop'])
+  # Once the session is terminal, each STOP attempt uses a fresh key so Hub
+  # answers 409 session_not_running instead of replaying the old unconfirmed STOP.
+  p=self.fake/'session.json';s=json.loads(p.read_text());s.update(state='failed',stop_confirmed=False);p.write_text(json.dumps(s))
+  self.ctl('check',success=False,extra={'FAKE_STOP_REPLAY_UNCONFIRMED':'1','FAKE_STOP_RECORD_UNCONFIRMED':'1'})
+  self.assertFalse(self.record()['retired']);self.assertEqual(self.record()['key'],old['key'])
+  self.ctl('check',extra={'FAKE_STOP_REPLAY_UNCONFIRMED':'1','FAKE_STOP_REFUSED':'1'})
+  all_stops=[self.opt(a,'--key') for a in self.calls() if a[:2]==['sessions','stop']]
+  self.assertEqual(len(all_stops),4)
+  self.assertTrue(all(k.startswith(old['key']+'-stop-') for k in all_stops[2:]),all_stops)
+  self.assertNotEqual(all_stops[2],all_stops[3])
+  self.assertNotEqual(self.record()['key'],old['key'])
+  self.assertTrue(self.record()['brief_sent'])
+  self.assert_no_native_mutations()
+ def test_managed_route_treats_stale_quota_as_unknown_and_skips_disabled_families(self):
+  # 2026-12-31 outage bug (b): stale go/gemini quota was read as exhausted and
+  # fell through to glm-5.3-flash, whose glm-flash family is disabled in Hub.
+  models=lambda muse='active',hyd='active',glm='disabled',muse_routable=True:json.dumps({'version':1,'families':[
+   {'family':'muse','latest_model':'opencode-go/muse-ember-1.1','engine':'go','status':muse,'aliases':['muse-ember'],'policy_routes':['go-muse'],'routable':muse_routable and muse=='active'},
+   {'family':'hydrogen','latest_model':'hydrogen','engine':'antigravity','status':hyd,'aliases':[],'policy_routes':['antigravity-hydrogen-medium'],'routable':hyd=='active'},
+   {'family':'glm-flash','latest_model':'glm-5.3-flash','engine':'zcodex','status':glm,'aliases':['flash'],'policy_routes':['glm-flash-zcodex'],'routable':glm=='active'}]})
+  pool=lambda prov,har,st,rem:dict(provider=prov,harness=[har],state=st,remaining_percent=rem,limit_reached=(st=='fresh' and rem==0))
+  # 1. Both active providers stale, disabled zcodex fresh -> skips glm-flash, treats stale as unknown (keeps preferred go).
+  q_both_stale=json.dumps({'pools':[pool('go','opencode','stale',None),pool('gemini','antigravity','stale',None),pool('zai','zcodex','fresh',95)]})
+  self.ctl(extra={'FAKE_QUOTA':q_both_stale,'FAKE_MODELS':models()});self.assertEqual(self.opt(self.start_args(),'--engine'),'go')
+  # 2. Preferred go stale, fallback gemini fresh -> prefers confirmed fresh active route over stale/unknown.
+  shutil.rmtree(self.home/'tmp',ignore_errors=True);(self.fake/'hub.jsonl').unlink(missing_ok=True)
+  q_go_stale_gem_fresh=json.dumps({'pools':[pool('go','opencode','stale',None),pool('gemini','antigravity','fresh',80),pool('zai','zcodex','fresh',95)]})
+  self.ctl(extra={'FAKE_QUOTA':q_go_stale_gem_fresh,'FAKE_MODELS':models()});self.assertEqual(self.opt(self.start_args(),'--engine'),'antigravity')
+  # 3. Preferred go exhausted (0%), fallback gemini stale, zcodex fresh+disabled -> skips exhausted go and disabled zcodex, picks stale/unknown gemini.
+  shutil.rmtree(self.home/'tmp',ignore_errors=True);(self.fake/'hub.jsonl').unlink(missing_ok=True)
+  q_go_zero_gem_stale=json.dumps({'pools':[pool('go','opencode','fresh',0),pool('gemini','antigravity','stale',None),pool('zai','zcodex','fresh',95)]})
+  self.ctl(extra={'FAKE_QUOTA':q_go_zero_gem_stale,'FAKE_MODELS':models()});self.assertEqual(self.opt(self.start_args(),'--engine'),'antigravity')
+  # 4. Both active providers exhausted (0%), disabled zcodex fresh -> holds start instead of launching disabled family.
+  shutil.rmtree(self.home/'tmp',ignore_errors=True);(self.fake/'hub.jsonl').unlink(missing_ok=True)
+  q_active_zero=json.dumps({'pools':[pool('go','opencode','fresh',0),pool('gemini','antigravity','fresh',0),pool('zai','zcodex','fresh',95)]})
+  out=self.ctl(success=False,extra={'FAKE_QUOTA':q_active_zero,'FAKE_MODELS':models()})
+  self.assertIn('a new start is held',out);self.assertEqual(self.count('start'),0)
+  # 5. Quota unavailable while muse is not routable -> skips non-routable muse and pins antigravity.
+  shutil.rmtree(self.home/'tmp',ignore_errors=True);(self.fake/'hub.jsonl').unlink(missing_ok=True)
+  self.ctl(extra={'FAKE_MODELS':models(muse_routable=False)});self.assertEqual(self.opt(self.start_args(),'--engine'),'antigravity')
+  # 6. Multi-pool go (shared-go exhausted + go-orin stale/<=25%) and gemini <=2% floor match Hub2 routing-pool.ts.
+  shutil.rmtree(self.home/'tmp',ignore_errors=True);(self.fake/'hub.jsonl').unlink(missing_ok=True)
+  q_multi_go=json.dumps({'pools':[
+   {'provider':'go','account':'shared-go','engines':['go'],'routing':'enabled','state':'exhausted','remaining_percent':0},
+   {'provider':'go','account':'go-orin','engines':['go'],'routing':'enabled','state':'stale','remaining_percent':None},
+   {'provider':'gemini','account':'gemini','engines':['antigravity'],'routing':'enabled','state':'stale','remaining_percent':None},
+   {'provider':'zai','account':'zai-central','engines':['zcodex'],'routing':'enabled','state':'fresh','remaining_percent':95}]})
+  self.ctl(extra={'FAKE_QUOTA':q_multi_go,'FAKE_MODELS':models()});self.assertEqual(self.opt(self.start_args(),'--engine'),'antigravity')
+  shutil.rmtree(self.home/'tmp',ignore_errors=True);(self.fake/'hub.jsonl').unlink(missing_ok=True)
+  q_floors=json.dumps({'pools':[
+   {'provider':'go','account':'shared-go','engines':['go'],'routing':'enabled','state':'exhausted','remaining_percent':0},
+   {'provider':'go','account':'go-orin','engines':['go'],'routing':'enabled','state':'fresh','remaining_percent':20},
+   {'provider':'gemini','account':'gemini','engines':['antigravity'],'routing':'enabled','state':'fresh','remaining_percent':1.5},
+   {'provider':'zai','account':'zai-central','engines':['zcodex'],'routing':'enabled','state':'fresh','remaining_percent':95}]})
+  out=self.ctl(success=False,extra={'FAKE_QUOTA':q_floors,'FAKE_MODELS':models()})
+  self.assertIn('a new start is held',out);self.assertEqual(self.count('start'),0)
+  self.assert_no_native_mutations()
+ def test_start_400_refusal_clears_saved_route_and_reselects(self):
+  # 2026-12-31 outage bug (c): a route refused with HTTP 400 stayed saved in
+  # current.json with submitted=True and was retried forever.
+  # 1. Immediate 400 on preferred go (even after a stale-CLI stderr Note:) clears
+  #    the route, rotates the unbound key (avoiding picker_draw_conflict), and re-selects antigravity.
+  out=self.ctl(extra={'FAKE_START_400_ENGINES':'go','FAKE_STALE_CLI_NOTE':'1'})
+  self.assertIn('Session HTTP request failed with status 400 (model_family_not_active)',out)
+  self.assertIn('Hub refused route on go with HTTP 400; re-selecting route',out)
+  starts=[a for a in self.calls() if a[:2]==['sessions','start']]
+  self.assertEqual([self.opt(a,'--engine') for a in starts],['go','antigravity'])
+  self.assertNotEqual(self.opt(starts[0],'--key'),self.opt(starts[1],'--key'))
+  self.assertEqual(len(list((self.state()/'managed').glob('*.brief'))),1)
+  self.assertEqual(self.record()['route']['engine'],'antigravity');self.assertTrue(self.record()['brief_sent'])
+  # 2. When every route is refused with 400, current.json has submitted=False and no pinned route.
+  shutil.rmtree(self.home/'tmp',ignore_errors=True)
+  for f in ('hub.jsonl','picker-draw.json'):(self.fake/f).unlink(missing_ok=True)
+  self.ctl(success=False,extra={'FAKE_START_400_ENGINES':'go,antigravity,zcodex'})
+  unpinned=self.record();self.assertFalse(unpinned['submitted']);self.assertNotIn('route',unpinned)
+  self.ctl('check');self.assertEqual(self.record()['key'],unpinned['key']);self.assertEqual(self.record()['route']['engine'],'go')
+  self.assertIn('OK session=',self.ctl('check'))
+  # 3. Pre-existing ledger already stuck with submitted=True and a 400-refused zcodex route unpins on StartReplay and recovers.
+  shutil.rmtree(self.home/'tmp',ignore_errors=True)
+  for f in ('hub.jsonl','picker-draw.json'):(self.fake/f).unlink(missing_ok=True)
+  self.ctl(success=False,extra={'FAKE_START_REJECT':'1'})
+  stuck=self.record()
+  stuck['route']={'engine':'zcodex','model':'glm-5.3-flash','effort':'medium','policy':'glm-flash-zcodex'}
+  (self.state()/'managed/current.json').write_text(json.dumps(stuck))
+  (self.fake/'session.json').write_text(json.dumps({'id':'unrelated'}))
+  (self.fake/'dispatch.json').write_text(json.dumps({'intake':{
+   'id':stuck['intake'],'project':stuck['project'],'status':'open','session_id':None,'dispatch':None}}))
+  out=self.ctl('check',extra={'FAKE_START_400_ENGINES':'zcodex'})
+  self.assertIn('Hub refused route on zcodex with HTTP 400; re-selecting route',out)
+  recovered=self.record();self.assertNotEqual(recovered['key'],stuck['key']);self.assertEqual(recovered['route']['engine'],'go');self.assertTrue(recovered['brief_sent'])
+  self.assertIn('OK session=',self.ctl('check'))
+  # 4. Post-picker workspace_unavailable 400 does NOT blame/switch the route or hit 409 picker_draw_conflict.
+  shutil.rmtree(self.home/'tmp',ignore_errors=True)
+  for f in ('hub.jsonl','picker-draw.json'):(self.fake/f).unlink(missing_ok=True)
+  (self.fake/'session.json').write_text(json.dumps({'id':'unrelated'}))
+  (self.fake/'dispatch.json').write_text(json.dumps({'intake':{
+   'id':recovered['intake'],'project':recovered['project'],'status':'open','session_id':None,'dispatch':None}}))
+  out=self.ctl(success=False,extra={'FAKE_START_WORKSPACE_400':'1'})
+  self.assertNotIn('re-selecting route',out)
+  ws_retained=self.record();self.assertTrue(ws_retained['submitted']);self.assertEqual(ws_retained['route']['engine'],'go')
+  self.assertIn('OK session=',self.ctl('check'))
+  self.assertEqual(self.record()['key'],ws_retained['key']);self.assertEqual(self.record()['route']['engine'],'go')
+  self.assert_no_native_mutations()
 if __name__=='__main__':
  with owned_fixture_parent(REPO,os.environ.get('TMPDIR')) as FIXTURE_PARENT:
   unittest.main(argv=['session-ctl.test.sh'],verbosity=2)
