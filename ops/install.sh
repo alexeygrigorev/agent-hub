@@ -28,7 +28,7 @@ if [ -e "$companion" ] || [ -L "$companion" ]; then
   fi
 fi
 mkdir -p "$dest" "$HOME/bin" "$HOME/.config/systemd/user"
-install -m755 "$here/lib/session-ctl.sh" "$here/lib/watchdog.sh" "$dest/"
+install -m755 "$here/lib/session-ctl.sh" "$here/lib/watchdog.sh" "$here/lib/recovery_checks.py" "$dest/"
 install -m755 "$here/lib/oncall-health.py" "$dest/"
 install -m644 "$here"/systemd/oncall-health.{service,timer} "$HOME/.config/systemd/user/"
 install -m755 "$here/lib/session-ctl.sh" "$companion"
@@ -36,9 +36,11 @@ install -m755 "$here/lib/session-ctl.sh" "$companion"
 install -m755 "$here/../scripts/hub-intake-recovery-alerts.py" "$dest/"
 install -m755 "$here/../hub2/host/agent_hub_host/disk_hygiene.py" "$dest/disk_hygiene.py"
 install -m755 "$here/../hub2/host/agent_hub_host/disk_alert.py" "$dest/disk_alert.py"
+install -m755 "$here/../hub2/host/agent_hub_host/session_hygiene.py" "$dest/session_hygiene.py"
 install -m644 "$here"/systemd/hub-intake-recovery-alerts.service "$here"/systemd/hub-intake-recovery-alerts.timer "$HOME/.config/systemd/user/"
 install -m644 "$here"/systemd/hub-disk-hygiene.service "$here"/systemd/hub-disk-hygiene.timer "$HOME/.config/systemd/user/"
 install -m644 "$here"/systemd/hub-disk-alert.service "$here"/systemd/hub-disk-alert.timer "$HOME/.config/systemd/user/"
+install -m644 "$here"/systemd/hub-session-hygiene.service "$here"/systemd/hub-session-hygiene.timer "$HOME/.config/systemd/user/"
 install -m755 "$here/lib/send.sh" "$HOME/bin/orch-send"
 install -m755 "$here/lib/send.sh" "$HOME/bin/oncall-send"
 install -m644 "$here"/systemd/ops-watchdog.service "$here"/systemd/ops-watchdog.timer "$HOME/.config/systemd/user/"
@@ -63,7 +65,8 @@ systemctl --user enable --now oncall-health.timer
 systemctl --user enable --now hub-intake-recovery-alerts.timer
 systemctl --user enable --now hub-disk-hygiene.timer
 systemctl --user enable --now hub-disk-alert.timer
+systemctl --user enable --now hub-session-hygiene.timer
 # enable --now leaves an already-active timer on its old schedule; restart so a
 # changed unit file takes effect (the alert timer sat "elapsed" for 11 days).
-systemctl --user restart hub-disk-hygiene.timer hub-disk-alert.timer
-echo "installed: $dest, ~/bin/orch-send, ~/bin/oncall-send, ops-watchdog.timer, hub-intake-recovery-alerts.timer, hub-disk-hygiene.timer, hub-disk-alert.timer"
+systemctl --user restart hub-disk-hygiene.timer hub-disk-alert.timer hub-session-hygiene.timer
+echo "installed: $dest, ~/bin/orch-send, ~/bin/oncall-send, ops-watchdog.timer, hub-intake-recovery-alerts.timer, hub-disk-hygiene.timer, hub-disk-alert.timer, hub-session-hygiene.timer"

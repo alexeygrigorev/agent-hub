@@ -397,7 +397,7 @@ with patch('subprocess.run', return_value=SimpleNamespace(returncode=7)) as run:
                                 'request', 'GET', STATUS_PATH])
         self.assertEqual(stdout, subprocess.PIPE)
         self.assertEqual(stderr, subprocess.DEVNULL)
-        self.assertEqual(timeout, 15)
+        self.assertTrue(0 < timeout <= 15)
         if self.status_timeout:
             raise subprocess.TimeoutExpired(args, timeout, output=b'synthetic-sensitive-output')
         raw = json.dumps(self.status).encode() if self.status_output is None else self.status_output
@@ -2140,6 +2140,48 @@ with api['update_lock'](Path(sys.argv[2])):
         self.assertEqual((self.root / 'updater.py').read_bytes(), b'old updater')
         self.assertFalse((self.root / 'releases' / SHA).exists())
 
+    def test_readiness_waits_for_matching_socket_with_one_budget(self):
+        self.install(install_service=True, restart=False)
+        clock = [0]
+        budgets = []
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        def probe(args, **kwargs):
+            if args[-1] == STATUS_PATH:
+                budgets.append(kwargs['timeout'])
+                self.status['connected'] = len(budgets) >= 3
+            return self.status_command(args, **kwargs)
+
+        with patch.object(updater, 'command', self.command), \
+             patch.object(updater.time, 'monotonic', lambda: clock[0]), \
+             patch.object(updater.time, 'sleep', advance), \
+             patch.object(Path, 'home', return_value=Path(self.temporary.name)), \
+             patch.object(updater.subprocess, 'run', probe):
+            updater.check_service_ready(self.root / 'current')
+            self.assertEqual(budgets, [15, 13, 11])
+
+    def test_readiness_rejects_late_success_and_reports_only_fixed_error(self):
+        self.install(install_service=True, restart=False)
+        clock = [0]
+
+        def late(args, **kwargs):
+            clock[0] += 16
+            return self.status_command(args, **kwargs)
+
+        stderr = io.StringIO()
+        with patch.object(updater, 'command', self.command), patch.object(updater.time, 'sleep'), \
+             patch.object(updater.time, 'monotonic', lambda: clock[0]), \
+             patch.object(Path, 'home', return_value=Path(self.temporary.name)), \
+             patch.object(updater.subprocess, 'run', late), contextlib.redirect_stderr(stderr):
+            self.assertEqual(updater.main(['--root', str(self.root), '--check-service-ready']), 1)
+        self.assertIn('host daemon connection not verified', stderr.getvalue())
+        with patch.object(updater, 'check_service_ready', side_effect=RuntimeError('sensitive')), \
+             contextlib.redirect_stderr(stderr):
+            self.assertEqual(updater.main(['--check-service-ready']), 1)
+        self.assertNotIn('sensitive', stderr.getvalue())
+
     def test_readiness_rejects_wrong_socket_status_and_sanitizes_failed_transport(self):
         self.install(install_service=True, restart=False)
         correct = dict(self.status)
@@ -2169,6 +2211,7 @@ with api['update_lock'](Path(sys.argv[2])):
                         updater.check_service_ready(self.root / 'current')
                     self.assertIsNone(failure.exception.__cause__)
                     self.assertEqual(sum('is-active' in args for args in self.calls), 6)
+                    self.assertEqual(sum(args[-1] == STATUS_PATH for args in self.calls), 6)
                     self.assertEqual(self.calls[-1][-1], STATUS_PATH)
 
     def test_managed_launch_gate_parses_daemon_environ(self):
@@ -3468,7 +3511,7 @@ class FixtureDiscoveryContractTests(unittest.TestCase):
     every named test stays collected with working addCleanup/assertions,
     and the collected counts stay at the exactly audited numbers."""
 
-    EXPECTED_TEST_COUNTS = {'ReleaseTests': 110, 'HostDropinAlignmentTests': 18}
+    EXPECTED_TEST_COUNTS = {'ReleaseTests': 112, 'HostDropinAlignmentTests': 18}
 
     def test_guarded_classes_remain_unittest_test_cases(self):
         for name in self.EXPECTED_TEST_COUNTS:

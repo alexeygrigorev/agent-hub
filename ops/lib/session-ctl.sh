@@ -511,54 +511,129 @@ select_engine() {
 # native aplexer engine. Grok has no Hub policy (and never codes), so it is not
 # a managed route. Prints "<engine> <model> <effort|-> <policy>".
 managed_route() {
-  local quota quota_ok=1
-  quota=$(HUB_CONFIG_FILE="${HUB_CONFIG_FILE:-$HOME/.config/agent-hub/cli.json}" T=30 t hub quota --json 2>/dev/null) || quota_ok=0
-  printf '%s' "$quota" | python3 -c '
-import json, math, sys
-preferred, fallback, excluded, role, quota_ok = sys.argv[1:6]
-# local engine name -> (Hub quota provider, Hub engine, model, effort, policy id)
+  HUB_CONFIG_FILE="${HUB_CONFIG_FILE:-$HOME/.config/agent-hub/cli.json}" python3 -c '
+import json, math, os, subprocess, sys, time
+preferred, fallback, excluded, role, timeout_s = sys.argv[1:6]
+deadline = time.monotonic() + float(timeout_s)
+def spawn(args):
+    try:
+        return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+def finish(proc):
+    if proc is None:
+        return False, ""
+    try:
+        out, _ = proc.communicate(timeout=max(0.01, deadline - time.monotonic()))
+        return proc.returncode == 0, out.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        proc.kill(); proc.communicate()
+        return False, ""
+q_proc = spawn(["hub", "quota", "--json"])
+m_proc = spawn(["hub", "models", "--json"])
+quota_ok, raw_quota = finish(q_proc)
+models_ok, raw_models = finish(m_proc)
+# local engine name -> (Hub quota provider, Hub engine, model, effort, policy id, Hub model family)
 routes = {
-    "opencode": ("go", "go", "opencode-go/muse-ember-1.1", "-", "go-muse"),
-    "antigravity": ("gemini", "antigravity", "gemini-4-hydrogen-medium", "medium", "antigravity-hydrogen-medium"),
-    "zcodex": ("zai", "zcodex", "glm-5.3-flash", "medium", "glm-flash-zcodex"),
+    "opencode": ("go", "go", "opencode-go/muse-ember-1.1", "-", "go-muse", "muse"),
+    "antigravity": ("gemini", "antigravity", "gemini-4-hydrogen-medium", "medium", "antigravity-hydrogen-medium", "hydrogen"),
+    "zcodex": ("zai", "zcodex", "glm-5.3-flash", "medium", "glm-flash-zcodex", "glm-flash"),
 }
 aliases = {"gemini": "antigravity", "go": "opencode"}
 norm = lambda v: aliases.get(v.strip().lower(), v.strip().lower())
+
+families = None
+if models_ok:
+    try:
+        models_doc = json.loads(raw_models)
+        if isinstance(models_doc, dict) and "error" not in models_doc and isinstance(models_doc.get("families"), list):
+            families = [f for f in models_doc["families"] if isinstance(f, dict)]
+    except Exception:
+        families = None
+
+def family_disabled(c):
+    if families is None:
+        return False
+    _, _, model, _, policy, family_name = routes[c]
+    model_l = model.lower()
+    for f in families:
+        f_aliases = [str(a).lower() for a in (f.get("aliases") or ()) if isinstance(a, str)]
+        f_policies = [str(p) for p in (f.get("policy_routes") or ()) if isinstance(p, str)]
+        if (str(f.get("family", "")).lower() == family_name
+                or str(f.get("latest_model", "")).lower() == model_l
+                or model_l in f_aliases
+                or policy in f_policies):
+            if f.get("status") != "active" or f.get("routable") is False:
+                return True
+    return False
+
+refused = {norm(x) for x in os.environ.get("OPS_REFUSED_ENGINES", "").split() if x.strip()}
+active_routes = {c: r for c, r in routes.items() if c not in refused and not family_disabled(c)}
+if not active_routes:
+    sys.exit(1)
+
 default = ("opencode", "antigravity", "zcodex") if role == "oncall" else ("antigravity", "opencode", "zcodex")
 order = []
 for c in (preferred, fallback, *default):
     c = norm(c)
-    if c in routes and c not in order and c != norm(excluded):
+    if c in active_routes and c not in order and c != norm(excluded):
         order.append(c)
 if not order:
-    order = [c for c in default if c in routes]
+    order = [c for c in default if c in active_routes]
+if not order:
+    sys.exit(1)
+
 quota = None
-if quota_ok == "1":
+if quota_ok:
     try:
-        quota = json.loads(sys.stdin.read())
+        quota = json.loads(raw_quota)
     except Exception:
         quota = None
 pools = quota.get("pools") if isinstance(quota, dict) and "error" not in quota else None
 def emit(c):
-    _, engine, model, effort, policy = routes[c]
+    _, engine, model, effort, policy, _ = active_routes[c]
     print(engine, model, effort, policy); sys.exit(0)
-if not isinstance(pools, list):
+if not isinstance(pools, list) or not pools:
     # Hub quota unavailable proves nothing about exhaustion: keep the preference.
     emit(order[0])
-def headroom(pool):
-    if pool.get("state") != "fresh" or pool.get("routing") == "disabled" or pool.get("limit_reached") is True:
-        return False
+def pool_state(pool, provider):
+    if pool.get("routing") == "disabled" or pool.get("credential_usable") is False:
+        return "no"
+    account = str(pool.get("account", "")).lower()
+    state = pool.get("state")
+    # Hub2 routing-pool.ts hard-excludes go-orin unless fresh and > 25% (assistant reserve).
+    if account == "go-orin":
+        if state != "fresh" or pool.get("limit_reached") is True:
+            return "no"
+        remaining = pool.get("remaining_percent")
+        return "fresh" if not isinstance(remaining, bool) and isinstance(remaining, (int, float)) and math.isfinite(remaining) and remaining > 25 else "no"
+    # Stale/unmeasured readings prove nothing about exhaustion: treat as unknown,
+    # never as zero quota that skips active routes or holds recovery.
+    if state in ("stale", "unknown", "unavailable"):
+        return "unknown"
+    if state in ("exhausted", "auth_expired") or pool.get("limit_reached") is True:
+        return "no"
+    if state != "fresh":
+        return "unknown"
     remaining = pool.get("remaining_percent")
     if remaining is None and (pool.get("burn_status") == "unmetered" or pool.get("source") == "unmetered-engine"):
-        return True
-    return not isinstance(remaining, bool) and isinstance(remaining, (int, float)) and math.isfinite(remaining) and remaining > 0
+        return "fresh"
+    # Hub2 routing-pool.ts enforces ENGINE_EXHAUSTED_FLOOR = 2% for gemini/antigravity.
+    floor = 2 if provider == "gemini" else 0
+    if not isinstance(remaining, bool) and isinstance(remaining, (int, float)) and math.isfinite(remaining):
+        return "fresh" if remaining > floor else "no"
+    return "unknown"
+states = {}
 for c in order:
-    provider = routes[c][0]
-    for pool in pools:
-        if isinstance(pool, dict) and str(pool.get("provider", "")).lower() == provider and headroom(pool):
+    provider = active_routes[c][0]
+    matching = [pool_state(pool, provider) for pool in pools if isinstance(pool, dict) and str(pool.get("provider", "")).lower() == provider]
+    states[c] = "fresh" if "fresh" in matching else ("unknown" if "unknown" in matching else "no")
+for target in ("fresh", "unknown"):
+    for c in order:
+        if states[c] == target:
             emit(c)
 sys.exit(1)
-' "$ENGINE" "$FALLBACK_ENGINE" "$ENGINE_EXCLUDE" "$ROLE" "$quota_ok"
+' "$ENGINE" "$FALLBACK_ENGINE" "$ENGINE_EXCLUDE" "$ROLE" "${T:-30}" 9>&-
 }
 
 usage_limit_screen() {
@@ -616,17 +691,47 @@ rotate() {  # $1 = reason; graceful pre-deadline rotation (handoff note + inbox 
   start
 }
 
+run_managed_start() {  # $1 = prompt; re-selects when Hub refuses a route with HTTP 400
+  local prompt="$1" route refused="" last_refused rc attempt=0
+  while [ "$attempt" -lt 3 ]; do
+    attempt=$((attempt + 1))
+    # Only a new/unpinned request uses the current route selection; a replay uses its saved route.
+    if route=$(OPS_REFUSED_ENGINES="$refused" managed_route); then
+      log "Hub-managed route pinned: $route"
+    else
+      route=""; log "no allowlisted non-Claude Hub route has quota headroom; a new start is held"
+    fi
+    printf '%s' "$prompt" | OPS_MANAGED_ROUTE="$route" managed start
+    rc=$?
+    [ "$rc" -eq 14 ] || return "$rc"
+    last_refused=$(python3 -c '
+import json,os,stat,sys
+try:
+    fd=os.open(sys.argv[1],os.O_RDONLY|os.O_NOFOLLOW)
+    try:
+        st=os.fstat(fd)
+        if st.st_uid==os.getuid() and stat.S_ISREG(st.st_mode) and st.st_nlink==1 and stat.S_IMODE(st.st_mode)==0o600 and st.st_size<=32768:
+            with os.fdopen(fd,"rb") as f:
+                fd=-1
+                v=json.loads(f.read()).get("last_refused_engine","")
+                if v in ("go","antigravity","zcodex"):print(v)
+    finally:
+        if fd>=0:os.close(fd)
+except Exception:
+    pass' "$STATE/managed/current.json" 2>/dev/null)
+    [ -n "$last_refused" ] || last_refused="${route%% *}"
+    [ -n "$last_refused" ] || return 1
+    case " $refused " in *" $last_refused "*) return 1 ;; esac
+    refused="${refused:+$refused }$last_refused"
+    log "Hub refused route on $last_refused with HTTP 400; re-selecting route"
+  done
+  return 1
+}
+
 start() {
   local current prompt
   prompt="Run the $ROLE check now: follow $RUNDIR/$SUB/hourly-check.md, starting with step 0 (skills sync, handoff, inbox). Hub scheduled prompts continue the recurring work for this role."
   [ "$ROLE" = orchestrator ] && prompt="Run the orchestrator tick now: follow $BRIEF (durable brief) and $RUNDIR/$SUB/CLAUDE.md; append one line to $TICKS. Hub scheduled prompts continue the recurring work for this role."
-  local route
-  # Only a new request uses the current route selection; a replay uses its saved route.
-  if route=$(managed_route); then
-    log "Hub-managed route pinned: $route"
-  else
-    route=""; log "no allowlisted non-Claude Hub route has quota headroom; a new start is held"
-  fi
   # Intake 120ee511: the run worktree may have been deleted (disk hygiene)
   # after the ledger was written. A missing --cwd makes Hub reject start
   # with 400 workspace_unavailable, stranding the ledger as
@@ -634,13 +739,13 @@ start() {
   if [ ! -e "$RUNDIR/.git" ]; then prep_worktree || return 1; fi
   if [ -e "$STATE/managed/current.json" ] || [ -L "$STATE/managed/current.json" ]; then
     # Reconcile a prior submission. Only an absent, unbound request can replay.
-    printf '%s' "$prompt" | OPS_MANAGED_ROUTE="$route" managed start
+    run_managed_start "$prompt"
     return $?
   fi
   current=$(find_session) || { log "legacy session census unconfirmed; no start"; return 1; }
   [ -z "$current" ] || { log "already running legacy session: $current; owner handoff required for adoption"; return 0; }
   prep_worktree || return 1
-  printf '%s' "$prompt" | OPS_MANAGED_ROUTE="$route" managed start || { log "Hub startup/delivery unconfirmed; request retained"; return 1; }
+  run_managed_start "$prompt" || { log "Hub startup/delivery unconfirmed; request retained"; return 1; }
   echo "$prompt" > "$STATE/loop_command"
   log "Hub-managed startup brief delivered; Hub schedules provide recurring work"
 }
@@ -983,13 +1088,17 @@ role,state,requested,intake,name,action,*arguments=sys.argv[1:]
 root=pathlib.Path(state)/'managed'; current=root/'current.json'; project='alexeygrigorev/agent-hub'
 deadline=time.monotonic()+({'stop':60,'queue-send':7}.get(action,150))
 REBOUND_INBOX_GRACE=600
-TERMINAL_STATES=('failed','stopped','completed','expired')
-PENDING_START_STATES=('queued','offered','claimed','starting')
+# Hub2 records a clean native exit as completed-awaiting-review. The review
+# status does not keep the worker alive or replace our qualified STOP check.
+TERMINAL_STATES=('failed','stopped','completed','completed-awaiting-review','expired')
+# Hub2's public session row stays pending through native bind and first activity.
+PENDING_START_STATES=('pending','queued','offered','claimed','starting')
 class Unknown(Exception):pass
 class SessionMissing(Unknown):pass
 class StartReplay(Unknown):pass
 class AckUnconfirmed(Unknown):pass
 class IntakeAlreadyAssigned(Unknown):pass
+class StartRefused400(Unknown):pass
 class DispatchRefused(Unknown):
     # The standing intake's dispatch names a session this run could not confirm.
     # The detail names the failed check so the journal does not hide it.
@@ -1051,16 +1160,30 @@ def call(argv,timeout=20):
         # "Session HTTP request failed with status 409 (session_not_running)".
         try:err=p.stderr.decode('utf8','replace')
         except Exception:err=''
+        # Ignore CLI notices, but never combine contradictory HTTP outcomes.
+        prefix='Session HTTP request failed with status '
+        lines=[line for line in err.splitlines() if line.startswith(prefix)]
+        line=lines[0] if len(lines)==1 else ''
+        if argv[:2] in (['sessions','start'],['sessions','stop']):
+            key=argv[argv.index('--key')+1]
+            line=line.removesuffix(f' (reconcile with --key {key} via show/commands)')
         if argv[:2]==['sessions','start']:
-            refusal=re.match(r'^Session HTTP request failed with status [45][0-9]{2} \([a-z0-9_]+\)',err)
+            refusal=re.match(r'Session HTTP request failed with status ([45][0-9]{2})(?: \(([a-z0-9_]{1,80})\))?',line)
             if refusal:print(refusal.group(),file=sys.stderr)
-            if '(intake_already_assigned)' in err:raise IntakeAlreadyAssigned()
-        if argv[:2]==['sessions','stop'] and 'session_not_running' in err:raise StopRefused()
+            if line.startswith(prefix+'409 (intake_already_assigned)'):raise IntakeAlreadyAssigned()
+            if any(item.startswith(prefix+'400') for item in lines):
+                # eligibleCandidates rejects an inactive family before commitDraw
+                # or a dispatch saga. No other 400 proves a pre-draw rejection.
+                if 'reconcile with --key' not in line and re.fullmatch(r'Session HTTP request failed with status 400 \(model_family_not_active\)(?:; stage: start)?(?:; detail: [^\r\n]{1,300})?',line):
+                    raise StartRefused400()
+                print('unverified start 400; retaining key and route for reconciliation',file=sys.stderr)
+        if argv[:2]==['sessions','stop'] and line==prefix+'409 (session_not_running)':
+            raise StopRefused()
         # Intake 120ee511 live shape is 404 (route_not_found); also accept the
         # bare not_found / session_not_found variants so a renamed Hub code
         # still rebinds instead of deadlocking on managed_outcome_unconfirmed.
-        if argv[:2]==['sessions','show'] and re.match(
-            r'^Session HTTP request failed with status 404 \((?:[a-z_]*not_found)\)',err
+        if argv[:2]==['sessions','show'] and re.fullmatch(
+            r'Session HTTP request failed with status 404 \((?:route_not_found|session_not_found|not_found)\)(?:; cause: Hub has no session with this id visible to this credential\..*)?',line
         ):raise SessionMissing()
         raise Unknown() from None
     require(len(p.stdout)<=65536)
@@ -1082,6 +1205,14 @@ def session_identity(r,session_id,operation_pattern):
     require(not any(x in ('.','..') for x in resolved.split('/')))
     native=s.get('native_id');require(native is None or uid(native))
     return s,{'machine':machine,'epoch':s['epoch'],'native':native,'resolved':resolved}
+def intake_clear_for_start(task,r):
+    # A 404 can hide a session. The standing intake may still name the
+    # previous worker, but must never name this request or a live dispatch.
+    if task.get('status') not in ('open','failed') or 'session_id' not in task:return False
+    dispatch=task.get('dispatch')
+    if dispatch is None:return task['session_id'] is None
+    return (type(dispatch) is dict and dispatch.get('state') in ('failed','stopped','completed','expired')
+            and uid(dispatch.get('id'))==task['session_id'] and dispatch['id']!=r['id'])
 def rebind(r,allow_replay):
     require(role=='oncall' and r.get('submitted') is True and r.get('stop_requested') is False)
     # The standing intake's current dispatch identifies its successor even
@@ -1090,13 +1221,7 @@ def rebind(r,allow_replay):
     require(type(task) is dict and task.get('id')==intake and task.get('project')==project)
     dispatch=task.get('dispatch')
     if allow_replay and r.get('rebound') is None and r.get('binding') is None and r.get('assignment') is None:
-        # A 404 alone also covers sessions hidden from the caller. Require the
-        # canonical intake to confirm there is no active or pending dispatch.
-        no_dispatch=dispatch is None and task.get('session_id') is None
-        ended_dispatch=(type(dispatch) is dict and dispatch.get('state') in ('failed','stopped','completed','expired')
-                        and uid(dispatch.get('id'))==task.get('session_id') and dispatch['id']!=r['id'])
-        if task.get('status') in ('open','failed') and (no_dispatch or ended_dispatch):
-            raise StartReplay()
+        if intake_clear_for_start(task,r):raise StartReplay()
     require(type(dispatch) is dict and dispatch.get('state')=='running')
     session_id=uid(dispatch.get('id'))
     require(task.get('session_id')==session_id and session_id!=managed_target(r)['id'])
@@ -1200,6 +1325,7 @@ def submit_start(r):
     require(re.fullmatch(r'[a-z0-9-]{1,80}',policy))
     if r['submitted']:r['replayed_at']=int(time.time())
     r['submitted']=True
+    r.pop('last_refused_engine',None)
     save(r) # record the attempt before any possible submission
     # The exact request key, route and workspace make replay idempotent.
     argv=['sessions','start','--repo',project,'--cwd',requested,'--name',name,'--machine',r['target_machine'],'--interactive','--purpose','implement','--intake-task-id',intake,'--key',r['key'],
@@ -1210,6 +1336,37 @@ def submit_start(r):
         # needed: the view below binds this ledger to that live dispatch instead
         # of failing the recovery for a session that is running.
         print(f'intake_already_assigned: the dispatcher owns the {role} session; binding to its live dispatch',file=sys.stderr)
+    except StartRefused400:
+        # A refusal on replay cannot rule out an earlier accepted start.
+        # A hidden session also looks missing, so require a clear intake too.
+        try:
+            require(all(r.get(k) is None for k in ('binding','assignment','rebound')))
+            require(not r['stop_requested'])
+            try:call(['sessions','show',uid(r['id'])])
+            except SessionMissing:pass
+            else:raise Unknown()
+            task=call(['intake','show',intake]).get('intake')
+            require(type(task) is dict and task.get('id')==intake and task.get('project')==project)
+            require(intake_clear_for_start(task,r))
+        except Unknown:
+            print('route refusal without confirmed absence; retaining key and route',file=sys.stderr)
+            raise
+        else:
+            old_key=r['key']
+            raw_brief=brief(r)
+            new_key='ops-'+role+'-'+uuid.uuid4().hex
+            exclusive(root/(new_key+'.brief'),raw_brief)
+            r['key']=new_key
+            r['id']=stable_id('hub2-start-session-v1',new_key)
+            r['operation']=stable_id('hub2-start-operation-v1',new_key)
+            r['submitted']=False
+            r.pop('route',None)
+            r.pop('replayed_at',None)
+            r['last_refused_engine']=engine
+            save(r)
+            try:(root/(old_key+'.brief')).unlink();syncdir()
+            except OSError:pass
+        raise
     except Unknown:pass # The receipt may have been lost. Reconcile through Hub.
 try:
     trusted_parents()
@@ -1313,6 +1470,9 @@ try:
         if r['retired']:sys.exit(0)
         s=view(r);session_id=managed_target(r)['id'];require(managed_target(r).get('binding') is not None or s.get('native_id') is None)
         already_terminal=s.get('state') in TERMINAL_STATES or s.get('stop_confirmed') is True
+        # Once the session is terminal, an earlier unconfirmed <key>-stop would be
+        # replayed by Hub forever instead of evaluating 409 session_not_running.
+        stop_key=r['key']+'-stop-'+uuid.uuid4().hex if already_terminal else r['key']+'-stop'
         r['stop_requested']=True;save(r)
         # Hub2 refuses to stop a session with activity in the last 10 minutes unless a reason is
         # given (409 stop_reason_required); a role recovery stop always states one.
@@ -1322,7 +1482,7 @@ try:
         # different 409 such as stop_reason_required) retains custody for
         # reconcile, so a natural exit never authorizes a restart as a
         # confirmed stop.
-        try:result=call(['sessions','stop',session_id,'--key',r['key']+'-stop','--reason','ops role recovery: '+name+' restart by session-ctl','--wait','--timeout',str(max(0.01,deadline-time.monotonic()))],60)
+        try:result=call(['sessions','stop',session_id,'--key',stop_key,'--reason','ops role recovery: '+name+' restart by session-ctl','--wait','--timeout',str(max(0.01,deadline-time.monotonic()))],60)
         except StopRefused:
             if not already_terminal:raise
             try:after=view(r)
@@ -1335,6 +1495,8 @@ try:
         after=view(r);require((after.get('state')=='stopped' or after.get('stop_confirmed') is True) and after.get('state') in (*TERMINAL_STATES,'lost'))
         r['retired']=True;r['stopped_native']=after.get('native_id');save(r)
     else:raise Unknown()
+except StartRefused400:
+    print('managed_route_refused_400; cleared saved route for re-selection, no native fallback',file=sys.stderr);sys.exit(14)
 except (Unknown,OSError,ValueError,TypeError,KeyError) as caught:
     if isinstance(caught,DispatchRefused):print('managed refusal: '+caught.detail,file=sys.stderr)
     print('managed_outcome_unconfirmed; retain owned request and reconcile, no native fallback',file=sys.stderr);sys.exit(1)

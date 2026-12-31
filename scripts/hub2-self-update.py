@@ -199,6 +199,11 @@ def check_managed_launch_gate(target):
         raise RuntimeError('host managed launch gate not ready; refusing activation')
 
 
+class HostConnectionUnverified(RuntimeError):
+    def __init__(self):
+        super().__init__('host daemon connection not verified')
+
+
 def check_service_ready(target):
     target = target.resolve(strict=True)
     installed = read_release_receipt(target)
@@ -221,19 +226,31 @@ def check_service_ready(target):
         time.sleep(5)
         command(active)
 
-    # The CLI handles authentication; credentials are never command arguments.
-    try:
-        result = subprocess.run([*map(str, host_cli(target)), '--config', str(config), 'request', 'GET', '/api/fleet/routing/self'],
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
-        status = json.loads(result.stdout) if result.returncode == 0 and len(result.stdout) <= 4096 else None
-    except (ValueError, OSError, subprocess.TimeoutExpired):
-        raise RuntimeError('host daemon connection not verified') from None
-    if (not isinstance(status, dict) or status.get('machine_id') != machine_id
-            or status.get('connected') is not True or status.get('version_mismatch') is not False
-            or status.get('host_version') != installed['host_version']
-            or type(status.get('protocol_version')) is not int
-            or status['protocol_version'] != installed['protocol_version']):
-        raise RuntimeError('host daemon connection not verified')
+    # Keep the original 15s routing budget, including CLI startup and backoff.
+    # A slot handoff can temporarily expose a disconnected or stale host.
+    probe = [*map(str, host_cli(target)), '--config', str(config), 'request', 'GET', '/api/fleet/routing/self']
+    deadline = time.monotonic() + 15
+    for attempt in range(6):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise HostConnectionUnverified()
+        try:
+            result = subprocess.run(probe, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    timeout=remaining)
+            status = json.loads(result.stdout) if result.returncode == 0 and len(result.stdout) <= 4096 else None
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            status = None
+        if (time.monotonic() < deadline and isinstance(status, dict)
+                and status.get('machine_id') == machine_id
+                and status.get('connected') is True and status.get('version_mismatch') is False
+                and status.get('host_version') == installed['host_version']
+                and type(status.get('protocol_version')) is int
+                and status['protocol_version'] == installed['protocol_version']):
+            break
+        if attempt < 5:
+            time.sleep(max(0, min(2, deadline - time.monotonic())))
+    else:
+        raise HostConnectionUnverified()
     command(active)
     # A release whose managed launch gate fails in the daemon environment
     # must not be (kept) activated: install() rolls back on this failure.
@@ -2426,7 +2443,7 @@ def main(argv=None):
         finally:
             HANDOFF_ARGV.reset(token)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
-        detail = str(exc) if isinstance(exc, ManagedClaudeRepinError) else type(exc).__name__
+        detail = str(exc) if isinstance(exc, (ManagedClaudeRepinError, HostConnectionUnverified)) else type(exc).__name__
         print(f'Hub2 release update failed ({detail}); inspect the current release and retry. No credentials logged.',
               file=sys.stderr)
         return 1

@@ -921,6 +921,8 @@ sys.path.insert(0, sys.argv[1])
 class Refuse(Exception):
     def __init__(self, code):
         self.code = code
+class InventoryChanged(Exception):
+    pass
 def _trap(*args, **kwargs):
     os._exit(8)
 try:
@@ -956,17 +958,44 @@ try:
                 raise Refuse(4)
         return human
     anchor = proof()
-    def get(path):
-        if time.monotonic() >= deadline:
-            raise Refuse(5)
-        if proof() != anchor:
-            raise Refuse(4)
-        try:
-            return session_control.request("GET", path)
-        except session_control.SessionHTTPError as exc:
-            raise Refuse(4 if exc.status in (401, 403) else 3)
-        except Exception:
-            raise Refuse(5 if time.monotonic() >= deadline else 3)
+    transient_delays = (0.25, 0.5, 1.0)
+    def get(path, *, allow_inventory_changed=False):
+        fast_attempt = 0
+        for _ in range(64):
+            if time.monotonic() >= deadline:
+                raise Refuse(5)
+            if proof() != anchor:
+                raise Refuse(4)
+            try:
+                return session_control.request("GET", path)
+            except session_control.SessionHTTPError as exc:
+                if exc.status in (401, 403):
+                    raise Refuse(4)
+                if allow_inventory_changed and exc.status == 409 and exc.code == "native_inventory_changed":
+                    raise InventoryChanged()
+                if exc.status not in api.HUB_UNAVAILABLE_STATUS or fast_attempt >= len(transient_delays):
+                    raise Refuse(5 if time.monotonic() >= deadline else 3)
+                delay = transient_delays[fast_attempt]
+                fast_attempt += 1
+            except session_control.SessionTransportError as exc:
+                if time.monotonic() >= deadline:
+                    raise Refuse(5)
+                if "timed out" in str(exc):
+                    delay = 0.25
+                elif fast_attempt < len(transient_delays):
+                    delay = transient_delays[fast_attempt]
+                    fast_attempt += 1
+                else:
+                    raise Refuse(3)
+            except Exception:
+                raise Refuse(5 if time.monotonic() >= deadline else 3)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.05:
+                if remaining > 0:
+                    time.sleep(remaining)
+                raise Refuse(5)
+            time.sleep(min(delay, remaining))
+        raise Refuse(5 if time.monotonic() >= deadline else 3)
     if mode == "settings":
         data = get("/api/resource-settings")
         settings = data.get("resource_settings") if isinstance(data, dict) else None
@@ -974,29 +1003,58 @@ try:
         print(json.dumps({"disk_floor_gb": floor}))
     else:
         from urllib.parse import quote
-        rows, known, cursors, cursor = [], set(), set(), None
-        for _ in range(PAGES_MAX):
-            path = "/api/sessions?live=1&limit=100" + ("&cursor=" + quote(cursor, safe="") if cursor else "")
+        walks = int(getattr(session_control, "LIST_PAGINATION_RESTARTS", 3)) + 1
+        rows = None
+        for walk in range(walks):
+            candidate, known, cursors, generations, cursor = [], set(), set(), {}, None
             try:
-                entries, cursor = session_control._session_page(get(path))
-            except ValueError:
-                raise Refuse(6)
-            if len(entries) > 100:
-                raise Refuse(6)
-            for entry in entries:
-                if entry["id"] in known:
+                for _ in range(PAGES_MAX):
+                    path = "/api/sessions?live=1&limit=100" + ("&cursor=" + quote(cursor, safe="") if cursor else "")
+                    page = get(path, allow_inventory_changed=True)
+                    try:
+                        entries, cursor = session_control._session_page(page)
+                    except ValueError:
+                        raise Refuse(6)
+                    observations = page.get("native_inventories") if isinstance(page, dict) else None
+                    if observations is not None and not isinstance(observations, list):
+                        raise Refuse(6)
+                    obs_list = list(observations or [])
+                    if isinstance(page, dict) and page.get("native_inventory") is not None:
+                        if not isinstance(page["native_inventory"], dict):
+                            raise Refuse(6)
+                        obs_list.append(page["native_inventory"])
+                    for obs in obs_list:
+                        if not isinstance(obs, dict):
+                            raise Refuse(6)
+                        machine = obs.get("machine_id")
+                        gen = (obs.get("snapshot_id"), obs.get("fresh"), obs.get("complete"), obs.get("error"))
+                        if machine in generations and generations[machine] != gen:
+                            raise InventoryChanged()
+                        generations[machine] = gen
+                    if len(entries) > 100:
+                        raise Refuse(6)
+                    for entry in entries:
+                        if entry["id"] in known:
+                            raise Refuse(6)
+                        known.add(entry["id"])
+                        candidate.append(entry)
+                    if len(candidate) > ROWS_MAX:
+                        raise Refuse(6)
+                    if not cursor:
+                        break
+                    if cursor in cursors:
+                        raise Refuse(6)
+                    cursors.add(cursor)
+                else:
                     raise Refuse(6)
-                known.add(entry["id"])
-                rows.append(entry)
-            if len(rows) > ROWS_MAX:
-                raise Refuse(6)
-            if not cursor:
+                rows = candidate
                 break
-            if cursor in cursors:
-                raise Refuse(6)
-            cursors.add(cursor)
-        else:
-            raise Refuse(6)
+            except InventoryChanged:
+                if walk + 1 >= walks:
+                    raise Refuse(5 if time.monotonic() >= deadline else 3)
+                continue
+        if rows is None:
+            raise Refuse(5 if time.monotonic() >= deadline else 3)
         print(json.dumps({"sessions": rows}))
 except Refuse as refused:
     sys.exit(refused.code)

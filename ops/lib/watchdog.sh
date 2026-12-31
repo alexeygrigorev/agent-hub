@@ -3,6 +3,11 @@
 set -uo pipefail
 CTL="$(dirname "$(readlink -f "$0")")/session-ctl.sh"
 rc=0
+# Run independently of the role drain: a slow Hub call on either side must
+# not hold up the other checks.
+checks="${CTL%/*}/recovery_checks.py"
+python3 "$checks" &
+checks_pid=$!
 # OPS_WATCHDOG_ROLES (space-separated subset of "orchestrator oncall") lets a
 # host stop watching a role its owner has retired, e.g. orchestrator-main after
 # the Hub driver took over (ops/orchestrator/README.md). Unset or empty keeps
@@ -64,5 +69,6 @@ bin_watch() {
   return 1
 }
 bin_watch || rc=1
+wait "$checks_pid" || rc=1
 
 exit $rc

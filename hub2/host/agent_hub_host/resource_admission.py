@@ -31,6 +31,9 @@ DEFAULT_DISK_FLOOR_GB = 15.0
 HYGIENE_TRIGGER_COOLDOWN_SECONDS = 600.0
 _HYGIENE_LOCK = threading.Lock()
 _LAST_HYGIENE_TRIGGER_MONO = 0.0
+_SESSION_HYGIENE_LOCK = threading.Lock()
+_LAST_SESSION_HYGIENE_TRIGGER_MONO = 0.0
+MAX_MIN_AVAILABLE_RAM_PCT = 50.0
 
 # User policy floor for native dispatch (Alexey t4247u, intake 8286f261): a
 # launch is admitted while at least 2 GiB of physical RAM stays available
@@ -131,6 +134,36 @@ def reserved_floor_bytes(launcher_config):
     if type(raw) is not int or not 0 < raw <= MAX_RESERVED_FLOOR_BYTES // (1024 * 1024):
         raise ValueError('launcher_capability_unavailable')
     return raw * 1024 * 1024
+
+
+def min_available_ram_pct(launcher_config):
+    """Optional percentage of total physical RAM kept free after reservation.
+
+    Allows large hosts (e.g. 64 GiB Hetzner where A3_ram_pressure fires below
+    10% MemAvailable) to enforce a proportional floor alongside the 2 GiB
+    absolute minimum without restricting 32 GiB desktops where it is unset."""
+    raw = (launcher_config or {}).get('min_available_ram_pct')
+    if raw is None:
+        env_raw = os.environ.get('HUB2_MIN_AVAILABLE_RAM_PCT')
+        if env_raw is not None and env_raw.strip():
+            try:
+                raw = float(env_raw)
+            except ValueError as exc:
+                raise ValueError('launcher_capability_unavailable') from exc
+        else:
+            return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not 0 < float(raw) <= MAX_MIN_AVAILABLE_RAM_PCT:
+        raise ValueError('launcher_capability_unavailable')
+    return float(raw)
+
+
+def effective_reserved_floor_bytes(launcher_config, total_bytes=None):
+    """Effective physical RAM floor: max(reserved_floor_bytes, pct of total)."""
+    floor = reserved_floor_bytes(launcher_config)
+    pct = min_available_ram_pct(launcher_config)
+    if pct is not None and type(total_bytes) is int and total_bytes > 0:
+        floor = max(floor, int(total_bytes * pct / 100.0))
+    return floor
 
 
 def validate_worker_caps(memory_mb, pids, engine=None, *, session_memory_mb=None):
@@ -894,8 +927,30 @@ def check_disk_floor(launcher_config, workspace_path=None, *, disk_usage_fn=None
     return free_gb
 
 
+def _trigger_session_hygiene_once(now_mono=None, trigger_fn=None):
+    """Run session hygiene at most once per cooldown window when RAM is below floor."""
+    global _LAST_SESSION_HYGIENE_TRIGGER_MONO
+    now_mono = time.monotonic() if now_mono is None else now_mono
+    with _SESSION_HYGIENE_LOCK:
+        if (_LAST_SESSION_HYGIENE_TRIGGER_MONO > 0
+                and (now_mono - _LAST_SESSION_HYGIENE_TRIGGER_MONO) < HYGIENE_TRIGGER_COOLDOWN_SECONDS):
+            return False
+        _LAST_SESSION_HYGIENE_TRIGGER_MONO = now_mono
+    if trigger_fn is not None:
+        trigger_fn()
+        return True
+    from . import session_hygiene
+    t = threading.Thread(
+        target=lambda: session_hygiene.run_hygiene(apply=True),
+        name='hub2-session-hygiene-trigger',
+        daemon=True,
+    )
+    t.start()
+    return True
+
+
 def admit_dispatch(bridge, operation, session, epoch, caps, census=None, sample=None, now_ms=None,
-                   disk_usage_fn=None, hygiene_trigger_fn=None):
+                   disk_usage_fn=None, hygiene_trigger_fn=None, session_hygiene_trigger_fn=None):
     """Admit one prepared dispatch against physical RAM, journal-atomic.
 
     ONE original monotonic deadline is established before any evidence
@@ -954,10 +1009,13 @@ def admit_dispatch(bridge, operation, session, epoch, caps, census=None, sample=
         if time.monotonic() > deadline:
             raise _unqualified()
         # The physical sample is always taken last; its total only names the
-        # host size in refusal facts.
+        # host size in refusal facts (and scales optional min_available_ram_pct).
         available, total = _split_sample(sampler(deadline))
-        if available - (charged + allowance) < floor:
-            raise admission_refusal(available, floor, charged, allowance, total)
+        effective_floor = effective_reserved_floor_bytes(launcher_config, total)
+        if available - (charged + allowance) < effective_floor:
+            if session_hygiene_trigger_fn is not None or (launcher_config or {}).get('session_hygiene_on_ram_pressure'):
+                _trigger_session_hygiene_once(trigger_fn=session_hygiene_trigger_fn)
+            raise admission_refusal(available, effective_floor, charged, allowance, total)
         check_disk_floor(
             getattr(getattr(bridge, 'launcher', None), 'config', None),
             row['workspace'],

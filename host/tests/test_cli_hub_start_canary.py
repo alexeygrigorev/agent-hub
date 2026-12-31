@@ -6778,6 +6778,8 @@ class AdmissionTests(unittest.TestCase):
                     cursor = params.get("cursor")
                     cursor = urllib.parse.unquote(cursor) if cursor else "first"
                     page = pages(cursor) if callable(pages) else (pages or {"first": {"sessions": []}}).get(cursor)
+                    if isinstance(page, tuple) and len(page) == 2 and isinstance(page[0], int):
+                        return self.reply(page[0], page[1])
                     return self.reply(200, page) if page is not None else self.reply(404, {"error": "nope"})
                 return self.reply(404, {"error": "nope"})
 
@@ -7000,6 +7002,90 @@ class AdmissionTests(unittest.TestCase):
         url, _ = self.bridge_fixture(mode="shape", floor=5)
         home, _ = self.bridge_home(url)
         self.run_bridge(mod, "settings", self.bridge_env(home), expect="resource_settings_invalid")
+
+    @unittest.skipUnless(hasattr(os, "memfd_create"), "sealed memfd unsupported by this Python (same limit as the existing sealed-CLI tests)")
+    def test_bridge_restarts_walk_on_mid_walk_409_native_inventory_changed_and_bounds_restarts(self):
+        mod = self.mod()
+        walk = {"n": 0}
+        rows = [{"id": "s%d" % n, "state": "running", "machine_id": "HOST-1", "native_id": "n%d" % n} for n in range(3)]
+
+        def flaky_walk(cursor):
+            if cursor == "first":
+                walk["n"] += 1
+                gen = "g%d" % walk["n"]
+                return {"sessions": [rows[0]], "next_cursor": "ni1." + gen,
+                        "native_inventories": [{"machine_id": "HOST-1", "snapshot_id": gen, "fresh": True, "complete": True}]}
+            if cursor == "ni1.g1":
+                return (409, {"error": "native_inventory_changed"})
+            if cursor == "ni1.g2":
+                # Cross-page generation drift without a 409 must also discard the torn walk and restart cleanly.
+                return {"sessions": [rows[1]], "next_cursor": None,
+                        "native_inventories": [{"machine_id": "HOST-1", "snapshot_id": "g-drifted", "fresh": True, "complete": True}]}
+            if cursor == "ni1.g3":
+                return {"sessions": rows[1:], "next_cursor": None,
+                        "native_inventories": [{"machine_id": "HOST-1", "snapshot_id": "g3", "fresh": True, "complete": True}]}
+            return None
+
+        url, hits = self.bridge_fixture(pages=flaky_walk)
+        home, profile = self.bridge_home(url)
+        before = self.snapshot_home(home)
+        env = self.bridge_env(home)
+        self.assertEqual(self.run_bridge(mod, "sessions", env), rows)
+        self.assertEqual([h[1] for h in hits], [
+            "/api/sessions?live=1&limit=100", "/api/sessions?live=1&limit=100&cursor=ni1.g1",
+            "/api/sessions?live=1&limit=100", "/api/sessions?live=1&limit=100&cursor=ni1.g2",
+            "/api/sessions?live=1&limit=100", "/api/sessions?live=1&limit=100&cursor=ni1.g3",
+        ])
+        self.assertEqual(self.snapshot_home(home), before)
+
+        # Persistent 409 native_inventory_changed stops after bounded restarts with managed_inflight_unavailable.
+        always_409 = {"first": {"sessions": [rows[0]], "next_cursor": "ni1.stale"},
+                      "ni1.stale": (409, {"error": "native_inventory_changed"})}
+        url2, hits2 = self.bridge_fixture(pages=always_409)
+        home2, _ = self.bridge_home(url2)
+        self.run_bridge(mod, "sessions", self.bridge_env(home2), expect="managed_inflight_unavailable")
+        self.assertEqual(len(hits2), 8)  # 4 bounded walks * 2 GETs
+
+        # Non-inventory 409 never restarts the walk.
+        other_409 = {"first": {"sessions": [rows[0]], "next_cursor": "c1"}, "c1": (409, {"error": "idempotency_conflict"})}
+        url3, hits3 = self.bridge_fixture(pages=other_409)
+        home3, _ = self.bridge_home(url3)
+        self.run_bridge(mod, "sessions", self.bridge_env(home3), expect="managed_inflight_unavailable")
+        self.assertEqual(len(hits3), 2)
+
+    @unittest.skipUnless(hasattr(os, "memfd_create"), "sealed memfd unsupported by this Python (same limit as the existing sealed-CLI tests)")
+    def test_bridge_retries_transient_5xx_within_original_deadline_and_reproves_human_profile(self):
+        mod = self.mod()
+        rows = [{"id": "s1", "state": "running", "machine_id": "HOST-1", "native_id": "n1"}]
+        attempts = {"count": 0}
+
+        def transient_503(cursor):
+            attempts["count"] += 1
+            if attempts["count"] <= 2:
+                return (503, {"error": "machine_projection_unavailable"})
+            return {"sessions": rows, "next_cursor": None}
+
+        url, hits = self.bridge_fixture(pages=transient_503)
+        home, profile = self.bridge_home(url)
+        env = self.bridge_env(home)
+        self.assertEqual(self.run_bridge(mod, "sessions", env), rows)
+        self.assertEqual(len(hits), 3)
+
+        # Persistent 503 fails boundedly with managed_inflight_unavailable while deadline still has time left.
+        url_down, hits_down = self.bridge_fixture(pages={"first": (503, {"error": "machine_projection_unavailable"})})
+        home_down, _ = self.bridge_home(url_down)
+        self.run_bridge(mod, "sessions", self.bridge_env(home_down), expect="managed_inflight_unavailable")
+        self.assertEqual(len(hits_down), 4)
+
+        # Swapping the profile before a transient retry still refuses unauthorized before the retry GET leaves.
+        def swap_on_503(cursor):
+            profile.write_text(json.dumps({"client_kind": "human", "access_token": "swapped", "base_url": url_swap}))
+            return (503, {"error": "machine_projection_unavailable"})
+
+        url_swap, hits_swap = self.bridge_fixture(pages=swap_on_503)
+        home_swap, profile = self.bridge_home(url_swap)
+        self.run_bridge(mod, "sessions", self.bridge_env(home_swap), expect="managed_inflight_unauthorized")
+        self.assertEqual(len(hits_swap), 1)
 
     @unittest.skipUnless(hasattr(os, "memfd_create"), "sealed memfd unsupported by this Python (same limit as the existing sealed-CLI tests)")
     def test_physical_check_reaches_the_real_bridge_for_settings_and_sessions_and_is_read_only(self):

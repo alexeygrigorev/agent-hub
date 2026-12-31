@@ -1319,8 +1319,13 @@ def _execute(args):
                         break
                     cursors.add(cursor)
             except ValueError as exc:
-                if str(exc) != 'Native inventory changed during pagination; restart the listing' or _walk_attempt >= LIST_PAGINATION_RESTARTS:
+                inventory_changed = (
+                    str(exc) == 'Native inventory changed during pagination; restart the listing'
+                    or (isinstance(exc, SessionHTTPError) and exc.status == 409 and exc.code == 'native_inventory_changed')
+                )
+                if not inventory_changed or _walk_attempt >= LIST_PAGINATION_RESTARTS:
                     raise
+                time.sleep(min(0.3, 0.05 * (_walk_attempt + 1)))
                 continue
             result = dict(first_page or {})
             result['sessions'] = seen

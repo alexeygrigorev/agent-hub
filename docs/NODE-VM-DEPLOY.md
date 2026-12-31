@@ -1,10 +1,10 @@
 # Node VM deployment (agent-hub port, 2026-11-07)
 
-Agent Hub (hub2) runs as a **plain Node.js server** on the GCP VM in project
-`dtcdev-click`, with the databases as **SQLite files on the machine**. There is
-no Cloudflare anywhere in the production path: no Workers runtime, no wrangler,
-no BudgetDO cost checker (retired with the Cloudflare budget checkers), and the
-public URL is served from AWS (`aws-infra` IaC), not from Cloudflare.
+Agent Hub (hub2) runs as a **plain Node.js server** on contabo-b
+(169.58.124.141), with the databases as **SQLite files on the machine**. It
+moved there from the GCP VM on 30 December 2026. "VM" below means the Hub
+server host. Traefik on contabo-b terminates public HTTPS for
+`hub.dtcdev.click`.
 
 Previous runbooks: `docs/GCP-PORT.md` (wrangler-era VM port, superseded) and
 the Cloudflare deploy docs (superseded). The pre-Node snapshot is the repo
@@ -13,10 +13,10 @@ state at the `pre-gcp-port-20261107` tag lineage.
 ## Production topology
 
 ```
-browser/host ──HTTPS──> CloudFront (EYWL8OW5EM1UL, ACM hub.dtcdev.click)
-                            │  origin: agent-hub-vm.dtcdev.click:80, http-only
+browser/host ──HTTPS──> Traefik on contabo-b (hub.dtcdev.click)
+                            │  http, Docker bridge only
                             ▼
-                        caddy (VM :80)
+                        host caddy (10.0.1.1:18787)
                             ▼  reverse proxy
                         Hub2 deployment slot (loopback 8791/8792 after the
                         first handoff from the legacy 8787 unit)
@@ -38,9 +38,9 @@ for the slot handoff, queue, and canary evidence.
 
 | Piece | Where | IaC |
 | --- | --- | --- |
-| Route53 `agent-hub-vm` A + `hub` alias records | aws-infra `sandbox/agent-hub` (terraform, us-east-1 state) | terraform |
-| CloudFront distribution + ACM cert, origin = VM | aws-infra `sandbox/hub-edge` (CloudFormation, us-east-1) | change-set only |
-| VM service, secrets, caddy, backups | GCP VM `agent-hub`, `/opt/agent-hub` checkout | `deploy/vm/install-hub2-node.sh` |
+| Route53 `agent-hub-vm` A record | aws-infra `sandbox/agent-hub` (terraform, us-east-1 state) | terraform |
+| Public HTTPS edge | Traefik on contabo-b | |
+| VM service, secrets, caddy, backups | contabo-b, `/opt/agent-hub` checkout | `deploy/vm/install-hub2-node.sh` |
 | Deploy from CI | GitHub `deploy.yml` `production` environment | SSH key `AGENT_HUB_VM_DEPLOY_KEY` |
 
 Caddy ownership is split. The shared `/etc/caddy/Caddyfile` is owned by the
@@ -48,9 +48,9 @@ aws-infra repo (the infra owner), not by Hub deploys, and must contain
 `import /etc/caddy/sites/*.caddy`. That import is a prerequisite: the Hub
 installer and the deploy transaction fail closed if it is missing, and the fix
 is an aws-infra change, never a manual edit by a Hub deploy. A Hub deploy
-installs only `/etc/caddy/sites/hub.caddy` (from `deploy/hub.caddy`: the `:80`
-site proxying the CloudFront Hub2 origin to port 8787), validates it and the
-shared config, then reloads Caddy. It never writes the shared Caddyfile or any
+installs only `/etc/caddy/sites/hub.caddy` (from `deploy/hub.caddy`, with a
+default site address of `:80`), validates it and the shared config, then
+reloads Caddy. It never writes the shared Caddyfile or any
 other site file. Rollback restores only `hub.caddy` from the transaction
 snapshot. Hub-only releases (`hub_only=true`) skip Caddy entirely.
 
@@ -58,6 +58,33 @@ CI/CD needs **no GCP and no Cloudflare credentials**: deploys run `git fetch +
 npm ci + install + restart` over SSH, then verify
 `https://hub.dtcdev.click/health`. The VM is reachable with any key in the
 `deploy` user's `authorized_keys`; the GitHub key is scoped to that.
+
+## Running on contabo-b
+
+CloudFront was deleted and the server moved here on 30 December 2026. Traefik
+forwards to host Caddy at `10.0.1.1:18787`, which proxies to the Hub on
+loopback (`8787` for the legacy unit or `8791`/`8792` for slots). These host
+settings must exist before the first deploy to a host like this:
+
+- Set `Environment=HUB_SITE_ADDRESS=:18787` in the `[Service]` section of
+  a `caddy.service` drop-in. Set `default_bind 10.0.1.1` in the shared Caddyfile, leaving
+  ports 80 and 443 to Traefik.
+- Put the exact line `HUB_HOST_TELEMETRY=external` in
+  `/etc/agent-hub/host.env` so the installer leaves the fleet node_exporter
+  on port 9100 alone. Caddy's `/node-metrics` only accepts direct requests
+  from allowlisted addresses with neither `X-Forwarded-For` nor
+  `X-Forwarded-Host`.
+- Set `HUB_EXTERNAL_IP=169.58.124.141` in `/etc/agent-hub/dns-updater.env`
+  for the DNS updater. It validates the IPv4 override before using it.
+  Only one host may run `agent-hub-dns-update.service`, or each boot moves the
+  record to itself. It is disabled on the GCP VM.
+- The installed `/etc/caddy/sites/hub.caddy` must already use the
+  `HUB_SITE_ADDRESS` placeholder. A deploy snapshots that file for rollback, and
+  a literal `:80` could not be reloaded next to Traefik.
+
+The GCP VM is idle: its Hub units are stopped and disabled, and its data is
+from 30 December 2026, 09:15 UTC. Never start a Hub there. A second Hub on old
+data would act with live credentials.
 
 ## The Node runtime (hub2/node)
 
@@ -218,10 +245,9 @@ safety net in case the address is ever released or the VM is recreated. The
 unit
 `agent-hub-dns-update.service` (enabled for boot by
 `deploy/vm/install-hub2-node.sh`) runs `deploy/vm/hub2-dns-update.sh`, which
-compares the GCP metadata external IP with the current
-`agent-hub-vm.dtcdev.click` A record and Route53-UPSERTs when they differ.
-Because the CloudFront origin uses that DNS name (not a bare IP), this one
-update restores the whole edge path. The script no-ops (warning only) without
+compares the GCP metadata external IP or configured IPv4 override with the
+current `agent-hub-vm.dtcdev.click` A record and Route53-UPSERTs when they
+differ. The script warns and skips the update without
 `/etc/agent-hub/dns-updater.env`, which holds the scoped IAM user
 `agent-hub-vm-dns` keys (only `route53:ChangeResourceRecordSets` on record
 `agent-hub-vm.dtcdev.click` A in zone `Z05963572WVWFHDQZH5NE`); that env file
@@ -231,7 +257,7 @@ is provisioned on the VM out of band and never lives in Git. Run
 ## Dapier dev-alert direct ingest
 
 `POST https://hub.dtcdev.click/webhooks/oncall` is served by this Hub2 Node
-service on the GCP VM. It stores each authenticated alert in the ControlDO
+service. It stores each authenticated alert in the ControlDO
 SQLite database before returning success. Dapier posts every dev@ event to
 this endpoint and wakes Developer for mail selected by its classifier. A
 stable `X-Delivery-Id` makes Dapier retries idempotent.

@@ -24,6 +24,8 @@ export const CONTROL_AUTH_SCHEMA = [
   'CREATE INDEX auth_rate_expiry ON auth_rate(expires_at,bucket)',
 ];
 type Credential = Record<string, any>;
+const OPERATOR_REFRESH_LIFETIME_MS = 30 * 86400000;
+
 export class ControlAuth {
   private lastCleanup = 0;
   constructor(
@@ -135,6 +137,9 @@ export class ControlAuth {
           label: auth.actor.client_id,
           scopes: auth.actor.scopes,
           isAdmin: hasScope(auth.actor, 'operator:admin'),
+          ...(r.headers.has('Authorization') && auth.row.refresh_hash
+            ? { refresh_expires_at: auth.row.created_at + OPERATOR_REFRESH_LIFETIME_MS }
+            : {}),
         }, 200, noStore);
       }
       if (path === '/_auth/cookie') {
@@ -562,7 +567,7 @@ export class ControlAuth {
       !row ||
       row.kind !== 'operator' ||
       row.revoked_at != null ||
-      row.created_at + 30 * 86400000 <= Date.now() ||
+      row.created_at + OPERATOR_REFRESH_LIFETIME_MS <= Date.now() ||
       !allowlisted(this.env, row.principal_email)
     )
       return authError('invalid_refresh', 401);

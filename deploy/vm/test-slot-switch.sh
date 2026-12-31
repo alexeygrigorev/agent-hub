@@ -105,6 +105,8 @@ start_public_probe
 test -f "$FIXTURE/slow-done"
 switch_slots 8787 8791 "$ROOT/deploy/hub.caddy"
 finish_public_probe
+grep -Fxq '{$HUB_SITE_ADDRESS::80} {' "$CADDY_SITE"
+grep -Fq 'reverse_proxy 127.0.0.1:9100' "$CADDY_SITE"
 [[ "$(head -1 "$FIXTURE/probe-limits")" == 45 ]]
 [[ "$(tail -1 "$FIXTURE/probe-limits")" == 90 ]]
 [[ "$(active_port)" == 8791 ]]
@@ -124,6 +126,28 @@ grep -Fxq '127.0.0.1:8787 127.0.0.1:8791' "$FIXTURE/events"
 grep -Fxq 'stop agent-hub-hub2-slot-8791.service active=8791' "$FIXTURE/events"
 grep -Fxq 'start agent-hub-hub2.service active=8787' "$FIXTURE/events"
 grep -Fq 'lb_try_duration 90s' "$CADDY_SITE"
+
+# Rollback to a staged slot must serve the restored canonical config, not
+# the stale .dev.vars frozen in that slot's checkout when it was staged:
+# the slot unit loads $checkout/.dev.vars, so without the sync a rollback
+# resurrects superseded config (e.g. a missing HUB_ADDITIONAL_ADMINS line
+# added to the canonical file after the slot was staged) and the
+# ops-watchdog probe alternates OPEN/RECOVERED with the active slot.
+prev_checkout="$FIXTURE/.local/releases/$(printf 'a%.0s' {1..40})-$(printf 'b%.0s' {1..32})"
+mkdir -p "$prev_checkout"
+printf 'HUB2_RELEASE_MODE=active\n' > "$prev_checkout/.dev.vars"
+printf 'HUB2_RELEASE_MODE=active\nHUB_ADDITIONAL_ADMINS=orin@datatalks.club\n' > "$REPO/.dev.vars"
+printf '%s\n' "$prev_checkout" > "$SLOT_ROOT/slot-8792.checkout"
+write_root_file "$TRANSACTION_DIR/previous-port" 8792
+write_root_file "$TRANSACTION_DIR/candidate-port" 8791
+select_slot 8791
+rollback_slot_switch
+[[ "$(active_port)" == 8792 ]]
+cmp -s -- "$REPO/.dev.vars" "$prev_checkout/.dev.vars"
+grep -Fxq 'HUB_ADDITIONAL_ADMINS=orin@datatalks.club' "$prev_checkout/.dev.vars"
+grep -Fxq 'stop agent-hub-hub2-slot-8792.service active=8791' "$FIXTURE/events"
+grep -Fxq 'start agent-hub-hub2-slot-8792.service active=8791' "$FIXTURE/events"
+select_slot 8787
 
 # Even an HTTP 200 header does not excuse a transfer timeout.
 start_public_probe

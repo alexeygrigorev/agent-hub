@@ -10,6 +10,11 @@ cat > "$work/session-ctl.sh" <<'FAKE'
 echo "$1 $2" >> "$CALLS"
 [ "$1" != "${FAIL_ROLE:-}" ]
 FAKE
+cat > "$work/recovery_checks.py" <<'FAKE'
+import os
+import sys
+sys.exit(int(os.environ.get("CHECKS_EXIT", "0")))
+FAKE
 chmod +x "$work/watchdog.sh" "$work/session-ctl.sh"
 export CALLS="$work/calls" HOME="$work/home"; mkdir -p "$HOME"
 run() { : > "$CALLS"; set +e; out=$(env "$@" "$work/watchdog.sh" 2>&1); rc=$?; set -e; }
@@ -28,4 +33,7 @@ run OPS_WATCHDOG_ROLES=oncall FAIL_ROLE=oncall
 [ "$rc" = 1 ] || fail "a watched failing role fails the run"
 run OPS_WATCHDOG_ROLES="oncall bogus"
 [ "$rc" = 1 ] && [ "$(cat "$CALLS")" = 'oncall check' ] && grep -q "unknown role 'bogus'" <<<"$out" || fail "unknown role fails"
+run OPS_WATCHDOG_ROLES=oncall CHECKS_EXIT=1
+[ "$rc" = 1 ] && [ "$(cat "$CALLS")" = 'oncall check' ] || fail "a failed independent check still runs the role check"
 echo "watchdog-roles: ok"
+TMPDIR="$work" python3 -m unittest discover -s "$repo/ops/tests" -p test_recovery_checks.py

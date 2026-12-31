@@ -1,7 +1,12 @@
 # agent-hub-vm host telemetry (node_exporter -> VictoriaMetrics)
 
 Chunk 6 (GAP-13, `t4280u`): close the host telemetry blind spot on the GCP
-Hub VM (`agent-hub-vm.dtcdev.click`).
+Hub VM.
+
+The Hub server moved to contabo-b on 30 December 2026. contabo-b is covered by
+its fleet `node_exporter` (`HUB_HOST_TELEMETRY=external`), so the Hub installer
+adds none there. The setup below still reports on the idle GCP VM, at
+`35.198.99.237`, until that VM is deleted.
 
 ## Agent-hub side (this repo, deployed via the normal CI -> VM flow)
 
@@ -12,13 +17,13 @@ Hub VM (`agent-hub-vm.dtcdev.click`).
   `--web.listen-address=127.0.0.1:9100`).
 * `deploy/hub.caddy` exposes it to the scraper as
   `http://agent-hub-vm.dtcdev.click/node-metrics` (rewritten to `/metrics`)
-  behind an IP allowlist: Contabo scraper hosts (`169.58.119.163`,
-  `169.58.124.141`), the Hetzner ops host (`135.181.114.209`, live
-  verification) and loopback. No public unauthenticated `:9100`.
+  behind an IP allowlist (`169.58.119.163`, the Hetzner ops host
+  `135.181.114.209`, and loopback). Caddy rejects requests carrying
+  `X-Forwarded-For` or `X-Forwarded-Host`. No public unauthenticated `:9100`.
 * Static coverage: `deploy/vm/test-node-exporter.sh` (wired into the
   `deploy.yml` test job).
 
-Live check from the scraper host (contabo-a):
+Live check from an allowlisted host:
 
 ```bash
 curl -s http://agent-hub-vm.dtcdev.click/node-metrics | head -3

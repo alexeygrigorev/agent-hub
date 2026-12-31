@@ -750,6 +750,38 @@ stage_candidate_slot() {
   start_standby_slot "$port" "$unit"
 }
 
+# The previous slot's unit loads $checkout/.dev.vars (see --stage-slot in
+# install-hub2-node.sh), not the canonical $REPO/.dev.vars that rollback
+# restores. That checkout file predates any canonical edit made since the
+# slot was staged (e.g. HUB_ADDITIONAL_ADMINS added after the slot was
+# staged), so restarting the previous slot as-is serves stale config even
+# though the restored canonical file is correct -- exactly what the
+# ops-watchdog hub-additional-admins probe reports on the restored slot.
+# Sync the restored canonical file into the slot checkout before the slot
+# starts; if its process is somehow already running with a differing file,
+# stop it first so the synced file is the one it loads (an edit under a
+# running process is also rejected by the probe's mtime guard).
+sync_slot_dev_vars() {
+  local port="$1" unit="$2" checkout
+  case "$port" in
+    8791|8792) ;;
+    *) return 0 ;;
+  esac
+  [[ -f "$REPO/.dev.vars" ]] || return 1
+  run_root test -f "$SLOT_ROOT/slot-$port.checkout" || return 1
+  checkout="$(read_root_file "$SLOT_ROOT/slot-$port.checkout")" || return 1
+  [[ "${checkout##*/}" =~ ^[0-9a-f]{40}-[0-9a-f]{32}$ &&
+     "$checkout" == "$REPO/.local/releases/${checkout##*/}" ]] || return 1
+  if run_root cmp -s -- "$REPO/.dev.vars" "$checkout/.dev.vars"; then
+    return 0
+  fi
+  if run_root systemctl is-active --quiet "$unit"; then
+    run_root systemctl stop "$unit" || return 1
+  fi
+  run_root install -o alexey -g alexey -m 600 "$REPO/.dev.vars" "$checkout/.dev.vars" || return 1
+  printf 'Synced restored Hub configuration into slot %s before starting it.\n' "$port"
+}
+
 rollback_slot_switch() {
   local previous next current previous_unit next_unit
   previous="$(read_root_file "$TRANSACTION_DIR/previous-port")" || return 1
@@ -759,6 +791,7 @@ rollback_slot_switch() {
   next_unit="$(slot_unit "$next")" || return 1
   if [[ "$current" == "$next" ]]; then
     if [[ "$previous" != 8787 ]]; then
+      sync_slot_dev_vars "$previous" "$previous_unit" || return 1
       start_standby_slot "$previous" "$previous_unit" || return 1
     fi
     # Rollback must still restore service if the candidate is already unhealthy.
@@ -772,8 +805,15 @@ rollback_slot_switch() {
   elif [[ "$current" == "$previous" ]]; then
     # Recovery after interruption before the active-port marker changed, including
     # a crash after the old process stopped. Restore the selected service first.
-    if [[ "$previous" != 8787 ]] || ! run_root systemctl is-active --quiet "$previous_unit"; then
-      run_root systemctl start "$previous_unit" || return 1
+    if [[ "$previous" == 8787 ]]; then
+      if ! run_root systemctl is-active --quiet "$previous_unit"; then
+        run_root systemctl start "$previous_unit" || return 1
+      fi
+    else
+      sync_slot_dev_vars "$previous" "$previous_unit" || return 1
+      if ! run_root systemctl is-active --quiet "$previous_unit"; then
+        run_root systemctl start "$previous_unit" || return 1
+      fi
     fi
     wait_for_slot "$previous" active || return 1
     if run_root test -f "$TRANSACTION_DIR/edge-switch-started"; then

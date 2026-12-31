@@ -1,0 +1,11 @@
+[Unit]
+Description=Hub host automatic session hygiene for stale idle unmanaged aplexer sessions
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 %h/.local/share/agent-hub-ops/session_hygiene.py --apply --idle-hours 6 --max-stops 25
+TimeoutStartSec=5min
+MemoryMax=300M
