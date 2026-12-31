@@ -1864,7 +1864,8 @@ export class MachineDO {
     await this.ensureDeadline(now+30_000);
     const forwarded = await this.flushOne(`finish:${row.operation_id}`);
     await this.scheduleNext();
-    return json({ ok: true, session_id: sessionId, state, forwarded }, forwarded ? 201 : 202);
+    const settledState = this.db.one<{state:string}>('SELECT state FROM sessions WHERE id=?',row.id)?.state ?? state;
+    return json({ ok: true, session_id: sessionId, state: settledState, forwarded }, forwarded ? 201 : 202);
   }
 
   private async finishLegacyUnobserved(machineId:string,sessionId:string,body:JsonRecord):Promise<Response>{
@@ -2054,10 +2055,14 @@ export class MachineDO {
       if (!response.ok) throw new Error('project_forward_failed');
       if(row.kind==='finish'&&!payload.stop_requested&&payload.exit_code===0
         &&(await response.json() as JsonRecord).missing_result===true){
+        const observedAt=Date.now();
         this.db.run(`INSERT OR IGNORE INTO attention(session_id,reason,operation_id,observed_at)
           SELECT id,'session_missing_result',operation_id,? FROM sessions
+          WHERE id=? AND operation_id=? AND epoch=? AND state IN ('completed-awaiting-review','failed')`,
+          observedAt,payload.session_id,row.operation_id,payload.epoch);
+        this.db.run(`UPDATE sessions SET state='failed',updated_at=?
           WHERE id=? AND operation_id=? AND epoch=? AND state='completed-awaiting-review'`,
-          Date.now(),payload.session_id,row.operation_id,payload.epoch);
+          observedAt,payload.session_id,row.operation_id,payload.epoch);
       }
       this.db.run("UPDATE machine_outbox SET state='delivered', updated_at=? WHERE id=? AND (state='pending' OR (kind='wake' AND state='wake_pending'))", Date.now(), row.id);
       return true;
@@ -2129,7 +2134,8 @@ export class MachineDO {
   private retainedCaptureReady(row:SessionRow):boolean {
     const launch=this.parse(row.launch_json) as JsonRecord,proof=this.parse(row.evidence_json) as JsonRecord|null;
     const evidence=proof?.evidence as JsonRecord|undefined,identity=evidence?.native_identity as JsonRecord|undefined;
-    return row.state==='completed-awaiting-review'&&launch.interactive===false&&!!row.native_id&&row.exit_code===0
+    const missingResultFailed=row.state==='failed'&&!!this.db.one("SELECT 1 FROM attention WHERE session_id=? AND reason='session_missing_result'",row.id);
+    return (row.state==='completed-awaiting-review'||missingResultFailed)&&launch.interactive===false&&!!row.native_id&&row.exit_code===0
       &&typeof row.evidence_digest==='string'&&/^[0-9a-f]{64}$/.test(row.evidence_digest)
       &&proof?.evidence_digest===row.evidence_digest&&proof.native_exit_confirmed===true&&proof.exit_code===0
       &&proof.session_id===row.id&&proof.epoch===row.epoch&&proof.attempt_operation_id===row.operation_id
@@ -2552,7 +2558,7 @@ export class MachineDO {
       SELECT c.* FROM session_commands c
       JOIN sessions s ON s.id=c.session_id AND s.machine_id=c.machine_id AND c.epoch=s.epoch
       WHERE c.machine_id=? AND (c.state='pending' OR (c.kind='wake_send' AND c.state='wake_pending')) AND (CASE WHEN json_valid(c.result_json) THEN json_extract(c.result_json,'$.wake_binding.transport') END IS NULL OR (?=1 AND json_extract(c.result_json,'$.wake_binding.transport')='strict-submit:v1') OR (?=1 AND json_extract(c.result_json,'$.wake_binding.transport')='strict-inbox:v1')) AND (CASE WHEN json_valid(c.result_json) THEN json_type(c.result_json,'$.wake_binding') END IS NULL OR (?=1 AND COALESCE(json_extract(c.result_json,'$.wake_binding.ack_deadline_ms'),json_extract(c.result_json,'$.wake_binding.deadline_ms'))>?)) AND (
-        s.state IN ('claimed','running') OR (c.kind='capture' AND s.state='completed-awaiting-review' AND s.exit_code=0
+        s.state IN ('claimed','running') OR (c.kind='capture' AND (s.state='completed-awaiting-review' OR (s.state='failed' AND EXISTS(SELECT 1 FROM attention a WHERE a.session_id=s.id AND a.reason='session_missing_result'))) AND s.exit_code=0
           AND CASE WHEN json_valid(c.result_json) THEN json_extract(c.result_json,'$.capture_binding.native_id') END=s.native_id
           AND CASE WHEN json_valid(c.result_json) THEN json_extract(c.result_json,'$.capture_binding.operation_id') END=s.operation_id
         ) OR (c.kind IN ('stop','cancel') AND (

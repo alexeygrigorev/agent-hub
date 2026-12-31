@@ -114,7 +114,7 @@ def _quote_gh(gh: str) -> str:
 
 
 def git_helper_entries(gh: str, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """GIT_CONFIG_COUNT-appended credential.helper entries routing git via gh."""
+    """GIT_CONFIG_COUNT-appended credential.helper and SSH->HTTPS GitHub entries."""
     source = os.environ if base_env is None else base_env
     try:
         count = int(source.get("GIT_CONFIG_COUNT", "0") or 0)
@@ -123,9 +123,18 @@ def git_helper_entries(gh: str, base_env: Mapping[str, str] | None = None) -> di
     if count < 0:
         count = 0
     helper = _quote_gh(gh)
-    return {"GIT_CONFIG_KEY_%d" % count: "credential.helper",
-            "GIT_CONFIG_VALUE_%d" % count: helper,
-            "GIT_CONFIG_COUNT": str(count + 1)}
+    pairs = (
+        ("credential.helper", ""),
+        ("credential.helper", helper),
+        ("url.https://github.com/.insteadOf", "git@github.com:"),
+        ("url.https://github.com/.insteadOf", "ssh://git@github.com/"),
+    )
+    entries: dict[str, str] = {}
+    for offset, (key, value) in enumerate(pairs):
+        entries["GIT_CONFIG_KEY_%d" % (count + offset)] = key
+        entries["GIT_CONFIG_VALUE_%d" % (count + offset)] = value
+    entries["GIT_CONFIG_COUNT"] = str(count + len(pairs))
+    return entries
 
 
 def config_dir(env: Mapping[str, str] | None = None) -> str | None:

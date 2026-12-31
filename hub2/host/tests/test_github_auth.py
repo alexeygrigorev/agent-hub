@@ -111,8 +111,14 @@ class GithubAuthWorkerEnvTests(unittest.TestCase):
         self.assertEqual(entries["GH_TOKEN"], TOKEN)
         self.assertNotIn("GITHUB_TOKEN", entries)
         self.assertEqual(entries["GIT_CONFIG_KEY_2"], "credential.helper")
-        self.assertEqual(entries["GIT_CONFIG_VALUE_2"], '!"/usr/bin/gh" auth git-credential')
-        self.assertEqual(entries["GIT_CONFIG_COUNT"], "3")
+        self.assertEqual(entries["GIT_CONFIG_VALUE_2"], "")
+        self.assertEqual(entries["GIT_CONFIG_KEY_3"], "credential.helper")
+        self.assertEqual(entries["GIT_CONFIG_VALUE_3"], '!"/usr/bin/gh" auth git-credential')
+        self.assertEqual(entries["GIT_CONFIG_KEY_4"], "url.https://github.com/.insteadOf")
+        self.assertEqual(entries["GIT_CONFIG_VALUE_4"], "git@github.com:")
+        self.assertEqual(entries["GIT_CONFIG_KEY_5"], "url.https://github.com/.insteadOf")
+        self.assertEqual(entries["GIT_CONFIG_VALUE_5"], "ssh://git@github.com/")
+        self.assertEqual(entries["GIT_CONFIG_COUNT"], "6")
         self.assertEqual(entries["GIT_TERMINAL_PROMPT"], "0")
         self.assertEqual(entries["GCM_INTERACTIVE"], "never")
 
@@ -126,7 +132,7 @@ class GithubAuthWorkerEnvTests(unittest.TestCase):
         with mock.patch.object(github_auth, "find_gh", return_value="/synthetic/gh"):
             entries = github_auth.worker_env({}, runner=local_credential_only)
         self.assertNotIn("GH_TOKEN", entries)
-        self.assertEqual(entries["GIT_CONFIG_COUNT"], "1")
+        self.assertEqual(entries["GIT_CONFIG_COUNT"], "4")
 
     def test_injects_operator_gh_config_dir_when_using_local_login(self):
         import tempfile
@@ -155,7 +161,7 @@ class GithubAuthWorkerEnvTests(unittest.TestCase):
         with mock.patch.object(github_auth, "find_gh", return_value="/synthetic/gh"):
             entries = github_auth.worker_env({"GIT_CONFIG_COUNT": "bogus"},
                                              runner=lambda argv, **_: subprocess.CompletedProcess(argv, 0))
-        self.assertEqual(entries["GIT_CONFIG_COUNT"], "1")
+        self.assertEqual(entries["GIT_CONFIG_COUNT"], "4")
 
     def test_refuses_without_identity(self):
         with mock.patch.object(github_auth, "find_gh", return_value=None):

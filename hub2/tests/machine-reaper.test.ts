@@ -253,12 +253,15 @@ test('repo label ACK binds canonical cwd for public view and qualified exit with
  assert.equal(launch.workspace,'relay');
  assert.equal((f.database.prepare('SELECT request_digest FROM sessions WHERE id=?').get(session) as any).request_digest,'digest-'+session);
  const view=await (await f.call('/api/sessions/'+session,'GET',undefined,{'x-hub2-actor':JSON.stringify({id:'operator',kind:'operator',scopes:['operator:admin']})})).json() as any;
+ assert.equal(view.session.state,'failed');
  assert.equal(view.session.attention.reason,'session_missing_result');
  assert.equal(view.session.workspace,binding.resolved_workspace);
  assert.equal(view.session.requested_workspace,'relay');
  assert.equal(f.events.find(event=>event.path==='/_internal/claim')?.body.workspace_binding.resolved_workspace,binding.resolved_workspace);
  assert.equal(f.events.find(event=>event.path==='/_internal/finish')?.body.workspace_binding.resolved_workspace,binding.resolved_workspace);
  assert.equal((await f.call('/api/sessions/'+session+'/finish','POST',finish)).status,200);
+ const retained=await f.call('/api/sessions/'+session+'/commands','POST',{kind:'capture',key:'missing-result-capture'},{'x-hub2-actor':JSON.stringify({id:'operator',kind:'operator',scopes:['operator:admin']})});
+ assert.equal(retained.status,201,'exit-0 missing_result session remains eligible for retained output capture');
 });
 
 test('workspace ACK replay pins once, omission never clears, and wrong absolute/epoch cannot bind',async()=>{
