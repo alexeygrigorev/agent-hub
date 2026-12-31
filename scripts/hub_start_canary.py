@@ -4070,7 +4070,8 @@ class Canary(PhysicalAdmission):
         if expected_native_id is not None and not self.valid_native_id(expected_native_id):
             return False, None
         session_native = node.get("native_id")
-        if not self.valid_native_id(session_native):
+        never_started = session_native is None and expected_native_id is None
+        if not never_started and not self.valid_native_id(session_native):
             return False, None
         if expected_native_id is not None and session_native != expected_native_id:
             return False, None
@@ -4081,6 +4082,14 @@ class Canary(PhysicalAdmission):
         if created_at_ms is None:
             return False, None
         state = node.get("state")
+        if never_started:
+            # The session failed before any native worker started, so there
+            # is no native process or retirement evidence to verify; the
+            # scope/key/intake checks above are the identity proof. Ordinary
+            # (exit-zero-required) cleanup still fails closed for it.
+            if require_exit_zero or state not in ("completed-awaiting-review", "completed", "failed", "stopped"):
+                return False, None
+            return True, None
         if state == "stopped" and node.get("stop_confirmed") is True and not require_exit_zero:
             updated_at = node.get("updated_at")
             if updated_at is not None:
@@ -4212,7 +4221,8 @@ class Canary(PhysicalAdmission):
                 expected_workspace=expected_workspace,
                 require_exit_zero=require_exit_zero,
             )
-            if not verified or not self.valid_native_id(resolved_native):
+            if not verified or not (self.valid_native_id(resolved_native)
+                                    or (resolved_native is None and expected_native_id is None)):
                 return False, None
             return True, resolved_native
         return False, expected_native_id

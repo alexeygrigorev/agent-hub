@@ -6438,6 +6438,61 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(c.cleanup(deadline=time.monotonic() + 5), "stopped")
         self.assertEqual(admitted, [])
 
+    def test_never_started_failed_prior_pending_reconciles(self):
+        # A prior session that failed before any native worker started has
+        # native_id=None on both the pending record and the Hub row; there is
+        # no retirement evidence to verify, so reconciliation must confirm it
+        # from scope/key/state alone, archive its intake, and unlink pending.
+        c = self.canary()
+        c.pending_dir = self.state / "pending"
+        ws = str((self.tmp / "orig-ws").resolve())
+        sid = "11111111-2222-4333-8444-555555555555"
+        intake_id = "e1b25e59-b73c-4746-a530-f2f14bb250ad"
+        path = self.write_pending(c, session_id=sid, native_id=None, workspace=ws)
+        calls = []
+
+        def fake_run(argv, *a, **kw):
+            calls.append(list(argv))
+            if argv[1:3] == ["sessions", "show"] and argv[3] == sid:
+                return 0, json.dumps({"session": {
+                    "id": sid, "intake_id": intake_id, "project_id": "owner/repo",
+                    "machine_id": "HOST-1", "host": "HOST-1", "machine": "HOST-1",
+                    "workspace": ws, "requested_workspace": ws, "state": "failed",
+                    "native_id": None, "created_at": "2026-12-30T17:05:12.727Z",
+                    "updated_at": "2026-12-30T17:06:37.604Z",
+                }}), ""
+            if argv[1:3] == ["sessions", "stop"] and argv[3] == sid:
+                return 1, "", "stop_unconfirmed; command 780635a9-be0d-44fb-a65e-854de93b91dc; stop was not confirmed"
+            if argv[1:3] == ["intake", "update"]:
+                return 0, "{}", ""
+            return 1, "", ""
+
+        c.run = fake_run
+        c.reconcile_prior_pending()
+        self.assertFalse(path.exists())
+        archived = [a for a in calls if a[1:3] == ["intake", "update"]]
+        self.assertEqual(len(archived), 1)
+        self.assertIn(intake_id, archived[0])
+        self.assertIn("archived", archived[0])
+
+        # Ordinary (exit-zero-required) cleanup still fails closed for it,
+        # while plain retirement verification confirms the never-started row.
+        c2 = self.canary()
+        c2.run = fake_run
+        self.assertEqual(
+            c2.verify_terminal_session_retired(
+                sid, time.monotonic() + 5, expected_native_id=None,
+                expected_key="canary-old", expected_repo="owner/repo",
+                expected_machine="HOST-1", expected_workspace=ws,
+                require_exit_zero=True),
+            (False, None))
+        self.assertEqual(
+            c2.verify_terminal_session_retired(
+                sid, time.monotonic() + 5, expected_native_id=None,
+                expected_key="canary-old", expected_repo="owner/repo",
+                expected_machine="HOST-1", expected_workspace=ws),
+            (True, None))
+
     def test_hub2_intake_reconciliation_security_checkpointing_and_churn_retry(self):
         mod = self.mod()
         ws = str((self.tmp / "orig-ws").resolve())
