@@ -191,6 +191,44 @@ class CollectTests(unittest.TestCase):
         self.assertIn('could not be determined', e['observation_error'])
         self.assertFalse(e['merge_commit_in_main'])
 
+    def test_branch_failures_preserve_http_status_without_raw_output(self):
+        private_value = 'private value from a local environment'
+
+        def runner(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 1, stdout=private_value,
+                                               stderr=f'gh: {private_value} (HTTP 403)')
+
+        for evidence in (hme.collect(REPO, None, runner=runner, now=NOW),
+                         hme.collect_direct(REPO, HEAD, runner=runner, now=NOW)):
+            error = evidence['observation_error']
+            self.assertIn('could not be determined (GitHub HTTP 403)', error)
+            self.assertIn('could not be read (GitHub HTTP 403)', error)
+            self.assertNotIn(private_value, error)
+            self.assertFalse(evidence['merge_commit_in_main'])
+
+    def test_merge_observation_uses_discovered_gh_executable(self):
+        executable = r'C:\Program Files\GitHub CLI\gh.exe'
+        fake = FakeGh(default_branch='main')
+
+        def run(argv, **kwargs):
+            self.assertEqual(argv[0], executable)
+            return fake(['gh', *argv[1:]], **kwargs)
+
+        with patch.object(hme.subprocess, 'run', side_effect=run) as runner, \
+                patch('agent_hub_host.git_noninteractive.find_gh', return_value=executable):
+            evidence = hme.collect(REPO, PR, runner=runner, now=NOW)
+        self.assertEqual(evidence['default_head_sha'], MAIN)
+        self.assertNotIn('observation_error', evidence)
+
+    def test_missing_gh_is_visible_in_branch_errors(self):
+        def runner(argv, **kwargs):
+            raise FileNotFoundError('private path')
+
+        evidence = hme.collect(REPO, None, runner=runner, now=NOW)
+        self.assertIn('could not be determined (gh executable not found)', evidence['observation_error'])
+        self.assertIn('could not be read (gh executable not found)', evidence['observation_error'])
+        self.assertNotIn('private path', evidence['observation_error'])
+
     def test_default_branch_resolution_order(self):
         self.assertEqual(hme.default_branch(REPO, FakeGh(default_branch='master')), ('master', None))
         # The PR base is a last resort: live probes beat it.
