@@ -124,8 +124,20 @@ if args[:2]==['sessions','start']:
    print('Session HTTP request failed with status 409 (picker_draw_conflict)',file=sys.stderr);sys.exit(1)
  refused_400={x.strip() for x in os.environ.get('FAKE_START_400_ENGINES','').split(',') if x.strip()}
  if '--engine' in args and option('--engine') in refused_400:
-  (root/'picker-draw.json').write_text(json.dumps({'key':option('--key'),'engine':option('--engine')}))
-  print('Session HTTP request failed with status 400 (model_family_not_active)',file=sys.stderr);sys.exit(1)
+  # The inactive-family check runs before picker_draws or dispatch writes.
+  if not (root/'session.json').exists():save({'id':'unrelated'})
+  if not (root/'dispatch.json').exists():
+   task=dict(id=option('--intake-task-id'),project=option('--repo'),status='open',session_id=None)
+   proof=os.environ.get('FAKE_INTAKE_PROOF')
+   if proof in ('previous','same','running'):
+    sid='991b3001-542d-5166-ad2d-df2cc1dd41e5'
+    if proof=='same':sid=stable('hub2-start-session-v1',task['project'],task['id'],option('--key'))
+    task.update(status='failed',session_id=sid,dispatch=dict(id=sid,state='running' if proof=='running' else 'failed',attempt_operation_id='f8e1b9c6-1234-4123-a123-123456789012:0'))
+   if proof=='active_dispatch':task.update(dispatch={'state':'pending'})
+   if proof=='missing_session_field':del task['session_id']
+   (root/'dispatch.json').write_text(json.dumps({'intake':task}))
+  hint=os.environ.get('FAKE_HINT_KEY',option('--key'))
+  print('Session HTTP request failed with status 400 (model_family_not_active); stage: start; detail: inactive (reconcile with --key '+hint+' via show/commands)',file=sys.stderr);sys.exit(1)
  if os.environ.get('FAKE_START_REJECT')=='1':sys.exit(1)
  if os.environ.get('FAKE_START_ASSIGNED')=='1':print('Session HTTP request failed with status 409 (intake_already_assigned)',file=sys.stderr);sys.exit(1)
  if os.environ.get('FAKE_START_REJECT_ONCE')=='1' and not (root/'start-rejected').exists():
@@ -138,6 +150,8 @@ if args[:2]==['sessions','start']:
  if os.environ.get('FAKE_WORKSPACE_MODE')=='retained':resolved='/retained/original/checkout/.local/hub-worktrees/'+digest
  s=dict(id=stable('hub2-start-session-v1',project,intake,key),operation_id=stable('hub2-start-operation-v1',project,intake,key),project_id=project,intake_id=intake,machine_id=option('--machine'),epoch=7,native_id='12345678-1234-4123-a123-123456789012',managed=True,state='running',requested_workspace=workspace,workspace=resolved)
  save(s)
+ if 'FAKE_SAVED_400' in os.environ:
+  print('Session HTTP request failed with status 400'+os.environ['FAKE_SAVED_400'],file=sys.stderr);sys.exit(1)
  if os.environ.get('FAKE_START_LOST')=='1':sys.exit(124)
  print(json.dumps({'session':s}));sys.exit(0)
 if args[:2]==['sessions','show']:
@@ -201,7 +215,8 @@ if args[:2]==['sessions','stop']:
   if stop_key not in unconfirmed_keys:unconfirmed_keys.append(stop_key);unconfirmed_path.write_text(json.dumps(unconfirmed_keys))
   print('stop_pending; command recorded; stop not yet confirmed',file=sys.stderr);sys.exit(1)
  if os.environ.get('FAKE_STOP_FAIL')=='1':sys.exit(1)
- if os.environ.get('FAKE_STOP_REFUSED')=='1':print('Session HTTP request failed with status 409 (session_not_running)',file=sys.stderr);sys.exit(1)
+ if 'FAKE_STOP_ERROR' in os.environ:print('Session HTTP request failed with status '+os.environ['FAKE_STOP_ERROR'],file=sys.stderr);sys.exit(1)
+ if os.environ.get('FAKE_STOP_REFUSED')=='1':print('Session HTTP request failed with status 409 (session_not_running) (reconcile with --key '+stop_key+' via show/commands)',file=sys.stderr);sys.exit(1)
  if '--reason' not in args or not option('--reason').strip():sys.exit(1) # Hub2 409 stop_reason_required for a recently active session
  s=load();s['state']='stopped';s['stop_confirmed']=True;stopped=s
  if os.environ.get('FAKE_DISPATCH_RESTART')=='1':
@@ -933,6 +948,54 @@ class ManagedOps(unittest.TestCase):
   out=self.ctl(success=False,extra={'FAKE_QUOTA':q_floors,'FAKE_MODELS':models()})
   self.assertIn('a new start is held',out);self.assertEqual(self.count('start'),0)
   self.assert_no_native_mutations()
+ def test_completed_requires_exact_stop_refusal(self):
+  self.ctl();old=self.record()
+  p=self.fake/'session.json';s=json.loads(p.read_text());s.update(state='completed-awaiting-review',stop_confirmed=False);p.write_text(json.dumps(s))
+  for error in ('503 (native_session_not_running)','503 (session_not_running)','409 (native_session_not_running)','409 (session_not_running) junk'):
+   self.ctl('check',success=False,extra={'FAKE_STOP_ERROR':error})
+   self.assertEqual(self.count('start'),1);self.assertEqual(self.record()['key'],old['key']);self.assertFalse(self.record()['retired'])
+  self.assertEqual(self.count('stop'),4)
+
+ def test_saved_session_bare_400_reconciles_without_second_start(self):
+  out=self.ctl(extra={'FAKE_SAVED_400':''})
+  self.assertIn('unverified start 400',out)
+  self.assertEqual(self.count('start'),1);self.assertTrue(self.record()['brief_sent'])
+  self.assertEqual(self.record()['route']['engine'],'go')
+
+ def test_unknown_or_malformed_400_retains_request(self):
+  for suffix in (' (new_error)',' (model_family_not_active) junk',' (model_family_not_active'):
+   with self.subTest(suffix=suffix):
+    shutil.rmtree(self.home/'tmp',ignore_errors=True)
+    (self.fake/'hub.jsonl').unlink(missing_ok=True)
+    out=self.ctl(extra={'FAKE_SAVED_400':suffix})
+    self.assertIn('unverified start 400',out);self.assertEqual(self.count('start'),1)
+
+ def test_mismatched_refusal_key_retains_route_even_with_clear_intake(self):
+  out=self.ctl(success=False,extra={'FAKE_START_400_ENGINES':'go','FAKE_HINT_KEY':'different'})
+  self.assertIn('unverified start 400',out)
+  start=next(a for a in self.calls() if a[:2]==['sessions','start'])
+  self.assertEqual(self.record()['key'],self.opt(start,'--key'))
+  self.assertEqual(self.record()['route']['engine'],'go');self.assertTrue(self.record()['submitted'])
+
+ def test_route_rotation_after_previous_failed_dispatch(self):
+  self.ctl(extra={'FAKE_START_400_ENGINES':'go','FAKE_INTAKE_PROOF':'previous'})
+  starts=[a for a in self.calls() if a[:2]==['sessions','start']]
+  self.assertEqual([self.opt(a,'--engine') for a in starts],['go','antigravity'])
+  self.assertNotEqual(self.opt(starts[0],'--key'),self.opt(starts[1],'--key'))
+  self.assertTrue(self.record()['brief_sent'])
+
+ def test_route_rotation_needs_both_absence_proofs(self):
+  for case in ('visible','show_failure','active_dispatch','missing_session_field','same','running'):
+   with self.subTest(case=case):
+    shutil.rmtree(self.home/'tmp',ignore_errors=True)
+    for f in ('hub.jsonl','dispatch.json','session.json'):(self.fake/f).unlink(missing_ok=True)
+    extra={'FAKE_START_400_ENGINES':'go','FAKE_INTAKE_PROOF':case}
+    if case=='show_failure':extra['FAKE_SHOW_FAIL']='1'
+    if case=='visible':extra={'FAKE_SAVED_400':' (model_family_not_active)'}
+    out=self.ctl(success=False,extra=extra)
+    self.assertIn('without confirmed absence',out);self.assertEqual(self.count('start'),1)
+    self.assertTrue(self.record()['submitted']);self.assertEqual(self.record()['route']['engine'],'go')
+
  def test_start_400_refusal_clears_saved_route_and_reselects(self):
   # 2026-12-31 outage bug (c): a route refused with HTTP 400 stayed saved in
   # current.json with submitted=True and was retried forever.

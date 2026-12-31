@@ -1160,27 +1160,30 @@ def call(argv,timeout=20):
         # "Session HTTP request failed with status 409 (session_not_running)".
         try:err=p.stderr.decode('utf8','replace')
         except Exception:err=''
+        # Ignore CLI notices, but never combine contradictory HTTP outcomes.
+        prefix='Session HTTP request failed with status '
+        lines=[line for line in err.splitlines() if line.startswith(prefix)]
+        line=lines[0] if len(lines)==1 else ''
+        if argv[:2] in (['sessions','start'],['sessions','stop']):
+            key=argv[argv.index('--key')+1]
+            line=line.removesuffix(f' (reconcile with --key {key} via show/commands)')
         if argv[:2]==['sessions','start']:
-            refusal=re.search(r'^Session HTTP request failed with status ([45][0-9]{2})(?: \(([a-z0-9_]+)\))?',err,re.M)
+            refusal=re.match(r'Session HTTP request failed with status ([45][0-9]{2})(?: \(([a-z0-9_]{1,80})\))?',line)
             if refusal:print(refusal.group(),file=sys.stderr)
-            if '(intake_already_assigned)' in err:raise IntakeAlreadyAssigned()
-            if refusal and refusal.group(1)=='400':
-                code=refusal.group(2) or ''
-                # Post-picker workspace/request-envelope 400s are not route refusals:
-                # Hub may already have committed picker_draws for this operation_id,
-                # so keep (key, route, submitted=True) for replay once repaired.
-                if not code.startswith('workspace_') and code not in (
-                    'invalid_cwd','invalid_workspace','project_required','invalid_intake_task_id',
-                    'invalid_intake_worktree','invalid_session_memory','brief_required',
-                    'idempotency_key_required','invalid_json','invalid_json_object'
-                ):
+            if line.startswith(prefix+'409 (intake_already_assigned)'):raise IntakeAlreadyAssigned()
+            if any(item.startswith(prefix+'400') for item in lines):
+                # eligibleCandidates rejects an inactive family before commitDraw
+                # or a dispatch saga. No other 400 proves a pre-draw rejection.
+                if 'reconcile with --key' not in line and re.fullmatch(r'Session HTTP request failed with status 400 \(model_family_not_active\)(?:; stage: start)?(?:; detail: [^\r\n]{1,300})?',line):
                     raise StartRefused400()
-        if argv[:2]==['sessions','stop'] and 'session_not_running' in err:raise StopRefused()
+                print('unverified start 400; retaining key and route for reconciliation',file=sys.stderr)
+        if argv[:2]==['sessions','stop'] and line==prefix+'409 (session_not_running)':
+            raise StopRefused()
         # Intake 120ee511 live shape is 404 (route_not_found); also accept the
         # bare not_found / session_not_found variants so a renamed Hub code
         # still rebinds instead of deadlocking on managed_outcome_unconfirmed.
-        if argv[:2]==['sessions','show'] and re.search(
-            r'^Session HTTP request failed with status 404 \((?:[a-z_]*not_found)\)',err,re.M
+        if argv[:2]==['sessions','show'] and re.fullmatch(
+            r'Session HTTP request failed with status 404 \((?:route_not_found|session_not_found|not_found)\)(?:; cause: Hub has no session with this id visible to this credential\..*)?',line
         ):raise SessionMissing()
         raise Unknown() from None
     require(len(p.stdout)<=65536)
@@ -1202,6 +1205,14 @@ def session_identity(r,session_id,operation_pattern):
     require(not any(x in ('.','..') for x in resolved.split('/')))
     native=s.get('native_id');require(native is None or uid(native))
     return s,{'machine':machine,'epoch':s['epoch'],'native':native,'resolved':resolved}
+def intake_clear_for_start(task,r):
+    # A 404 can hide a session. The standing intake may still name the
+    # previous worker, but must never name this request or a live dispatch.
+    if task.get('status') not in ('open','failed') or 'session_id' not in task:return False
+    dispatch=task.get('dispatch')
+    if dispatch is None:return task['session_id'] is None
+    return (type(dispatch) is dict and dispatch.get('state') in ('failed','stopped','completed','expired')
+            and uid(dispatch.get('id'))==task['session_id'] and dispatch['id']!=r['id'])
 def rebind(r,allow_replay):
     require(role=='oncall' and r.get('submitted') is True and r.get('stop_requested') is False)
     # The standing intake's current dispatch identifies its successor even
@@ -1210,13 +1221,7 @@ def rebind(r,allow_replay):
     require(type(task) is dict and task.get('id')==intake and task.get('project')==project)
     dispatch=task.get('dispatch')
     if allow_replay and r.get('rebound') is None and r.get('binding') is None and r.get('assignment') is None:
-        # A 404 alone also covers sessions hidden from the caller. Require the
-        # canonical intake to confirm there is no active or pending dispatch.
-        no_dispatch=dispatch is None and task.get('session_id') is None
-        ended_dispatch=(type(dispatch) is dict and dispatch.get('state') in ('failed','stopped','completed','expired')
-                        and uid(dispatch.get('id'))==task.get('session_id') and dispatch['id']!=r['id'])
-        if task.get('status') in ('open','failed') and (no_dispatch or ended_dispatch):
-            raise StartReplay()
+        if intake_clear_for_start(task,r):raise StartReplay()
     require(type(dispatch) is dict and dispatch.get('state')=='running')
     session_id=uid(dispatch.get('id'))
     require(task.get('session_id')==session_id and session_id!=managed_target(r)['id'])
@@ -1332,10 +1337,21 @@ def submit_start(r):
         # of failing the recovery for a session that is running.
         print(f'intake_already_assigned: the dispatcher owns the {role} session; binding to its live dispatch',file=sys.stderr)
     except StartRefused400:
-        # Hub rejected the route with HTTP 400 before creating any session.
-        # Clear the saved route and rotate the unbound key so re-selection can
-        # never collide with any prior picker draw for the old operation_id.
-        if r.get('binding') is None and r.get('assignment') is None and r.get('rebound') is None:
+        # A refusal on replay cannot rule out an earlier accepted start.
+        # A hidden session also looks missing, so require a clear intake too.
+        try:
+            require(all(r.get(k) is None for k in ('binding','assignment','rebound')))
+            require(not r['stop_requested'])
+            try:call(['sessions','show',uid(r['id'])])
+            except SessionMissing:pass
+            else:raise Unknown()
+            task=call(['intake','show',intake]).get('intake')
+            require(type(task) is dict and task.get('id')==intake and task.get('project')==project)
+            require(intake_clear_for_start(task,r))
+        except Unknown:
+            print('route refusal without confirmed absence; retaining key and route',file=sys.stderr)
+            raise
+        else:
             old_key=r['key']
             raw_brief=brief(r)
             new_key='ops-'+role+'-'+uuid.uuid4().hex
