@@ -471,6 +471,58 @@ test('read-only children skip the merge gate and accept on the first independent
   }finally{f.close();}
 });
 
+test('desktop checks with a final report accept without merge evidence',async()=>{
+  const f=fixture();
+  try{
+    const text='Run on the desktop as the desktop user. Do exactly these checks and report results in your final message.';
+    const criteria=['Report whether the local service is reachable','Record the desktop hostname (t1a)'];
+    const make=async(key:string,brief:string)=>{
+      const created=await f.call('/api/intakes?project='+f.projectName,'POST',{
+        key,title:'Desktop checks',text:brief,acceptance_criteria:criteria,
+      });
+      assert.equal(created.status,201,await created.clone().text());
+      return (await json(created)).intake;
+    };
+    const code=await make('desktop-with-delivery',text+' Then fix any service failures.');
+    assert.equal(code.provenance.code_task,true);
+    const probe=await make('desktop-report',text);
+    assert.equal(probe.provenance.code_task,false);
+    // A diagnostic-purpose launch also has no merge gate, even when its
+    // stored classification defaults to code.
+    const think=await make('desktop-think','Check the local service and hostname.');
+    assert.equal(think.provenance.code_task,true);
+    for(const [intake,purpose] of [[probe,'implement'],[think,'think']] as const){
+      const id=intake.id;
+      assert.equal((await start(f,id,'worker',{purpose,prompt:intake.text})).status,201);
+      const worker=await run(f,id);
+      const report={kind:'session_finished',session_id:worker.session_id,
+        summary:'The desktop service is reachable on DESKTOP-FIXTURE.',
+        acceptance:[{status:'met',proof:'The local service responded to its health check.'},
+          {status:'met',proof:'The hostname command returned DESKTOP-FIXTURE.'}]};
+      const submitted=await workerAppend(f,id,{key:'desktop-report',event:report},worker.session_id);
+      assert.equal(submitted.status,201,await submitted.clone().text());
+      await finish(f,worker,0);
+      assert.equal(intakeRow(f,id).status,'completed-awaiting-review');
+      await f.project.alarm();
+      const verifier=await run(f,id);
+      const prompt=JSON.parse(activeSaga(f,id).launch_spec_json).prompt;
+      assert.match(prompt,/Hub skips the merge gate/);
+      assert.match(prompt,/DESKTOP-FIXTURE/);
+      const verified=await workerAppend(f,id,{key:'desktop-verified',event:{kind:'acceptance_verification',
+        session_id:verifier.session_id,verdict:'pass',summary:'Confirmed both observations in the desktop report.',
+        acceptance:report.acceptance}},verifier.session_id);
+      assert.equal(verified.status,201,await verified.clone().text());
+      await finish(f,verifier,0);
+      assert.equal(intakeRow(f,id).status,'accepted');
+      const merge=await json(await f.call('/api/intakes/'+id+'/merge-state'));
+      assert.deepEqual(merge.merge_gate,{required:false,ok:true,problems:[],evidence:null});
+      assert.deepEqual(merge.recorded_prs,[]);
+      assert.deepEqual(gateAlerts(f,id),[]);
+      assert.equal(sagas(f,id).length,2);
+    }
+  }finally{f.close();}
+});
+
 test('operator reclassification audits and releases an existing PASS without a second verifier',async()=>{
   const f=fixture();
   try{

@@ -3656,7 +3656,7 @@ if (url.pathname === '/api/intakes/funnel') {
     const verifierSessionId=`${hash.slice(0,8)}-${hash.slice(8,12)}-5${hash.slice(13,16)}-a${hash.slice(17,20)}-${hash.slice(20,32)}`;
     const criteria=this.parse(intake.acceptance_criteria_json);
     const prompt=verificationPrompt(intake.id,verifierSessionId,action.original_session_id,attempt,
-      action.summary??record.summary??'',Array.isArray(criteria)?criteria.map(String):[],codeTask(this.parse(intake.source_json)));
+      action.summary??record.summary??'',Array.isArray(criteria)?criteria.map(String):[],this.gateRequired(intake));
     const originalLaunch=this.parse(origin.launch_spec_json) as JsonRecord;
     const body:JsonRecord={key,workspace:checkoutWorkspace(originalLaunch,this.workspaceBinding(origin)),prompt,purpose:'review',
       timeout_seconds:1800,verification_of_session_id:record.session_id,verification_origin_session_id:action.original_session_id,

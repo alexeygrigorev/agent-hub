@@ -107,6 +107,10 @@ export function readOnlyBrief(title: string, text: string, criteria: string[]): 
     .replace(/\bmain commits?\b/g, ' ')
     .replace(/\btrailer[-\s]?cited\b/g, ' ');
   if (/\b(pull requests?|prs?|merge[ds]?|deploy(?:ed|ment)?|implement|refactor|bug ?fix|commits?)\b/.test(delivery)) return false;
+  // A checks-only brief can describe its deliverable without naming it a
+  // report or diagnostic in the title.
+  if (/\b(?:do|run|perform)\s+(?:exactly\s+)?(?:these|the following)\s+checks\s+and\s+report\s+(?:the\s+)?results\b/.test(all)
+    && !/\b(?:then|and)\s+(?:fix|repair|patch)\b/.test(delivery)) return true;
   return /\b(read[- ]only|research[- ]only|report[- ]only|draft[- ]only|status report|no (?:code|repo(?:sitory)? changes?)|without (?:changing|touching) (?:any )?code|no pr|do(?:es)? not implement|don'?t implement|not implementing|canary|diagnostics?|throwaway|triage|health[- ]check|smoke[- ]test|audit)\b/.test(all);
 }
 
