@@ -1093,8 +1093,27 @@ class HostTests(unittest.TestCase):
         acknowledgement = OfferAcknowledgement(None)
         acknowledgement.reject({'type': 'error', 'error': 'invalid_workspace_binding'})
         self.assertEqual(acknowledgement.rejection, 'invalid_workspace_binding')
-        with self.assertRaisesRegex(RuntimeError, 'claim_ack_unverified'):
+        with self.assertRaisesRegex(OfferAcknowledgementInterrupted, 'claim_ack_unverified'):
             acknowledgement.wait(60)
+
+    def test_claim_ack_rejection_requests_resync_without_host_launch_error(self):
+        offer = self.offer()
+        sent = []
+
+        class Socket:
+            def send(self, raw):
+                sent.append(json.loads(raw))
+
+        def acknowledge(session, epoch, workspace_binding=None):
+            acknowledgement = OfferAcknowledgement(workspace_binding)
+            acknowledgement.reject({'type': 'error', 'error': 'offer_unavailable'})
+            return acknowledgement.wait(0)
+
+        with patch.object(self.bridge.client, 'request', return_value={}):
+            result = self.bridge.dispatch({'type': 'session.offer', 'offer': offer}, Socket(), acknowledge)
+        self.assertFalse(result)
+        self.assertFalse(any(frame.get('type') == 'host.error' for frame in sent))
+        self.assertFalse(any(call[1] == 'start' for call, _ in self.native.calls))
 
     def test_binding_echo_is_required_only_for_historical_repair_not_fresh_starts(self):
         recovery, receipt = self.legacy_label_finished()
