@@ -593,13 +593,20 @@ pools = quota.get("pools") if isinstance(quota, dict) and "error" not in quota e
 def emit(c):
     _, engine, model, effort, policy, _ = active_routes[c]
     print(engine, model, effort, policy); sys.exit(0)
-if not isinstance(pools, list):
+if not isinstance(pools, list) or not pools:
     # Hub quota unavailable proves nothing about exhaustion: keep the preference.
     emit(order[0])
-def pool_state(pool):
+def pool_state(pool, provider):
     if pool.get("routing") == "disabled" or pool.get("credential_usable") is False:
         return "no"
+    account = str(pool.get("account", "")).lower()
     state = pool.get("state")
+    # Hub2 routing-pool.ts hard-excludes go-orin unless fresh and > 25% (assistant reserve).
+    if account == "go-orin":
+        if state != "fresh" or pool.get("limit_reached") is True:
+            return "no"
+        remaining = pool.get("remaining_percent")
+        return "fresh" if not isinstance(remaining, bool) and isinstance(remaining, (int, float)) and math.isfinite(remaining) and remaining > 25 else "no"
     # Stale/unmeasured readings prove nothing about exhaustion: treat as unknown,
     # never as zero quota that skips active routes or holds recovery.
     if state in ("stale", "unknown", "unavailable"):
@@ -611,13 +618,15 @@ def pool_state(pool):
     remaining = pool.get("remaining_percent")
     if remaining is None and (pool.get("burn_status") == "unmetered" or pool.get("source") == "unmetered-engine"):
         return "fresh"
+    # Hub2 routing-pool.ts enforces ENGINE_EXHAUSTED_FLOOR = 2% for gemini/antigravity.
+    floor = 2 if provider == "gemini" else 0
     if not isinstance(remaining, bool) and isinstance(remaining, (int, float)) and math.isfinite(remaining):
-        return "fresh" if remaining > 0 else "no"
+        return "fresh" if remaining > floor else "no"
     return "unknown"
 states = {}
 for c in order:
     provider = active_routes[c][0]
-    matching = [pool_state(pool) for pool in pools if isinstance(pool, dict) and str(pool.get("provider", "")).lower() == provider]
+    matching = [pool_state(pool, provider) for pool in pools if isinstance(pool, dict) and str(pool.get("provider", "")).lower() == provider]
     states[c] = "fresh" if "fresh" in matching else ("unknown" if "unknown" in matching else "no")
 for target in ("fresh", "unknown"):
     for c in order:
@@ -695,16 +704,21 @@ run_managed_start() {  # $1 = prompt; re-selects when Hub refuses a route with H
     printf '%s' "$prompt" | OPS_MANAGED_ROUTE="$route" managed start
     rc=$?
     [ "$rc" -eq 14 ] || return "$rc"
-    last_refused=""
-    if [ -f "$STATE/managed/current.json" ] && [ ! -L "$STATE/managed/current.json" ]; then
-      last_refused=$(python3 -c '
-import json,sys
+    last_refused=$(python3 -c '
+import json,os,stat,sys
 try:
-    v=json.load(open(sys.argv[1])).get("last_refused_engine","")
-    print(v if isinstance(v,str) else "")
+    fd=os.open(sys.argv[1],os.O_RDONLY|os.O_NOFOLLOW)
+    try:
+        st=os.fstat(fd)
+        if st.st_uid==os.getuid() and stat.S_ISREG(st.st_mode) and st.st_nlink==1 and stat.S_IMODE(st.st_mode)==0o600 and st.st_size<=32768:
+            with os.fdopen(fd,"rb") as f:
+                fd=-1
+                v=json.loads(f.read()).get("last_refused_engine","")
+                if v in ("go","antigravity","zcodex"):print(v)
+    finally:
+        if fd>=0:os.close(fd)
 except Exception:
-    print("")' "$STATE/managed/current.json" 2>/dev/null)
-    fi
+    pass' "$STATE/managed/current.json" 2>/dev/null)
     [ -n "$last_refused" ] || last_refused="${route%% *}"
     [ -n "$last_refused" ] || return 1
     case " $refused " in *" $last_refused "*) return 1 ;; esac
@@ -1144,16 +1158,26 @@ def call(argv,timeout=20):
         try:err=p.stderr.decode('utf8','replace')
         except Exception:err=''
         if argv[:2]==['sessions','start']:
-            refusal=re.match(r'^Session HTTP request failed with status [45][0-9]{2}(?: \([a-z0-9_]+\))?',err)
+            refusal=re.search(r'^Session HTTP request failed with status ([45][0-9]{2})(?: \(([a-z0-9_]+)\))?',err,re.M)
             if refusal:print(refusal.group(),file=sys.stderr)
             if '(intake_already_assigned)' in err:raise IntakeAlreadyAssigned()
-            if re.match(r'^Session HTTP request failed with status 400\b',err):raise StartRefused400()
+            if refusal and refusal.group(1)=='400':
+                code=refusal.group(2) or ''
+                # Post-picker workspace/request-envelope 400s are not route refusals:
+                # Hub may already have committed picker_draws for this operation_id,
+                # so keep (key, route, submitted=True) for replay once repaired.
+                if not code.startswith('workspace_') and code not in (
+                    'invalid_cwd','invalid_workspace','project_required','invalid_intake_task_id',
+                    'invalid_intake_worktree','invalid_session_memory','brief_required',
+                    'idempotency_key_required','invalid_json','invalid_json_object'
+                ):
+                    raise StartRefused400()
         if argv[:2]==['sessions','stop'] and 'session_not_running' in err:raise StopRefused()
         # Intake 120ee511 live shape is 404 (route_not_found); also accept the
         # bare not_found / session_not_found variants so a renamed Hub code
         # still rebinds instead of deadlocking on managed_outcome_unconfirmed.
-        if argv[:2]==['sessions','show'] and re.match(
-            r'^Session HTTP request failed with status 404 \((?:[a-z_]*not_found)\)',err
+        if argv[:2]==['sessions','show'] and re.search(
+            r'^Session HTTP request failed with status 404 \((?:[a-z_]*not_found)\)',err,re.M
         ):raise SessionMissing()
         raise Unknown() from None
     require(len(p.stdout)<=65536)
@@ -1305,14 +1329,24 @@ def submit_start(r):
         # of failing the recovery for a session that is running.
         print(f'intake_already_assigned: the dispatcher owns the {role} session; binding to its live dispatch',file=sys.stderr)
     except StartRefused400:
-        # Hub rejected the start with HTTP 400 before creating any session.
-        # Clear the saved route so the route is chosen again instead of replaying forever.
+        # Hub rejected the route with HTTP 400 before creating any session.
+        # Clear the saved route and rotate the unbound key so re-selection can
+        # never collide with any prior picker draw for the old operation_id.
         if r.get('binding') is None and r.get('assignment') is None and r.get('rebound') is None:
+            old_key=r['key']
+            raw_brief=brief(r)
+            new_key='ops-'+role+'-'+uuid.uuid4().hex
+            exclusive(root/(new_key+'.brief'),raw_brief)
+            r['key']=new_key
+            r['id']=stable_id('hub2-start-session-v1',new_key)
+            r['operation']=stable_id('hub2-start-operation-v1',new_key)
             r['submitted']=False
             r.pop('route',None)
             r.pop('replayed_at',None)
             r['last_refused_engine']=engine
             save(r)
+            try:(root/(old_key+'.brief')).unlink();syncdir()
+            except OSError:pass
         raise
     except Unknown:pass # The receipt may have been lost. Reconcile through Hub.
 try:
