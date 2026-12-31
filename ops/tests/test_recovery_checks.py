@@ -104,6 +104,68 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(sleeps, [2])
         self.send.assert_not_called()
 
+    def test_sweep_one_owned_session_is_skipped_and_recovers(self):
+        # Standing-role sessions (interactive pane, or bound to the
+        # OPS_INTAKE intake) are owned by session-ctl role recovery. The
+        # generic sweep must never nudge/stop/restart them headless
+        # (2026-12-31 kill of oncall ca94990c).
+        for owned in ({"interactive": True},
+                      {"intake_id": "99204fc9-818d-4c2c-8613-4d02d0caa674"}):
+            self.item.update(owned)
+            self.record.update(nudged=10, replacement="headless-replacement", started=20)
+            self.state.alerts["session-test"] = ["OPEN"]
+            self.assertTrue(self.advance(100000))
+            self.backend.nudge.assert_not_called()
+            self.backend.stop.assert_not_called()
+            self.backend.start.assert_not_called()
+            self.assertIn("RECOVERED", [call.args[1] for call in self.send.call_args_list])
+            self.send.reset_mock()
+            self.state.alerts["session-test"] = ["OPEN"]
+            self.item.pop("interactive", None)
+            self.item["intake_id"] = "work"
+
+    def test_sweep_skips_standing_and_interactive_sessions(self):
+        standing = {"id": "standing", "state": "running", "native_id": "native-standing",
+                    "intake_id": "99204fc9-818d-4c2c-8613-4d02d0caa674", "created_at": 1000}
+        pane = {"id": "pane", "state": "running", "native_id": "native-pane",
+                "intake_id": "work", "interactive": True, "created_at": 1000}
+        self.backend.sessions.return_value = [standing, pane]
+        with patch.object(checks, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = ('[{"id": "native-standing", "tag": "task-hub2-standing"},'
+                                       ' {"id": "native-pane", "tag": "task-hub2-pane"}]')
+            checks.sweep(self.state, self.backend, 100000, sleep=lambda *_: None)
+        self.backend.nudge.assert_not_called()
+        self.backend.stop.assert_not_called()
+        self.backend.start.assert_not_called()
+        self.assertEqual(self.state.data.get("sessions"), {})
+
+    def test_sweep_skips_ops_intake_env_session(self):
+        item = {"id": "env-owned", "state": "running", "native_id": "native-env",
+                "intake_id": "custom-standing", "created_at": 1000}
+        self.backend.sessions.return_value = [item]
+        with patch.dict(os.environ, {"OPS_INTAKE": "custom-standing"}):
+            with patch.object(checks, "run") as run:
+                run.return_value.returncode = 0
+                run.return_value.stdout = '[{"id": "native-env", "tag": "task-hub2-env"}]'
+                checks.sweep(self.state, self.backend, 100000, sleep=lambda *_: None)
+        self.backend.nudge.assert_not_called()
+        self.backend.start.assert_not_called()
+
+    def test_sweep_purges_stale_standing_record_without_restarting(self):
+        self.state.data["sessions"] = {
+            "standing": {"nudged": 1, "replacement": "dea3456c", "started": 2}}
+        item = {"id": "standing", "state": "stopped", "native_id": "native-standing",
+                "intake_id": "99204fc9-818d-4c2c-8613-4d02d0caa674", "created_at": 1000}
+        self.backend.sessions.return_value = [item]
+        with patch.object(checks, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "[]"
+            checks.sweep(self.state, self.backend, 100000, sleep=lambda *_: None)
+        self.assertNotIn("standing", self.state.data["sessions"])
+        self.backend.start.assert_not_called()
+        self.backend.stop.assert_not_called()
+
     def test_sweep_opens_watchdog_census_with_detail_after_retries(self):
         self.backend.sessions.side_effect = ValueError("command failed (exit 1): 409 native_inventory_changed")
         sleeps = []

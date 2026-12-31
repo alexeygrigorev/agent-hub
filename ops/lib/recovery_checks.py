@@ -25,6 +25,23 @@ OPEN_WORK = {"open", "active", "in_progress", "in-progress", "needs_attention",
 TERMINAL_SESSIONS = {"stopped", "finished", "exited", "failed", "cancelled", "lost"}
 NUDGE = "The watchdog detected no recent progress. Resume the unfinished intake and record your next verified action."
 CONTINUE = "Continue the linked intake. Read its acceptance criteria and previous session evidence before editing."
+# Standing-role intakes are owned by session-ctl.sh role recovery (oncall /
+# orchestrator). The generic stall sweep must never nudge/stop/restart
+# sessions bound to them: an interactive pane session idles between wakes
+# by design, and Hub.start() would respawn it headless, breaking the role
+# (2026-12-31: sweep killed oncall ca94990c 7s after session-ctl proved it
+# healthy). OPS_INTAKE (systemd drop-in) names the oncall intake; the
+# default keeps protection if the env is lost on a manual run.
+STANDING_INTAKES = frozenset({"99204fc9-818d-4c2c-8613-4d02d0caa674"})
+
+
+def standing_intakes():
+    env = {item for item in re.split(r"[\s,]+", os.environ.get("OPS_INTAKE", "")) if item}
+    return env | STANDING_INTAKES
+
+
+def role_owned(item):
+    return item.get("interactive") is True or item.get("intake_id") in standing_intakes()
 
 
 def run(*argv, timeout=20, input=None):
@@ -253,6 +270,9 @@ def waiting(item, now):
 def sweep_one(state, backend, item, record, now, window):
     session_id = item["id"]
     key = f"session-{session_id}"
+    if role_owned(item):
+        state.incident(key, "RECOVERED", "Session is owned by session-ctl role recovery; generic sweep skipped.")
+        return True
     operation = f"{key}-{int(record.get('nudged', now))}"
     if record.get("replacement"):
         successor = backend.show(record["replacement"])
@@ -352,6 +372,7 @@ def sweep(state, backend, now, window=STALL, sleep=time.sleep):
     indexed = {item["id"]: item for item in items}
     eligible = [item["id"] for item in items if item.get("native_id") in local
                 and item.get("intake_id") and item.get("state") == "running"
+                and not role_owned(item)
                 and not waiting(item, now) and now - last_progress(item) >= window]
     successors = {record.get("replacement") for record in records.values()}
     candidates = list(records) + [key for key in eligible if key not in records and key not in successors]
