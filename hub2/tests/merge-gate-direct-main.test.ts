@@ -133,6 +133,11 @@ test('an explicit open-a-PR order denies the direct-to-main default', () => {
   assert.equal(prOnlyOrdered('t', 'Put up a pull request for review', []), true);
   // A negated order ('do not open a PR, push straight') orders no PR.
   assert.equal(prOnlyOrdered('t', 'Do not open a PR, push straight to main.', []), false);
+  // Markdown backticks around `main` and negated `no PR, no review hold` allow direct-to-main (intake 36798ccd).
+  const ac6 = 'AC6: The fix is pushed straight to `main` with a normal fast-forward push; no PR, no review hold; CI is green on the pushed commit (t179u).';
+  assert.equal(directMainAllowed('t', 'x', [ac6]), true);
+  assert.equal(prOnlyOrdered('t', 'x', [ac6]), false);
+  assert.equal(directMainDefaultAllowed('t', 'x', [ac6]), true);
   // A bare prohibition of pushing still denies the default.
   assert.equal(prOnlyOrdered('t', 'There is no push to main here.', []), true);
 });

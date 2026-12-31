@@ -117,7 +117,7 @@ const DIRECT_MAIN = /\b(?:direct(?:ly)?[- ](?:to[- ])?(?:push(?:es|ed|ing)?[- ](
  * acceptance criteria; never worker-written records) says the work must go
  * through a PR. Anything else defaults to direct-to-main (fast-forward push,
  * no PR). A prohibition of direct pushes also counts as a PR order. */
-const PR_ORDERED = /\b(?:merge|land|submit|open|create|put\s*up|send)[^.\n]{0,50}\b(?:through|via|as|with|in)\b[^.\n]{0,20}\b(?:a |the )?(?:pull requests?|\bprs?\b)|\bmerge\s+by\s+(?:a\s+|the\s+)?(?:pull requests?|prs?)\b|\b(?:pull requests?|\bprs?\b)[^.\n]{0,20}\b(?:flow|process|route|required|reviews?)\b|\bgh\s+pr\s+(?:merge|create|open)\b|\bmerge\s+through\s+a\s+pr\b/i;
+const PR_ORDERED = /\b(?:merge|land|submit|open|create|put\s*up|send)[^.\n]{0,50}\b(?:through|via|as|with|in)\b[^.\n]{0,20}\b(?:a |the )?(?:pull requests?|\bprs?\b)|\bmerge\s+by\s+(?:a\s+|the\s+)?(?:pull requests?|prs?)\b|\b(?:pull requests?|\bprs?\b)[^.\n,;]{0,20}\b(?:flow|process|route|required|reviews?)\b|\bgh\s+pr\s+(?:merge|create|open)\b|\bmerge\s+through\s+a\s+pr\b/i;
 const DIRECT_FORBIDDEN = /\b(?:do not|don't|doesn't|never)\b[^.\n,;]{0,20}\bpush\b[^.\n]{0,30}\b(?:directly\s+)?to\b[^.\n]{0,20}\bmain\b|\bno\s+(?:direct\s+)?push(?:es)?\s+(?:directly\s+)?to\s+main\b|\bdirect pushes to main are forbidden\b/i;
 /** "Open a PR for the fix": the requester orders the work through a pull
  * request without naming a flow. A negated order ("do not open a PR, push
@@ -129,12 +129,14 @@ const PR_CREATE_NEGATED = /\b(?:do not|don't|doesn't|never|no\b|not|avoid|withou
  * pull request (or forbids direct pushes to main). Silent briefs do NOT order
  * a PR: direct-to-main is the default. */
 export function prOnlyOrdered(title: string, text: string, criteria: string[]): boolean {
-  const all = [title, text, ...criteria].join('\n');
-  if (PR_ORDERED.test(all) || DIRECT_FORBIDDEN.test(all)) return true;
-  const re = new RegExp(PR_CREATE_ORDERED.source, 'gi');
-  for (let m = re.exec(all); m; m = re.exec(all)) {
-    const before = all.slice(Math.max(0, m.index - 40), m.index).split(/[.\n;]/).pop() ?? '';
-    if (!PR_CREATE_NEGATED.test(before)) return true;
+  const all = [title, text, ...criteria].join('\n').replace(/`/g, '');
+  if (DIRECT_FORBIDDEN.test(all)) return true;
+  for (const pattern of [PR_ORDERED, PR_CREATE_ORDERED]) {
+    const re = new RegExp(pattern.source, 'gi');
+    for (let m = re.exec(all); m; m = re.exec(all)) {
+      const before = all.slice(Math.max(0, m.index - 40), m.index).split(/[.\n;,]/).pop() ?? '';
+      if (!PR_CREATE_NEGATED.test(before)) return true;
+    }
   }
   return false;
 }
@@ -170,7 +172,7 @@ export function commitCitesIntake(commitMessage: unknown, intakeId: string): boo
  * worker-written records) explicitly orders direct pushes to main. Silent
  * briefs do not order anything: see `directMainDefaultAllowed`. */
 export function directMainAllowed(title: string, text: string, criteria: string[]): boolean {
-  const all = [title, text, ...criteria].join('\n');
+  const all = [title, text, ...criteria].join('\n').replace(/`/g, '');
   const re = new RegExp(DIRECT_MAIN.source, 'gi');
   for (let m = re.exec(all); m; m = re.exec(all)) {
     // A prohibition ("Do not push directly to main", "direct pushes to main are forbidden") is not an order.
