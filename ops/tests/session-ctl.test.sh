@@ -112,8 +112,19 @@ if args and args[0]=='models':
  if not m:sys.exit(1)
  print(m);sys.exit(0)
 if args[:2]==['sessions','start']:
+ if os.environ.get('FAKE_STALE_CLI_NOTE')=='1':
+  print("Note: this hub CLI build (aaa) differs from the deployed CLI (bbb); run 'hub update'.",file=sys.stderr)
+ if os.environ.get('FAKE_START_WORKSPACE_400')=='1':
+  # Simulate Hub2 committing picker_draws(operation_id, engine) before workspace-preflight 400.
+  (root/'picker-draw.json').write_text(json.dumps({'key':option('--key'),'engine':option('--engine')}))
+  print('Session HTTP request failed with status 400 (workspace_unavailable)',file=sys.stderr);sys.exit(1)
+ if (root/'picker-draw.json').exists():
+  draw=json.loads((root/'picker-draw.json').read_text())
+  if draw['key']==option('--key') and draw['engine']!=option('--engine'):
+   print('Session HTTP request failed with status 409 (picker_draw_conflict)',file=sys.stderr);sys.exit(1)
  refused_400={x.strip() for x in os.environ.get('FAKE_START_400_ENGINES','').split(',') if x.strip()}
  if '--engine' in args and option('--engine') in refused_400:
+  (root/'picker-draw.json').write_text(json.dumps({'key':option('--key'),'engine':option('--engine')}))
   print('Session HTTP request failed with status 400 (model_family_not_active)',file=sys.stderr);sys.exit(1)
  if os.environ.get('FAKE_START_REJECT')=='1':sys.exit(1)
  if os.environ.get('FAKE_START_ASSIGNED')=='1':print('Session HTTP request failed with status 409 (intake_already_assigned)',file=sys.stderr);sys.exit(1)
@@ -895,26 +906,46 @@ class ManagedOps(unittest.TestCase):
   # 5. Quota unavailable while muse is not routable -> skips non-routable muse and pins antigravity.
   shutil.rmtree(self.home/'tmp',ignore_errors=True);(self.fake/'hub.jsonl').unlink(missing_ok=True)
   self.ctl(extra={'FAKE_MODELS':models(muse_routable=False)});self.assertEqual(self.opt(self.start_args(),'--engine'),'antigravity')
+  # 6. Multi-pool go (shared-go exhausted + go-orin stale/<=25%) and gemini <=2% floor match Hub2 routing-pool.ts.
+  shutil.rmtree(self.home/'tmp',ignore_errors=True);(self.fake/'hub.jsonl').unlink(missing_ok=True)
+  q_multi_go=json.dumps({'pools':[
+   {'provider':'go','account':'shared-go','engines':['go'],'routing':'enabled','state':'exhausted','remaining_percent':0},
+   {'provider':'go','account':'go-orin','engines':['go'],'routing':'enabled','state':'stale','remaining_percent':None},
+   {'provider':'gemini','account':'gemini','engines':['antigravity'],'routing':'enabled','state':'stale','remaining_percent':None},
+   {'provider':'zai','account':'zai-central','engines':['zcodex'],'routing':'enabled','state':'fresh','remaining_percent':95}]})
+  self.ctl(extra={'FAKE_QUOTA':q_multi_go,'FAKE_MODELS':models()});self.assertEqual(self.opt(self.start_args(),'--engine'),'antigravity')
+  shutil.rmtree(self.home/'tmp',ignore_errors=True);(self.fake/'hub.jsonl').unlink(missing_ok=True)
+  q_floors=json.dumps({'pools':[
+   {'provider':'go','account':'shared-go','engines':['go'],'routing':'enabled','state':'exhausted','remaining_percent':0},
+   {'provider':'go','account':'go-orin','engines':['go'],'routing':'enabled','state':'fresh','remaining_percent':20},
+   {'provider':'gemini','account':'gemini','engines':['antigravity'],'routing':'enabled','state':'fresh','remaining_percent':1.5},
+   {'provider':'zai','account':'zai-central','engines':['zcodex'],'routing':'enabled','state':'fresh','remaining_percent':95}]})
+  out=self.ctl(success=False,extra={'FAKE_QUOTA':q_floors,'FAKE_MODELS':models()})
+  self.assertIn('a new start is held',out);self.assertEqual(self.count('start'),0)
   self.assert_no_native_mutations()
  def test_start_400_refusal_clears_saved_route_and_reselects(self):
   # 2026-12-31 outage bug (c): a route refused with HTTP 400 stayed saved in
   # current.json with submitted=True and was retried forever.
-  # 1. Immediate 400 on preferred go clears the route and re-selects antigravity on the same key.
-  out=self.ctl(extra={'FAKE_START_400_ENGINES':'go'})
+  # 1. Immediate 400 on preferred go (even after a stale-CLI stderr Note:) clears
+  #    the route, rotates the unbound key (avoiding picker_draw_conflict), and re-selects antigravity.
+  out=self.ctl(extra={'FAKE_START_400_ENGINES':'go','FAKE_STALE_CLI_NOTE':'1'})
   self.assertIn('Session HTTP request failed with status 400 (model_family_not_active)',out)
   self.assertIn('Hub refused route on go with HTTP 400; re-selecting route',out)
   starts=[a for a in self.calls() if a[:2]==['sessions','start']]
   self.assertEqual([self.opt(a,'--engine') for a in starts],['go','antigravity'])
-  self.assertEqual(self.opt(starts[0],'--key'),self.opt(starts[1],'--key'))
+  self.assertNotEqual(self.opt(starts[0],'--key'),self.opt(starts[1],'--key'))
+  self.assertEqual(len(list((self.state()/'managed').glob('*.brief'))),1)
   self.assertEqual(self.record()['route']['engine'],'antigravity');self.assertTrue(self.record()['brief_sent'])
-  # 2. When every route is refused with 400, current.json retains the key with submitted=False and no pinned route.
-  shutil.rmtree(self.home/'tmp',ignore_errors=True);(self.fake/'hub.jsonl').unlink(missing_ok=True)
+  # 2. When every route is refused with 400, current.json has submitted=False and no pinned route.
+  shutil.rmtree(self.home/'tmp',ignore_errors=True)
+  for f in ('hub.jsonl','picker-draw.json'):(self.fake/f).unlink(missing_ok=True)
   self.ctl(success=False,extra={'FAKE_START_400_ENGINES':'go,antigravity,zcodex'})
   unpinned=self.record();self.assertFalse(unpinned['submitted']);self.assertNotIn('route',unpinned)
   self.ctl('check');self.assertEqual(self.record()['key'],unpinned['key']);self.assertEqual(self.record()['route']['engine'],'go')
   self.assertIn('OK session=',self.ctl('check'))
   # 3. Pre-existing ledger already stuck with submitted=True and a 400-refused zcodex route unpins on StartReplay and recovers.
-  shutil.rmtree(self.home/'tmp',ignore_errors=True);(self.fake/'hub.jsonl').unlink(missing_ok=True)
+  shutil.rmtree(self.home/'tmp',ignore_errors=True)
+  for f in ('hub.jsonl','picker-draw.json'):(self.fake/f).unlink(missing_ok=True)
   self.ctl(success=False,extra={'FAKE_START_REJECT':'1'})
   stuck=self.record()
   stuck['route']={'engine':'zcodex','model':'glm-5.3-flash','effort':'medium','policy':'glm-flash-zcodex'}
@@ -924,8 +955,19 @@ class ManagedOps(unittest.TestCase):
    'id':stuck['intake'],'project':stuck['project'],'status':'open','session_id':None,'dispatch':None}}))
   out=self.ctl('check',extra={'FAKE_START_400_ENGINES':'zcodex'})
   self.assertIn('Hub refused route on zcodex with HTTP 400; re-selecting route',out)
-  recovered=self.record();self.assertEqual(recovered['key'],stuck['key']);self.assertEqual(recovered['route']['engine'],'go');self.assertTrue(recovered['brief_sent'])
+  recovered=self.record();self.assertNotEqual(recovered['key'],stuck['key']);self.assertEqual(recovered['route']['engine'],'go');self.assertTrue(recovered['brief_sent'])
   self.assertIn('OK session=',self.ctl('check'))
+  # 4. Post-picker workspace_unavailable 400 does NOT blame/switch the route or hit 409 picker_draw_conflict.
+  shutil.rmtree(self.home/'tmp',ignore_errors=True)
+  for f in ('hub.jsonl','picker-draw.json'):(self.fake/f).unlink(missing_ok=True)
+  (self.fake/'session.json').write_text(json.dumps({'id':'unrelated'}))
+  (self.fake/'dispatch.json').write_text(json.dumps({'intake':{
+   'id':recovered['intake'],'project':recovered['project'],'status':'open','session_id':None,'dispatch':None}}))
+  out=self.ctl(success=False,extra={'FAKE_START_WORKSPACE_400':'1'})
+  self.assertNotIn('re-selecting route',out)
+  ws_retained=self.record();self.assertTrue(ws_retained['submitted']);self.assertEqual(ws_retained['route']['engine'],'go')
+  self.assertIn('OK session=',self.ctl('check'))
+  self.assertEqual(self.record()['key'],ws_retained['key']);self.assertEqual(self.record()['route']['engine'],'go')
   self.assert_no_native_mutations()
 if __name__=='__main__':
  with owned_fixture_parent(REPO,os.environ.get('TMPDIR')) as FIXTURE_PARENT:
