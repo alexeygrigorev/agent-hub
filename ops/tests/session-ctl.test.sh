@@ -387,19 +387,25 @@ class ManagedOps(unittest.TestCase):
   self.assertTrue(self.record()['brief_sent'])
   self.assertEqual(self.count('start'),1);self.assertEqual(self.count('send'),1)
   self.assert_no_native_mutations()
- def missing_start_with_live_dispatch(self,interactive=True):
+ def missing_start_with_live_dispatch(self,interactive=True,dispatcher=False):
   self.ctl(success=False,extra={'FAKE_START_REJECT':'1'})
   old=self.record()
   digest=__import__('hashlib').sha256(json.dumps(
       {'intake_id':old['intake'],'project_id':old['project']},sort_keys=True).encode()).hexdigest()
+  # Hub's dispatcher launches the standing intake from the enrolled checkout
+  # (requested_workspace=<checkout>) and binds the session to the intake
+  # digest worktree beneath it; a watchdog start pins --cwd to old['requested'].
+  checkout=str(self.home/'work/agent-hub')
+  req_ws=checkout if dispatcher else old['requested']
   live=dict(id='d6a1bdc3-6423-594f-afc7-3f8799d43c68',
             operation_id='2eac554c-61dc-51f6-add5-5b8a9f5a0138:0',
             native_id='12345678-1234-4123-a123-123456789012',
             project_id=old['project'],intake_id=old['intake'],machine_id=old['target_machine'],
-            requested_workspace=old['requested'],workspace=old['requested']+'/.local/hub-worktrees/'+digest,
+            requested_workspace=req_ws,workspace=req_ws+'/.local/hub-worktrees/'+digest,
             epoch=8,state='running',managed=True,interactive=interactive)
   dispatch=dict(id=live['id'],attempt_operation_id=live['operation_id'],state='running',
-                machine_id=live['machine_id'],epoch=live['epoch'],native_id=live['native_id'])
+                machine_id=live['machine_id'],epoch=live['epoch'],native_id=live['native_id'],
+                requested_workspace=req_ws,workspace=live['workspace'])
   (self.fake/'session.json').write_text(json.dumps(live))
   (self.fake/'dispatch.json').write_text(json.dumps({'intake':{
      'id':old['intake'],'project':old['project'],'session_id':live['id'],'dispatch':dispatch}}))
@@ -489,6 +495,34 @@ class ManagedOps(unittest.TestCase):
     out=self.ctl('check',extra={'FAKE_ACK':'hub2','FAKE_404_CODE':code})
     self.assertIn(f"rebound missing managed oncall request {old['id']} to {live['id']}",out)
     row=self.record();self.assertEqual(row['rebound']['id'],live['id'])
+ def test_rebind_accepts_dispatcher_requested_workspace(self):
+  # Intake 99204fc9 live shape: Hub's dispatcher runs the standing intake as a
+  # headless continuation with requested_workspace=<enrolled checkout> and
+  # workspace=<checkout>/.local/hub-worktrees/<intake digest>. The watchdog's
+  # managed requested workspace is the run dir (.../ops/oncall), so a strict
+  # requested_workspace==requested check refused every rebind ("dispatch
+  # session ... does not match the intake dispatch") and recovery FAILED
+  # every tick while the dispatcher session ran (11 consecutive, 2026-12-31).
+  old,live=self.missing_start_with_live_dispatch(interactive=False,dispatcher=True)
+  self.assertNotEqual(live['requested_workspace'],old['requested'])
+  out=self.ctl('check')
+  self.assertIn(f"rebound missing managed oncall request {old['id']} to {live['id']}",out)
+  row=self.record();self.assertEqual(row['rebound']['id'],live['id'])
+  self.assertEqual(row['rebound']['requested_workspace'],live['requested_workspace'])
+  self.assertTrue(row['brief_sent']);self.assertEqual(self.count('send'),0)
+  # Later ticks re-read the rebound session through the carried workspace.
+  for _ in range(2):
+   tick=self.ctl('check')
+   self.assertIn(f"OK session={live['native_id']}",tick);self.assertNotIn('recovery FAILED',tick)
+  self.assertEqual(self.count('start'),1);self.assertEqual(self.count('stop'),0)
+  # A foreign requested workspace still refuses, even under a dispatcher shape.
+  shutil.rmtree(self.home/'tmp',ignore_errors=True)
+  for path in self.fake.glob('*.jsonl'):path.unlink()
+  (self.fake/'session.json').unlink(missing_ok=True);(self.fake/'dispatch.json').unlink(missing_ok=True)
+  old2,live2=self.missing_start_with_live_dispatch(interactive=False,dispatcher=True)
+  refused=self.ctl('reconcile-only',success=False,extra={'FAKE_FOREIGN':'requested'})
+  self.assertIn(f'managed refusal: dispatch session {live2["id"]} does not match the intake dispatch',refused)
+  self.assertEqual(self.record(),old2);self.assertEqual(self.count('send'),0);self.assertEqual(self.count('stop'),0)
  def test_missing_start_refuses_foreign_dispatch_and_transport_failure(self):
   old,_=self.missing_start_with_live_dispatch()
   self.ctl('reconcile-only',success=False,extra={'FAKE_SHOW_FAIL':'1'})

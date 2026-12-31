@@ -1192,17 +1192,32 @@ def call(argv,timeout=20):
     except (ValueError,UnicodeError):raise Unknown() from None
 def managed_target(r):
     return r.get('rebound',r)
-def session_identity(r,session_id,operation_pattern):
+def session_identity(r,session_id,operation_pattern,extra_requested=None):
     result=call(['sessions','show',uid(session_id)]);s=result.get('session',result)
     require(type(s) is dict and s.get('id')==session_id and s.get('intake_id')==intake and s.get('project_id')==r['project'])
     operation=s.get('operation_id');require(type(operation) is str and re.fullmatch(operation_pattern,operation))
-    require(s.get('requested_workspace')==requested)
     require(s.get('managed') is True and type(s.get('epoch')) is int and s['epoch']>=1)
     machine=s.get('machine_id');require(machine==r.get('target_machine'));require(type(machine) is str and re.fullmatch(r'[A-Za-z0-9_.-]{1,80}',machine))
     resolved=s.get('workspace');require(type(resolved) is str and len(resolved)<=1024 and resolved.startswith('/') and not any(ord(c)<32 for c in resolved))
     digest=hashlib.sha256(json.dumps({'intake_id':intake,'project_id':r['project']},sort_keys=True).encode()).hexdigest()
     require(resolved==requested or re.fullmatch(r'/[^\0]*?/\.local/hub-worktrees/'+digest,resolved))
     require(not any(x in ('.','..') for x in resolved.split('/')))
+    # A watchdog start pins --cwd to `requested` (the run workspace). Hub's
+    # dispatcher instead launches the standing intake from the enrolled
+    # checkout and binds it to this intake's hub-worktrees/<digest> worktree
+    # beneath that checkout (requested_workspace=/home/alexey/work/agent-hub
+    # for the live continuations). Requiring requested_workspace==requested
+    # there made every rebind refuse with "does not match the intake
+    # dispatch" while the dispatcher session ran, deadlocking recovery.
+    # Accept the dispatcher's own requested workspace (passed only from the
+    # canonical dispatch in rebind, and carried in the rebound record), or
+    # any requested workspace whose bound worktree is exactly this intake's
+    # digest worktree beneath it. The operation/intake/project checks above
+    # and the dispatch machine/epoch/native match in rebind are the custody
+    # proof; a foreign requested workspace fails all three forms.
+    req_ws=s.get('requested_workspace')
+    require(req_ws==requested or (extra_requested is not None and req_ws==extra_requested)
+            or (type(req_ws) is str and len(req_ws)<=1024 and resolved==req_ws+'/.local/hub-worktrees/'+digest))
     native=s.get('native_id');require(native is None or uid(native))
     return s,{'machine':machine,'epoch':s['epoch'],'native':native,'resolved':resolved}
 def intake_clear_for_start(task,r):
@@ -1228,7 +1243,9 @@ def rebind(r,allow_replay):
     operation=dispatch.get('attempt_operation_id')
     require(type(operation) is str and re.fullmatch(r'[0-9a-f-]{36}:(0|[1-9][0-9]{0,3})',operation))
     uid(operation.split(':')[0])
-    try:s,binding=session_identity(r,session_id,re.escape(operation))
+    extra_requested=dispatch.get('requested_workspace')
+    if not (type(extra_requested) is str and len(extra_requested)<=1024 and extra_requested.startswith('/')):extra_requested=None
+    try:s,binding=session_identity(r,session_id,re.escape(operation),extra_requested)
     except SessionMissing:raise DispatchRefused(f'dispatch session {session_id} is not visible to this credential') from None
     except Unknown:raise DispatchRefused(f'dispatch session {session_id} does not match the intake dispatch') from None
     # Hub's dispatcher may run the standing intake as a headless task session
@@ -1239,7 +1256,7 @@ def rebind(r,allow_replay):
     uid(binding['native'])
     if (dispatch.get('machine_id'),dispatch.get('epoch'),dispatch.get('native_id'))!=(binding['machine'],binding['epoch'],binding['native']):
         raise DispatchRefused(f'dispatch session {session_id} does not match the intake dispatch') from None
-    r['rebound']={'id':session_id,'operation':operation,'binding':binding,'at':int(time.time())}
+    r['rebound']={'id':session_id,'operation':operation,'binding':binding,'at':int(time.time()),'requested_workspace':s.get('requested_workspace')}
     # Hub refuses send to a headless session (409 headless_send_refused): the
     # dispatcher's own prompt drives it, so the watchdog brief is not retried.
     r['brief_sent']=s.get('interactive') is not True
@@ -1253,7 +1270,8 @@ def view(r,allow_rebind=False,allow_replay=False):
     if chosen is r:
         # A watchdog start owns the base operation and any decimal attempt.
         operation_pattern+=r'(:(0|[1-9][0-9]{0,3}))?'
-    try:s,candidate=session_identity(r,chosen['id'],operation_pattern)
+    extra_requested=chosen.get('requested_workspace') if chosen is not r else None
+    try:s,candidate=session_identity(r,chosen['id'],operation_pattern,extra_requested)
     except SessionMissing:
         if not allow_rebind:raise
         return rebind(r,allow_replay)
