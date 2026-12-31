@@ -26,19 +26,25 @@ To prevent Hub hosts (starting with RMTHZ) from silently filling `/` to 100% and
    - **Prune superseded**: older unreferenced `<engine>-<suffix>` trees for known engines (`codex`, `claude`, `opencode`, `agy`, `copilot`, `zcodex`). Fails closed when `ready.json` is missing/unreadable; when a session inventory is available, trees it references are also kept.
    - Artifact discovery also skips mountpoints (e.g. the bind-mounted `pocketshell/build`), which previously logged `REMOVE_FAILED` on every run.
 
-4. **Early Disk Alerting (`hub2/host/agent_hub_host/disk_alert.py`, `hub-disk-alert.timer`)**
+4. **Hetzner `/data` Hygiene Policy (`disk_hygiene.py --hetzner-data`, `hub-data-hygiene.timer`)**
+   - Runs every 30 minutes via `hub-data-hygiene.timer` (`Nice=10`, `IOSchedulingClass=idle`) and begins cleanup when `/data` is `>= 80%` used or `< 20%` free (`avail / total`, triggering ahead of `hetzner-disk-check`'s `17%` free warn threshold even with ext4's 5% reserved blocks).
+   - Preserves dedicated finished-session scratch cleanup (`<workspace>/.local/tmp/hub2-<session>`) and 9-day mirrored Postgres staging dump archival (`/data/staging/storagebox-sync-dumps` -> `~/storagebox/archive/agent-hub-data-staging`).
+   - Reclaims idle (`> 24h`) untracked rebuildable artifacts (`node_modules`, `.venv`, Python caches, Cargo-verified `target`, and strictly data-free `build`/`dist`/`.next`) inside offloaded `/data` worktrees/checkouts (`/data/agents/*/{worktrees,claude-worktrees,checkouts}/*`, `/data/home/*/*-wt/*`, `/data/home/agent-hub-*`, and offloaded top-level task checkouts), plus build profile subdirectories (`debug`, `release`, `doc`) inside `CACHEDIR.TAG`-verified `/data/cargo-targets/<project>` (preserving `<project>` and `CACHEDIR.TAG` for symlinks).
+   - Fails closed if the native session inventory or `/proc` open-handle scan is unavailable, protects active/recent native and Hub sessions, skips non-worktree `/data` trees (`auroc-eval-models`, `alexey-offload`, `archive`, `backup`/`backups`, `tmp`, `docker`, `containerd`, `staging`, standalone `-venv` symlink targets), vetoes `build`/`dist`/`target` trees holding databases, dumps, archives, media, screenshots, or credentials, and retires directories through an atomic holding directory with a post-rename `/proc` open-handle recheck.
+
+5. **Early Disk Alerting (`hub2/host/agent_hub_host/disk_alert.py`, `hub-disk-alert.timer`)**
    - Runs every 5 minutes, storing its sample/dedupe state in tmpfs (`$XDG_RUNTIME_DIR/hub-disk-alert` or `/dev/shm`).
    - Fires **WARN** at `>= 85%` used on `/`, **CRIT** at `>= 90%` used, and **CRIT** on projected fill within `24h`.
    - Delivers alerts via `oncall-send` (with optional `HUB_DISK_ALERT_HTTP_URL` fallback).
    - Repeats the alert as a `[REMINDER: still <level> after <N>h]` every 12 hours (`--repeat-hours`, `0` disables) while the mount stays at WARN/CRIT. Before 2026-12-24 an episode was reported once: `/data` mailed CRIT on 2026-12-13 and stayed silent for 11 days at 96%.
    - The disk timers use `OnCalendar`. A timer with only `OnBootSec`/`OnUnitActiveSec` that is re-enabled long after boot has no reference point left and stays `elapsed` with `Trigger: n/a`; that stopped the root alert on RMTHZ from 2026-12-13 to 2026-12-24 while `/` reached 99%. Check with `systemctl --user list-timers hub-disk-alert.timer`: `NEXT` must show a time.
 
-5. **ENOSPC-Safe `oncall-send` / `orch-send` (`ops/lib/send.sh`)**
+6. **ENOSPC-Safe `oncall-send` / `orch-send` (`ops/lib/send.sh`)**
    - Attempts durable write to `~/tmp/agent-reports/<role>/inbox/`.
    - On write failure (e.g. `ENOSPC`), falls back to tmpfs (`$XDG_RUNTIME_DIR/agent-reports/<role>/inbox` or `/dev/shm/agent-reports-$USER/<role>/inbox`), prints `STATUS=fallback_tmpfs`, and delivers the alert pointer to the live session pane.
    - Automatically drains tmpfs-queued `.md` files back into the primary inbox on subsequent invocations (or `--drain`) once disk space returns.
 
-6. **Hub Admission Disk Backpressure (`resource_admission.py`, `machine-do.ts`, `project-do.ts`)**
+7. **Hub Admission Disk Backpressure (`resource_admission.py`, `machine-do.ts`, `project-do.ts`)**
    - Pre-dispatch admission checks `free_gb >= disk_floor_gb` (default `15.0` GiB, configurable via `disk_floor_gb` / `HUB2_DISK_FLOOR_GB`).
    - When below the floor, admission triggers `disk_hygiene.run_hygiene(apply=True)` once per cooldown window and refuses dispatch with `disk_below_floor`.
    - `ProjectDO` keeps the intake `queued` (instead of marking it `failed`/`blocked`/`launch_failed`) and re-queues `dispatch_sagas` to `pending_machine` with a 30s backoff so intakes resume automatically once disk space returns.

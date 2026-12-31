@@ -283,6 +283,18 @@ def measure_mount_used_pct(mount: Path) -> float:
     return (usage.used * 100.0 / usage.total) if usage.total > 0 else 0.0
 
 
+def measure_mount_free_pct(mount: Path) -> float:
+    """Return available percentage of total blocks (avail / total * 100), matching hetzner-disk-check."""
+    if hasattr(os, 'statvfs'):
+        st = os.statvfs(mount)
+        frsize = st.f_frsize or st.f_bsize
+        total = st.f_blocks * frsize
+        avail = st.f_bavail * frsize
+        return (avail * 100.0 / total) if total > 0 else 0.0
+    usage = shutil.disk_usage(mount)
+    return (usage.free * 100.0 / usage.total) if usage.total > 0 else 0.0
+
+
 def _dir_newest_mtime(path: Path, *, max_entries: int = 200) -> float:
     try:
         latest = path.lstat().st_mtime
@@ -1421,45 +1433,440 @@ def retain_staged_dump(source: Path, before: os.stat_result, archive: Path) -> t
     return retained, identity
 
 
-def run_data_hygiene(*, apply: bool) -> int:
-    mount = Path('/data')
-    if not mount.is_mount():
+DATA_HYGIENE_MIN_USED_PCT = 80.0
+DATA_HYGIENE_MAX_FREE_PCT = 20.0
+DATA_WORKTREE_PREFIXES = (
+    'agent-hub-', 'dtc-', 'pocketshell-', 'aplexer-', 'hireable-', 't0434-', 'tmp-review-',
+)
+DATA_EXCLUDED_TOP_DIRS = DATA_PROTECTED_NAMES | {
+    'agents', 'alexey-offload', 'auroc-eval-models', 'cache', 'cargo-targets',
+    'containerd', 'docker', 'home', 'lost+found', 'relay-restore', 'shared-gradle',
+    'staging', 'tmp', 'zoom-recordings', '.local', '.pnpm-store', '.pytest_cache',
+    '.trash-1000',
+}
+CARGO_TARGET_PROFILE_DIRS = ('debug', 'release', 'doc')
+
+
+class _TrackedRepoCache:
+    """Per-run cache of git-tracked paths per enclosing repository (fail-closed)."""
+
+    def __init__(self) -> None:
+        self._cache: dict[Path, frozenset[str] | None] = {}
+
+    def _tracked_rel_set(self, root: Path) -> frozenset[str] | None:
+        if root in self._cache:
+            return self._cache[root]
+        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        env['GIT_LITERAL_PATHSPECS'] = '1'
+        env['GIT_CEILING_DIRECTORIES'] = str(root.parent)
+        try:
+            tracked = subprocess.run(
+                ['git', '-C', str(root), 'ls-files', '-z'],
+                capture_output=True, timeout=15, check=True, env=env,
+            )
+            index = subprocess.run(
+                ['git', '-C', str(root), 'rev-parse', '--git-path', 'index'],
+                capture_output=True, timeout=10, check=True, env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            self._cache[root] = None
+            return None
+        if not (root / os.fsdecode(index.stdout.rstrip(b'\n'))).is_file():
+            self._cache[root] = None
+            return None
+        rels: set[str] = set()
+        for raw in tracked.stdout.split(b'\0'):
+            if not raw:
+                continue
+            rel = os.fsdecode(raw)
+            cur = Path(rel)
+            while cur.parts:
+                rels.add(cur.as_posix())
+                cur = cur.parent
+        result = frozenset(rels)
+        self._cache[root] = result
+        return result
+
+    def may_hold_tracked_files(self, path: Path) -> bool:
+        resolved = path.resolve(strict=False)
+        for root in _enclosing_git_roots(resolved):
+            tracked_set = self._tracked_rel_set(root)
+            if tracked_set is None:
+                return True
+            try:
+                rel = resolved.relative_to(root).as_posix()
+            except ValueError:
+                return True
+            if rel in tracked_set:
+                return True
+        unreadable: list[OSError] = []
+        for parent, dirs, files in os.walk(resolved, onerror=unreadable.append):
+            if '.git' in dirs:
+                return True
+            if '.git' in files:
+                try:
+                    empty = os.lstat(os.path.join(parent, '.git')).st_size == 0
+                except OSError:
+                    return True
+                if not (empty and os.path.basename(parent).startswith('sdists-v')):
+                    return True
+        return bool(unreadable)
+
+
+def _valid_data_dir(
+    path: Path, device: int, submounts: set[Path], denylist: Iterable[Path],
+) -> bool:
+    try:
+        if path.is_symlink() or not path.is_dir() or path.resolve() != path or os.path.ismount(path):
+            return False
+        st = path.lstat()
+        if st.st_dev != device or st.st_uid != os.getuid():
+            return False
+    except OSError:
+        return False
+    if any(m.is_relative_to(path) or path.is_relative_to(m) for m in submounts):
+        return False
+    return not is_denylisted(path, denylist)
+
+
+def discover_data_worktree_roots(
+    mount: Path,
+    device: int,
+    submounts: set[Path],
+    denylist: Iterable[Path],
+) -> list[Path]:
+    """Discover offloaded worktree/checkout roots on /data, excluding archives, backups, caches, and /data/tmp."""
+    candidates: list[Path] = []
+    try:
+        for entry in sorted(mount.iterdir()):
+            name_low = entry.name.lower()
+            if name_low in DATA_EXCLUDED_TOP_DIRS:
+                continue
+            if name_low.endswith(('-venv', '-mypy-cache', '-pytest-cache', '-ruff-cache')):
+                continue
+            if entry.name.startswith(DATA_WORKTREE_PREFIXES):
+                candidates.append(entry)
+    except OSError:
+        pass
+
+    patterns = (
+        str(mount / 'agents' / '*' / 'worktrees' / '*'),
+        str(mount / 'agents' / '*' / 'claude-worktrees' / '*'),
+        str(mount / 'agents' / '*' / 'checkouts' / '*'),
+        str(mount / 'agents' / '*' / '.local' / 'hub-worktrees' / '*'),
+        str(mount / '*' / '.local' / 'hub-worktrees' / '*'),
+        str(mount / 'home' / '*' / '*-wt' / '*'),
+        str(mount / 'home' / 'agent-hub-*'),
+    )
+    for pat in patterns:
+        for raw in sorted(glob.glob(pat)):
+            candidates.append(Path(raw))
+
+    found: dict[Path, Path] = {}
+    for cand in candidates:
+        if _valid_data_dir(cand, device, submounts, denylist):
+            found[cand.resolve()] = cand.resolve()
+    return sorted(found.values())
+
+
+def discover_data_cargo_target_subdirs(
+    mount: Path,
+    device: int,
+    submounts: set[Path],
+    denylist: Iterable[Path],
+) -> list[Path]:
+    """Return rebuildable profile dirs inside /data/cargo-targets/<proj> with CACHEDIR.TAG.
+
+    Preserves <proj> and CACHEDIR.TAG so symlinks like ~/git/<repo>/target -> /data/cargo-targets/<repo>
+    stay valid.
+    """
+    cargo_root = mount / 'cargo-targets'
+    if not _valid_data_dir(cargo_root, device, submounts, denylist):
+        return []
+    results: list[Path] = []
+    try:
+        projects = sorted(cargo_root.iterdir())
+    except OSError:
+        return []
+    for proj in projects:
+        if not _valid_data_dir(proj, device, submounts, denylist):
+            continue
+        tag = proj / 'CACHEDIR.TAG'
+        try:
+            if tag.is_symlink() or not tag.is_file():
+                continue
+        except OSError:
+            continue
+        for sub_name in CARGO_TARGET_PROFILE_DIRS:
+            sub = proj / sub_name
+            if _valid_data_dir(sub, device, submounts, denylist):
+                results.append(sub.resolve())
+    return results
+
+
+def _active_or_recent_session_workspaces(
+    native_rows: list[dict[str, Any]],
+    hub_sessions: list[dict[str, Any]] | None,
+    *,
+    now_s: float,
+    min_idle_hours: float,
+) -> set[Path]:
+    protected: set[Path] = set()
+    cutoff = now_s - min_idle_hours * 3600.0
+
+    def _add(raw: Any) -> None:
+        if isinstance(raw, str) and raw.strip():
+            p = Path(raw.strip())
+            if p.is_absolute():
+                protected.add(p)
+                protected.add(p.resolve(strict=False))
+
+    for row in native_rows:
+        stamp = _parse_ts_seconds(row.get('updated_at_ms')) or _parse_ts_seconds(row.get('last_activity_ms'))
+        if not native_exit_confirmed(row) or stamp is None or stamp >= cutoff:
+            _add(row.get('workspace'))
+            _add(row.get('cwd'))
+
+    for s in hub_sessions or ():
+        state = _session_state(s)
+        ts = _parse_ts_seconds(s.get('updated_at')) or _parse_ts_seconds(s.get('last_activity_at')) or _parse_ts_seconds(s.get('created_at'))
+        if state in ACTIVE_SESSION_STATES or state not in FINISHED_SESSION_STATES or ts is None or ts >= cutoff:
+            for key in ('workspace', 'cwd', 'requested_workspace'):
+                _add(s.get(key))
+    return protected
+
+
+def _overlaps_any(path: Path, roots: Iterable[Path]) -> bool:
+    for r in roots:
+        if path == r or _is_under(path, r) or _is_under(r, path):
+            return True
+    return False
+
+
+def safe_data_rebuildable_dir(
+    path: Path,
+    category: str,
+    device: int,
+    mounts: set[Path],
+    older_than: float,
+) -> bool:
+    """Validate an untracked rebuildable artifact tree on /data before deletion.
+
+    Package-manager / interpreter directories (venv, node_modules, python_cache) allow
+    bundled package certificates/wheels/symlinks while enforcing device, UID, submount,
+    and age checks. Build outputs (build_dist, rust_target) additionally veto any file or
+    directory matching protected data/archive/media/database/credential patterns.
+    """
+    try:
+        if path.is_symlink() or path.resolve() != path or os.path.ismount(path):
+            return False
+        st = path.lstat()
+        if st.st_dev != device or st.st_uid != os.getuid() or st.st_mtime >= older_than:
+            return False
+    except OSError:
+        return False
+    if any(m.is_relative_to(path) or path.is_relative_to(m) for m in mounts):
+        return False
+
+    if category in ('venv', 'node_modules', 'python_cache'):
+        latest = _dir_newest_mtime(path)
+        return latest < older_than
+
+    uid = os.getuid()
+    pending = [path]
+    while pending:
+        cur = pending.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    name_low = entry.name.lower()
+                    child = Path(entry.path)
+                    if (
+                        name_low in DATA_PROTECTED_NAMES
+                        or name_low.endswith(DATA_PROTECTED_SUFFIXES + IGNORED_DATA_SUFFIXES)
+                        or is_denylisted(child, ())
+                    ):
+                        return False
+                    info = entry.stat(follow_symlinks=False)
+                    if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+                        return False
+                    if info.st_uid != uid or info.st_dev != device:
+                        return False
+                    if not stat.S_ISLNK(info.st_mode) and info.st_mtime >= older_than:
+                        return False
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(child)
+        except OSError:
+            return False
+    return True
+
+
+def reclaim_data_rebuildable_dir(
+    path: Path,
+    category: str,
+    device: int,
+    mounts: set[Path],
+    older_than: float,
+) -> bool:
+    """Atomically retire a /data rebuildable directory before final open-handle verification."""
+    try:
+        original = path.lstat()
+        holding = Path(tempfile.mkdtemp(prefix='.hub-data-retired-', dir=path.parent))
+    except OSError:
+        return False
+    retired = holding / 'artifact'
+    try:
+        try:
+            path.rename(retired)
+            moved = retired.lstat()
+        except OSError:
+            return False
+        if (moved.st_dev, moved.st_ino) != (original.st_dev, original.st_ino):
+            return False
+        if not safe_data_rebuildable_dir(retired, category, device, mounts, older_than):
+            return False
+        opened, complete = scan_open_paths([retired])
+        if not complete or opened:
+            return False
+        return _safe_remove_dir(retired)
+    finally:
+        if retired.exists() or retired.is_symlink():
+            try:
+                rename_without_replace(retired, path)
+            except (OSError, AttributeError) as exc:
+                raise OSError(f'artifact preserved at {retired}; original path could not be restored') from exc
+        try:
+            holding.rmdir()
+        except OSError:
+            pass
+
+
+def run_data_hygiene(
+    *,
+    apply: bool,
+    mount: Path = Path('/data'),
+    home: Path | None = None,
+    storagebox: Path | None = None,
+    now_s: float | None = None,
+    min_idle_hours: float = 24.0,
+) -> int:
+    if mount == Path('/data') and not mount.is_mount():
         raise OSError('/data is not mounted')
-    if measure_mount_used_pct(mount) < 85:
-        print('/data usage is below 85%')
+    if (
+        measure_mount_used_pct(mount) < DATA_HYGIENE_MIN_USED_PCT
+        and measure_mount_free_pct(mount) >= DATA_HYGIENE_MAX_FREE_PCT
+    ):
+        print('/data usage is below 80% (>= 20% free)')
         return 0
-    now_s = time.time()
+    mount = mount.resolve()
+    home = home or Path.home()
+    now_s = time.time() if now_s is None else now_s
+    older_than = now_s - min_idle_hours * 3600.0
     stage = mount / 'staging' / 'storagebox-sync-dumps'
-    storagebox = Path.home() / 'storagebox'
-    mountinfo = Path('/proc/self/mountinfo').read_text(encoding='utf-8')
+    storagebox = storagebox if storagebox is not None else (home / 'storagebox')
+    mountinfo = Path('/proc/self/mountinfo').read_text(encoding='utf-8') if Path('/proc/self/mountinfo').is_file() else ''
     mounts = {
         Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), line.split()[4]))
         for line in mountinfo.splitlines()
+        if len(line.split()) >= 5
     }
     data_submounts = {child for child in mounts if child != mount and child.is_relative_to(mount)}
+    device = mount.stat().st_dev
+    deny = default_denylist(home)
+
+    native_rows: list[dict[str, Any]] | None = None
     try:
-        candidates = list(data_artifacts(mount, native_session_inventory(), now_s))
+        native_rows = native_session_inventory()
+        candidates = list(data_artifacts(mount, native_rows, now_s))
         failures = False
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         candidates = []
         failures = True
         print(f'Native session inventory unavailable: {type(exc).__name__}', file=sys.stderr)
-    opened, complete = scan_open_paths([*(path for _, _, path in candidates), stage])
+
+    worktree_roots: list[Path] = []
+    cargo_subdirs: list[Path] = []
+    if native_rows is not None:
+        hub_sessions = load_hub_sessions()
+        active_workspaces = _active_or_recent_session_workspaces(
+            native_rows, hub_sessions, now_s=now_s, min_idle_hours=min_idle_hours,
+        )
+        worktree_roots = [
+            wt for wt in discover_data_worktree_roots(mount, device, data_submounts, deny)
+            if not _overlaps_any(wt, active_workspaces)
+        ]
+        cargo_subdirs = [
+            sub for sub in discover_data_cargo_target_subdirs(mount, device, data_submounts, deny)
+            if not _overlaps_any(sub, active_workspaces)
+        ]
+
+    opened, complete = scan_open_paths([
+        *(path for _, _, path in candidates),
+        *worktree_roots,
+        *cargo_subdirs,
+        stage,
+    ])
     if not complete:
         raise OSError('open path scan incomplete')
+    opened_resolved = {o.resolve(strict=False) for o in opened}
+
+    reclaimed_by_cat: dict[str, int] = {}
     for row, workspace, path in candidates:
-        if path in opened:
+        if path in opened or path.resolve(strict=False) in opened_resolved:
             continue
         try:
-            if not safe_artifact_tree(path, mount.stat().st_dev, data_submounts, now_s - 86400):
+            if not safe_artifact_tree(path, device, data_submounts, now_s - 86400):
                 continue
         except (OSError, RuntimeError):
             continue
         if not hub_session_finished(row, workspace):
             continue
-        if apply and not reclaim_data_artifact(path, mount.stat().st_dev, data_submounts, now_s - 86400):
+        size = dir_size_bytes(path)
+        if apply and not reclaim_data_artifact(path, device, data_submounts, now_s - 86400):
             continue
+        reclaimed_by_cat['session_tmp'] = reclaimed_by_cat.get('session_tmp', 0) + size
         print(f'{"REMOVED" if apply else "WOULD_REMOVE"} session_tmp {path}', flush=True)
+
+    if native_rows is not None:
+        repo_cache = _TrackedRepoCache()
+        separate_roots = set(worktree_roots)
+        planned_artifacts: list[tuple[Path, str]] = []
+        for wt in worktree_roots:
+            if wt in opened or wt in opened_resolved:
+                continue
+            wt_idle, _ = _dir_newest_mtime_idle_ok(wt, now_s=now_s, min_idle_hours=min_idle_hours)
+            if not wt_idle:
+                continue
+            for art_path, cat in find_rebuildable_artifacts(wt, deny, separate=separate_roots - {wt}):
+                planned_artifacts.append((art_path, cat))
+        for sub in cargo_subdirs:
+            if sub not in opened and sub not in opened_resolved:
+                planned_artifacts.append((sub, 'rust_target'))
+
+        if planned_artifacts:
+            art_opened, art_complete = scan_open_paths([p for p, _ in planned_artifacts])
+            if not art_complete:
+                raise OSError('open path scan incomplete')
+            art_opened_resolved = {o.resolve(strict=False) for o in art_opened}
+        else:
+            art_opened_resolved = set()
+
+        seen_artifacts: set[Path] = set()
+        for art_path, cat in planned_artifacts:
+            resolved_art = art_path.resolve(strict=False)
+            if resolved_art in seen_artifacts or resolved_art in art_opened_resolved or resolved_art in opened_resolved:
+                continue
+            seen_artifacts.add(resolved_art)
+            if not safe_data_rebuildable_dir(resolved_art, cat, device, data_submounts, older_than):
+                continue
+            if repo_cache.may_hold_tracked_files(resolved_art):
+                continue
+            size = dir_size_bytes(resolved_art)
+            if apply and not reclaim_data_rebuildable_dir(resolved_art, cat, device, data_submounts, older_than):
+                continue
+            reclaimed_by_cat[cat] = reclaimed_by_cat.get(cat, 0) + size
+            print(f'{"REMOVED" if apply else "WOULD_REMOVE"} {cat} {resolved_art}', flush=True)
+
     if (stage not in opened and storagebox.is_mount()
             and not any(stage.is_relative_to(child) or child.is_relative_to(stage) for child in data_submounts)):
         mirror = storagebox / 'backups' / 's3' / 'coolify' / 'postgres'
@@ -1474,12 +1881,21 @@ def run_data_hygiene(*, apply: bool) -> int:
                         or source.is_symlink() or dump_signature(source.stat()) != dump_signature(before)):
                     raise OSError('staging source or verified archive changed before unlink')
                 source.unlink()
+                reclaimed_by_cat['staging_dump'] = reclaimed_by_cat.get('staging_dump', 0) + before.st_size
                 print(f'ARCHIVED staging_dump {source} -> {retained}', flush=True)
             else:
+                reclaimed_by_cat['staging_dump'] = reclaimed_by_cat.get('staging_dump', 0) + before.st_size
                 print(f'WOULD_ARCHIVE staging_dump {source}', flush=True)
     elif not storagebox.is_mount():
         print('Storage Box is not mounted; retaining staging dumps', file=sys.stderr)
         failures = True
+    total_reclaimed_gib = sum(reclaimed_by_cat.values()) / (1024 ** 3)
+    cat_gib = {k: round(v / (1024 ** 3), 4) for k, v in sorted(reclaimed_by_cat.items())}
+    print(
+        f'/data hygiene summary: mode={"apply" if apply else "dry-run"} '
+        f'reclaimed_gib={total_reclaimed_gib:.2f} categories={json.dumps(cat_gib, sort_keys=True)}',
+        flush=True,
+    )
     print(f'/data available after hygiene: {shutil.disk_usage(mount).free / 1024**3:.2f} GiB')
     return int(failures)
 

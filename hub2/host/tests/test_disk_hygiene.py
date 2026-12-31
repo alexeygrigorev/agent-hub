@@ -894,6 +894,213 @@ class DiskHygieneTests(unittest.TestCase):
             printed = json.loads(out.call_args.args[0])
             self.assertEqual(printed['ineffective_alert'], {'ok': False, 'via': 'error', 'error': 'RuntimeError'})
 
+    def _set_tree_mtime(self, root: Path, ts: float) -> None:
+        import os
+        for cur, dirs, files in os.walk(root, followlinks=False):
+            for name in files:
+                p = Path(cur) / name
+                if not p.is_symlink():
+                    os.utime(p, (ts, ts))
+            for name in dirs:
+                p = Path(cur) / name
+                if not p.is_symlink():
+                    os.utime(p, (ts, ts))
+        if not root.is_symlink():
+            os.utime(root, (ts, ts))
+
+    def test_data_hygiene_triggers_before_17pct_free_warn_threshold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp).resolve() / 'data'
+            home = Path(tmp).resolve() / 'home'
+            sb = home / 'storagebox'
+            mount.mkdir()
+            sb.mkdir(parents=True)
+            # 75% used and 22% free -> skipped cleanly before threshold
+            with (
+                mock.patch.object(disk_hygiene, 'measure_mount_used_pct', return_value=75.0),
+                mock.patch.object(disk_hygiene, 'measure_mount_free_pct', return_value=22.0),
+                mock.patch.object(disk_hygiene, 'native_session_inventory') as inv,
+            ):
+                self.assertEqual(disk_hygiene.run_data_hygiene(apply=False, mount=mount, home=home, storagebox=sb), 0)
+                inv.assert_not_called()
+
+            # On ext4 with 5% reserved blocks, 18.5% free corresponds to ~79.5% df Use% (<80% and <85%),
+            # which must already trigger cleanup BEFORE hetzner-disk-check's 17% free warn threshold.
+            with (
+                mock.patch.object(disk_hygiene, 'measure_mount_used_pct', return_value=79.5),
+                mock.patch.object(disk_hygiene, 'measure_mount_free_pct', return_value=18.5),
+                mock.patch.object(disk_hygiene, 'native_session_inventory', return_value=[]) as inv,
+                mock.patch.object(disk_hygiene, 'load_hub_sessions', return_value=[]),
+                mock.patch.object(disk_hygiene, 'scan_open_paths', return_value=(set(), True)),
+                mock.patch.object(Path, 'is_mount', return_value=True),
+            ):
+                self.assertEqual(disk_hygiene.run_data_hygiene(apply=False, mount=mount, home=home, storagebox=sb), 0)
+                inv.assert_called_once()
+
+    def test_data_hygiene_reclaims_idle_worktree_and_cargo_artifacts_while_preserving_protected_trees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            mount = base / 'data'
+            home = base / 'home'
+            sb = home / 'storagebox'
+            mount.mkdir()
+            sb.mkdir(parents=True)
+            now = 1_800_000_000.0
+            old = now - 48 * 3600
+
+            # 1) Offloaded agent worktree on /data with untracked + tracked + protected build data
+            wt = mount / 'agents' / 'pocketshell' / 'worktrees' / 'review-1'
+            _init_git_worktree(wt)
+            (wt / 'node_modules' / 'pkg').mkdir(parents=True)
+            (wt / 'node_modules' / 'pkg' / 'https_key.pem').write_text('bundled fixture\n', encoding='utf-8')
+            (wt / '.venv' / 'lib').mkdir(parents=True)
+            (wt / '.venv' / 'lib' / 'credentials.py').write_text('package module\n', encoding='utf-8')
+            (wt / '__pycache__').mkdir()
+            (wt / '__pycache__' / 'mod.pyc').write_bytes(b'pyc')
+            (wt / 'dist').mkdir()
+            (wt / 'dist' / 'bundle.js').write_text('clean build\n', encoding='utf-8')
+            # build/ containing a screenshot must be preserved!
+            (wt / 'build').mkdir()
+            (wt / 'build' / 'shot.png').write_bytes(b'PNG')
+            # Tracked target/ file must be preserved!
+            (wt / 'Cargo.toml').write_text('[package]\n', encoding='utf-8')
+            (wt / 'target').mkdir()
+            (wt / 'target' / 'tracked.txt').write_text('keep\n', encoding='utf-8')
+            subprocess.run(['git', 'add', '-f', 'target/tracked.txt', 'Cargo.toml'], cwd=wt, check=True)
+            subprocess.run(['git', 'commit', '-q', '-m', 'track target'], cwd=wt, check=True)
+            self._set_tree_mtime(wt, old)
+
+            # 2) Top-level offloaded task checkout (idle >24h) vs active native session checkout
+            top_idle = mount / 'dtc-20261216-qa'
+            _init_git_worktree(top_idle)
+            (top_idle / '.venv').mkdir()
+            (top_idle / '.venv' / 'pyvenv.cfg').write_text('home = /usr/bin\n', encoding='utf-8')
+            self._set_tree_mtime(top_idle, old)
+
+            top_active = mount / 'dtc-20261216-active'
+            _init_git_worktree(top_active)
+            (top_active / '.venv').mkdir()
+            (top_active / '.venv' / 'pyvenv.cfg').write_text('home = /usr/bin\n', encoding='utf-8')
+            self._set_tree_mtime(top_active, old)
+
+            # 3) Non-worktree /data directories and standalone -venv symlink targets must never be touched
+            for untouched in (
+                mount / 'auroc-eval-models' / 'arm1' / '.venv',
+                mount / 'alexey-offload' / 'writing-lab' / 'node_modules',
+                mount / 'archive' / 'old' / 'node_modules',
+                mount / 'tmp' / 'job1' / 'node_modules',
+                mount / 'dtc-page-two-indexing-venv' / 'node_modules',
+            ):
+                untouched.mkdir(parents=True)
+                (untouched / 'f').write_text('keep\n', encoding='utf-8')
+                self._set_tree_mtime(untouched.parents[1] if untouched.parents[1] != mount else untouched.parent, old)
+
+            # 4) /data/cargo-targets/<proj> with CACHEDIR.TAG cleans debug/release while keeping <proj> & CACHEDIR.TAG
+            cargo_proj = mount / 'cargo-targets' / 'aplexer'
+            (cargo_proj / 'debug').mkdir(parents=True)
+            (cargo_proj / 'debug' / 'aplexer.d').write_text('dep\n', encoding='utf-8')
+            (cargo_proj / 'release').mkdir()
+            (cargo_proj / 'release' / 'aplexer').write_bytes(b'bin' * 100)
+            (cargo_proj / 'CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n', encoding='utf-8')
+            self._set_tree_mtime(cargo_proj, old)
+
+            untagged_cargo = mount / 'cargo-targets' / 'untagged'
+            (untagged_cargo / 'debug').mkdir(parents=True)
+            (untagged_cargo / 'debug' / 'keep').write_text('no cachedir tag\n', encoding='utf-8')
+            self._set_tree_mtime(untagged_cargo, old)
+
+            native_rows = [{
+                'id': 'nat-active',
+                'tag': 'task-hub2-active',
+                'workspace': str(top_active),
+                'state': 'running',
+                'worker_alive': True,
+                'containment_empty': False,
+                'updated_at_ms': int(now * 1000),
+            }]
+
+            with (
+                mock.patch.object(disk_hygiene, 'measure_mount_used_pct', return_value=88.0),
+                mock.patch.object(disk_hygiene, 'measure_mount_free_pct', return_value=11.9),
+                mock.patch.object(disk_hygiene, 'native_session_inventory', return_value=native_rows),
+                mock.patch.object(disk_hygiene, 'load_hub_sessions', return_value=[]),
+                mock.patch.object(disk_hygiene, 'scan_open_paths', return_value=(set(), True)),
+                mock.patch.object(Path, 'is_mount', return_value=True),
+            ):
+                rc_dry = disk_hygiene.run_data_hygiene(
+                    apply=False, mount=mount, home=home, storagebox=sb, now_s=now,
+                )
+                self.assertEqual(rc_dry, 0)
+                self.assertTrue((wt / 'node_modules').exists())
+                self.assertTrue((cargo_proj / 'debug').exists())
+
+                rc_apply = disk_hygiene.run_data_hygiene(
+                    apply=True, mount=mount, home=home, storagebox=sb, now_s=now,
+                )
+                self.assertEqual(rc_apply, 0)
+
+            # Reclaimed
+            self.assertFalse((wt / 'node_modules').exists())
+            self.assertFalse((wt / '.venv').exists())
+            self.assertFalse((wt / '__pycache__').exists())
+            self.assertFalse((wt / 'dist').exists())
+            self.assertFalse((top_idle / '.venv').exists())
+            self.assertFalse((cargo_proj / 'debug').exists())
+            self.assertFalse((cargo_proj / 'release').exists())
+
+            # Preserved
+            self.assertTrue(cargo_proj.is_dir())
+            self.assertTrue((cargo_proj / 'CACHEDIR.TAG').is_file())
+            self.assertTrue((untagged_cargo / 'debug' / 'keep').is_file())
+            self.assertTrue((wt / 'build' / 'shot.png').is_file())
+            self.assertTrue((wt / 'target' / 'tracked.txt').is_file())
+            self.assertTrue((top_active / '.venv').is_dir())
+            self.assertTrue((mount / 'auroc-eval-models' / 'arm1' / '.venv' / 'f').is_file())
+            self.assertTrue((mount / 'alexey-offload' / 'writing-lab' / 'node_modules' / 'f').is_file())
+            self.assertTrue((mount / 'archive' / 'old' / 'node_modules' / 'f').is_file())
+            self.assertTrue((mount / 'tmp' / 'job1' / 'node_modules' / 'f').is_file())
+            self.assertTrue((mount / 'dtc-page-two-indexing-venv' / 'node_modules' / 'f').is_file())
+
+    def test_data_hygiene_fails_closed_when_native_inventory_unavailable_or_handle_opens_during_retire(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            mount = base / 'data'
+            home = base / 'home'
+            sb = home / 'storagebox'
+            mount.mkdir()
+            sb.mkdir(parents=True)
+            now = 1_800_000_000.0
+            old = now - 48 * 3600
+
+            wt = mount / 'dtc-20261216-busy'
+            _init_git_worktree(wt)
+            venv = wt / '.venv'
+            venv.mkdir()
+            busy_file = venv / 'lib.so'
+            busy_file.write_bytes(b'shared')
+            self._set_tree_mtime(wt, old)
+
+            # 1) Native inventory timeout -> fails closed without deleting .venv
+            with (
+                mock.patch.object(disk_hygiene, 'measure_mount_used_pct', return_value=88.0),
+                mock.patch.object(disk_hygiene, 'measure_mount_free_pct', return_value=11.9),
+                mock.patch.object(disk_hygiene, 'native_session_inventory',
+                                  side_effect=subprocess.TimeoutExpired('a', 30)),
+                mock.patch.object(disk_hygiene, 'scan_open_paths', return_value=(set(), True)),
+                mock.patch.object(Path, 'is_mount', return_value=True),
+            ):
+                rc = disk_hygiene.run_data_hygiene(apply=True, mount=mount, home=home, storagebox=sb, now_s=now)
+            self.assertEqual(rc, 1)
+            self.assertTrue(busy_file.is_file())
+
+            # 2) Open handle during atomic retirement restores the directory untouched
+            with busy_file.open('rb') as handle:
+                self.assertFalse(
+                    disk_hygiene.reclaim_data_rebuildable_dir(venv, 'venv', mount.stat().st_dev, set(), now - 86400)
+                )
+                self.assertEqual(handle.read(), b'shared')
+            self.assertTrue(busy_file.is_file())
+
 
 if __name__ == '__main__':
     unittest.main()

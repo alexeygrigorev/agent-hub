@@ -235,11 +235,19 @@ space falls below the floor.
 Run `bash ops/install.sh --hetzner-data` as the Hetzner canary account to
 install the user timers. `hub-data-alert.timer` mails `dev@dtcdev.click`
 through the local `alerts` msmtp account when `/data` reaches 85% used.
-`hub-data-hygiene.timer` checks each finished session's dedicated Hub
-`TMPDIR` for temporary and build artifacts after 24 hours of inactivity.
-It requires matching Hub terminal and native exit records and keeps trees
-containing databases, dumps, archives or links. It retires the original scratch
-path before checking for open handles and restores busy scratch. Staging dumps older than nine
+`hub-data-hygiene.timer` runs when `/data` reaches 80% used or drops below 20%
+free (ahead of `hetzner-disk-check`'s 17% free warn threshold). It checks each
+finished session's dedicated Hub `TMPDIR` for temporary and build artifacts
+after 24 hours of inactivity, and reclaims untracked rebuildable artifacts
+(`node_modules`, `.venv`, Python caches, Cargo `target` / `/data/cargo-targets/*/{debug,release,doc}`,
+and data-free `build`/`dist`/`.next`) in idle (`> 24h`) offloaded `/data`
+worktrees while skipping active/recent sessions, open `/proc` handles, and
+non-worktree `/data` directories (`tmp`, `docker`, `staging`, `archive`,
+`backup`/`backups`, `alexey-offload`, `auroc-eval-models`).
+It requires a complete native session inventory and `/proc` open-handle scan
+(plus matching Hub terminal records for `session_tmp`) and keeps trees
+containing databases, dumps, archives or links. It retires target paths into a
+private holding directory before checking for open handles and restores busy paths. Staging dumps older than nine
 days qualify when their Storage Box mirror matches byte for byte. Cleanup
 first writes and verifies a retained copy under
 `storagebox/archive/agent-hub-data-staging`, outside the rotating mirror. Run
