@@ -715,6 +715,52 @@ class ManagedOps(unittest.TestCase):
   self.ctl('check',success=False,extra={'FAKE_STOP_REFUSED':'1'})
   self.assertEqual(self.count('start'),1)
   self.ctl('check');self.assertEqual(self.count('start'),2)
+ def test_lost_session_with_native_exit_confirmed_retires_on_409_and_replaces(self):
+  # Intake dafea670: OOM-killed (exit -9) session marked lost with Hub
+  # native_exit_confirmed=true for the bound native id and epoch must use a
+  # fresh stop key and retire on explicit 409 session_not_running.
+  self.ctl();old=self.record()
+  self.ctl('restart',success=False,extra={'FAKE_STOP_RECORD_UNCONFIRMED':'1'})
+  p=self.fake/'session.json';s=json.loads(p.read_text())
+  s.update(state='lost',stop_confirmed=False,exit_code=-9,evidence={
+   'session_id':old['id'],'native_id':s['native_id'],'epoch':s['epoch'],
+   'exit_code':-9,'native_exit_confirmed':True,'failure_reason':'oom_killed','lost':True,
+   'evidence':{'source':'aplexer_retirement','containment_empty':True,'native_exit':{'returncode':-9}},
+  })
+  p.write_text(json.dumps(s))
+  # Non-409 STOP failure still retains custody.
+  self.ctl('check',success=False,extra={'FAKE_STOP_FAIL':'1'})
+  self.assertFalse(self.record()['retired']);self.assertEqual(self.record()['key'],old['key']);self.assertEqual(self.count('start'),1)
+  # Explicit 409 session_not_running with a fresh stop key retires and starts replacement.
+  self.ctl('check',extra={'FAKE_STOP_REPLAY_UNCONFIRMED':'1','FAKE_STOP_REFUSED':'1'})
+  stops=[self.opt(a,'--key') for a in self.calls() if a[:2]==['sessions','stop']]
+  self.assertEqual(len(stops),3)
+  self.assertEqual(stops[0],old['key']+'-stop')
+  self.assertTrue(all(k.startswith(old['key']+'-stop-') for k in stops[1:]),stops)
+  self.assertNotEqual(stops[1],stops[2])
+  self.assertEqual(self.count('start'),2);self.assertNotEqual(self.record()['key'],old['key']);self.assertTrue(self.record()['brief_sent'])
+  history=json.loads((self.state()/'managed'/(old['key']+'.retired.json')).read_text())
+  self.assertTrue(history['retired']);self.assertEqual(history['stopped_native'],s['native_id'])
+  self.assert_no_native_mutations()
+ def test_lost_session_without_matching_native_exit_confirmed_retains_custody(self):
+  self.ctl();old=self.record();p=self.fake/'session.json';base=json.loads(p.read_text())
+  cases=(
+   ('no_evidence',None),
+   ('not_confirmed',{'session_id':old['id'],'native_id':base['native_id'],'epoch':base['epoch'],'exit_code':-9,'native_exit_confirmed':False}),
+   ('wrong_native',{'session_id':old['id'],'native_id':'ffffffff-1234-4123-a123-123456789012','epoch':base['epoch'],'exit_code':-9,'native_exit_confirmed':True}),
+   ('wrong_epoch',{'session_id':old['id'],'native_id':base['native_id'],'epoch':base['epoch']+1,'exit_code':-9,'native_exit_confirmed':True}),
+   ('wrong_session',{'session_id':'ffffffff-1234-4123-a123-123456789012','native_id':base['native_id'],'epoch':base['epoch'],'exit_code':-9,'native_exit_confirmed':True}),
+  )
+  for label,ev in cases:
+   with self.subTest(case=label):
+    s=dict(base,state='lost',stop_confirmed=False,exit_code=-9)
+    if ev is not None:s['evidence']=ev
+    p.write_text(json.dumps(s))
+    self.ctl('check',success=False,extra={'FAKE_STOP_REFUSED':'1'})
+    self.assertEqual(self.record()['key'],old['key']);self.assertFalse(self.record()['retired']);self.assertEqual(self.count('start'),1)
+  stops=[self.opt(a,'--key') for a in self.calls() if a[:2]==['sessions','stop']]
+  self.assertEqual(stops,[old['key']+'-stop']*len(cases))
+  self.assert_no_native_mutations()
  def test_watchdog_terminal_stop_refused_still_retires(self):
   # Intake 120ee511: Hub refuses STOP on already-terminal sessions with 409
   # session_not_running. The durable terminal outcome retires so the watchdog

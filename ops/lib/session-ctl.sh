@@ -1192,6 +1192,15 @@ def call(argv,timeout=20):
     except (ValueError,UnicodeError):raise Unknown() from None
 def managed_target(r):
     return r.get('rebound',r)
+def already_ended(s,target):
+    if s.get('state') in TERMINAL_STATES or s.get('stop_confirmed') is True:return True
+    binding=target.get('binding')
+    if s.get('state')!='lost' or type(binding) is not dict:return False
+    ev=s.get('evidence')
+    return (type(ev) is dict and ev.get('native_exit_confirmed') is True
+            and type(binding.get('native')) is str and ev.get('native_id')==binding['native']
+            and type(ev.get('epoch')) is int and ev.get('epoch')==binding.get('epoch')
+            and ev.get('session_id') in (None,target['id']))
 def session_identity(r,session_id,operation_pattern):
     result=call(['sessions','show',uid(session_id)]);s=result.get('session',result)
     require(type(s) is dict and s.get('id')==session_id and s.get('intake_id')==intake and s.get('project_id')==r['project'])
@@ -1468,10 +1477,11 @@ try:
     elif action=='stop':
         r=load()
         if r['retired']:sys.exit(0)
-        s=view(r);session_id=managed_target(r)['id'];require(managed_target(r).get('binding') is not None or s.get('native_id') is None)
-        already_terminal=s.get('state') in TERMINAL_STATES or s.get('stop_confirmed') is True
-        # Once the session is terminal, an earlier unconfirmed <key>-stop would be
-        # replayed by Hub forever instead of evaluating 409 session_not_running.
+        s=view(r);target=managed_target(r);session_id=target['id'];require(target.get('binding') is not None or s.get('native_id') is None)
+        already_terminal=already_ended(s,target)
+        # Once the session is terminal (or lost with confirmed native exit for
+        # this binding), an earlier unconfirmed <key>-stop would be replayed by
+        # Hub forever instead of evaluating 409 session_not_running.
         stop_key=r['key']+'-stop-'+uuid.uuid4().hex if already_terminal else r['key']+'-stop'
         r['stop_requested']=True;save(r)
         # Hub2 refuses to stop a session with activity in the last 10 minutes unless a reason is
@@ -1487,7 +1497,7 @@ try:
             if not already_terminal:raise
             try:after=view(r)
             except Unknown:raise
-            if after.get('state') in TERMINAL_STATES or after.get('stop_confirmed') is True:
+            if already_ended(after,managed_target(r)):
                 r['retired']=True;r['stopped_native']=after.get('native_id');save(r);sys.exit(0)
             raise
         except Unknown:raise
