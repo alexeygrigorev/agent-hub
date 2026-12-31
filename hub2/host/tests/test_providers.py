@@ -429,6 +429,44 @@ class ProvisionTests(unittest.TestCase):
             self.assertEqual(calls[-1][1], '/api/engines/sync-report')
             self.assertEqual(calls[-1][2]['items'][0]['credential_generation'], 60)
 
+    def test_operator_dataops_and_dapier_junction_for_providers_home(self):
+        import os
+        import sys
+        import types
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            operator = root / 'operator'
+            (operator / '.config' / 'dataops').mkdir(parents=True)
+            (operator / '.config' / 'dataops' / 'credentials.json').write_text('{"profiles":{}}')
+            (operator / '.config' / 'dapier').mkdir(parents=True)
+            (operator / '.config' / 'dapier' / 'session.json').write_text('{"session":"synthetic"}')
+
+            worker_home = root / 'providers' / ('a' * 64) / 'claude' / 'home'
+            worker_home.mkdir(parents=True)
+
+            env = {'USERPROFILE': str(operator), 'HOME': str(operator)}
+            self.assertEqual(provider_home.dataops_environment(env),
+                             {'DATAOPS_CONFIG_DIR': str(operator / '.config' / 'dataops')})
+            self.assertEqual(provider_home.dataops_environment({'DATAOPS_CONFIG_DIR': '/explicit/dataops'}),
+                             {'DATAOPS_CONFIG_DIR': '/explicit/dataops'})
+
+            # POSIX symlink link
+            provider_home.link_operator_dapier_session(worker_home, env=env)
+            linked = worker_home / '.config' / 'dapier'
+            self.assertTrue(linked.is_symlink())
+            self.assertEqual(linked.resolve(), (operator / '.config' / 'dapier').resolve())
+
+            # Windows junction link (no admin rights required)
+            win_worker = root / 'providers' / ('b' * 64) / 'codex' / 'home'
+            win_worker.mkdir(parents=True)
+            calls = []
+            fake_winapi = types.SimpleNamespace(CreateJunction=lambda src, dst: calls.append((src, dst)))
+            with mock.patch.object(provider_home.sys, 'platform', 'win32'), \
+                 mock.patch.dict(sys.modules, {'_winapi': fake_winapi}):
+                provider_home.link_operator_dapier_session(win_worker, env=env)
+            self.assertEqual(calls, [(str(operator / '.config' / 'dapier'), str(win_worker / '.config' / 'dapier'))])
+
 
 if __name__ == '__main__':
     unittest.main()

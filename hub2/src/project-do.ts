@@ -3149,6 +3149,16 @@ if (url.pathname === '/api/intakes/funnel') {
           status=claim?'completed-awaiting-review':'failed';
           completion=this.completionOutcome(current,saga,claim,standingExitReason,(!launchFailed||typedExit!==undefined)&&(!stopRequested||watchdogStop),true,now,undefined,oom?.detail,retirementOrStatus&&!launchFailed&&(!stopRequested||watchdogStop||deadlineExceeded));
         }
+      }else if(!standingRole&&!hostGateUnavailable&&currentLaunch?.start_canary!==true&&status==='completed-awaiting-review'){
+        const claim=this.findCompletionClaim(current,saga);
+        if(!claim){
+          const hasBlocker=!!this.unfinishedCause(current,saga,standingExitReason).blocker;
+          const noOutput=currentLaunch?.engine!=='shell'&&this.appendsSinceStart(current,saga).length===0;
+          if(hasBlocker||noOutput){
+            status='failed';
+            completion=this.completionOutcome(current,saga,undefined,standingExitReason,!stopRequested||watchdogStop,true,now,undefined,oom?.detail,false);
+          }
+        }
       }
       // An uncontrolled failed exit is Hub's own retry candidate: schedule its
       // first (or next, after a Hub retry) bounded attempt with backoff. A

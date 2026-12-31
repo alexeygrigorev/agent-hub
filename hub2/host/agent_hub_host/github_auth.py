@@ -128,6 +128,28 @@ def git_helper_entries(gh: str, base_env: Mapping[str, str] | None = None) -> di
             "GIT_CONFIG_COUNT": str(count + 1)}
 
 
+def config_dir(env: Mapping[str, str] | None = None) -> str | None:
+    """Operator's gh config directory when authenticated via local hosts.yml."""
+    source = os.environ if env is None else env
+    explicit = source.get("GH_CONFIG_DIR")
+    if isinstance(explicit, str) and explicit and "\0" not in explicit:
+        return explicit
+    appdata = source.get("APPDATA")
+    if isinstance(appdata, str) and appdata and "\0" not in appdata:
+        win_dir = os.path.join(appdata, "GitHub CLI")
+        if os.path.isfile(os.path.join(win_dir, "hosts.yml")):
+            return win_dir
+    xdg = source.get("XDG_CONFIG_HOME")
+    if not isinstance(xdg, str) or not xdg or "\0" in xdg:
+        home = source.get("USERPROFILE") or source.get("HOME") or (os.path.expanduser("~") if env is None else None)
+        xdg = os.path.join(home, ".config") if isinstance(home, str) and home and "\0" not in home else None
+    if xdg:
+        gh_dir = os.path.join(xdg, "gh")
+        if os.path.isfile(os.path.join(gh_dir, "hosts.yml")):
+            return gh_dir
+    return None
+
+
 def worker_env(env: Mapping[str, str] | None = None, runner: Callable = subprocess.run,
                timeout: int = PROBE_TIMEOUT_SECONDS) -> dict[str, str]:
     """GitHub identity entries for a worker's `--env` dict.
@@ -157,6 +179,9 @@ def worker_env(env: Mapping[str, str] | None = None, runner: Callable = subproce
             raise RuntimeError("host_gh_auth_unavailable") from None
         if result.returncode:
             raise RuntimeError("host_gh_auth_unavailable")
+        gh_dir = config_dir(source)
+        if gh_dir:
+            entries["GH_CONFIG_DIR"] = gh_dir
     entries.update(git_helper_entries(gh, source))
     entries["GIT_TERMINAL_PROMPT"] = "0"
     entries["GCM_INTERACTIVE"] = "never"

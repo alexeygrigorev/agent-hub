@@ -721,6 +721,78 @@ def go_sdk(home, arguments, text=None):
     return json.loads(result.stdout) if text is None else None
 
 
+def dataops_environment(env=None):
+    """Return DATAOPS_CONFIG_DIR pointing at the operator or shared DataOps config dir.
+
+    Never copies or reads credential contents; only checks for credentials.json.
+    """
+    source = os.environ if env is None else env
+    explicit = source.get('DATAOPS_CONFIG_DIR')
+    if isinstance(explicit, str) and explicit and '\0' not in explicit:
+        return {'DATAOPS_CONFIG_DIR': explicit}
+    candidates = []
+    xdg = source.get('XDG_CONFIG_HOME')
+    if isinstance(xdg, str) and xdg and '\0' not in xdg:
+        candidates.append(Path(xdg) / 'dataops')
+    home_text = source.get('USERPROFILE') or source.get('HOME')
+    operator_home = Path(home_text) if isinstance(home_text, str) and home_text and '\0' not in home_text else Path.home()
+    candidates.append(operator_home / '.config' / 'dataops')
+    candidates.append(operator_home / '.config' / 'agent-hub' / 'shared' / 'dataops')
+    for candidate in candidates:
+        try:
+            if (candidate / 'credentials.json').is_file():
+                return {'DATAOPS_CONFIG_DIR': str(candidate)}
+        except OSError:
+            continue
+    return {}
+
+
+def link_operator_dapier_session(home, env=None):
+    """Expose the operator's dapier session directory in a worker home via symlink/junction.
+
+    Never copies credential contents; on Windows uses a directory junction so
+    it works without administrator privileges or Developer Mode.
+    """
+    source_env = os.environ if env is None else env
+    xdg = source_env.get('XDG_CONFIG_HOME')
+    home_text = source_env.get('USERPROFILE') or source_env.get('HOME')
+    operator_home = Path(home_text) if isinstance(home_text, str) and home_text and '\0' not in home_text else Path.home()
+    candidates = []
+    if isinstance(xdg, str) and xdg and '\0' not in xdg:
+        candidates.append(Path(xdg) / 'dapier')
+    candidates.append(operator_home / '.config' / 'dapier')
+    source_dir = None
+    for candidate in candidates:
+        try:
+            if (candidate / 'session.json').is_file():
+                source_dir = candidate
+                break
+        except OSError:
+            continue
+    if source_dir is None:
+        return
+    target = Path(home) / '.config' / 'dapier'
+    try:
+        is_junction = hasattr(os.path, 'isjunction') and os.path.isjunction(target)
+        if target.is_symlink() or is_junction:
+            if target.resolve() == source_dir.resolve():
+                return
+            if is_junction and not target.is_symlink():
+                target.rmdir()
+            else:
+                target.unlink()
+        elif target.exists():
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if sys.platform == 'win32':
+            import _winapi
+            _winapi.CreateJunction(str(source_dir), str(target))
+        else:
+            target.symlink_to(source_dir, target_is_directory=True)
+    except OSError:
+        pass
+
+
 def native_environment(manifest):
     data = verify(manifest)
     env = home_environment(Path(manifest).parent / 'home', data['provider'])

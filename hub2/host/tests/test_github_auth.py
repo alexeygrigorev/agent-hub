@@ -128,6 +128,29 @@ class GithubAuthWorkerEnvTests(unittest.TestCase):
         self.assertNotIn("GH_TOKEN", entries)
         self.assertEqual(entries["GIT_CONFIG_COUNT"], "1")
 
+    def test_injects_operator_gh_config_dir_when_using_local_login(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_cfg = root / "AppData" / "Roaming" / "GitHub CLI"
+            win_cfg.mkdir(parents=True)
+            (win_cfg / "hosts.yml").write_text("github.com:\n  user: operator\n")
+            env = {"APPDATA": str(root / "AppData" / "Roaming")}
+            token_ok = lambda argv, **_: subprocess.CompletedProcess(argv, 0)
+            with mock.patch.object(github_auth, "find_gh", return_value="/synthetic/gh"):
+                entries = github_auth.worker_env(env, runner=token_ok)
+            self.assertEqual(entries["GH_CONFIG_DIR"], str(win_cfg))
+
+            posix_cfg = root / ".config" / "gh"
+            posix_cfg.mkdir(parents=True)
+            (posix_cfg / "hosts.yml").write_text("github.com:\n  user: operator\n")
+            with mock.patch.object(github_auth, "find_gh", return_value="/synthetic/gh"):
+                posix_entries = github_auth.worker_env({"XDG_CONFIG_HOME": str(root / ".config")},
+                                                       runner=token_ok)
+            self.assertEqual(posix_entries["GH_CONFIG_DIR"], str(posix_cfg))
+
     def test_malformed_count_starts_at_zero(self):
         with mock.patch.object(github_auth, "find_gh", return_value="/synthetic/gh"):
             entries = github_auth.worker_env({"GIT_CONFIG_COUNT": "bogus"},

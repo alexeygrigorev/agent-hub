@@ -2148,6 +2148,8 @@ class NativeLauncher:
         # central-home routes where the host login is not visible. Never
         # overwritten below: trusted-home paths use disjoint variable names.
         child_env.update(github_env)
+        if provider != "shell":
+            child_env.update(provider_home.dataops_environment())
         if specification.get("provider_home"):
             # Recheck only the current session binding. Quota and credential
             # health choose/fallback routes; they do not block the start.
@@ -2165,6 +2167,7 @@ class NativeLauncher:
             # built fresh and must keep the trusted CODEX_HOME/CLAUDE_CONFIG_DIR/
             # OPENCODE_DB/ZCODE_HOME paths from native_environment intact.
             child_env.update(native_environment(specification["provider_home"]))
+            provider_home.link_operator_dapier_session(Path(specification["provider_home"]).parent / "home")
             child_env["TMPDIR"] = str(workspace / ".local" / "tmp" / task_id)
             child_env["APLEXER_RETAIN_RETIRED_OUTPUT"] = "1"
         if codex_wrapper and local:

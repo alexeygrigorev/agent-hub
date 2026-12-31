@@ -3282,3 +3282,38 @@ test('verifiers wait without spending start tries while independent routes are u
     assert.equal(verifierWaitsOnQuota(reason),false,reason??'undefined');
   }
 });
+
+test('AC5: no-output and blocker-recorded exit-0 runs are never marked completed-awaiting-review even when uncontrolled',async()=>{
+  const f=fixture();
+  try{
+    // 1) Scheduled (non-completion-controlled) non-shell run with no output and exit 0 -> failed, not completed-awaiting-review.
+    const noOutputId=await createIntake(f,'ac5-no-output');
+    f.db().run("UPDATE intakes SET schedule_id='sched-ac5' WHERE id=?",noOutputId);
+    assert.equal((await start(f,noOutputId,'sched-no-output')).status,201);
+    const noOutputBinding=await run(f,noOutputId);
+    await finish(f,noOutputBinding,0);
+    assert.equal(intakeRow(f,noOutputId).status,'failed','no-output exit-0 run must not be completed-awaiting-review');
+    assert.equal(completion(f,noOutputId).outcome,'unfinished');
+    assert(events(f,noOutputId).some(e=>e.kind==='developer_alert_raised'&&e.body.kind==='session_ended_no_output'));
+
+    // 2) Uncontrolled shell run that recorded a task_blocked blocker and exited 0 -> failed, not completed-awaiting-review.
+    const blockedShellId=await createIntake(f,'ac5-blocked-shell');
+    assert.equal((await start(f,blockedShellId,'shell-blocked',{engine:'shell',machine_id:'h1',override_reason:'test'})).status,201);
+    const shellBinding=await run(f,blockedShellId);
+    await workerAppend(f,blockedShellId,{key:'blk-shell',event:{kind:'task_blocked',session_id:shellBinding.session_id,cause:'credential',detail:'missing token',next_step:'add token'}},shellBinding.session_id);
+    await finish(f,shellBinding,0);
+    assert.equal(intakeRow(f,blockedShellId).status,'failed','blocked shell exit-0 run must not be completed-awaiting-review');
+    assert.equal(completion(f,blockedShellId).outcome,'unfinished');
+    assert.equal(completion(f,blockedShellId).reason,'blocked_credential');
+
+    // 3) Scheduled non-shell run that recorded a task_blocked blocker and exited 0 -> failed, not completed-awaiting-review.
+    const blockedSchedId=await createIntake(f,'ac5-blocked-sched');
+    f.db().run("UPDATE intakes SET schedule_id='sched-ac5-blk' WHERE id=?",blockedSchedId);
+    assert.equal((await start(f,blockedSchedId,'sched-blocked')).status,201);
+    const schedBinding=await run(f,blockedSchedId);
+    await workerAppend(f,blockedSchedId,{key:'blk-sched',event:{kind:'task_blocked',session_id:schedBinding.session_id,cause:'permission',detail:'denied',next_step:'grant'}},schedBinding.session_id);
+    await finish(f,schedBinding,0);
+    assert.equal(intakeRow(f,blockedSchedId).status,'failed','blocked scheduled exit-0 run must not be completed-awaiting-review');
+    assert.equal(completion(f,blockedSchedId).reason,'blocked_permission');
+  }finally{f.close();}
+});
