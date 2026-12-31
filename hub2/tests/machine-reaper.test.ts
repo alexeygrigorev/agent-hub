@@ -538,6 +538,23 @@ test('host launch refusal terminally fails an unclaimed offer with a visible rea
  assert.equal(shown.session.attention.detail,'Detached git worktree requires a git repository.');
 });
 
+test('host_launch claim_ack_unverified does not fail an offered session and clears when native starts',async()=>{
+ const f=fixture(),sessionId='claim-ack-unverified-nonfatal',epoch=await startOffered(f,sessionId),frames:any[]=[];
+ const socket={readyState:1,deserializeAttachment:()=>({machine_id:'h1',actor_id:'machine:h1',generation:'1',connected_at:1,connection_id:'socket'}),send:(value:string)=>frames.push(JSON.parse(value))};
+ f.sockets.push(socket);
+ const eventCountBefore=f.events.length;
+ await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'host.error',session_id:sessionId,
+  operation_id:'op-'+sessionId,epoch,stage:'host_launch',reason:'claim_ack_unverified',detail:'Claim acknowledgement is unverified.'}));
+ const offeredRow=f.database.prepare('SELECT state,native_id FROM sessions WHERE id=?').get(sessionId) as any;
+ assert.equal(offeredRow.state,'offered');assert.equal(offeredRow.native_id,null);
+ assert.equal(f.events.length,eventCountBefore);
+ await f.machine.webSocketMessage(socket as any,JSON.stringify({type:'offer_ack',session_id:sessionId,epoch}));
+ assert.equal((f.database.prepare('SELECT state FROM sessions WHERE id=?').get(sessionId) as any).state,'claimed');
+ assert.equal((await f.call('/api/sessions/'+sessionId+'/started','POST',{operation_id:'op-'+sessionId,epoch,native_id:'11111111-2222-4333-8444-555555555599'})).status,201);
+ assert.equal((f.database.prepare('SELECT state FROM sessions WHERE id=?').get(sessionId) as any).state,'running');
+ assert.equal(f.database.prepare("SELECT reason FROM attention WHERE session_id=? AND reason='claim_ack_unverified'").get(sessionId),undefined);
+});
+
 test('running antigravity first-run block raises named attention and fails finish loudly',async()=>{
  const f=fixture(),sessionId='agy-tos-blocked',nativeId='11111111-2222-3333-4444-555555555555';
  const epoch=await startClaimed(f,sessionId,nativeId);

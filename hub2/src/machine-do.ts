@@ -1629,7 +1629,7 @@ export class MachineDO {
       this.db.run("UPDATE sessions SET state='running', native_id=?, offer_expires_at=NULL, updated_at=?, launch_json=? WHERE id=? AND state='claimed'",
         body.native_id,now,JSON.stringify({...launch,_hub_native_bound_at:now,
           _hub_activity_reporting:body.first_activity_supported===true,...(activity?{_hub_first_activity:activity}:{})}),sessionId);
-      this.db.run('DELETE FROM attention WHERE session_id=? AND reason=?',sessionId,HOST_LAUNCH_QUEUED_REASON);
+      this.db.run("DELETE FROM attention WHERE session_id=? AND reason IN (?, 'claim_ack_unverified')",sessionId,HOST_LAUNCH_QUEUED_REASON);
       this.db.run(`INSERT INTO native_sessions(session_id,native_id,phase,last_activity_at,exit_code,containment_empty,observed_at)
         VALUES(?,?,'running',?,NULL,0,?) ON CONFLICT(session_id) DO UPDATE SET native_id=excluded.native_id,
         phase='running',last_activity_at=excluded.last_activity_at,exit_code=NULL,containment_empty=0,observed_at=excluded.observed_at`,
@@ -2809,7 +2809,7 @@ export class MachineDO {
       await this.ensureDeadline(now+1000);
       await this.flushOne(`auth-fallback:${row.operation_id}:${row.epoch}`);
       await this.scheduleNext();
-    } else if(['offered','claimed'].includes(row.state)&&!row.native_id&&operation===row.operation_id){
+    } else if(closedHostReason(body.reason)!=='claim_ack_unverified'&&['offered','claimed'].includes(row.state)&&!row.native_id&&operation===row.operation_id){
       await this.recordLaunchRefusal(row,closedHostReason(body.reason),false,typeof body.detail==='string'?body.detail:undefined);
     }
   }

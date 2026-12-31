@@ -221,7 +221,7 @@ class OfferAcknowledgement:
         if not self.ready.wait(timeout):
             raise OfferAcknowledgementInterrupted('claim_ack_timeout')
         if self.rejection is not None:
-            raise RuntimeError('claim_ack_unverified')
+            raise OfferAcknowledgementInterrupted('claim_ack_unverified')
         return self.binding_verified
 
 
