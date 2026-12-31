@@ -1,0 +1,12 @@
+[Unit]
+Description=Find waiting or stalled aplexer sessions across Hetzner and desktop
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+StateDirectory=stuck-session-sweep
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -I %h/.local/share/agent-hub-ops/stuck-session-sweep.py --state-dir %S/stuck-session-sweep
+TimeoutStartSec=14min
