@@ -2,7 +2,8 @@
 
 Deletes only rebuildable untracked/ignored artifacts inside worktrees whose Hub
 sessions are finished and idle > 24h, plus superseded managed-engine copies/caches
-not referenced by any running session. Dry-run is the default; ``--apply`` is explicit.
+and superseded host-engine installations not referenced by any running session.
+Dry-run is the default; ``--apply`` is explicit.
 """
 from __future__ import annotations
 
@@ -652,6 +653,8 @@ def find_rebuildable_artifacts(
             if name in PROTECTED_DIR_NAMES:
                 continue
             p = Path(entry.path)
+            if os.path.ismount(p):
+                continue
             if p in separate or is_denylisted(p, denylist):
                 continue
             if name in ARTIFACT_CATEGORIES:
@@ -708,14 +711,94 @@ def plan_managed_engines_retention(
         home_dir = entry / 'home'
         if not home_dir.is_dir():
             continue
-        for rel in (Path('.cache/uv'), Path('.cache/pip'), Path('.npm')):
+        for rel in (
+            Path('.cache/uv'), Path('.cache/pip'), Path('.npm'),
+            Path('.cache/ms-playwright'), Path('.cache/pnpm'),
+        ):
             cache_dir = home_dir / rel
             if cache_dir.is_dir() and not cache_dir.is_symlink() and not is_denylisted(cache_dir, denylist):
                 candidates.append((cache_dir, 'managed_engines', f'managed_engine_cache:{rel}'))
     return candidates
 
 
+HOST_ENGINE_PREFIXES = frozenset({'codex', 'claude', 'opencode', 'agy', 'copilot', 'zcodex'})
+# Reconcile installs a fresh tree per repair and orphans the previous one; the
+# published binary is the only live tree. A 1h grace plus ready.json, the
+# session inventory and the /proc open scan bound that churn without ever
+# touching the tree ready.json currently publishes.
+HOST_ENGINE_IDLE_HOURS = 1.0
+
+
+def _host_engine_live_installations(host_root: Path, installations: Path) -> set[str] | None:
+    """Installation dir names ready.json publishes; None fails closed."""
+    try:
+        data = json.loads((host_root / 'ready.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    root_resolved = installations.resolve(strict=False)
+    live: set[str] = set()
+    for value in data.values():
+        raw = value.get('path') if isinstance(value, dict) else value
+        if not isinstance(raw, str):
+            continue
+        try:
+            rel = Path(raw).resolve(strict=False).relative_to(root_resolved)
+        except ValueError:
+            continue
+        if rel.parts:
+            live.add(rel.parts[0])
+    return live
+
+
+def plan_host_engines_retention(
+    host_root: Path,
+    sessions: list[dict[str, Any]] | None,
+    denylist: Iterable[Path],
+    *,
+    now_s: float | None = None,
+    min_idle_hours: float = HOST_ENGINE_IDLE_HOURS,
+) -> list[tuple[Path, str, str]]:
+    """Return superseded host-engine installations (<engine>-<suffix> trees).
+
+    Fail closed when ready.json is missing/unreadable. Only a tree ready.json
+    no longer publishes and idle past the grace window is a candidate; when a
+    session inventory is available, trees it references are also kept. The
+    inventory is not required: ready.json is updated under the reconcile lock,
+    and run_hygiene's /proc open scan protects trees still in use.
+    """
+    installations = host_root / 'installations'
+    if installations.is_symlink() or not installations.is_dir():
+        return []
+    live = _host_engine_live_installations(host_root, installations)
+    if live is None:
+        return []
+    now_s = time.time() if now_s is None else now_s
+    running_text = json.dumps(sessions or []) if sessions is not None else ''
+    candidates: list[tuple[Path, str, str]] = []
+    for entry in sorted(installations.iterdir()):
+        if not entry.is_dir() or entry.is_symlink():
+            continue
+        if entry.name.split('-', 1)[0] not in HOST_ENGINE_PREFIXES:
+            continue
+        if entry.name in live or is_denylisted(entry, denylist):
+            continue
+        if entry.name in running_text:
+            continue
+        try:
+            idle_hours = (now_s - entry.lstat().st_mtime) / 3600.0
+        except OSError:
+            continue
+        if idle_hours <= min_idle_hours:
+            continue
+        candidates.append((entry, 'host_engines', 'superseded_host_engine_installation'))
+    return candidates
+
+
 def _safe_remove_dir(path: Path) -> bool:
+    if os.path.ismount(path):
+        return False
     def _onerror(func: Callable[..., Any], p: str, _exc: Any) -> None:
         try:
             os.chmod(p, 0o700)
@@ -742,6 +825,7 @@ def run_hygiene(
     now_s: float | None = None,
     denylist: Iterable[Path] | None = None,
     managed_root: Path | None = None,
+    host_engines_root: Path | None = None,
     mount_path: Path = Path('/'),
 ) -> dict[str, Any]:
     home = home or Path.home()
@@ -757,6 +841,7 @@ def run_hygiene(
     now_s = time.time() if now_s is None else now_s
     deny = tuple(denylist) if denylist is not None else default_denylist(home)
     managed_root = managed_root or (home / '.config' / 'agent-hub' / 'managed-engines')
+    host_engines_root = host_engines_root or (home / '.config' / 'agent-hub' / 'host-engines')
 
     df_before = shutil.disk_usage(mount_path)
     used_pct = measure_mount_used_pct(mount_path)
@@ -767,6 +852,7 @@ def run_hygiene(
         'build_dist': 0,
         'python_cache': 0,
         'managed_engines': 0,
+        'host_engines': 0,
         'docker_images': 0,
         'stale_worktrees': 0,
     }
@@ -790,7 +876,14 @@ def run_hygiene(
     project_dirs = [p for p in discover_project_dirs(home) if p.resolve(strict=False) not in wt_resolved_set] if artifacts_allowed else []
 
     engine_candidates = plan_managed_engines_retention(managed_root, sessions, deny) if artifacts_allowed else []
-    scan_targets = list(worktrees) + list(project_dirs) + [p for p, _, _ in engine_candidates]
+    host_engine_candidates = (
+        plan_host_engines_retention(host_engines_root, sessions, deny, now_s=now_s)
+        if artifacts_allowed else []
+    )
+    scan_targets = (
+        list(worktrees) + list(project_dirs)
+        + [p for p, _, _ in engine_candidates] + [p for p, _, _ in host_engine_candidates]
+    )
     opened, scan_ok = scan_open_paths(scan_targets)
     opened_resolved = {o.resolve(strict=False) for o in opened}
 
@@ -909,9 +1002,33 @@ def run_hygiene(
             if eng_path in opened or eng_path.resolve(strict=False) in opened_resolved:
                 skipped.append({'path': str(eng_path), 'reason': 'live_process_open'})
                 continue
-            if _may_hold_tracked_files(eng_path):
+            # Explicit cache subdirs are allowlisted by construction; the
+            # tracked-file walk would keep uv's own git checkouts forever.
+            if not reason.startswith('managed_engine_cache:') and _may_hold_tracked_files(eng_path):
                 skipped.append({'path': str(eng_path), 'reason': 'git_tracked_or_unknown'})
                 continue
+            size = dir_size_bytes(eng_path)
+            if size == 0:
+                continue
+            status = 'WOULD_REMOVE'
+            if apply:
+                status = 'REMOVED' if _safe_remove_dir(eng_path) else 'REMOVE_FAILED'
+            if status in ('WOULD_REMOVE', 'REMOVED'):
+                categories[cat] = categories.get(cat, 0) + size
+            actions.append({
+                'path': str(eng_path),
+                'category': cat,
+                'bytes': size,
+                'status': status,
+                'reason': reason,
+            })
+
+        for eng_path, cat, reason in host_engine_candidates:
+            if eng_path in opened or eng_path.resolve(strict=False) in opened_resolved:
+                skipped.append({'path': str(eng_path), 'reason': 'live_process_open'})
+                continue
+            # Superseded install trees are not checkouts; safety comes from
+            # the ready.json live set, the idle grace and the open scan.
             size = dir_size_bytes(eng_path)
             if size == 0:
                 continue

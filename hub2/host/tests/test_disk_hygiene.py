@@ -1,5 +1,6 @@
 """Tests for agent_hub_host.disk_hygiene (AC1 & AC5)."""
 import json
+import os
 import subprocess
 import tempfile
 import time
@@ -450,6 +451,120 @@ class DiskHygieneTests(unittest.TestCase):
             self.assertFalse(old.exists())
             self.assertFalse(cur_cache.exists())
             self.assertGreater(res['categories_bytes']['managed_engines'], 0)
+
+    def test_managed_engine_cache_with_git_checkout_inside_is_pruned(self):
+        # uv keeps git checkouts (with .git dirs) inside its own cache; the
+        # tracked-file walk must not keep an allowlisted cache dir forever.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            managed = home / '.config' / 'agent-hub' / 'managed-engines'
+            cur = managed / 'shared-claude-rev1'
+            uv_cache = cur / 'home' / '.cache' / 'uv'
+            pw_cache = cur / 'home' / '.cache' / 'ms-playwright'
+            checkout_git = uv_cache / 'git-v0' / 'checkouts' / 'abc' / 'def' / '.git'
+            checkout_git.mkdir(parents=True)
+            (checkout_git / 'config').write_bytes(b'g' * 512)
+            (uv_cache / 'wheel.whl').write_bytes(b'w' * 2048)
+            pw_cache.mkdir(parents=True)
+            (pw_cache / 'browser.bin').write_bytes(b'b' * 4096)
+            (managed / 'state.json').write_text(json.dumps([
+                {'label': 'shared-claude', 'revision': 'rev1', 'provider': 'claude'},
+            ]), encoding='utf-8')
+            sessions_file = home / 'sessions.json'
+            sessions_file.write_text(json.dumps({'items': [], 'next_cursor': None}), encoding='utf-8')
+
+            res = disk_hygiene.run_hygiene(
+                apply=True, home=home, sessions_json=sessions_file, managed_root=managed, mount_path=home,
+                include_docker=False,
+            )
+            self.assertTrue(cur.exists())
+            self.assertFalse(uv_cache.exists())
+            self.assertFalse(pw_cache.exists())
+            self.assertGreater(res['categories_bytes']['managed_engines'], 0)
+
+    def _host_engines_fixture(self, home: Path, now: float) -> tuple[Path, Path, Path, Path]:
+        host_root = home / '.config' / 'agent-hub' / 'host-engines'
+        installs = host_root / 'installations'
+        live = installs / 'opencode-live'
+        orphan = installs / 'opencode-orphan1'
+        other_engine = installs / 'claude-orphan1'
+        young = installs / 'opencode-young1'
+        unknown = installs / 'mystery-thing1'
+        for tree in (live, orphan, other_engine, young, unknown):
+            (tree / 'engine').mkdir(parents=True)
+            (tree / 'engine' / 'bin.dat').write_bytes(b'x' * 4096)
+        (host_root / 'ready.json').write_text(json.dumps({
+            'opencode': {'path': str(live / 'engine' / 'bin.dat'), 'sha256': '0' * 64},
+        }), encoding='utf-8')
+        old_ts = now - 3 * 3600
+        for tree in (orphan, other_engine, unknown):
+            os.utime(tree, (old_ts, old_ts))
+        os.utime(young, (now, now))
+        return host_root, live, orphan, young
+
+    def test_host_engines_plan_prunes_only_superseded_idle_installations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            now = time.time()
+            host_root, live, orphan, young = self._host_engines_fixture(home, now)
+            planned = {p.name for p, _, _ in disk_hygiene.plan_host_engines_retention(
+                host_root, [], disk_hygiene.default_denylist(home), now_s=now,
+            )}
+            self.assertEqual(planned, {'opencode-orphan1', 'claude-orphan1'})
+            # A missing session inventory does not block planning (ready.json,
+            # idle grace and the open scan gate removal); a session-referenced
+            # tree is kept when an inventory is available.
+            planned_no_sessions = {p.name for p, _, _ in disk_hygiene.plan_host_engines_retention(
+                host_root, None, (), now_s=now)}
+            self.assertEqual(planned_no_sessions, planned)
+            referenced = [{'workspace': '/x/opencode-orphan1/engine'}]
+            self.assertNotIn('opencode-orphan1', {
+                p.name for p, _, _ in disk_hygiene.plan_host_engines_retention(
+                    host_root, referenced, (), now_s=now)})
+            # No ready.json fails closed.
+            (host_root / 'ready.json').unlink()
+            self.assertEqual(disk_hygiene.plan_host_engines_retention(
+                host_root, [], (), now_s=now), [])
+
+    def test_host_engines_retention_apply_keeps_live_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            now = time.time()
+            host_root, live, orphan, young = self._host_engines_fixture(home, now)
+            sessions_file = home / 'sessions.json'
+            sessions_file.write_text(json.dumps({'items': [], 'next_cursor': None}), encoding='utf-8')
+            res = disk_hygiene.run_hygiene(
+                apply=True, home=home, sessions_json=sessions_file,
+                host_engines_root=host_root, mount_path=home, include_docker=False, now_s=now,
+            )
+            self.assertTrue((live / 'engine' / 'bin.dat').exists())
+            self.assertTrue(young.exists())
+            self.assertFalse(orphan.exists())
+            self.assertGreater(res['categories_bytes']['host_engines'], 0)
+
+    def test_mountpoint_artifact_directory_is_never_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            project = home / 'work' / 'project'
+            build = project / 'build'
+            build.mkdir(parents=True)
+            (build / 'a.bin').write_bytes(b'x' * 2048)
+            now = 1_800_000_000.0
+            old_ts = now - 48 * 3600
+            for root_dir, _, files in os.walk(project):
+                os.utime(root_dir, (old_ts, old_ts))
+                for name in files:
+                    os.utime(Path(root_dir) / name, (old_ts, old_ts))
+            real_ismount = os.path.ismount
+            with (
+                mock.patch.object(disk_hygiene, 'load_hub_sessions', return_value=None),
+                mock.patch.object(disk_hygiene, 'scan_open_paths', return_value=(set(), True)),
+                mock.patch('os.path.ismount', side_effect=lambda p: real_ismount(p) or str(p).endswith('/build')),
+            ):
+                disk_hygiene.run_hygiene(
+                    apply=True, home=home, include_docker=False, now_s=now, mount_path=home,
+                )
+            self.assertTrue((build / 'a.bin').exists())
 
     def test_min_used_pct_gate_and_denylist_and_project_dirs(self):
         import os

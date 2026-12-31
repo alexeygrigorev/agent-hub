@@ -18,21 +18,27 @@ To prevent Hub hosts (starting with RMTHZ) from silently filling `/` to 100% and
 2. **Managed-Engines Retention Policy (`~/.config/agent-hub/managed-engines`)**
    - **Keep current**: any directory matching `<label>-<revision>` in `managed-engines/state.json` or referenced by any running Hub session.
    - **Prune superseded**: unreferenced superseded `<label>-<revision>` directories not used by any running session or open `/proc` handle.
-   - **Cache hygiene**: safe regenerable package caches inside `managed-engines/*/home/{.cache/uv,.cache/pip,.npm}` when not open by a live process.
+   - **Cache hygiene**: safe regenerable package caches inside `managed-engines/*/home/{.cache/uv,.cache/pip,.npm,.cache/ms-playwright,.cache/pnpm}` when not open by a live process. These allowlisted cache dirs skip the tracked-file walk (uv keeps git checkouts inside its own cache, which blocked reclamation entirely).
 
-3. **Early Disk Alerting (`hub2/host/agent_hub_host/disk_alert.py`, `hub-disk-alert.timer`)**
+3. **Host-Engines Retention Policy (`~/.config/agent-hub/host-engines/installations`)**
+   - Engine reconcile installs a fresh `<engine>-<suffix>` tree per repair and publishes it in `host-engines/ready.json`; the previous tree is orphaned (15 orphaned opencode trees ≈ 12G accumulated on RMTHZ by 2026-12-31, none of them covered by any hygiene category).
+   - **Keep live**: the installation tree `ready.json` currently publishes for each engine, plus any tree idle ≤ 1h, referenced by a Hub session, or open by a live process.
+   - **Prune superseded**: older unreferenced `<engine>-<suffix>` trees for known engines (`codex`, `claude`, `opencode`, `agy`, `copilot`, `zcodex`). Fails closed when `ready.json` is missing/unreadable; when a session inventory is available, trees it references are also kept.
+   - Artifact discovery also skips mountpoints (e.g. the bind-mounted `pocketshell/build`), which previously logged `REMOVE_FAILED` on every run.
+
+4. **Early Disk Alerting (`hub2/host/agent_hub_host/disk_alert.py`, `hub-disk-alert.timer`)**
    - Runs every 5 minutes, storing its sample/dedupe state in tmpfs (`$XDG_RUNTIME_DIR/hub-disk-alert` or `/dev/shm`).
    - Fires **WARN** at `>= 85%` used on `/`, **CRIT** at `>= 90%` used, and **CRIT** on projected fill within `24h`.
    - Delivers alerts via `oncall-send` (with optional `HUB_DISK_ALERT_HTTP_URL` fallback).
    - Repeats the alert as a `[REMINDER: still <level> after <N>h]` every 12 hours (`--repeat-hours`, `0` disables) while the mount stays at WARN/CRIT. Before 2026-12-24 an episode was reported once: `/data` mailed CRIT on 2026-12-13 and stayed silent for 11 days at 96%.
    - The disk timers use `OnCalendar`. A timer with only `OnBootSec`/`OnUnitActiveSec` that is re-enabled long after boot has no reference point left and stays `elapsed` with `Trigger: n/a`; that stopped the root alert on RMTHZ from 2026-12-13 to 2026-12-24 while `/` reached 99%. Check with `systemctl --user list-timers hub-disk-alert.timer`: `NEXT` must show a time.
 
-4. **ENOSPC-Safe `oncall-send` / `orch-send` (`ops/lib/send.sh`)**
+5. **ENOSPC-Safe `oncall-send` / `orch-send` (`ops/lib/send.sh`)**
    - Attempts durable write to `~/tmp/agent-reports/<role>/inbox/`.
    - On write failure (e.g. `ENOSPC`), falls back to tmpfs (`$XDG_RUNTIME_DIR/agent-reports/<role>/inbox` or `/dev/shm/agent-reports-$USER/<role>/inbox`), prints `STATUS=fallback_tmpfs`, and delivers the alert pointer to the live session pane.
    - Automatically drains tmpfs-queued `.md` files back into the primary inbox on subsequent invocations (or `--drain`) once disk space returns.
 
-5. **Hub Admission Disk Backpressure (`resource_admission.py`, `machine-do.ts`, `project-do.ts`)**
+6. **Hub Admission Disk Backpressure (`resource_admission.py`, `machine-do.ts`, `project-do.ts`)**
    - Pre-dispatch admission checks `free_gb >= disk_floor_gb` (default `15.0` GiB, configurable via `disk_floor_gb` / `HUB2_DISK_FLOOR_GB`).
    - When below the floor, admission triggers `disk_hygiene.run_hygiene(apply=True)` once per cooldown window and refuses dispatch with `disk_below_floor`.
    - `ProjectDO` keeps the intake `queued` (instead of marking it `failed`/`blocked`/`launch_failed`) and re-queues `dispatch_sagas` to `pending_machine` with a 30s backoff so intakes resume automatically once disk space returns.
