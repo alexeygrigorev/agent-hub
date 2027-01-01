@@ -4968,8 +4968,9 @@ class AdmissionTests(unittest.TestCase):
         c = mod.Canary("full", "quota-argv")
         seen = []
 
-        def fake_run(argv, **kwargs):
+        def fake_run(argv, *, env=None, **kwargs):
             seen.append(argv)
+            self.assertEqual(env["QUSE_CLAUDE_CACHE_TTL"], "540")
             return 0, json.dumps({"claude": {"status": "ok", "windows": {"5h": {"percent_remaining": 80}, "7d": {"percent_remaining": 80}}}}), ""
 
         c.run = fake_run
@@ -4984,6 +4985,16 @@ class AdmissionTests(unittest.TestCase):
         self.assertNotIn("grok", seen[0])
         self.assertNotIn("copilot", seen[0])
         self.assertNotIn("go-orin", seen[0])
+
+    def test_shell_canary_does_not_query_claude_oauth(self):
+        mod = self.mod()
+        c = mod.Canary("shell", "quota-shell")
+        with mock.patch.object(mod, "resolve_quota_cli", return_value="/test/quse"):
+            c.run = mock.Mock(return_value=(0, '{"codex":{"status":"ok"}}', ""))
+            deadline = time.monotonic() + 10
+            c.acquire_quota(deadline)
+        c.run.assert_called_once_with(
+            ["/test/quse", "codex", "zai", "go", "gemini", "--json"], deadline=deadline, env=None)
 
     def test_acquire_quota_survives_deleted_dev_venv_quse_symlink(self):
         """#812: ~/.local/bin/quse dangling into a deleted .venv must not fail the gate when a managed install exists."""

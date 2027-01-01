@@ -15,7 +15,7 @@ The wrapper prints `status: published` only when every expected account
 `status: partial` with a `skipped` map from account to a fixed slug: the CLI's
 `quota_*` reason (`quota_error`, `quota_unavailable`, `quota_stale`,
 `quota_missing`, `quota_unmeasured`, `quota_window_invalid`, `quota_reset_invalid`,
-`quota_reset_past`, `quota_rate_limited`, `quota_observation_invalid`,
+`quota_reset_past`, `quota_rate_limited`, `quota_unauthorized`, `quota_observation_invalid`,
 `quota_evidence_superseded`), `not_reported` when the receipt does not mention the account,
 or `unreported_reason` for any non-slug text. A partial run still exits 0 and
 refreshes only the published accounts; the independent monitor alerts on staleness.
@@ -33,7 +33,8 @@ keeping the provider observation within the quota freshness window. The Hub
 record uses quse's original `observed_at` and expires within fifteen minutes of
 that time, or at the binding window's reset if sooner. A provider 429 reports
 `quota_rate_limited`. The publisher skips that account and quse owns the retry
-schedule. The independent monitor still detects a prolonged gap in successful
+schedule. A 401 reports `quota_unauthorized` and also skips publication.
+The independent monitor still detects a prolonged gap in successful
 publications.
 
 The publisher reads Claude's Hub account metadata without triggering Hub's

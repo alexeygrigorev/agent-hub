@@ -80,6 +80,10 @@ When `--candidate-sha` / `--candidate-cli-sha256` / `--candidate-updater-sha256`
 `bash scripts/install-hub-start-canary.sh --verify` renders units into a temp dir and runs `systemd-analyze verify`
 without installing anything.
 Units: `deploy/hub-start-canary.{service,timer}` (shell, 5 min), `deploy/hub-start-canary-full.{service,timer}` (30 min).
+The shell canary tests quota acquisition with Codex, ZAI, Go and Gemini. It
+launches no LLM, so it leaves Claude's OAuth usage endpoint to the publisher and
+the full canary. The full canary shares the publisher's nine-minute Claude cache
+and still requires an eligible provider route before a model launch.
 
 ## Tests
 

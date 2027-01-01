@@ -30,7 +30,7 @@ class QuotaPublishTests(unittest.TestCase):
         self.assertEqual(qp.assess(entry, observed + qp.VALID_MS, claude=True),
                          (None, 'quota_observation_invalid'))
 
-    def test_claude_429_is_distinguished_without_publishing_a_stale_sample(self):
+    def test_claude_429_and_401_are_distinguished_without_publishing_a_stale_sample(self):
         entry = {'status': 'stale', 'error': 'PRIVATE',
                  'details': {'http_status': 429, 'next_retry_at': '2027-01-01T05:20:00Z'},
                  'windows': {'7d': {'percent_remaining': 99}}}
@@ -40,6 +40,9 @@ class QuotaPublishTests(unittest.TestCase):
         self.assertEqual(result['published'], ['codex'])
         self.assertEqual(result['skipped']['claude'], 'quota_rate_limited')
         self.assertTrue(all('/codex/' in call.args[1] for call in request.call_args_list))
+        entry['details']['http_status'] = 401
+        result = qp.publish({'claude': entry, 'codex': codex}, request=request, now_ms=1000)
+        self.assertEqual(result['skipped']['claude'], 'quota_unauthorized')
 
     def test_quse_cache_request_timestamp_keeps_the_already_published_response_timestamp(self):
         entry = {'status': 'ok', 'details': {'observed_at': '2027-01-01T04:35:01Z'},

@@ -2497,6 +2497,10 @@ def physical_admission_check(admission=None):
 
 
 QUOTA_QUERY_PROVIDERS = ("claude", "codex", "zai", "go", "gemini")
+# Shell admission verifies quota acquisition without picking an LLM. Avoid
+# probing the shared Claude OAuth endpoint on its five-minute timer.
+SHELL_QUOTA_QUERY_PROVIDERS = ("codex", "zai", "go", "gemini")
+CLAUDE_QUOTA_CACHE_TTL = "540"  # Match hub quota publish's shared cache window.
 # The managed (uv tool) quse install, relative to the canary user's HOME. It is preferred over
 # PATH: the PATH entry ~/.local/bin/quse used to be a symlink into a developer checkout's
 # .venv, and when that venv was deleted (2026-12-04) every deploy gate refused with
@@ -2682,14 +2686,17 @@ class Canary(PhysicalAdmission):
         quse = resolve_quota_cli()
         if quse is None:
             raise StageFailure("admission", "quota_cli_missing")
-        rc, out, _ = self.run([quse, *QUOTA_QUERY_PROVIDERS, "--json"], deadline=deadline)
+        full = self.mode == "full"
+        providers = QUOTA_QUERY_PROVIDERS if full else SHELL_QUOTA_QUERY_PROVIDERS
+        env = dict(os.environ, QUSE_CLAUDE_CACHE_TTL=CLAUDE_QUOTA_CACHE_TTL) if full else None
+        rc, out, _ = self.run([quse, *providers, "--json"], deadline=deadline, env=env)
         if rc != 0:
             raise StageFailure("admission", "quota_timeout" if rc == 124 else "quota_acquisition_failed")
         try:
             raw = _closed_json(out, 1024 * 1024)
         except ValueError:
             raise StageFailure("admission", "quota_unparseable")
-        reason = evaluate_quota(raw, require_eligible_route=(self.mode == "full"))
+        reason = evaluate_quota(raw, require_eligible_route=full)
         del raw, out
         if reason:
             raise StageFailure("admission", reason)

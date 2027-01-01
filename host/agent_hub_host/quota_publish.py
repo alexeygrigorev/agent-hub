@@ -204,8 +204,11 @@ def assess(entry, now_ms, *, claude=False):
     details = entry.get('details')
     if not isinstance(details, dict):
         details = {}
-    if claude and status in {'stale', 'error'} and details.get('http_status') == 429:
-        return None, 'quota_rate_limited'
+    if claude and status in {'stale', 'error'}:
+        if details.get('http_status') == 429:
+            return None, 'quota_rate_limited'
+        if details.get('http_status') == 401:
+            return None, 'quota_unauthorized'
     if status != 'ok':
         return None, 'quota_' + (status if status in {'stale', 'error', 'unavailable'} else 'unmeasured')
     if entry.get('error'):
