@@ -449,7 +449,7 @@ class ActualLaunchDeadlineTests(unittest.TestCase):
         tree = ast.parse(source.read_bytes())
         cls = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='NativeLauncher')
         methods = [n for n in cls.body if isinstance(n,ast.FunctionDef)
-                   and n.name in {'launch','_invoke_native_start'}]
+                   and n.name in {'launch','_invoke_native_start','_start_when_host_admits'}]
         creation_refusal = next(n for n in tree.body if isinstance(n,ast.ClassDef)
                                 and n.name=='NativeStartCreationRefused')
         namespace = dict(__name__='agent_hub_host.native_launch',__package__='agent_hub_host',
@@ -471,6 +471,7 @@ class ActualLaunchDeadlineTests(unittest.TestCase):
                          resource_admission=resource_admission)
         exec(compile(ast.Module(body=[creation_refusal,*methods],type_ignores=[]),str(source),'exec'),namespace)
         launcher._invoke_native_start = types.MethodType(namespace['_invoke_native_start'],launcher)
+        launcher._start_when_host_admits = types.MethodType(namespace['_start_when_host_admits'],launcher)
         with patch.object(selector,'time',clock):
             return namespace['launch'](launcher,'hub2-'+SID,spec)
 

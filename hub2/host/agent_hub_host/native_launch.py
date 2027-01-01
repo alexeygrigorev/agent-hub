@@ -2266,7 +2266,8 @@ class NativeLauncher:
                 refused(permit, error)
             raise
         try:
-            result = self._invoke_native_start(argv, env=env, cwd=specification["workspace"])
+            result = self._start_when_host_admits(argv, env=env, cwd=specification["workspace"],
+                                                  wait=specification.get('native_host_admission_wait'))
         except NativeStartCreationRefused as error:
             if permit is not None and refused is not None:
                 refused(permit, error)
@@ -2764,6 +2765,26 @@ class NativeLauncher:
             return _run_native_start_process(argv, env=env, cwd=cwd)
         return self.runner(argv, text=True, encoding='utf-8', errors='replace', capture_output=True,
                            timeout=35, check=False, env=env, cwd=cwd)
+
+    def _start_when_host_admits(self, argv, *, env, cwd, wait=None):
+        """Run `aplexer start`, waiting while aplexer itself refuses admission.
+
+        aplexer applies the host-wide limits (sessions, RAM, swap) that also
+        cover sessions Hub did not start, and refuses before it creates
+        anything. Its own queue is off here (timeout 0): waiting inside the
+        35 s handshake would make a full host look like an uncertain launch.
+        `wait` blocks until the next try, or raises when the launch is over."""
+        env = {**env, 'APLEXER_QUEUE_TIMEOUT_MS': '0'}
+        while True:
+            result = self._invoke_native_start(argv, env=env, cwd=cwd)
+            if result.returncode == 0 or 'admission refused: ' not in (result.stderr or ''):
+                return result
+            try:
+                if wait is None:
+                    raise RuntimeError('host_launch_queue_full')
+                wait()
+            except RuntimeError as error:
+                raise NativeStartCreationRefused(str(error)) from error
 
     def aborted_identity(self, task_id, workspace, attempt, *, timeout=30):
         for selector in (f"{workspace}:task-{task_id}", "task-" + task_id):

@@ -10,15 +10,20 @@ Safety invariants:
 - Hub2-managed sessions (tag `task-hub2-*`/`hub2-*`, labels `hub.managed=true`
   or `hub.session`, or active in the local Hub2 host journal) are NEVER stopped.
 - Explicit keep-open markers (`~/.config/agent-hub/keep-open-sessions`:
-  `tag:<glob>`, `workspace:<path>`, or >=8-char native id prefix) are NEVER
-  stopped.
+  `tag:<glob>` or >=8-char native id prefix) are NEVER stopped. A marker names
+  a session; `workspace:<path>` is ignored, because one shared directory once
+  protected every session ever started in it.
 - Only sessions in `reported_state` in (`idle`, `waiting`) whose idle duration
   (conservatively measured from both `reported_state_at_ms` and
   `last_activity_ms`) exceeds `--idle-hours` (default 6h) AND whose git
   workspace is positively proven clean (no uncommitted files excluding
   `.aplexer-tasks/`, remote present, 0 unpushed commits) are stopped.
-- Sessions with uncommitted/unpushed work or non-git workspaces are report-only
-  (unless their workspace is missing past `--grace-hours`).
+- A workspace outside any git repository has no commits to lose, and a stop
+  leaves its files in place. Such a session is stopped after `--idle-hours`
+  when another session started it, and after `--no-repo-idle-hours` (default
+  24h) when a person may have.
+- Sessions with uncommitted/unpushed work, or whose git state cannot be read,
+  are report-only (unless their workspace is missing past `--grace-hours`).
 - Stops always use `aplexer kill <id> --keep-record --grace-ms 10000`; records,
   history, worktrees and branches are never deleted.
 """
@@ -36,6 +41,7 @@ import time
 from typing import Any, Callable
 
 DEFAULT_IDLE_HOURS = 6.0
+DEFAULT_NO_REPO_IDLE_HOURS = 24.0
 DEFAULT_GRACE_HOURS = 2.0
 DEFAULT_MAX_STOPS = 25
 DEFAULT_KEEP_OPEN_PATH = "~/.config/agent-hub/keep-open-sessions"
@@ -48,12 +54,6 @@ TOOL_EVIDENCE_DIRS = (".aplexer-tasks/",)
 ACTIVE_JOURNAL_STATES = ("launching", "running", "aborting", "deadline_stopping")
 
 
-def _strip_deleted_suffix(path: str) -> str:
-    if isinstance(path, str) and path.endswith(" (deleted)") and not os.path.exists(path):
-        return path[: -len(" (deleted)")]
-    return path
-
-
 def _ms(value: Any) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
         return float(value)
@@ -61,8 +61,8 @@ def _ms(value: Any) -> float | None:
 
 
 def load_keep_open(path: str | None) -> list[str]:
-    """Explicit keep-open markers, one per line: native id (>=8-char prefix),
-    `tag:<glob>`, or `workspace:<path>`. `#` starts a comment."""
+    """Explicit keep-open markers, one per line: native id (>=8-char prefix)
+    or `tag:<glob>`. `#` starts a comment."""
     if not path:
         return []
     try:
@@ -76,15 +76,9 @@ def load_keep_open(path: str | None) -> list[str]:
 def keep_open(row: dict[str, Any], markers: list[str]) -> bool:
     sid = row.get("id") if isinstance(row.get("id"), str) else ""
     tag = row.get("tag") if isinstance(row.get("tag"), str) else ""
-    ws = row.get("workspace") if isinstance(row.get("workspace"), str) else (
-        row.get("cwd") if isinstance(row.get("cwd"), str) else ""
-    )
     for marker in markers:
         if marker.startswith("tag:"):
             if tag and fnmatch.fnmatchcase(tag, marker[4:]):
-                return True
-        elif marker.startswith("workspace:"):
-            if ws and os.path.normpath(_strip_deleted_suffix(ws)) == os.path.normpath(marker[10:]):
                 return True
         elif sid and len(marker) >= 8 and sid.startswith(marker):
             return True
@@ -295,6 +289,7 @@ def plan_session(
     markers: list[str],
     active_journal_ids: set[str],
     git_fn: Callable[[Any], dict[str, Any]],
+    no_repo_idle_s: float = DEFAULT_NO_REPO_IDLE_HOURS * 3600.0,
 ) -> tuple[str, str, str]:
     """Return `(action, reason, detail)` where action is `ok|wait|report|stop`."""
     if is_hub2_managed(row, active_journal_ids):
@@ -316,6 +311,8 @@ def plan_session(
         return "stop", "idle_finished", f"idle_h={idle / 3600:.1f} {_work_detail(state)}"
     if state.get("clean") is False:
         return "report", "idle_unsaved_work", f"idle_h={idle / 3600:.1f} {_work_detail(state)}"
+    if state.get("why") == "not_git" and (row.get("parent_session") or idle >= no_repo_idle_s):
+        return "stop", "idle_no_repository", f"idle_h={idle / 3600:.1f} git=not_git"
     return "report", "idle_work_state_unknown", f"idle_h={idle / 3600:.1f} git={state.get('why')}"
 
 
@@ -361,6 +358,7 @@ def sweep_sessions(
     now: float | None = None,
     grace_hours: float = DEFAULT_GRACE_HOURS,
     idle_hours: float = DEFAULT_IDLE_HOURS,
+    no_repo_idle_hours: float = DEFAULT_NO_REPO_IDLE_HOURS,
     state_path: str | None = None,
     markers: list[str] | None = None,
     active_journal_ids: set[str] | None = None,
@@ -430,6 +428,7 @@ def sweep_sessions(
                 markers=marker_list,
                 active_journal_ids=journal_ids,
                 git_fn=cached_git,
+                no_repo_idle_s=max(idle_s, float(no_repo_idle_hours) * 3600.0),
             )
         except Exception:
             action, reason, detail = "report", "plan_error", ""
@@ -473,6 +472,7 @@ def run_hygiene(
     *,
     apply: bool = False,
     idle_hours: float = DEFAULT_IDLE_HOURS,
+    no_repo_idle_hours: float = DEFAULT_NO_REPO_IDLE_HOURS,
     grace_hours: float = DEFAULT_GRACE_HOURS,
     max_stops: int = DEFAULT_MAX_STOPS,
     keep_open_file: str = DEFAULT_KEEP_OPEN_PATH,
@@ -514,6 +514,7 @@ def run_hygiene(
         sessions=sessions,
         grace_hours=grace_hours,
         idle_hours=idle_hours,
+        no_repo_idle_hours=no_repo_idle_hours,
         state_path=state_path,
         markers=load_keep_open(keep_open_file),
         active_journal_ids=load_active_journal_native_ids(journal_path),
@@ -527,6 +528,7 @@ def run_hygiene(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Hub2 host session hygiene for idle unmanaged aplexer sessions.")
     p.add_argument("--idle-hours", type=float, default=float(os.environ.get("HUB2_SESSION_IDLE_HOURS", DEFAULT_IDLE_HOURS)))
+    p.add_argument("--no-repo-idle-hours", type=float, default=DEFAULT_NO_REPO_IDLE_HOURS)
     p.add_argument("--grace-hours", type=float, default=float(os.environ.get("HUB2_SESSION_GRACE_HOURS", DEFAULT_GRACE_HOURS)))
     p.add_argument("--max-stops", type=int, default=int(os.environ.get("HUB2_SESSION_MAX_STOPS", DEFAULT_MAX_STOPS)))
     p.add_argument("--keep-open-file", default=os.environ.get("ORPHAN_KEEP_OPEN_FILE", DEFAULT_KEEP_OPEN_PATH))
@@ -553,6 +555,7 @@ def main(argv: list[str] | None = None) -> int:
     result = run_hygiene(
         apply=args.apply,
         idle_hours=args.idle_hours,
+        no_repo_idle_hours=args.no_repo_idle_hours,
         grace_hours=args.grace_hours,
         max_stops=args.max_stops,
         keep_open_file=args.keep_open_file,
@@ -563,6 +566,11 @@ def main(argv: list[str] | None = None) -> int:
         min_swap_used_pct=args.min_swap_used_pct,
         sessions=sessions,
     )
+    try:
+        from agent_hub_host._release import HOST_VERSION
+        result["host_version"] = HOST_VERSION
+    except ImportError:  # A source checkout has no stamped release.
+        pass
     print(json.dumps(result, sort_keys=True), flush=True)
     return 0
 

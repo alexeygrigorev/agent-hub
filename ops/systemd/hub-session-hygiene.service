@@ -6,6 +6,6 @@ Type=oneshot
 UMask=0077
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/usr/bin/python3 %h/.local/share/agent-hub-ops/session_hygiene.py --apply --idle-hours 6 --max-stops 25
+ExecStart=%h/.local/share/agent-hub2/current/bin/python -I -m agent_hub_host.session_hygiene --apply --idle-hours 6 --max-stops 25
 TimeoutStartSec=5min
 MemoryMax=300M

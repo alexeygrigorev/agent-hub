@@ -34,6 +34,7 @@ WAIT_DEFAULT_TIMEOUT = 300.0
 WAIT_MAX_TIMEOUT = 600.0
 WAIT_MIN_INTERVAL = 1.0
 CAPTURE_TIMEOUT = 30.0
+FINISH_EXIT_DELAY_SECONDS = 300
 # 2.4: `hub sessions start` waits by default, bounded at 150 s, so a start
 # either reaches `running` or prints the typed failure; --no-wait opts out.
 START_WAIT_TIMEOUT = 150.0
@@ -1092,6 +1093,32 @@ def completion_claim_payload(args):
     return payload
 
 
+def end_own_interactive_session(session_id):
+    """Schedule the end of this interactive session after its finish record.
+
+    An agent TUI stays open when its task is done, and nothing else may stop a
+    Hub-managed session. The delay leaves time for a last message and worktree
+    cleanup. Headless runs exit by themselves, so they are left alone."""
+    native_id = os.environ.get('APLEXER_SESSION_ID', '')
+    if os.name == 'nt' or not re.fullmatch(r'[0-9a-f-]{36}', native_id):
+        return False
+    try:
+        shown = subprocess.run(['aplexer', 'whoami', '--json'], capture_output=True, text=True,
+                               timeout=10, check=False)
+        record = json.loads(shown.stdout) if shown.returncode == 0 else None
+        if (not isinstance(record, dict) or record.get('id') != native_id
+                or (record.get('labels') or {}).get('hub.session') != session_id
+                or (record.get('command') or [])[1:3] == ['task', 'run']):
+            return False
+        subprocess.Popen(
+            ['/bin/sh', '-c', 'sleep "$1"; exec aplexer kill "$2" --keep-record --signal HUP --grace-ms 10000',
+             'hub-finish', str(FINISH_EXIT_DELAY_SECONDS), native_id],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def execute(args):
     # Capture's budget covers enqueue, every paginated HTTP request and sleep.
     # A context-local deadline cannot affect concurrent host receiver requests.
@@ -1127,6 +1154,8 @@ def _execute(args):
         result = request('POST', '/api/intakes/' + args.intake_task_id + '/finished', payload)
         if isinstance(result, dict) and recorded is not None:
             result = {**result, 'merge_evidence': recorded}
+        if end_own_interactive_session(args.id) and isinstance(result, dict):
+            result = {**result, 'session_ends_in_seconds': FINISH_EXIT_DELAY_SECONDS}
         return result
     if cmd == 'register':
         import uuid

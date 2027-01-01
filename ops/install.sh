@@ -36,7 +36,10 @@ install -m755 "$here/lib/session-ctl.sh" "$companion"
 install -m755 "$here/../scripts/hub-intake-recovery-alerts.py" "$dest/"
 install -m755 "$here/../hub2/host/agent_hub_host/disk_hygiene.py" "$dest/disk_hygiene.py"
 install -m755 "$here/../hub2/host/agent_hub_host/disk_alert.py" "$dest/disk_alert.py"
-install -m755 "$here/../hub2/host/agent_hub_host/session_hygiene.py" "$dest/session_hygiene.py"
+# Host-wide aplexer limits (docs/HOST-SESSION-LIMITS.md). Operators raise them on
+# the host, so an existing file is never overwritten.
+mkdir -p "$HOME/.config/aplexer"
+[ -e "$HOME/.config/aplexer/limits.toml" ] || install -m644 "$here/aplexer/limits.toml" "$HOME/.config/aplexer/limits.toml"
 install -m644 "$here"/systemd/hub-intake-recovery-alerts.service "$here"/systemd/hub-intake-recovery-alerts.timer "$HOME/.config/systemd/user/"
 install -m644 "$here"/systemd/hub-disk-hygiene.service "$here"/systemd/hub-disk-hygiene.timer "$HOME/.config/systemd/user/"
 install -m644 "$here"/systemd/hub-disk-alert.service "$here"/systemd/hub-disk-alert.timer "$HOME/.config/systemd/user/"
@@ -66,6 +69,8 @@ systemctl --user enable --now hub-intake-recovery-alerts.timer
 systemctl --user enable --now hub-disk-hygiene.timer
 systemctl --user enable --now hub-disk-alert.timer
 systemctl --user enable --now hub-session-hygiene.timer
+# The Hub1 orphan sweeper is replaced by hub-session-hygiene.
+systemctl --user disable --now agent-orphan-sweeper.timer 2>/dev/null || true
 # enable --now leaves an already-active timer on its old schedule; restart so a
 # changed unit file takes effect (the alert timer sat "elapsed" for 11 days).
 systemctl --user restart hub-disk-hygiene.timer hub-disk-alert.timer hub-session-hygiene.timer

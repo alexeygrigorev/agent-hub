@@ -2498,6 +2498,52 @@ class HostTests(unittest.TestCase):
         self.assertEqual(self.reservations(), [])
         self.assertTrue(json.loads(self.journal.db.execute('SELECT payload FROM outbox').fetchone()[0])['no_dispatch'])
 
+    def host_refusals(self, count):
+        """Make aplexer refuse the next `count` starts on its host-wide limits."""
+        runner = self.bridge.launcher.runner
+        starts = []
+
+        def start(argv, **kwargs):
+            if argv[1] != 'start':
+                return runner(argv, **kwargs)
+            starts.append(kwargs['env'].get('APLEXER_QUEUE_TIMEOUT_MS'))
+            if len(starts) <= count:
+                return subprocess.CompletedProcess(
+                    argv, 1, '', 'a: admission refused: 48 sessions are running, the host cap is 48; nothing was started')
+            return runner(argv, **kwargs)
+
+        return starts, patch.object(self.bridge.launcher, 'runner', side_effect=start)
+
+    def test_a_host_at_its_aplexer_limit_queues_the_launch_until_there_is_room(self):
+        self.exact_headroom(4096)
+        self.quiet_census()
+        starts, refusing = self.host_refusals(2)
+        with refusing, patch.object(self.bridge, 'report_launch_queued') as queued, \
+                patch('agent_hub_host.agent.ADMISSION_RETRY_SECONDS', 0):
+            self.assertIsNotNone(self.bridge.offer(self.offer()))
+        # aplexer's own queue is off: Hub owns the wait.
+        self.assertEqual(starts, ['0', '0', '0'])
+        self.assertEqual(queued.call_count, 2)
+        self.assertEqual(self.journal.db.execute('SELECT state FROM launches').fetchone()[0], 'running')
+
+    def test_a_stop_while_the_host_is_full_settles_the_launch_as_never_started(self):
+        self.exact_headroom(4096)
+        self.quiet_census()
+        offer = self.offer()
+        starts, refusing = self.host_refusals(99)
+
+        def stop(*args, **kwargs):
+            with self.journal.db as db:
+                db.execute("UPDATE launches SET state='aborting'")
+
+        with refusing, patch.object(self.bridge, 'report_launch_queued', side_effect=stop), \
+                patch('agent_hub_host.agent.ADMISSION_RETRY_SECONDS', 0):
+            self.assertIsNone(self.bridge.offer(offer))
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(self.journal.db.execute('SELECT state FROM launches').fetchone()[0], 'stopped_before_dispatch')
+        self.assertEqual(self.reservations(), [])
+        self.assertTrue(json.loads(self.journal.db.execute('SELECT payload FROM outbox').fetchone()[0])['no_dispatch'])
+
     def test_confirmed_pipe_fork_and_exec_refusals_return_admission_ram(self):
         self.exact_headroom(4096)
         self.quiet_census()

@@ -72,7 +72,7 @@ class TestSessionHygiene(unittest.TestCase):
             self.assertEqual(res["hub2_managed"], 3)
             self.assertEqual(res["stopped"], 0)
 
-    def test_keep_open_markers_protect_tag_workspace_and_id(self):
+    def test_keep_open_markers_protect_named_sessions_not_directories(self):
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td) / "kept"
             ws.mkdir()
@@ -81,6 +81,7 @@ class TestSessionHygiene(unittest.TestCase):
                 _row("22222222-1111-4111-8111-111111111111", tag="other", workspace=str(ws)),
                 _row("33333333-1111-4111-8111-111111111111", tag="other2", workspace=td),
             ]
+            # A shared directory must not protect every session started in it.
             stopped = []
             res = sh.sweep_sessions(
                 sessions=rows,
@@ -91,8 +92,8 @@ class TestSessionHygiene(unittest.TestCase):
                 git_fn=lambda _: {"clean": True, "why": "clean", "branch": "main"},
                 out=lambda _: None,
             )
-            self.assertEqual(stopped, [])
-            self.assertEqual(res["report"], 3)
+            self.assertEqual(stopped, ["22222222-1111-4111-8111-111111111111"])
+            self.assertEqual(res["report"], 2)
 
     def test_stops_clean_idle_and_waiting_sessions_but_preserves_active_and_unsaved(self):
         with tempfile.TemporaryDirectory() as td:
@@ -113,8 +114,8 @@ class TestSessionHygiene(unittest.TestCase):
                 _row("44444444-1111-4111-8111-111111111111", tag="sol-working", reported_state="working", idle_hours=12, workspace=str(clean_ws)),
                 # Idle > 6h, dirty -> REPORT ONLY
                 _row("55555555-1111-4111-8111-111111111111", tag="sol-dirty", reported_state="idle", idle_hours=24, workspace=str(dirty_ws)),
-                # Idle > 6h, non-git -> REPORT ONLY
-                _row("66666666-1111-4111-8111-111111111111", tag="tmp-scratch", reported_state="idle", idle_hours=24, workspace=str(nongit_ws)),
+                # Idle > 6h, non-git, possibly a person's -> REPORT ONLY below 24h
+                _row("66666666-1111-4111-8111-111111111111", tag="tmp-scratch", reported_state="idle", idle_hours=20, workspace=str(nongit_ws)),
             ]
 
             def fake_git(ws):
@@ -154,6 +155,22 @@ class TestSessionHygiene(unittest.TestCase):
             ])
             self.assertEqual(applied["stopped"], 2)
             self.assertEqual(applied["report"], 2)
+
+    def test_sessions_outside_a_repository_stop_sooner_when_delegated(self):
+        def plan(idle_hours, parent, why="not_git"):
+            row = _row("11111111-1111-4111-8111-111111111111", idle_hours=idle_hours, workspace="/")
+            row["parent_session"] = parent
+            return sh.plan_session(
+                row, now=NOW, first_missing_at=None, grace_s=7200, idle_s=6 * 3600, markers=[],
+                active_journal_ids=set(), git_fn=lambda _: {"clean": None, "why": why})[:2]
+
+        parent = "99999999-1111-4111-8111-111111111111"
+        self.assertEqual(plan(7, parent), ("stop", "idle_no_repository"))
+        self.assertEqual(plan(5, parent), ("ok", "active"))
+        self.assertEqual(plan(23, None), ("report", "idle_work_state_unknown"))
+        self.assertEqual(plan(25, None), ("stop", "idle_no_repository"))
+        # Git could not answer: that is not proof that there is nothing to lose.
+        self.assertEqual(plan(90, parent, "git_error"), ("report", "idle_work_state_unknown"))
 
     def test_max_stops_defers_excess(self):
         with tempfile.TemporaryDirectory() as td:

@@ -1120,6 +1120,7 @@ class Bridge:
             launch['attempt_label'] = self.attempt_label(session, operation, epoch)
             launch['before_native_dispatch'] = lambda: self.mark_native_dispatch(operation, session, epoch, launch)
             launch['native_dispatch_not_invoked'] = self.settle_pre_runner_refusal
+            launch['native_host_admission_wait'] = lambda: self.wait_host_admission(operation, session, epoch)
             launch['native_identity_observed'] = lambda native_id: self.bind_dispatched_native(operation, session, epoch, native_id)
             with db:
                 changed = db.execute(
@@ -1295,6 +1296,25 @@ class Bridge:
                                               facts or None)
                     next_report = time.monotonic() + LAUNCH_QUEUE_REPORT_SECONDS
             time.sleep(min(ADMISSION_RETRY_SECONDS, max(0.0, self._admission_wait_remaining(operation, wait_started))))
+
+    def wait_host_admission(self, operation, session, epoch):
+        """Wait before retrying a start that aplexer's host-wide limits refused.
+
+        Same backpressure as the RAM wait: the Hub keeps the session queued
+        instead of failing it. Raises when the launch was stopped or expired,
+        so the caller settles it as never dispatched."""
+        row = self.journal.db.execute(
+            'SELECT state,runtime_deadline,EXISTS(SELECT 1 FROM stop_fences WHERE session_id=? AND epoch>=?) AS fenced '
+            'FROM launches WHERE operation_id=?', (session, epoch, operation)).fetchone()
+        if row is None or row['state'] != 'launching' or row['fenced']:
+            raise RuntimeError('native_dispatch_not_started')
+        deadline = row['runtime_deadline']
+        if type(deadline) is int and deadline / 1000.0 <= time.time():
+            raise RuntimeError('offer_expired')
+        logging.getLogger(__name__).info('Launch waiting for aplexer host limits session=%s', session)
+        self.report_launch_queued(getattr(self, '_managed_socket', None),
+                                  {'session_id': session, 'epoch': epoch, 'operation_id': operation}, 0, 'ram_headroom')
+        time.sleep(ADMISSION_RETRY_SECONDS)
 
     def _admission_wait_remaining(self, operation, wait_started):
         """Seconds left before the RAM wait must end (horizon and session expiry)."""

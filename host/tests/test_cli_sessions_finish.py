@@ -40,6 +40,37 @@ class SessionFinishedCliTests(unittest.TestCase):
                                         {**self.record,'key':'finished-once'})
         self.assertNotIn('native_exit_confirmed',request.call_args.args[2])
 
+    def finish_inside(self,*,hub_session=SID,command=('claude','--model','opus'),response={'appended':True}):
+        native='33333333-3333-4333-8333-333333333333'
+        whoami=json.dumps({'id':native,'labels':{'hub.session':hub_session},'command':list(command)})
+        with patch.dict('os.environ',{'APLEXER_SESSION_ID':native}), \
+                patch.object(C.subprocess,'run',return_value=C.subprocess.CompletedProcess([],0,whoami,'')), \
+                patch.object(C.subprocess,'Popen') as popen, \
+                patch.object(C,'request',return_value=response):
+            return native,popen,C.execute(self.parse())
+
+    @unittest.skipIf(C.os.name=='nt','POSIX shell')
+    def test_finish_ends_its_own_interactive_session_and_keeps_the_record(self):
+        native,popen,result=self.finish_inside()
+        argv=popen.call_args.args[0]
+        self.assertEqual(argv[-2:],[str(C.FINISH_EXIT_DELAY_SECONDS),native])
+        self.assertIn('aplexer kill "$2" --keep-record',argv[2])
+        self.assertTrue(popen.call_args.kwargs['start_new_session'])
+        self.assertEqual(result['session_ends_in_seconds'],C.FINISH_EXIT_DELAY_SECONDS)
+
+    def test_finish_leaves_other_and_headless_sessions_alone(self):
+        for case in ({'hub_session':IID},{'command':('aplexer','task','run','--engine','claude')}):
+            with self.subTest(case=case):
+                _,popen,result=self.finish_inside(**case)
+                popen.assert_not_called()
+                self.assertNotIn('session_ends_in_seconds',result)
+
+    def test_a_refused_finish_does_not_end_the_session(self):
+        with patch.object(C,'end_own_interactive_session') as end, \
+                patch.object(C,'request',side_effect=RuntimeError('unmerged_work_pending')):
+            with self.assertRaises(RuntimeError):C.execute(self.parse())
+        end.assert_not_called()
+
     def test_optional_json_does_not_change_payload(self):
         with patch.object(C,'request',return_value={'appended':True}) as request:C.execute(self.parse('--json'))
         self.assertEqual(request.call_args.args[2],{**self.record,'key':'finished-once'})

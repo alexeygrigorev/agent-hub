@@ -1,0 +1,18 @@
+# Host-wide aplexer limits for hetzner (62 GiB RAM, 32 GiB swap).
+# Every launch is checked: direct `a start`, coordinator-spawned, and Hub.
+# How to raise a limit: agent-hub docs/HOST-SESSION-LIMITS.md
+
+[admission]
+max_sessions = 48
+min_available_memory = "3G"
+max_swap_used_percent = 80
+starting_reserve = "512M"
+starting_window_seconds = 120
+queue_timeout_seconds = 600
+
+[defaults]
+memory = "4G"
+
+[lifecycle]
+delegated_idle_exit_seconds = 7200
+keep_open_tags = ["orchestrator-main", "oncall-engineer", "experiment-supervision", "hub-controller-*", "head-*"]

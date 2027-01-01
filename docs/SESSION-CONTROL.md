@@ -775,7 +775,7 @@ Rules for every session brief (also appended to Hub-generated briefs):
   work around it.
 - Remove the worktree only after the linked intake has a DONE note with live
   proof of every AC; while blocked or waiting, keep it.
-- Every automated cleanup path (owned STOP-bundled removal, orphan sweeper,
+- Every automated cleanup path (owned STOP-bundled removal, session hygiene,
   resource/idle watchdog reaps, disk-cleanup scripts) skips worktrees that
   are locked, belong to a live session, or belong to a session linked to an
   open intake.
