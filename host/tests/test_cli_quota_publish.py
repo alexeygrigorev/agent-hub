@@ -5,6 +5,66 @@ from agent_hub_host import quota_publish as qp
 
 
 class QuotaPublishTests(unittest.TestCase):
+    def test_claude_cache_spans_one_publisher_tick_and_preserves_capture_time(self):
+        observed = 1798778101000
+        stamp = dt.datetime.fromtimestamp(observed / 1000, dt.timezone.utc).isoformat()
+        entry = {'status': 'ok', 'details': {'observed_at': stamp},
+                 'windows': {'7d': {'percent_remaining': 99}}}
+        runner = mock.Mock(return_value=mock.Mock(returncode=0, stdout='{}'))
+
+        with mock.patch.dict(qp.os.environ, {'QUSE_CLAUDE_CACHE_TTL': '180'}):
+            qp.read_quse({}, runner=runner)
+            self.assertEqual(qp.os.environ['QUSE_CLAUDE_CACHE_TTL'], '180')
+        ttl = int(runner.call_args.kwargs['env']['QUSE_CLAUDE_CACHE_TTL'])
+        self.assertGreater(ttl, 300)
+        self.assertLess(ttl, 600)
+
+        request = mock.Mock(return_value={'account': {'capacity': 8}})
+        for now in (observed, observed + 300_000):
+            result = qp.publish({'claude': entry}, request=request, now_ms=now)
+            self.assertEqual(result['published'], ['claude'])
+            body = request.call_args.args[2]
+            self.assertEqual(body['captured_at'], observed)
+            self.assertEqual(body['valid_until'], observed + qp.VALID_MS)
+        self.assertEqual(qp.assess(entry, observed + qp.VALID_MS, claude=True),
+                         (None, 'quota_observation_invalid'))
+
+    def test_claude_429_is_distinguished_without_publishing_a_stale_sample(self):
+        entry = {'status': 'stale', 'error': 'PRIVATE',
+                 'details': {'http_status': 429, 'next_retry_at': '2027-01-01T05:20:00Z'},
+                 'windows': {'7d': {'percent_remaining': 99}}}
+        codex = {'status': 'ok', 'windows': {'7d': {'percent_remaining': 70}}}
+        request = mock.Mock(return_value={'account': {'capacity': 8}})
+        result = qp.publish({'claude': entry, 'codex': codex}, request=request, now_ms=1000)
+        self.assertEqual(result['published'], ['codex'])
+        self.assertEqual(result['skipped']['claude'], 'quota_rate_limited')
+        self.assertTrue(all('/codex/' in call.args[1] for call in request.call_args_list))
+
+    def test_quse_cache_request_timestamp_keeps_the_already_published_response_timestamp(self):
+        entry = {'status': 'ok', 'details': {'observed_at': '2027-01-01T04:35:01Z'},
+                 'windows': {'7d': {'percent_remaining': 99}}}
+        now = qp._ms('2027-01-01T04:40:00Z')
+        observed = qp._ms(entry['details']['observed_at'])
+        previous = {'source': 'quse', 'remaining': 99, 'captured_at': observed + 1000,
+                    'valid_until': observed + 1000 + qp.VALID_MS, 'reset_at': None}
+        request = mock.Mock(side_effect=[{'account': {'capacity': 8}, 'quota': previous}, {'recorded': True}])
+        result = qp.publish({'claude': entry}, request=request, now_ms=now)
+        self.assertEqual(result['published'], ['claude'])
+        self.assertEqual(request.call_args.args[2], previous)
+
+    def test_superseded_claude_cache_does_not_abort_other_publications(self):
+        entry = {'status': 'ok', 'details': {'observed_at': '2027-01-01T04:35:01Z'},
+                 'windows': {'7d': {'percent_remaining': 99}}}
+        now = qp._ms('2027-01-01T04:40:00Z')
+        account = {'account': {'capacity': 8}}
+        request = mock.Mock(side_effect=[account, qp.intake.IntakeHTTPError(409, 'stale_quota_evidence'),
+                                         account, {'recorded': True}])
+        with mock.patch.object(qp, '_remeasure_conflict', return_value=entry), mock.patch.object(
+                qp.time, 'time', return_value=now / 1000):
+            result = qp.publish({'claude': entry, 'codex': entry}, request=request, now_ms=now)
+        self.assertEqual(result['skipped']['claude'], 'quota_evidence_superseded')
+        self.assertEqual(result['published'], ['codex'])
+
     def test_invalid_windows_are_not_partially_published(self):
         for invalid in (True, '42', float('nan'), float('inf'), -1, 101, 10**1000):
             with self.subTest(invalid=invalid):
@@ -377,8 +437,8 @@ def test_managed_claude_fallback_is_scoped_and_preserves_exhaustion(tmp_path, mo
     measured = {'status': 'ok', 'details': {'limit_reached': True}, 'windows': {'7d': {'percent_remaining': 3}}}
 
     def runner(argv, **kwargs):
+        assert kwargs['env']['QUSE_CLAUDE_CACHE_TTL'] == str(qp.CLAUDE_PUBLISH_CACHE_SECONDS)
         if argv == ['quse', '--json']:
-            assert 'env' not in kwargs
             return subprocess.CompletedProcess(argv, 0, json.dumps(native))
         assert argv == ['quse', '--json', 'claude']
         assert kwargs['env']['HOME'] == str(home)
@@ -391,7 +451,7 @@ def test_managed_claude_fallback_is_scoped_and_preserves_exhaustion(tmp_path, mo
     assert qp.evidence(result['claude'], 1000)['remaining'] == 0
     for failure in ('{}', 'invalid', '{"claude":{"status":"stale"}}'):
         def failed(argv, **kwargs):
-            if 'env' not in kwargs:
+            if argv == ['quse', '--json']:
                 return runner(argv, **kwargs)
             return subprocess.CompletedProcess(argv, 0, failure)
         assert qp.read_quse({}, failed) == native

@@ -15,7 +15,8 @@ The wrapper prints `status: published` only when every expected account
 `status: partial` with a `skipped` map from account to a fixed slug: the CLI's
 `quota_*` reason (`quota_error`, `quota_unavailable`, `quota_stale`,
 `quota_missing`, `quota_unmeasured`, `quota_window_invalid`, `quota_reset_invalid`,
-`quota_reset_past`), `not_reported` when the receipt does not mention the account,
+`quota_reset_past`, `quota_rate_limited`, `quota_observation_invalid`,
+`quota_evidence_superseded`), `not_reported` when the receipt does not mention the account,
 or `unreported_reason` for any non-slug text. A partial run still exits 0 and
 refreshes only the published accounts; the independent monitor alerts on staleness.
 
@@ -25,6 +26,15 @@ publishes it as `remaining: 0` and never treats it as missing. A Go account
 `no-credentials` from a failed `opencode auth export`, or `unavailable`) gets one
 re-probe after 3 seconds with a 20-second timeout, so one transient failure does not
 drop it from a five-minute publish.
+
+The publisher gives the Claude quse probe a nine-minute local cache lifetime.
+This lets consecutive five-minute runs share a single OAuth usage request while
+keeping the provider observation within the quota freshness window. The Hub
+record uses quse's original `observed_at` and expires within fifteen minutes of
+that time, or at the binding window's reset if sooner. A provider 429 reports
+`quota_rate_limited`. The publisher skips that account and quse owns the retry
+schedule. The independent monitor still detects a prolonged gap in successful
+publications.
 
 Each successful `grok` publication also mirrors the same measured remaining
 percentage (0 on an explicit provider limit) to `PUT /api/quota/grokbot` with
@@ -38,6 +48,8 @@ PUT failed; an unmeasured `grok` pool is not mirrored.
 A Hub-side probe can update an account between local measurement and the
 quota write. On `409 stale_quota_evidence`, the CLI measures that account again
 and retries its write once. The retry uses the new measurement's timestamp.
+When the Claude probe still returns the same cached observation, the CLI skips
+that account as superseded and continues publishing the other accounts.
 
 Local receipts record successful writes to Hub. When the CLI exits nonzero,
 the publisher logs recognized error codes and safe diagnostics to its journal.

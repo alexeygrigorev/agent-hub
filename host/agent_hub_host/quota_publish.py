@@ -29,6 +29,13 @@ VALID_MS = 15 * 60 * 1000
 # which Hub reports as quota_unavailable even with headroom.
 DEFAULT_CAPACITY = 8
 QUSE_TIMEOUT = 90
+# quse's three-minute default makes every five-minute publisher tick hit
+# Claude's usage endpoint. Reuse its locked cache across one tick, with
+# headroom before the 14-minute publication monitor and 15-minute quota TTL.
+CLAUDE_PUBLISH_CACHE_SECONDS = 9 * 60
+# quse records when the request started in its disk cache, and when the reply
+# arrived in the live result. Its Claude usage request has a ten-second timeout.
+CLAUDE_CACHE_TIMESTAMP_GAP_MS = 15_000
 # Transient Go probe failures get one re-probe after a short pause. Bounded so the
 # whole `hub quota publish` stays well inside the wrapper's 120 s CLI timeout.
 # quse reports `no-credentials` whenever `opencode auth export` fails open (10 s
@@ -93,13 +100,17 @@ def read_go_account_quse(cfg, runner=subprocess.run, timeout=QUSE_TIMEOUT):
     return parsed
 
 
+def _claude_quse_env(env):
+    return dict(env, QUSE_CLAUDE_CACHE_TTL=str(CLAUDE_PUBLISH_CACHE_SECONDS))
+
+
 def _managed_claude_quse(runner):
     """Probe only the installed, digest-verified hub-claude generation."""
     from . import managed_claude_repin, provisioning
     try:
         revision, _, _ = managed_claude_repin.local_receipt()
         home = provisioning.root() / ('hub-claude-' + revision) / 'home'
-        env = dict(os.environ, HOME=str(home), CLAUDE_CONFIG_DIR=str(home / '.claude'))
+        env = dict(_claude_quse_env(os.environ), HOME=str(home), CLAUDE_CONFIG_DIR=str(home / '.claude'))
         env.pop('CLAUDE_SECURESTORAGE_CONFIG_DIR', None)
         done = runner(['quse', '--json', 'claude'], capture_output=True, text=True,
                       timeout=15, env=env)
@@ -114,7 +125,8 @@ def _managed_claude_quse(runner):
 
 def read_quse(opencode_accounts=None, runner=subprocess.run, sleep=time.sleep):
     try:
-        done = runner(['quse', '--json'], capture_output=True, text=True, timeout=QUSE_TIMEOUT)
+        done = runner(['quse', '--json'], capture_output=True, text=True, timeout=QUSE_TIMEOUT,
+                      env=_claude_quse_env(os.environ))
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError(f'quse failed: {type(exc).__name__}') from None
     if done.returncode:
@@ -128,7 +140,8 @@ def read_quse(opencode_accounts=None, runner=subprocess.run, sleep=time.sleep):
     claude = data.get('claude')
     if isinstance(claude, dict) and claude.get('status') == 'error' and claude.get('error') == 'no-credentials':
         managed = _managed_claude_quse(runner)
-        if managed is not None and evidence(managed, int(time.time() * 1000)) is not None:
+        body, reason = assess(managed, int(time.time() * 1000), claude=True)
+        if body is not None or reason == 'quota_rate_limited':
             data['claude'] = managed
     per_account = _configured_go_accounts() if opencode_accounts is None else opencode_accounts
     for account, key in GO_QUSE_KEYS.items():
@@ -156,8 +169,9 @@ def _go_retryable(entry):
 
 
 def _read_single_quse(key, runner):
+    kwargs = {'env': _claude_quse_env(os.environ)} if key == 'claude' else {}
     try:
-        done = runner(['quse', key, '--json'], capture_output=True, text=True, timeout=GO_RETRY_TIMEOUT)
+        done = runner(['quse', key, '--json'], capture_output=True, text=True, timeout=GO_RETRY_TIMEOUT, **kwargs)
     except (OSError, subprocess.TimeoutExpired):
         return {'status': 'unavailable'}
     if done.returncode:
@@ -178,7 +192,7 @@ def _ms(value):
     return int(stamp.timestamp() * 1000)
 
 
-def assess(entry, now_ms):
+def assess(entry, now_ms, *, claude=False):
     """(evidence, None) or (None, fixed skip slug) for one quse entry.
 
     0% remaining (or an explicit provider limit) is a real reading and is
@@ -187,11 +201,27 @@ def assess(entry, now_ms):
     if not isinstance(entry, dict):
         return None, 'quota_missing'
     status = entry.get('status')
+    details = entry.get('details')
+    if not isinstance(details, dict):
+        details = {}
+    if claude and status in {'stale', 'error'} and details.get('http_status') == 429:
+        return None, 'quota_rate_limited'
     if status != 'ok':
         return None, 'quota_' + (status if status in {'stale', 'error', 'unavailable'} else 'unmeasured')
     if entry.get('error'):
         return None, 'quota_error'
-    exhausted = isinstance(entry.get('details'), dict) and entry['details'].get('limit_reached') is True
+    captured_at = now_ms
+    if claude and 'observed_at' in details:
+        try:
+            stamp = details['observed_at']
+            if not isinstance(stamp, str):
+                raise ValueError('missing timestamp')
+            captured_at = _ms(stamp)
+        except (ValueError, OverflowError, OSError):
+            return None, 'quota_observation_invalid'
+        if not 0 < captured_at <= now_ms or now_ms - captured_at >= VALID_MS:
+            return None, 'quota_observation_invalid'
+    exhausted = details.get('limit_reached') is True
     windows = entry.get('windows')
     if windows is None and exhausted:
         windows = {}
@@ -219,8 +249,9 @@ def assess(entry, now_ms):
         return None, 'quota_reset_invalid'
     if reset_ms is not None and reset_ms <= now_ms:
         return None, 'quota_reset_past'
-    return {'remaining': 0.0 if exhausted else float(low['percent_remaining']), 'captured_at': now_ms,
-            'valid_until': min(now_ms + VALID_MS, reset_ms) if reset_ms is not None else now_ms + VALID_MS,
+    valid_until = captured_at + VALID_MS
+    return {'remaining': 0.0 if exhausted else float(low['percent_remaining']), 'captured_at': captured_at,
+            'valid_until': min(valid_until, reset_ms) if reset_ms is not None else valid_until,
             'reset_at': reset_ms, 'source': 'quse'}, None
 
 
@@ -252,6 +283,22 @@ def _remeasure_conflict(account, key):
     return entry
 
 
+def _reuse_claude_publication(body, current, now_ms):
+    """Keep the original publication when quse returns the same read from disk."""
+    previous = current.get('quota')
+    if not isinstance(previous, dict) or type(previous.get('captured_at')) is not int:
+        return body
+    gap = previous['captured_at'] - body['captured_at']
+    if not 0 < gap <= CLAUDE_CACHE_TIMESTAMP_GAP_MS:
+        return body
+    if any(previous.get(field) != body[field] for field in ('source', 'remaining', 'reset_at')):
+        return body
+    expiry = min(previous['captured_at'] + VALID_MS, body['reset_at'] or math.inf)
+    if previous.get('valid_until') != expiry or expiry <= now_ms:
+        return body
+    return {field: previous.get(field) for field in body}
+
+
 def publish(quse=None, request=intake.request, now_ms=None, enable=False):
     quse = read_quse() if quse is None else quse
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
@@ -259,12 +306,14 @@ def publish(quse=None, request=intake.request, now_ms=None, enable=False):
         raise ValueError('invalid_quota_snapshot')
     result = {'published': [], 'skipped': {}}
     for key, (account, provider) in ACCOUNTS.items():
-        body, reason = assess(quse.get(key), now_ms)
+        body, reason = assess(quse.get(key), now_ms, claude=key == 'claude')
         if body is None:
             result['skipped'][account] = reason
             continue
         base = f'/api/accounts/{account}/api/account'
         current = request('GET', base)
+        if key == 'claude':
+            body = _reuse_claude_publication(body, current, now_ms)
         existing = current.get('account')
         assistant_only = account in ASSISTANT_ONLY_ACCOUNTS
         reserve_floor = ACCOUNT_MIN_REMAINING.get(account, 0)
@@ -289,7 +338,11 @@ def publish(quse=None, request=intake.request, now_ms=None, enable=False):
             # GET can trigger a Hub-side probe that stores a newer capture.
             # Measure again after the conflict and retry without another GET.
             entry = _remeasure_conflict(account, key)
-            body = evidence(entry, int(time.time() * 1000))
+            refreshed, reason = assess(entry, int(time.time() * 1000), claude=key == 'claude')
+            if key == 'claude' and (refreshed is None or refreshed['captured_at'] <= body['captured_at']):
+                result['skipped'][account] = reason or 'quota_evidence_superseded'
+                continue
+            body = refreshed
             if body is None:
                 raise
             request('PUT', base + '/quota', body)
