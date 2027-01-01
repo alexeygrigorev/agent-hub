@@ -37,6 +37,7 @@ const RENEWAL_RETRY_CAP_MS=5*60_000;
 const RENEWAL_MAX_ATTEMPTS=6;
 const RENEWAL_SCHEDULE_PASSES=4;
 const RENEWAL_ACTIVE=['scheduled','retrying'];
+const CLAUDE_QUOTA_RETRY_MS=5*60_000;
 type Renewal={generation:number;access_expires_at:number|null;next_at:number|null;attempts:number;status:string;reason:string|null;updated_at:number};
 const DROP_SESSION_CAPACITY = ['DROP TABLE IF EXISTS reservations', 'ALTER TABLE account DROP COLUMN capacity', 'ALTER TABLE account DROP COLUMN occupied'];
 /** Provider credentials and quota only; Hub session capacity is global and measured on hosts. */
@@ -78,7 +79,10 @@ export class AccountDO {
    if(p==='/api/account'&&method==='PATCH')return await this.configure(request,a);
    if(p==='/api/account/quota'&&method==='PUT')return await this.quota(request,a);
    if(p==='/api/account/resets')return await this.resets(request,a);
-   if((p==='/api/account'||p==='/api/account/quota')&&method==='GET'){if(this.canReadQuota(a))await this.lazyQuota();return await this.view(a);}
+   if((p==='/api/account'||p==='/api/account/quota')&&method==='GET'){
+    if(new URL(request.url).searchParams.get('passive')!=='1'&&this.canReadQuota(a))await this.lazyQuota();
+    return await this.view(a);
+   }
    return error('not_found',404);
   }catch(e){
     if(e instanceof HttpError)return error(e.code,e.status);
@@ -364,6 +368,8 @@ export class AccountDO {
   if(account&&['codex','claude','go','zai'].includes(account.provider)&&this.db.one('SELECT generation FROM credentials WHERE id=1'))await this.collect(false);
  }
  private collect(force=true,supersede=false):Promise<Response>{
+  const claudeRetryAt=this.db.one<{retry_at:number}>('SELECT retry_at FROM claude_quota_cooldown WHERE id=1')?.retry_at??0;
+  if(claudeRetryAt>Date.now())return Promise.resolve(error('quota_rate_limited',503));
   if(this.collecting&&!supersede)return this.collecting;
   if(!force&&(this.db.one<{retry_at:number}>('SELECT retry_at FROM probes WHERE id=1')?.retry_at||0)>Date.now())return Promise.resolve(error('quota_probe_backoff',503));
   const pending=this.collectNow().finally(()=>{if(this.collecting===pending)this.collecting=undefined;});this.collecting=pending;return pending;
@@ -383,6 +389,9 @@ export class AccountDO {
    let expectedGeneration=row.generation;let auth=JSON.parse(files[PATHS[account.provider][0]]||'null');
    let response=await this.providerQuota(account.provider,auth);
    if(response.status===401&&['codex','claude'].includes(account.provider)){auth=await this.refresh(account.provider,files,row.generation);expectedGeneration++;response=await this.providerQuota(account.provider,auth);}
+   if(account.provider==='claude'&&response.status===429){
+    return this.unknown('quota_rate_limited',probe,false,claudeRetryAt(response.headers.get('Retry-After'),Date.now()));
+   }
    if(!response.ok)return fail('quota_http_refused');const payload=await this.boundedJson(response);
    const limits=account.provider==='zai'?(payload?.data??payload)?.limits:null;
    if(account.provider==='zai'&&(!Array.isArray(limits)||limits.length>32))return fail('quota_invalid_response');
@@ -414,10 +423,11 @@ export class AccountDO {
    this.db.run('UPDATE discovery SET status=? WHERE id=1','observed');return json({observed:true,remaining});
   }catch(e){return fail('provider_probe_failed',!quotaProved);}
  }
- private unknown(reason:string,probe:string,invalidate=true):Response{
+ private unknown(reason:string,probe:string,invalidate=true,claudeRetryAt?:number):Response{
   if(this.db.one<{token:string}>('SELECT token FROM probes WHERE id=1')?.token!==probe)return error('probe_superseded',409);
   if(invalidate)this.db.run('UPDATE quota SET valid_until=0 WHERE id=1');
-  this.db.run('UPDATE probes SET retry_at=? WHERE id=1 AND token=?',Date.now()+60000,probe);
+  if(claudeRetryAt!==undefined)this.db.run('INSERT INTO claude_quota_cooldown(id,retry_at) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET retry_at=excluded.retry_at',claudeRetryAt);
+  this.db.run('UPDATE probes SET retry_at=? WHERE id=1 AND token=?',claudeRetryAt??Date.now()+60000,probe);
   this.db.run('UPDATE discovery SET status=? WHERE id=1',reason);
   const bucket=Math.floor(Date.now()/21600000);this.db.run('INSERT OR IGNORE INTO alerts(id,kind,observed_at) VALUES(?,?,?)','discovery:'+bucket+':'+reason,reason,Date.now());return error(reason,503);
  }
@@ -583,6 +593,7 @@ export class AccountDO {
  }
  private async initializeAccountTables():Promise<void>{
   this.db.run('CREATE TABLE IF NOT EXISTS quota_refusal(id INTEGER PRIMARY KEY CHECK(id=1),failed_at INTEGER NOT NULL,reset_at INTEGER)');
+  this.db.run('CREATE TABLE IF NOT EXISTS claude_quota_cooldown(id INTEGER PRIMARY KEY CHECK(id=1),retry_at INTEGER NOT NULL)');
   this.db.run(RENEWAL_TABLE);
   // Existing and imported credentials arm on first construction (any fetch or
   // a restored alarm), never by exporting or re-importing material.
@@ -734,3 +745,8 @@ function percent(v:unknown):v is number{return typeof v==='number'&&Number.isFin
 
 async function hash(value:string):Promise<string>{const bytes=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value)));return [...bytes].map(v=>v.toString(16).padStart(2,'0')).join('');}
 function timestamp(v:unknown):number|null{const n=typeof v==='number'?(v<100000000000?v*1000:v):typeof v==='string'?Date.parse(v):NaN;return Number.isFinite(n)&&n>0?n:null;}
+function claudeRetryAt(value:string|null,now:number):number{
+ const header=value?.trim()??'';
+ const retry=/^\d+$/.test(header)?now+Number(header)*1000:Date.parse(header);
+ return Number.isSafeInteger(retry)?Math.max(now+CLAUDE_QUOTA_RETRY_MS,retry):now+CLAUDE_QUOTA_RETRY_MS;
+}

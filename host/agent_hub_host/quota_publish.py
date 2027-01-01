@@ -311,7 +311,9 @@ def publish(quse=None, request=intake.request, now_ms=None, enable=False):
             result['skipped'][account] = reason
             continue
         base = f'/api/accounts/{account}/api/account'
-        current = request('GET', base)
+        # A local Claude observation already exists. The account read only
+        # needs configuration and persisted quota, without another OAuth read.
+        current = request('GET', base + ('?passive=1' if key == 'claude' else ''))
         if key == 'claude':
             body = _reuse_claude_publication(body, current, now_ms)
         existing = current.get('account')

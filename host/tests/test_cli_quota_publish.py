@@ -23,6 +23,7 @@ class QuotaPublishTests(unittest.TestCase):
         for now in (observed, observed + 300_000):
             result = qp.publish({'claude': entry}, request=request, now_ms=now)
             self.assertEqual(result['published'], ['claude'])
+            self.assertEqual(request.call_args_list[-2].args, ('GET', '/api/accounts/claude/api/account?passive=1'))
             body = request.call_args.args[2]
             self.assertEqual(body['captured_at'], observed)
             self.assertEqual(body['valid_until'], observed + qp.VALID_MS)

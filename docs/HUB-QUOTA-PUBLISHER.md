@@ -36,6 +36,12 @@ that time, or at the binding window's reset if sooner. A provider 429 reports
 schedule. The independent monitor still detects a prolonged gap in successful
 publications.
 
+The publisher reads Claude's Hub account metadata without triggering Hub's
+separate OAuth quota collector. If the central collector receives a 429, it
+keeps any still-valid observation and defers further provider reads until
+`Retry-After` or five minutes, whichever is later. That deadline survives a
+Hub restart and applies to scheduled, lazy and explicitly requested probes.
+
 Each successful `grok` publication also mirrors the same measured remaining
 percentage (0 on an explicit provider limit) to `PUT /api/quota/grokbot` with
 source `hub-quota-publish:grok` and ten minutes of validity (bounded by the

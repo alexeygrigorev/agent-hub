@@ -497,6 +497,42 @@ test('zai configuration and policy refuse retired account aliases without bannin
  ])assert.equal((await control.fetch(request('/api/model-policy','PUT',{candidates:[invalid]}))).status,400,JSON.stringify(invalid));
 });
 
+test('passive publication reads and a durable Claude 429 deadline prevent redundant OAuth probes',async()=>{
+ for(const retry of ['3600','date',null]){
+  const s=state();let calls=0,limited=true;
+  const header=retry==='date'?new Date(Date.now()+45*60_000).toUTCString():retry;
+  const provider=async()=>{
+   calls++;
+   return limited?new Response(null,{status:429,headers:header?{'Retry-After':header}:{}})
+    :Response.json({seven_day:{utilization:12}});
+  };
+  const env={HUB2_CREDENTIAL_KEY:'cc'.repeat(32),HUB2_PROVIDER_FETCH:provider as any};
+  let account=new AccountDO(s.ctx,env);
+  await account.fetch(request('/api/account','PATCH',{provider:'claude',enabled:true}));
+  const files={'.claude/.credentials.json':JSON.stringify({claudeAiOauth:{accessToken:'synthetic-access',expiresAt:Date.now()+3600_000}})};
+  assert.equal((await account.fetch(request('/api/account/credentials','PUT',{expected_generation:0,files}))).status,200);
+  assert.equal((await data(await account.fetch(request('/api/account?passive=1')))).fresh,false);
+  assert.equal(calls,0,'a publisher metadata lookup must never trigger the provider');
+  assert.equal((await quota(account)).status,200);
+  const throttled=await data(await account.fetch(request('/api/account/discovery','POST',{})));
+  assert.equal(throttled.error,'quota_rate_limited');
+  assert.equal((await data(await account.fetch(request('/api/account?passive=1')))).fresh,true);
+  const deadline=s.database.prepare('SELECT retry_at FROM claude_quota_cooldown WHERE id=1').get() as {retry_at:number};
+  const expected=retry==='date'?Date.parse(header!):Date.now()+(retry==='3600'?3600:300)*1000;
+  assert(Math.abs(deadline.retry_at-expected)<2000,'respect the provider deadline, even when it exceeds 30 minutes');
+  s.database.exec('UPDATE quota SET valid_until=0');
+  account=new AccountDO(s.ctx,env);
+  assert.equal((await data(await account.fetch(request('/_internal/routing')))).fresh,false);
+  assert.equal((await data(await account.fetch(request('/api/account/discovery','POST',{})))).error,'quota_rate_limited');
+  assert.equal(calls,1,'lazy and forced collection both honor the durable cooldown');
+  s.database.exec('UPDATE claude_quota_cooldown SET retry_at=0; UPDATE probes SET retry_at=0');
+  clearFixtureCache(account);
+  limited=false;
+  assert.equal((await data(await account.fetch(request('/api/account')))).fresh,true);
+  assert.equal(calls,2);
+ }
+});
+
 test('picker routing refreshes expiring Claude OAuth and alerts while excluding an expired credential',async()=>{
  const s=state();let refreshAccepted=false,refreshCalls=0,usageCalls=0;
  const provider=async(url:string)=>{
