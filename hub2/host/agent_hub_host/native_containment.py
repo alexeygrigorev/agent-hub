@@ -40,24 +40,61 @@ class _WindowsSession(ctypes.Structure):
     _fields_ = [('id', wintypes.DWORD), ('station', wintypes.LPWSTR), ('state', ctypes.c_int)]
 
 
-def _windows_job_namespace(kernel, terminal):
+def _windows_sessions(kernel, terminal):
     current = wintypes.DWORD()
     if not kernel.ProcessIdToSessionId(os.getpid(), ctypes.byref(current)):
-        return False
+        return None
     sessions = ctypes.POINTER(_WindowsSession)()
     count = wintypes.DWORD()
     if not terminal.WTSEnumerateSessionsW(None, 0, 1, ctypes.byref(sessions), ctypes.byref(count)):
-        return False
+        return None
     try:
         # Jobs created by the per-user daemon are local to its Windows
         # session. A disconnected/RDP session can still own a live job.
         if not sessions or not 1 <= count.value <= 256:
-            return False
+            return None
         interactive = {sessions[i].id for i in range(count.value)
                        if sessions[i].id and sessions[i].state != 6}  # WTSListen
-        return interactive == {current.value}
+        return frozenset(interactive) if current.value in interactive or (current.value == 0 and interactive) else None
     finally:
         terminal.WTSFreeMemory(sessions)
+
+
+class _UnicodeString(ctypes.Structure):
+    _fields_ = [('length', wintypes.USHORT), ('maximum', wintypes.USHORT), ('buffer', wintypes.LPWSTR)]
+
+
+class _ObjectAttributes(ctypes.Structure):
+    _fields_ = [('length', wintypes.ULONG), ('root', wintypes.HANDLE),
+                ('name', ctypes.POINTER(_UnicodeString)), ('attributes', wintypes.ULONG),
+                ('security', ctypes.c_void_p), ('quality', ctypes.c_void_p)]
+
+
+def _job_name_absent(name, kernel):
+    # Win32 Local only addresses the caller's session. Query other sessions
+    # by absolute NT object name, with the same read-only JOB_OBJECT_QUERY.
+    open_job = ctypes.WinDLL('ntdll').NtOpenJobObject
+    open_job.argtypes = [ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, ctypes.POINTER(_ObjectAttributes)]
+    open_job.restype = wintypes.LONG
+    size = len(name.encode('utf-16-le'))
+    string = _UnicodeString(size, size + 2, name)
+    attrs = _ObjectAttributes(ctypes.sizeof(_ObjectAttributes), None, ctypes.pointer(string), 64, None, None)
+    handle = wintypes.HANDLE()
+    status = open_job(ctypes.byref(handle), 4, ctypes.byref(attrs))
+    if handle:
+        kernel.CloseHandle(handle)
+        return False
+    return (status & 0xffffffff) == 0xC0000034  # STATUS_OBJECT_NAME_NOT_FOUND only
+
+
+def _windows_absent(native_id, kernel, terminal):
+    sessions = _windows_sessions(kernel, terminal)
+    if sessions is None or not _windows_jobs_missing(native_id, kernel, ctypes.get_last_error):
+        return False
+    for session in sessions:
+        if not _job_name_absent(rf'\Sessions\{session}\BaseNamedObjects\aplexer-{native_id}', kernel):
+            return False
+    return sessions == _windows_sessions(kernel, terminal)
 
 
 def _windows_jobs_missing(native_id, kernel, last_error):
@@ -92,7 +129,7 @@ def missing(native_id):
             ]
             terminal.WTSFreeMemory.argtypes = [ctypes.c_void_p]
             terminal.WTSFreeMemory.restype = None
-            if _windows_job_namespace(kernel, terminal) and _windows_jobs_missing(canonical, kernel, ctypes.get_last_error):
+            if _windows_absent(canonical, kernel, terminal):
                 return 'windows_job_absent'
     except (AttributeError, OSError, TypeError, ValueError):
         pass

@@ -3,7 +3,7 @@ from ctypes import wintypes
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from agent_hub_host import native_containment
 
@@ -54,4 +54,38 @@ class NativeContainmentTests(unittest.TestCase):
                 return True
 
             terminal.WTSEnumerateSessionsW.side_effect = enumerate_sessions
-            self.assertEqual(native_containment._windows_job_namespace(kernel, terminal), not disconnected)
+            self.assertEqual(native_containment._windows_sessions(kernel, terminal), {3, 4} if disconnected else {3})
+
+    def test_multi_session_requires_stable_inventory_and_every_job_absent(self):
+        with patch.object(native_containment, '_windows_sessions', return_value={1, 2}) as sessions, \
+                patch.object(native_containment, '_windows_jobs_missing', return_value=True) as local, \
+                patch.object(native_containment, '_job_name_absent', return_value=True) as probe, \
+                patch.object(ctypes, 'get_last_error', create=True):
+            kernel = Mock()
+            self.assertTrue(native_containment._windows_absent(NATIVE_ID, kernel, Mock()))
+            self.assertEqual({call.args[0] for call in probe.call_args_list},
+                             {rf'\Sessions\{i}\BaseNamedObjects\aplexer-{NATIVE_ID}' for i in (1, 2)})
+            probe.side_effect = [True, False]
+            self.assertFalse(native_containment._windows_absent(NATIVE_ID, kernel, Mock()))
+            probe.side_effect = None
+            sessions.side_effect = [{1, 2}, {1, 2, 3}, None, {1}]
+            self.assertFalse(native_containment._windows_absent(NATIVE_ID, kernel, Mock()))
+            self.assertFalse(native_containment._windows_absent(NATIVE_ID, kernel, Mock()))
+            local.return_value = False
+            self.assertFalse(native_containment._windows_absent(NATIVE_ID, kernel, Mock()))
+
+    def test_nt_job_probe_requires_name_not_found_and_closes_live_handle(self):
+        kernel = Mock()
+        with patch.object(ctypes, 'WinDLL', create=True) as dll:
+            probe = dll.return_value.NtOpenJobObject
+            for status in (0xC0000034, 0xC0000022, 0xC000003A, 0):
+                probe.return_value = status
+                self.assertEqual(native_containment._job_name_absent('job', kernel), status == 0xC0000034)
+
+            def found(output, access, attributes):
+                ctypes.cast(output, ctypes.POINTER(wintypes.HANDLE))[0] = 123
+                return 0
+
+            probe.side_effect = found
+            self.assertFalse(native_containment._job_name_absent('job', kernel))
+            kernel.CloseHandle.assert_called_once()
