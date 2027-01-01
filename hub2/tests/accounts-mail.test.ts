@@ -515,7 +515,7 @@ test('passive publication reads and a durable Claude 429 deadline prevent redund
   assert.equal(calls,0,'a publisher metadata lookup must never trigger the provider');
   assert.equal((await quota(account)).status,200);
   const throttled=await data(await account.fetch(request('/api/account/discovery','POST',{})));
-  assert.equal(throttled.error,'quota_rate_limited');
+  assert.equal(throttled.error,'quota_http_refused');
   assert.equal((await data(await account.fetch(request('/api/account?passive=1')))).fresh,true);
   const deadline=s.database.prepare('SELECT retry_at FROM claude_quota_cooldown WHERE id=1').get() as {retry_at:number};
   const expected=retry==='date'?Date.parse(header!):Date.now()+(retry==='3600'?3600:300)*1000;
@@ -523,7 +523,7 @@ test('passive publication reads and a durable Claude 429 deadline prevent redund
   s.database.exec('UPDATE quota SET valid_until=0');
   account=new AccountDO(s.ctx,env);
   assert.equal((await data(await account.fetch(request('/_internal/routing')))).fresh,false);
-  assert.equal((await data(await account.fetch(request('/api/account/discovery','POST',{})))).error,'quota_rate_limited');
+  assert.equal((await data(await account.fetch(request('/api/account/discovery','POST',{})))).error,'quota_probe_backoff');
   assert.equal(calls,1,'lazy and forced collection both honor the durable cooldown');
   s.database.exec('UPDATE claude_quota_cooldown SET retry_at=0; UPDATE probes SET retry_at=0');
   clearFixtureCache(account);

@@ -369,7 +369,7 @@ export class AccountDO {
  }
  private collect(force=true,supersede=false):Promise<Response>{
   const claudeRetryAt=this.db.one<{retry_at:number}>('SELECT retry_at FROM claude_quota_cooldown WHERE id=1')?.retry_at??0;
-  if(claudeRetryAt>Date.now())return Promise.resolve(error('quota_rate_limited',503));
+  if(claudeRetryAt>Date.now())return Promise.resolve(error('quota_probe_backoff',503));
   if(this.collecting&&!supersede)return this.collecting;
   if(!force&&(this.db.one<{retry_at:number}>('SELECT retry_at FROM probes WHERE id=1')?.retry_at||0)>Date.now())return Promise.resolve(error('quota_probe_backoff',503));
   const pending=this.collectNow().finally(()=>{if(this.collecting===pending)this.collecting=undefined;});this.collecting=pending;return pending;
@@ -390,7 +390,7 @@ export class AccountDO {
    let response=await this.providerQuota(account.provider,auth);
    if(response.status===401&&['codex','claude'].includes(account.provider)){auth=await this.refresh(account.provider,files,row.generation);expectedGeneration++;response=await this.providerQuota(account.provider,auth);}
    if(account.provider==='claude'&&response.status===429){
-    return this.unknown('quota_rate_limited',probe,false,claudeRetryAt(response.headers.get('Retry-After'),Date.now()));
+    return this.unknown('quota_http_refused',probe,false,claudeRetryAt(response.headers.get('Retry-After'),Date.now()));
    }
    if(!response.ok)return fail('quota_http_refused');const payload=await this.boundedJson(response);
    const limits=account.provider==='zai'?(payload?.data??payload)?.limits:null;
