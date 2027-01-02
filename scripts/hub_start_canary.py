@@ -2048,9 +2048,10 @@ class PhysicalAdmission:
     def sample_containment_cap(self, row, deadline, *, vanished_ok=False):
         """Fresh kernel sample of an exiting session's containment cgroup cap and emptiness.
 
-        Returns None if no valid containment/workload cgroup exists or is readable.
-        When vanished_ok is True (a previously observed containment cgroup), ENOENT/ESRCH/ENODEV raises
-        resident_vanished so admit_past_young_holds can retry a fresh admission.
+        Returns:
+        - {"group", "identity", "empty", "cap"} for a readable cgroup with `cgroup.events` `populated`,
+        - {"group", "gone": True} only when a valid cgroup path is genuinely absent (ENOENT/ENODEV) and vanished_ok is False,
+        - None when paths are missing/malformed/contradictory, unreadable (e.g. EACCES), or `cgroup.events` lacks `populated`.
         """
         if deadline is not None:
             self.admission_time_left(deadline)
@@ -2079,7 +2080,12 @@ class PhysicalAdmission:
             maximum = read_at_limited(fd, "memory.max").strip()
             on_path = os.stat(f"{CGROUP_ROOT}{group}")
         except OSError as error:
-            if vanished_ok and error.errno in (errno.ENOENT, errno.ESRCH, errno.ENODEV):
+            if error.errno in (errno.ENOENT, errno.ENODEV):
+                if vanished_ok:
+                    raise StageFailure("admission", "resident_measurement_unknown",
+                                       admission_diagnostic={"category": "resident_vanished"})
+                return {"group": group, "gone": True}
+            if vanished_ok and error.errno == errno.ESRCH:
                 raise StageFailure("admission", "resident_measurement_unknown",
                                    admission_diagnostic={"category": "resident_vanished"})
             return None
@@ -2130,30 +2136,34 @@ class PhysicalAdmission:
                    and (row.get("state") == "exiting" or row.get("phase") == "exiting"))
         if age >= MATURE_RESIDENT_AGE_S and target["kind"] == "coordinator" and exiting and first["cap"] is None:
             c1 = self.sample_containment_cap(row, deadline)
-            if c1 is None and row.get("containment_empty") is True:
-                return 0, "mature"
-            c2 = self.sample_containment_cap(row, deadline, vanished_ok=(c1 is not None))
+            c2 = self.sample_containment_cap(row, deadline, vanished_ok=(c1 is not None and not c1.get("gone")))
             if c1 is not None and c2 is not None:
-                if c1["identity"] != c2["identity"] or c1["group"] != c2["group"]:
-                    raise StageFailure("admission", "resident_identity_unstable")
-                if c1["empty"] and c2["empty"]:
-                    target["containment_group"] = c1["group"]
-                    target["containment_identity"] = c1["identity"]
-                    target["containment_empty"] = True
-                    return 0, "mature"
-                if c1["cap"] is not None and c1["cap"] == c2["cap"]:
-                    target["containment_group"] = c1["group"]
-                    target["containment_identity"] = c1["identity"]
-                    target["containment_cap"] = c1["cap"]
-                    return c1["cap"], "young"
-                if c1["cap"] != c2["cap"]:
-                    raise StageFailure("admission", "resident_bound_unknown", admission_diagnostic={
-                        "category": "coordinator_kernel_cap", "target_kind": target.get("kind"),
-                        "age_class": "mature",
-                        "state_class": "running" if row.get("state") == "running" else "other",
-                        "phase_class": "running" if row.get("phase") == "running" else "other",
-                        "cap_status": "changed",
-                    })
+                if c1.get("gone") and c2.get("gone"):
+                    if row.get("containment_empty") is True and c1["group"] == c2["group"]:
+                        target["containment_group"] = c1["group"]
+                        target["containment_gone"] = True
+                        return 0, "mature"
+                elif not c1.get("gone") and not c2.get("gone"):
+                    if c1["identity"] != c2["identity"] or c1["group"] != c2["group"]:
+                        raise StageFailure("admission", "resident_identity_unstable")
+                    if c1["empty"] and c2["empty"]:
+                        target["containment_group"] = c1["group"]
+                        target["containment_identity"] = c1["identity"]
+                        target["containment_empty"] = True
+                        return 0, "mature"
+                    if c1["cap"] is not None and c1["cap"] == c2["cap"]:
+                        target["containment_group"] = c1["group"]
+                        target["containment_identity"] = c1["identity"]
+                        target["containment_cap"] = c1["cap"]
+                        return c1["cap"], "young"
+                    if c1["cap"] != c2["cap"]:
+                        raise StageFailure("admission", "resident_bound_unknown", admission_diagnostic={
+                            "category": "coordinator_kernel_cap", "target_kind": target.get("kind"),
+                            "age_class": "mature",
+                            "state_class": "running" if row.get("state") == "running" else "other",
+                            "phase_class": "running" if row.get("phase") == "running" else "other",
+                            "cap_status": "changed",
+                        })
         if first["cap"] is None or first["cap"] != second["cap"]:
             raise StageFailure("admission", "resident_bound_unknown", admission_diagnostic={
                 "category": "coordinator_kernel_cap", "target_kind": target.get("kind"),
@@ -2211,17 +2221,27 @@ class PhysicalAdmission:
                     raise StageFailure("admission", "resident_fallback_changed",
                                        admission_diagnostic={"category": "chosen_identity_changed"})
                 if target.get("containment_group") is not None:
-                    c_final = self.sample_containment_cap(final_rows[row["id"].lower()], deadline, vanished_ok=True)
-                    if (c_final is None or c_final["identity"] != target["containment_identity"]
-                            or c_final["group"] != target["containment_group"]):
-                        raise StageFailure("admission", "resident_fallback_changed",
-                                           admission_diagnostic={"category": "chosen_identity_changed"})
-                    if target.get("containment_empty") and not c_final["empty"]:
-                        raise StageFailure("admission", "resident_fallback_changed",
-                                           admission_diagnostic={"category": "chosen_identity_changed"})
-                    if target.get("containment_cap") is not None and c_final["cap"] != target["containment_cap"]:
-                        raise StageFailure("admission", "resident_fallback_changed",
-                                           admission_diagnostic={"category": "chosen_cap_changed"})
+                    final_row = final_rows[row["id"].lower()]
+                    if target.get("containment_gone"):
+                        c_final = self.sample_containment_cap(final_row, deadline, vanished_ok=False)
+                        if (c_final is None or not c_final.get("gone")
+                                or c_final["group"] != target["containment_group"]
+                                or final_row.get("containment_empty") is not True):
+                            raise StageFailure("admission", "resident_fallback_changed",
+                                               admission_diagnostic={"category": "chosen_identity_changed"})
+                    else:
+                        c_final = self.sample_containment_cap(final_row, deadline, vanished_ok=True)
+                        if (c_final is None or c_final.get("gone")
+                                or c_final["identity"] != target["containment_identity"]
+                                or c_final["group"] != target["containment_group"]):
+                            raise StageFailure("admission", "resident_fallback_changed",
+                                               admission_diagnostic={"category": "chosen_identity_changed"})
+                        if target.get("containment_empty") and not c_final["empty"]:
+                            raise StageFailure("admission", "resident_fallback_changed",
+                                               admission_diagnostic={"category": "chosen_identity_changed"})
+                        if target.get("containment_cap") is not None and c_final["cap"] != target["containment_cap"]:
+                            raise StageFailure("admission", "resident_fallback_changed",
+                                               admission_diagnostic={"category": "chosen_cap_changed"})
                 continue
             sample = self.sample_coordinator(target, boot_id, ns_ids)
             if sample["identity"] != target["identity"] or (target["cap"] is not None and sample["cap"] != target["cap"]):

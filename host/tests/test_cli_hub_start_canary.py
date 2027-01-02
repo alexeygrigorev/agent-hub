@@ -5710,6 +5710,17 @@ class AdmissionTests(unittest.TestCase):
         self.assertHold(self.coordinator_world([mature()], exiting_census(containment_empty=False), mem=64 * GIB,
                                                mutate=with_containment("max")), "resident_bound_unknown")
 
+        # Malformed or contradictory containment paths never trust containment_empty=True.
+        bad_row = self.coordinator_census(1, 7100, group, age=400, workload_pid=6999999,
+                                          state="exiting", phase="exiting", containment_empty=True,
+                                          containment_cgroup="/user.slice/../bad", workload_cgroup=wl_group)
+        self.assertHold(self.coordinator_world([mature()], [bad_row], mem=64 * GIB), "resident_bound_unknown")
+        mismatch_row = self.coordinator_census(1, 7100, group, age=400, workload_pid=6999999,
+                                               state="exiting", phase="exiting", containment_empty=True,
+                                               containment_cgroup=f"{self.tmp / 'cgroup'}/user.slice/other.scope",
+                                               workload_cgroup=wl_group)
+        self.assertHold(self.coordinator_world([mature()], [mismatch_row], mem=64 * GIB), "resident_bound_unknown")
+
         # Containment cap changing between samples or before final revalidation holds.
         c = self.coordinator_world([mature()], exiting_census(containment_empty=False), mem=64 * GIB,
                                    mutate=with_containment(str(cap)))
