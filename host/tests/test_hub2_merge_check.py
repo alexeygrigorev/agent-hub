@@ -313,7 +313,7 @@ class DirectMainTests(unittest.TestCase):
         self.assertTrue(hme.collect_direct(REPO, HEAD, runner=self.Gh(protected=True))['main_protected'])
         self.assertFalse(hme.collect_direct(REPO, HEAD, runner=self.Gh(compare='diverged'))['merge_commit_in_main'])
         self.assertEqual(hme.collect_direct(REPO, HEAD, runner=self.Gh(runs=(('completed', 'failure'),)))['checks_state'], 'failure')
-        self.assertEqual(hme.collect_direct(REPO, HEAD, runner=self.Gh(runs=()))['checks_state'], 'failure')
+        self.assertEqual(hme.collect_direct(REPO, HEAD, runner=self.Gh(runs=(), workflows=2))['checks_state'], 'failure')
         self.assertIn('full commit SHA', hme.collect_direct(REPO, 'abc123')['observation_error'])
 
     def test_protected_main_green_ancestor_is_complete_direct_evidence(self):

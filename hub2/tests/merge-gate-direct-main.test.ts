@@ -65,7 +65,10 @@ for (const [name, over, allowed, needle] of [
   ['protected main, observation error', { main_protected: true, observation_error: 'main of org/app could not be read' }, true, 'could not be read'],
   ['protected main, base is not the default branch', { main_protected: true, base_ref: 'feature' }, true, 'base is not'],
   ['protected main, sha missing', { main_protected: true, head_sha: '' }, true, 'full commit SHA'],
-  ['no checks at all', { checks_state: 'none', checks_total: 0, checks_successful: 0 }, true, 'green'],
+  ['no CI on a protected main', { main_protected: true, checks_state: 'none', checks_total: 0, checks_successful: 0 }, true, 'green'],
+  ['no CI, protection not reported', { main_protected: undefined, checks_state: 'none', checks_total: 0, checks_successful: 0 }, true, 'green'],
+  ['zero checks in a repository with workflows', { checks_state: 'failure', checks_total: 0, checks_successful: 0 }, true, 'green'],
+  ['no CI but sha not in main', { checks_state: 'none', checks_total: 0, checks_successful: 0, merge_commit_in_main: false }, true, 'origin/main'],
   ['checks for another sha', { checks_head_sha: 'c'.repeat(40) }, true, 'exact pushed SHA'],
   ['sha not in main', { merge_commit_in_main: false }, true, 'origin/main'],
   ['commit differs from sha', { merge_commit_sha: 'c'.repeat(40) }, true, 'not the pushed SHA'],
@@ -73,6 +76,13 @@ for (const [name, over, allowed, needle] of [
 ] as const) test(`denied: ${name}`, () => {
   const r = mergeGateAll(true, [direct(over as Record<string, unknown>)], 'org/app', () => true, allowed);
   assert.equal(r.ok, false); assert.ok(r.problems.join('|').includes(needle), r.problems.join('|'));
+});
+
+test('allowed: unprotected main of a repository without CI (zero checks)', () => {
+  const e = direct({ checks_state: 'none', checks_total: 0, checks_successful: 0 });
+  const r = mergeGateAll(true, [e], 'org/app', () => true, true);
+  assert.deepEqual(r.problems, []); assert.equal(r.ok, true);
+  assert.equal(mergeEvidenceError(e), undefined);
 });
 
 test('foreign repository direct commit must be cited', () => {
