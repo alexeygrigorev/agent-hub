@@ -4321,14 +4321,19 @@ if (url.pathname === '/api/intakes/funnel') {
         });
         continue;
       }
+      // Standing roles are restarted by ops-watchdog. Keep the finding,
+      // but needs_attention would reject its replacement start with 409.
+      const saga = row.session_id ? this.db.one<SagaRow>(
+        'SELECT * FROM dispatch_sagas WHERE session_id=? AND intake_id=?', row.session_id, row.id) : undefined;
+      const needsAttention = row.status === 'failed' && !this.isStandingRoleSaga(saga);
       swept++;
       this.transaction(() => {
         this.appendEvent(row.id, `unmerged-sweep:${row.id}:${at}`, COMPLETION_ACTOR, 'unmerged_sweep_flag',
           { findings: findings.slice(0, UNMERGED_SWEEP_MAX_FINDINGS_PER_INTAKE) }, at);
-        if (row.status === 'failed')
+        if (needsAttention)
           this.db.run("UPDATE intakes SET status='needs_attention',updated_at=? WHERE id=? AND status='failed'", at, row.id);
         this.writeUnmergedSweepMarker(row.id, { result: 'flagged', findings: findings.length }, at);
-        if (row.status === 'failed')
+        if (needsAttention)
           this.appendEvent(row.id, `unmerged-sweep-reopen:${row.id}:${at}`, COMPLETION_ACTOR, 'intake_updated',
             { status: 'needs_attention', note: 'Hub unmerged-work sweep: stale open/red/conflicting or unpushed work with no running owner; see the latest unmerged_sweep_flag event.' }, at);
       });

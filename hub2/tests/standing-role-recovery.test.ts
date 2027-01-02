@@ -140,6 +140,23 @@ test('standing-role deadline rotation and exit raise no recovery_exhausted when 
     assert.equal(ev1.standing_role_down.alert_at - ev1.standing_role_down.ended_at, STANDING_ROLE_GRACE_MS);
     assert.equal(events(f, id).filter(e => e.kind === 'developer_alert_raised').length, 0);
 
+    // A stale gate must still be reported, but changing failed to
+    // needs_attention here would reject the watchdog's next POST with 409.
+    const project = f.project as any;
+    const gate = project.intakeMergeGate;
+    const records = project.mergeEvidenceRecords;
+    project.intakeMergeGate = () => ({ required: true, ok: false, problems: ['checks failed'] });
+    project.mergeEvidenceRecords = () => [{ checked_at: new Date(0).toISOString() }];
+    try {
+      await project.runUnmergedWorkSweep(Date.now());
+    } finally {
+      project.intakeMergeGate = gate;
+      project.mergeEvidenceRecords = records;
+    }
+    assert.equal(events(f, id).filter(e => e.kind === 'unmerged_sweep_flag').length, 1);
+    assert.equal(intakeRow(f, id).status, 'failed');
+    assert.equal(JSON.parse(intakeRow(f, id).final_evidence_json).standing_role_down.state, 'grace');
+
     // Watchdog starts replacement within grace window
     const s2 = await f.call('/api/intakes/' + id + '/start', 'POST', {
       key: 'ops-oncall-22222222222222222222222222222222',
