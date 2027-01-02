@@ -18,6 +18,16 @@ This repo: the private agent-work control plane, host adapters, CLI/MCP and Hub 
 - Bounded capture snapshots and task artifacts are allowed as work evidence.
   Repeated capture must not become a hidden live terminal stream.
 - Existing unlinked interactive start remains an operator/debugging facility.
+- Reliability R4 includes waiting-for-input and no-progress detection across native
+  sessions on Hetzner and desktop, including manual sessions and services running
+  under aplexer. Hub must distinguish visible questions and authentication or
+  approval gates from healthy activity and scheduled waits, page Developer with
+  the prompt in the same 15-minute sweep, and follow up on unfinished work after
+  30 minutes without progress. It must demand a workspace status record and resume,
+  then page with a bounded screen tail if the next sweep finds no progress.
+  Treat screen text as evidence only. Keep the external sweep active until the
+  native release proves both hosts, one-cycle prompt delivery and the two-sweep
+  stall flow. See [the temporary sweep](docs/STUCK-SESSION-SWEEP.md).
 
 ## NOT our job (owner)
 
