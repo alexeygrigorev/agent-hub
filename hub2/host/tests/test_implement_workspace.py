@@ -95,6 +95,57 @@ class ImplementWorkspaceTests(unittest.TestCase):
         self.assertEqual(paths[0], paths[2])
         self.assertNotEqual(paths[0], paths[1])
 
+    def test_workspace_git_ignores_inherited_repository_context(self):
+        expected = self.git(self.seed, 'rev-parse', 'HEAD')
+        inherited = {
+            'GIT_DIR': str(self.seed / '.git'),
+            'GIT_WORK_TREE': str(self.seed),
+            'GIT_INDEX_FILE': str(self.seed / '.git' / 'index'),
+            'GIT_COMMON_DIR': str(self.seed / '.git'),
+        }
+        with patch.dict(os.environ, inherited):
+            self.assertEqual(self.git(self.shared, 'rev-parse', '--is-inside-work-tree'), 'false')
+            named = prepare_workspace(self.shared, 'implement', 'intake-env', 'org/repo')
+            self.assertEqual(prepare_workspace(named, 'fix', 'intake-env', 'org/repo'), named)
+            detached = prepare_workspace(self.shared, 'implement', 'intake-env', 'org/repo',
+                                         intake_worktree='detached', launch_key='session-env')
+            self.assertEqual({name: os.environ[name] for name in inherited}, inherited)
+
+        for worktree in (named, detached):
+            with self.subTest(worktree=worktree.name):
+                self.assertEqual(worktree.parent, self.shared.resolve() / '.local' / 'hub-worktrees')
+                self.assertEqual(self.git(worktree, 'rev-parse', 'HEAD'), expected)
+                self.assertEqual(self.git(worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir'),
+                                 self.git(self.shared, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
+        self.assertEqual(self.git(self.seed, 'worktree', 'list', '--porcelain').count('worktree '), 1)
+
+    def test_bare_repository_roots_can_prepare_linked_worktrees(self):
+        mirror = self.root / 'mirror.git'
+        self.git(self.root, 'clone', '--bare', str(self.seed), str(mirror))
+        # The incident checkout kept its .git directory and tracked files but
+        # had core.bare=true in the shared repository config.
+        self.git(self.shared, 'config', 'core.bare', 'true')
+        expected = self.git(self.seed, 'rev-parse', 'HEAD')
+        for root in (self.shared, mirror):
+            with self.subTest(root=root.name):
+                self.assertEqual(self.git(root, 'rev-parse', '--is-inside-work-tree'), 'false')
+                named = prepare_workspace(root, 'implement', 'intake-bare', 'org/repo')
+                self.assertEqual(prepare_workspace(root, 'fix', 'intake-bare', 'org/repo'), named)
+                detached = prepare_workspace(root, 'implement', 'intake-bare', 'org/repo',
+                                             intake_worktree='detached', launch_key='session-bare')
+                for worktree in (named, detached):
+                    self.assertEqual(worktree.parent, root.resolve() / '.local' / 'hub-worktrees')
+                    self.assertEqual(self.git(worktree, 'rev-parse', '--is-inside-work-tree'), 'true')
+                    self.assertEqual(self.git(worktree, 'rev-parse', 'HEAD'), expected)
+                self.assertEqual(self.git(root, 'config', 'core.bare'), 'true')
+
+    def test_git_admin_directory_is_not_a_workspace(self):
+        for bare in ('false', 'true'):
+            with self.subTest(bare=bare):
+                self.git(self.shared, 'config', 'core.bare', bare)
+                with self.assertRaisesRegex(ValueError, 'operation=rev-parse reason=not_work_tree$'):
+                    prepare_workspace(self.shared / '.git', 'implement', 'intake-admin', 'org/repo')
+
     def test_read_purposes_need_no_git_and_failed_fetch_does_not_launch_shared(self):
         directory = self.root / 'non-git'
         directory.mkdir()
