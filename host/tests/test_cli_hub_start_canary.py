@@ -5706,6 +5706,15 @@ class AdmissionTests(unittest.TestCase):
         self.coordinator_world([mature()], exiting_census(containment_empty=False), mem=floor,
                                mutate=with_containment(str(cap), populated=0)).admit()
 
+        # A surviving cgroup missing a control file is not gone, even with stale containment_empty=True.
+        for missing in ("memory.max", "cgroup.events"):
+            def drop(proc, cg, missing=missing):
+                with_containment(str(cap))(proc, cg)
+                (cg / wl_group.lstrip("/") / missing).unlink()
+            with self.subTest(missing=missing):
+                self.assertHold(self.coordinator_world([mature()], exiting_census(containment_empty=True), mem=64 * GIB,
+                                                       mutate=drop), "resident_bound_unknown")
+
         # Uncapped containment still holds resident_bound_unknown.
         self.assertHold(self.coordinator_world([mature()], exiting_census(containment_empty=False), mem=64 * GIB,
                                                mutate=with_containment("max")), "resident_bound_unknown")

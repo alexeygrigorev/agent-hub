@@ -2050,7 +2050,7 @@ class PhysicalAdmission:
 
         Returns:
         - {"group", "identity", "empty", "cap"} for a readable cgroup with `cgroup.events` `populated`,
-        - {"group", "gone": True} only when a valid cgroup path is genuinely absent (ENOENT/ENODEV) and vanished_ok is False,
+        - {"group", "gone": True} only when a valid cgroup directory is genuinely absent (ENOENT/ENODEV, confirmed by stat) and vanished_ok is False,
         - None when paths are missing/malformed/contradictory, unreadable (e.g. EACCES), or `cgroup.events` lacks `populated`.
         """
         if deadline is not None:
@@ -2081,6 +2081,15 @@ class PhysicalAdmission:
             on_path = os.stat(f"{CGROUP_ROOT}{group}")
         except OSError as error:
             if error.errno in (errno.ENOENT, errno.ENODEV):
+                # A missing control file (memory controller off) in a surviving cgroup is not proof it is gone.
+                try:
+                    os.stat(f"{CGROUP_ROOT}{group}")
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    return None
+                else:
+                    return None
                 if vanished_ok:
                     raise StageFailure("admission", "resident_measurement_unknown",
                                        admission_diagnostic={"category": "resident_vanished"})
