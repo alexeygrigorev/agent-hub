@@ -154,7 +154,7 @@ class StageFailure(Exception):
 ADMISSION_DIAGNOSTIC_VALUES = {
     "category": frozenset(("coordinator_kernel_cap", "starting_recorded_cap", "provided_recorded_cap",
                            "census_invalid", "census_changed", "inflight_changed", "workload_reappeared",
-                           "chosen_identity_changed", "chosen_cap_changed")),
+                           "chosen_identity_changed", "chosen_cap_changed", "resident_vanished")),
     "cap_status": frozenset(("unavailable", "changed")),
     "age_class": frozenset(("young", "mature")),
     "target_kind": frozenset(("coordinator", "workload_current")),
@@ -170,7 +170,9 @@ def add_admission_diagnostic(result, failure):
     an unavailable cap does not identify RAM exhaustion or an unbounded kernel limit.
     """
     try:
-        if failure.stage != "admission" or failure.reason not in ("resident_bound_unknown", "resident_fallback_changed"):
+        if failure.stage != "admission" or failure.reason not in (
+            "resident_bound_unknown", "resident_fallback_changed", "resident_measurement_unknown"
+        ):
             return
         detail = failure.admission_diagnostic
         if detail is None:
@@ -201,6 +203,16 @@ def is_host_churn_hold(failure):
     detail = failure.admission_diagnostic
     return (failure.stage == "admission" and failure.reason == "resident_fallback_changed" and type(detail) is dict
             and detail.get("category") in ("inflight_changed", "census_changed"))
+
+
+RESIDENT_VANISHED_MAX_RETRIES = 3
+
+
+def is_resident_vanished_hold(failure):
+    """True when sampling a snapshot-live resident failed only because its proc/cgroup vanished (ENOENT/ESRCH/ENODEV)."""
+    detail = failure.admission_diagnostic
+    return (failure.stage == "admission" and failure.reason == "resident_measurement_unknown"
+            and type(detail) is dict and detail.get("category") == "resident_vanished")
 
 
 class CanaryTerminated(BaseException):
@@ -1822,7 +1834,8 @@ class PhysicalAdmission:
             return workload
         worker_pid, worker_group = row.get("worker_pid"), relative_cgroup(row.get("worker_cgroup"))
         if row.get("worker_alive") is not True or type(worker_pid) is not int or worker_pid <= 0 or worker_group is None:
-            raise StageFailure("admission", failure)
+            diag = {"category": "resident_vanished"} if premise == "enoent" else None
+            raise StageFailure("admission", failure, admission_diagnostic=diag)
         return {"kind": "coordinator", "pid": worker_pid, "group": worker_group, "premise": premise}
 
     def select_current_workload(self, row, pid):
@@ -1837,8 +1850,9 @@ class PhysicalAdmission:
             raise StageFailure("admission", "resident_identity_unknown")
         try:
             lines = read_text_limited(f"{PROC_ROOT}/{pid}/cgroup").splitlines()
-        except OSError:
-            raise StageFailure("admission", "resident_measurement_unknown")
+        except OSError as error:
+            diag = {"category": "resident_vanished"} if error.errno in (errno.ENOENT, errno.ESRCH) else None
+            raise StageFailure("admission", "resident_measurement_unknown", admission_diagnostic=diag)
         groups = [line[3:] for line in lines if line.startswith("0::")]
         derived = relative_cgroup(groups[0]) if len(groups) == 1 else None
         recorded = row.get("workload_cgroup")
@@ -2002,8 +2016,10 @@ class PhysicalAdmission:
                 if ((root_after.st_dev, root_after.st_ino, mount_after) != (root.st_dev, root.st_ino, mount_id)
                         or (root_path_after.st_dev, root_path_after.st_ino) != (root.st_dev, root.st_ino)):
                     raise StageFailure("admission", "resident_identity_unstable")
-        except (OSError, ValueError, KeyError, IndexError):
-            raise StageFailure("admission", "resident_measurement_unknown")
+        except (OSError, ValueError, KeyError, IndexError) as error:
+            diag = ({"category": "resident_vanished"}
+                    if isinstance(error, OSError) and error.errno in (errno.ENOENT, errno.ESRCH, errno.ENODEV) else None)
+            raise StageFailure("admission", "resident_measurement_unknown", admission_diagnostic=diag)
         finally:
             for held in (fd, root_fd, pid_fd, troot_fd, tscope_fd):
                 if held is not None:
@@ -2721,6 +2737,7 @@ class Canary(PhysicalAdmission):
         """
         repeat_limit = deadline if retry_until is None else min(deadline, retry_until)
         held = None
+        vanished_retries = 0
         while True:
             attempt_deadline = min(repeat_limit, time.monotonic() + ADMISSION_BUDGET_S)
             try:
@@ -2740,9 +2757,15 @@ class Canary(PhysicalAdmission):
                     )
                 ):
                     raise held
-                if not (is_young_resident_hold(failure) or is_host_churn_hold(failure)) or time.monotonic() + self.poll >= repeat_limit:
+                if is_resident_vanished_hold(failure):
+                    if vanished_retries >= RESIDENT_VANISHED_MAX_RETRIES or time.monotonic() + self.poll >= repeat_limit:
+                        raise
+                    vanished_retries += 1
+                    held = failure
+                elif not (is_young_resident_hold(failure) or is_host_churn_hold(failure)) or time.monotonic() + self.poll >= repeat_limit:
                     raise
-                held = failure
+                else:
+                    held = failure
             self.pause(repeat_limit)
 
     def admission_allows(self, deadline, workspace=None):
