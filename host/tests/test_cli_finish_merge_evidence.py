@@ -7,6 +7,7 @@ import argparse
 import unittest
 from unittest.mock import patch
 
+import test_hub2_merge_check as merge_fixtures
 from agent_hub_host import hub2_merge_evidence as hme
 from agent_hub_host import intake
 from agent_hub_host import session_control as C
@@ -25,6 +26,25 @@ def show(provenance=None, project=REPO):
     if provenance is not None:
         shown['intake']['provenance'] = provenance
     return shown
+
+
+class ZeroCiDirectMainTests(unittest.TestCase):
+    def collect(self, **kw):
+        fx = merge_fixtures
+        return hme.collect_direct(fx.REPO, fx.HEAD, runner=fx.DirectMainTests.Gh(runs=(), **kw), now=fx.NOW)
+
+    def test_unprotected_main_of_a_repository_without_workflows_is_none_never_success(self):
+        e = self.collect()
+        self.assertEqual((e['checks_state'], e['checks_total'], e['main_protected'], e['merge_commit_in_main']),
+                         ('none', 0, False, True))
+        self.assertNotIn('observation_error', e)
+
+    def test_zero_checks_stay_failed_with_workflows_protection_or_unreadable_github(self):
+        for name, kw in {'workflows exist': {'workflows': 2}, 'protected main': {'protected': True},
+                         'workflows unreadable': {'fail': {'workflows'}}, 'main unreadable': {'branch_ok': False}}.items():
+            with self.subTest(name):
+                self.assertEqual(self.collect(**kw)['checks_state'], 'failure')
+        self.assertIn('workflows', self.collect(fail={'workflows'})['observation_error'])
 
 
 class BareTargetTests(unittest.TestCase):

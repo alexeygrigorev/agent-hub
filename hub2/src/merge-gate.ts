@@ -221,6 +221,11 @@ export function isNoBranchRepo(project?: string | null, metadata?: Record<string
   return slug.length > 0 && (DEFAULT_NO_BRANCH_REPOS.has(slug) || slug === 'bots-management');
 }
 
+/** `none`: the exact SHA has no check run or status at all (the repository
+ * runs no CI). Nothing is red or pending, so nothing blocks. */
+const noCi = (e: Record<string, unknown>): boolean => e.checks_state === 'none' && e.checks_total === 0
+  && e.checks_successful === 0 && e.checks_pending === 0 && e.checks_failed === 0;
+
 /** Direct-to-main observation: the exact SHA is an ancestor of the default branch
  * with green checks on that same SHA. Direct pushes are allowed by default
  * (standing no-PR policy, Dec 2026): an exact SHA in origin/<default> with
@@ -228,8 +233,10 @@ export function isNoBranchRepo(project?: string | null, metadata?: Record<string
  * There is no PR, so none is invented. GitHub's branch `protected` flag is not a
  * condition (t4013u): protection rules may still let our identity push, and a
  * SHA that already reached origin/<default> without a PR proves the push was
- * permitted. Unknown observations, red/pending checks and a SHA outside the
- * default branch still fail closed. */
+ * permitted. A repository without CI (`none`) passes only when the branch is
+ * reported unprotected, so no required check can be missing. Unknown
+ * observations, red/pending checks and a SHA outside the default branch still
+ * fail closed. */
 function directMainProblems(e: Record<string, unknown>, allowed: boolean): string[] {
   const problems: string[] = [];
   const def = evidenceDefaultBranch(e);
@@ -241,8 +248,8 @@ function directMainProblems(e: Record<string, unknown>, allowed: boolean): strin
   const sha = String(e.head_sha).toLowerCase();
   if (String(e.checks_head_sha).toLowerCase() !== sha) problems.push('checks are not for the exact pushed SHA');
   if (String(e.merge_commit_sha).toLowerCase() !== sha) problems.push('the verified commit is not the pushed SHA');
-  if (e.checks_state !== 'success' || !Number.isSafeInteger(e.checks_total) || Number(e.checks_total) < 1
-    || e.checks_successful !== e.checks_total || e.checks_pending !== 0 || e.checks_failed !== 0)
+  if (!(noCi(e) && e.main_protected === false) && (e.checks_state !== 'success' || !Number.isSafeInteger(e.checks_total)
+    || Number(e.checks_total) < 1 || e.checks_successful !== e.checks_total || e.checks_pending !== 0 || e.checks_failed !== 0))
     problems.push('all checks must be green for the exact pushed SHA');
   if (e.merge_commit_in_main !== true) problems.push(`the pushed SHA is not present in origin/${def || 'main'}`);
   return problems;
@@ -267,7 +274,7 @@ export function mergeEvidenceError(value: unknown): string | undefined {
   if (String(e.checks_head_sha).toLowerCase() !== String(e.head_sha).toLowerCase()) return 'checks must belong to the exact pull request head';
   for (const name of ['checks_total', 'checks_successful', 'checks_pending', 'checks_failed'] as const)
     if (!Number.isSafeInteger(e[name]) || Number(e[name]) < 0) return `${name} must be a non-negative integer`;
-  const noChecks = e.checks_state === 'none' && e.checks_total === 0 && e.checks_successful === 0 && e.checks_pending === 0 && e.checks_failed === 0;
+  const noChecks = noCi(e);
   if (!noChecks && e.checks_state !== 'success') return 'checks_state must be success';
   if (!noChecks && (Number(e.checks_total) < 1 || e.checks_successful !== e.checks_total || e.checks_pending !== 0 || e.checks_failed !== 0))
     return 'all checks must be green for the exact head SHA';
@@ -299,10 +306,7 @@ export function mergeGate(required: boolean, value: unknown, expectedRepository?
   if (typeof e.merged_at !== 'string' || !e.merged_at.trim() || !Number.isFinite(Date.parse(e.merged_at))) problems.push('the pull request is not merged');
   if (typeof e.head_sha !== 'string' || !SHA.test(e.head_sha)) problems.push('the pull request head SHA is missing or invalid');
   if (typeof e.checks_head_sha !== 'string' || String(e.checks_head_sha).toLowerCase() !== String(e.head_sha).toLowerCase()) problems.push('checks are not for the exact pull request head');
-  // `none`: the merged PR's exact head has no check run or status at all (the
-  // repository runs no CI). Nothing is red or pending, so nothing blocks.
-  const noChecks = e.checks_state === 'none' && e.checks_total === 0 && e.checks_successful === 0
-    && e.checks_pending === 0 && e.checks_failed === 0;
+  const noChecks = noCi(e);
   if (!noChecks) {
     if (e.checks_state !== 'success') problems.push('checks are not green for the exact head SHA');
     if (!Number.isSafeInteger(e.checks_total) || Number(e.checks_total) < 1

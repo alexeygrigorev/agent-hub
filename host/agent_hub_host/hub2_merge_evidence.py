@@ -474,6 +474,17 @@ def _checks(repository: str, sha: str, runner: Callable) -> dict:
             'checks_pending': pending, 'checks_failed': failed, 'checks_superseded': superseded}
 
 
+def _mark_no_ci(repository: str, checks: dict, runner: Callable, errors: list) -> None:
+    """Record ``none``, never green, for a SHA with no check run or status in a
+    repository without any Actions workflow: it runs no CI. A repository with
+    workflows (skipped CI, checks not yet registered) stays blocked."""
+    workflows = _gh(runner, ['api', f'repos/{repository}/actions/workflows'])
+    if isinstance(workflows, dict) and workflows.get('total_count') == 0:
+        checks['checks_state'] = 'none'
+    elif not isinstance(workflows, dict):
+        errors.append('GitHub Actions workflows of the repository could not be read')
+
+
 def collect(repository: str, pr: Optional[str], runner: Callable = subprocess.run,
             now: Callable = lambda: datetime.now(timezone.utc)) -> dict:
     checked_at = now().isoformat().replace('+00:00', 'Z')
@@ -510,15 +521,7 @@ def collect(repository: str, pr: Optional[str], runner: Callable = subprocess.ru
             if checks.get('observation_error'):
                 errors.append(checks.pop('observation_error'))
             elif checks['checks_total'] == 0 and evidence['merged_at']:
-                # A merged PR whose exact head has no check run or status at all, in a
-                # repository without any Actions workflow: it runs no CI. Recorded as
-                # such, never as green. A repo with workflows (skipped CI, merged
-                # before checks registered) stays blocked.
-                workflows = _gh(runner, ['api', f'repos/{repository}/actions/workflows'])
-                if isinstance(workflows, dict) and workflows.get('total_count') == 0:
-                    checks['checks_state'] = 'none'
-                elif not isinstance(workflows, dict):
-                    errors.append('GitHub Actions workflows of the repository could not be read')
+                _mark_no_ci(repository, checks, runner, errors)
             evidence.update(checks)
         else:
             errors.append('GitHub pull request head SHA is missing or invalid')
@@ -609,6 +612,9 @@ def collect_direct(repository: str, sha: str, runner: Callable = subprocess.run,
         evidence['main_head_sha'] = main_sha
         evidence['default_head_sha'] = main_sha
         evidence['main_protected'] = branch.get('protected') is not False
+        if (not evidence['main_protected'] and evidence['checks_head_sha'] and evidence['checks_total'] == 0
+                and evidence['checks_state'] == 'failure'):
+            _mark_no_ci(repository, evidence, runner, errors)
         if SHA.fullmatch(sha) and evidence['merge_commit_sha']:
             compare = _gh(runner, ['api', f'repos/{repository}/compare/{sha}...{main_sha}'])
             if isinstance(compare, dict) and compare.get('status') in {'ahead', 'identical'}:
