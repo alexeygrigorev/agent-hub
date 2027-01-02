@@ -5666,6 +5666,76 @@ class AdmissionTests(unittest.TestCase):
         self.coordinator_world(pair, two, mem=floor + 1000 * MIB).admit()
         self.assertHold(self.coordinator_world(pair, two, mem=floor + 1000 * MIB - 1), "memory_below_floor")
 
+    def test_mature_exiting_coordinator_with_dead_workload_uses_finite_containment_cap_or_empty_proof(self):
+        group = "/user.slice/coord.scope"
+        wl_group = "/user.slice/workload-1.scope"
+        floor = 10 * GIB + 1500 * MIB
+        cap = 4 * GIB
+        mature = lambda **extra: self.worker_row(1, 7100, group, age=400, max="max", **extra)
+
+        def exiting_census(**extra):
+            row = self.coordinator_census(1, 7100, group, age=400, workload_pid=6999999,
+                                          state="exiting", phase="exiting",
+                                          containment_cgroup=f"{self.tmp / 'cgroup'}{wl_group}",
+                                          workload_cgroup=wl_group, **extra)
+            return [row]
+
+        def with_containment(cap_text, populated=1):
+            def mutate(proc, cg):
+                wdir = cg / wl_group.lstrip("/")
+                wdir.mkdir(parents=True, exist_ok=True)
+                (wdir / "memory.max").write_text(cap_text + "\n")
+                (wdir / "cgroup.events").write_text(f"populated {populated}\nfrozen 0\n")
+            return mutate
+
+        # Populated containment with finite kernel cap reserves that finite cap.
+        self.coordinator_world([mature()], exiting_census(containment_empty=False), mem=floor + cap,
+                               mutate=with_containment(str(cap))).admit()
+        self.assertHold(self.coordinator_world([mature()], exiting_census(containment_empty=False), mem=floor + cap - 1,
+                                               mutate=with_containment(str(cap))), "memory_below_floor")
+
+        # Stale containment_empty=True with live populated=1 containment still reserves the finite cap.
+        self.coordinator_world([mature()], exiting_census(containment_empty=True), mem=floor + cap,
+                               mutate=with_containment(str(cap), populated=1)).admit()
+        self.assertHold(self.coordinator_world([mature()], exiting_census(containment_empty=True), mem=floor + cap - 1,
+                                               mutate=with_containment(str(cap), populated=1)), "memory_below_floor")
+
+        # Empty containment (gone with containment_empty=True, or cgroup.events populated=0) reserves 0 extra.
+        shutil.rmtree(self.tmp / "cgroup" / wl_group.lstrip("/"))
+        self.coordinator_world([mature()], exiting_census(containment_empty=True), mem=floor).admit()
+        self.coordinator_world([mature()], exiting_census(containment_empty=False), mem=floor,
+                               mutate=with_containment(str(cap), populated=0)).admit()
+
+        # Uncapped containment still holds resident_bound_unknown.
+        self.assertHold(self.coordinator_world([mature()], exiting_census(containment_empty=False), mem=64 * GIB,
+                                               mutate=with_containment("max")), "resident_bound_unknown")
+
+        # Containment cap changing between samples or before final revalidation holds.
+        c = self.coordinator_world([mature()], exiting_census(containment_empty=False), mem=64 * GIB,
+                                   mutate=with_containment(str(cap)))
+        orig_sc = c.sample_containment_cap
+        sc_calls = []
+
+        def hook_containment(*args, **kwargs):
+            if len(sc_calls) == 1:
+                (self.tmp / "cgroup" / wl_group.lstrip("/") / "memory.max").write_text(f"{2 * GIB}\n")
+            sc_calls.append(1)
+            return orig_sc(*args, **kwargs)
+
+        c.sample_containment_cap = hook_containment
+        self.assertEqual(self.diagnostic_hold(c, "resident_bound_unknown")["cap_status"], "changed")
+
+        c = self.coordinator_world([mature()], exiting_census(containment_empty=False), mem=64 * GIB,
+                                   mutate=with_containment(str(cap)))
+        self.hook_sampler(c, 2, lambda: (self.tmp / "cgroup" / wl_group.lstrip("/") / "memory.max").write_text(f"{2 * GIB}\n"))
+        self.assertEqual(self.diagnostic_hold(c, "resident_fallback_changed"), {"category": "chosen_cap_changed"})
+
+        # Containment vanishing mid-admission after initial observation emits resident_vanished.
+        c = self.coordinator_world([mature()], exiting_census(containment_empty=False), mem=64 * GIB,
+                                   mutate=with_containment(str(cap)))
+        self.hook_sampler(c, 2, lambda: shutil.rmtree(self.tmp / "cgroup" / wl_group.lstrip("/")))
+        self.assertEqual(self.diagnostic_hold(c, "resident_measurement_unknown"), {"category": "resident_vanished"})
+
     def test_fallback_premise_selection_and_census_must_survive_to_final_sampling(self):
         group = "/user.slice/coord.scope"
         rows = [self.worker_row(1, 7100, group)]
